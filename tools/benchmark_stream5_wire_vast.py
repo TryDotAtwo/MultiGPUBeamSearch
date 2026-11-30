@@ -31,7 +31,7 @@ python3 -c 'import shutil, sys, zipfile; source=zipfile.ZipFile(sys.argv[1]); sh
   "$dir/fixture.zip" > "$dir/test"
 chmod 700 "$dir/test"
 """
-CASES = {("balanced", 65536), ("balanced", 524288), ("empty_peer", 32768)}
+CASES = {("balanced", 65536), ("balanced", 524288), ("balanced_serial", 524288), ("empty_peer", 32768)}
 REMOTE = r"""
 set -euo pipefail
 dir="$1"
@@ -41,7 +41,7 @@ export NCCL_SOCKET_IFNAME=lo NCCL_DEBUG=WARN
 nvidia-smi --query-gpu=index,name,driver_version --format=csv,noheader
 test "$(nvidia-smi --query-gpu=name --format=csv,noheader | grep -c 'NVIDIA GeForce RTX 3060$')" = 2
 ldd "$dir/test"
-for workload in '32768 ties' '32768 balanced' '262144 balanced' '32768 empty_peer'; do
+for workload in '32768 ties' '32768 balanced' '32768 empty_peer' '262144 balanced_serial' '262144 balanced'; do
   read -r n layout <<< "$workload"
   for rank in 0 1; do
     WORLD_SIZE=2 RANK="$rank" LOCAL_RANK="$rank" timeout 280 "$dir/test" \
@@ -53,26 +53,28 @@ for workload in '32768 ties' '32768 balanced' '262144 balanced' '32768 empty_pee
     wait "${pids[$rank]}" || result=1
     cat "$dir/$n-$layout-rank-$rank.log"
   done
-  test "$result" = 0
+  echo "WIRE_CASE layout=$layout parents_per_rank=$n status=$result"
 done
-echo STREAM5_WIRE_AB_PASS
+echo STREAM5_WIRE_AB_FINISHED
 """
 
 
-def summarize(output):
+def summarize(output, cases):
     inputs = {}
     for line in output.splitlines():
         if line.startswith("WIRE_STEP "):
             row = dict(token.split("=", 1) for token in line.split()[1:])
             case = (row["layout"], int(row["parents"]))
+            if case not in cases:
+                continue
             key = (case, row["mode"], int(row["pair"]), int(row["rank"]))
             if key in inputs:
                 raise RuntimeError("Duplicate benchmark sample")
             inputs[key] = (float(row["ms"]), int(row["bytes"]), int(row["final_bytes"]), int(row["final_moved"]))
-    if len(inputs) != len(CASES) * 2 * 5 * 2:
+    if len(inputs) != len(cases) * 2 * 5 * 2:
         raise RuntimeError("Missing benchmark samples")
     results = []
-    for case in sorted(CASES):
+    for case in sorted(cases):
         row = {"layout": case[0], "global_parents": case[1]}
         for mode in ("raw32", "wire24"):
             pairs = [[inputs[case, mode, pair, rank] for rank in range(2)] for pair in range(1, 6)]
@@ -144,16 +146,30 @@ def run(exe):
                              input=REMOTE, text=True, stdout=stream, stderr=subprocess.STDOUT,
                              timeout=16 * 60)
     output = log.read_text(encoding="utf-8")
-    if run.returncode or "STREAM5_WIRE_AB_PASS" not in output:
+    if run.returncode or "STREAM5_WIRE_AB_FINISHED" not in output:
         print(output[-6000:], flush=True)
-        raise RuntimeError("Full step A/B failed on the retained two-GPU instance")
+        raise RuntimeError("Full step A/B did not reach its end on the retained instance")
+    passed, failed = set(), set()
+    tie_ok = False
     for line in output.splitlines():
-        if line.startswith("WIRE_TIE "):
+        if line.startswith(("WIRE_TIE ", "WIRE_CASE ", "ERROR:")):
             print(line, flush=True)
+        if line.startswith("WIRE_CASE "):
+            item = dict(token.split("=", 1) for token in line.split()[1:])
+            layout = item["layout"]
+            if layout == "ties":
+                tie_ok = item["status"] == "0"
+            else:
+                parents = int(item["parents_per_rank"]) * (1 if layout == "empty_peer" else 2)
+                (passed if item["status"] == "0" else failed).add((layout, parents))
+    if passed | failed != CASES:
+        raise RuntimeError("Workload exit status missing")
     receipt = {"source_sha": os.environ["GITHUB_SHA"], "fixture_sha256": digest, "contract": CONTRACT,
                "quoted_usd_per_hour": rate, "stop_after_utc": EXPIRES.isoformat(),
-               "results": summarize(output)}
+               "results": summarize(output, passed), "failed_cases": sorted(failed), "tie_replay_pass": tie_ok}
     (vast.RESULT / "stream5-wire-ab.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if failed or not tie_ok:
+        raise RuntimeError("An isolated correctness case failed. See the per-case receipt.")
 
 
 if __name__ == "__main__":

@@ -49,7 +49,7 @@ void launch_wire_bench_scores(const DispatcherRingSlotLaunchContext& ctx, void* 
 }
 
 void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, bool tie_diagnostic,
-                                DispatcherCollective& collective) {
+                                bool serial_sort, DispatcherCollective& collective) {
     constexpr unsigned shard_count = 16;
     constexpr unsigned batch_parents = 4096;
     if (n < batch_parents || n > 262144 || (n & (n - 1U)) || STATE_LEN < 32)
@@ -123,7 +123,7 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, bool tie_
     config.stream3_batch_candidates = batch_parents * MOVE_COUNT;
     config.stream4_batch_candidates = 8192;
     config.stream4_trigger_candidates = 8192;
-    config.stream4_active_sort_slots = 2;
+    config.stream4_active_sort_slots = serial_sort ? 1U : 2U;
     config.shard_count = shard_count;
     config.shard_capacity_candidates =
         3U * config.stream3_batch_candidates + 2U * n * MOVE_COUNT / shard_count;
@@ -219,11 +219,16 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, bool tie_
                 expected_hash.hi ^= part.hi;
             }
             if (!(meta.hash == expected_hash))
-                throw std::runtime_error("Stream5 candidate failed independent Hash128 replay");
+                throw std::runtime_error("Stream5 candidate failed independent Hash128 replay at mode=" +
+                    std::to_string(mode) + " index=" + std::to_string(i) +
+                    " parent=" + std::to_string(parent) + " move=" + std::to_string(move));
             moved += source != static_cast<unsigned>(rank);
             if (!tie_diagnostic) {
                 if (move >= winning_moves || meta.score_key != fixture_score(parent, move, winning_moves))
-                    throw std::runtime_error("Stream5 selected an unexpected parent, move or score");
+                    throw std::runtime_error("Stream5 selected an unexpected parent, move or score at mode=" +
+                        std::to_string(mode) + " index=" + std::to_string(i) +
+                        " parent=" + std::to_string(parent) + " move=" + std::to_string(move) +
+                        " score=" + std::to_string(meta.score_key));
                 ++seen[parent * winning_moves + move];
             } else {
                 ++seen[parent * MOVE_COUNT + move];
@@ -295,7 +300,7 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, bool tie_
             if (pair != 0)
                 for (unsigned mode = 0; mode < 2; ++mode)
                     std::cout << "WIRE_STEP rank=" << rank << " parents=" << (empty_peer ? n : 2U * n)
-                              << " layout=" << (empty_peer ? "empty_peer" : "balanced")
+                              << " layout=" << (empty_peer ? "empty_peer" : serial_sort ? "balanced_serial" : "balanced")
                               << " mode=" << (mode ? "wire24" : "raw32") << " pair=" << pair
                               << " ms=" << time_ms[mode] << " bytes=" << payload[mode]
                               << " final_bytes=" << final_payload[mode] << " final_moved=" << moved[mode] << std::endl;
