@@ -1,171 +1,36 @@
-name: Vast read-only instance and RTX 3060 offer status
+name: Read placement test contract
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - codex/beam-final-vast-3060
-    paths:
-      - .github/workflows/vast-offer-status.yml
+    branches: [codex/beam-final-vast-3060]
+    paths: [.github/workflows/vast-offer-status.yml]
 
 permissions:
   contents: read
 
-concurrency:
-  group: vast-offer-status
-  cancel-in-progress: false
-
 jobs:
   status:
-    name: Read current instance and verified RTX 3060 offers
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
     steps:
-      - name: Query Vast without changing instance state
-        id: query
+      - name: Query only the validation contract
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
-        shell: bash
+          CONTRACT_LABEL: beam-final-placement-46411382617
         run: |
-          set -euo pipefail
-          report="${RUNNER_TEMP}/vast-offers-status.json"
-          python3 - "${report}" <<'PY'
-          import datetime
-          import json
-          import os
-          import sys
-          import urllib.error
-          import urllib.parse
-          import urllib.request
-
-          api_key = os.environ.get("VAST_API_KEY", "")
-          if not api_key:
-              raise SystemExit("VAST_API_KEY repository secret is missing")
-
-          base = "https://console.vast.ai/api/v0"
-
-          def api_get(path):
-              request = urllib.request.Request(
-                  base + path,
-                  headers={
-                      "Authorization": "Bearer " + api_key,
-                      "Accept": "application/json",
-                  },
-                  method="GET",
-              )
-              with urllib.request.urlopen(request, timeout=30) as response:
-                  return json.load(response)
-
-          def api_post(path, payload):
-              request = urllib.request.Request(
-                  base + path,
-                  data=json.dumps(payload).encode("utf-8"),
-                  headers={
-                      "Authorization": "Bearer " + api_key,
-                      "Accept": "application/json",
-                      "Content-Type": "application/json",
-                  },
-                  method="POST",
-              )
-              with urllib.request.urlopen(request, timeout=30) as response:
-                  return json.load(response)
-
-          def rows_from(payload, key):
-              if isinstance(payload, dict):
-                  value = payload.get(key, [])
-              else:
-                  value = payload
-              return value if isinstance(value, list) else []
-
-          def clean_state(row, *keys):
-              for key in keys:
-                  value = row.get(key)
-                  if isinstance(value, dict):
-                      value = value.get("state") or value.get("status")
-                  if isinstance(value, str) and value:
-                      return value[:64]
-              return "unknown"
-
-          def number(row, key):
-              value = row.get(key)
-              if isinstance(value, (int, float)) and not isinstance(value, bool):
-                  return value
-              return None
-
-          instances = rows_from(api_get("/instances/"), "instances")
-          offer_query = {
-              "gpu_name": {"in": ["RTX_3060", "RTX 3060"]},
-              "num_gpus": {"eq": 2},
-              "rentable": {"eq": True},
-              "rented": {"eq": False},
-              "type": "on-demand",
-              "limit": 100,
-          }
-          payload = api_post("/bundles/", offer_query)
-          offers = []
-          seen_ids = set()
-          records = rows_from(payload, "offers")
-          print(f"Vast search returned {len(records)} rows")
-          for offer in records:
-              if not isinstance(offer, dict):
-                  continue
-              offer_id = offer.get("id")
-              if offer_id is None or str(offer_id) in seen_ids:
-                  continue
-              name = offer.get("gpu_name")
-              if not isinstance(name, str) or name.replace("_", " ").replace("-", " ").lower() != "rtx 3060":
-                  continue
-              count = offer.get("num_gpus")
-              price = number(offer, "dph_total")
-              if count not in (1, 2) or price is None or price <= 0:
-                  continue
-              seen_ids.add(str(offer_id))
-              offers.append({
-                  "offer_id": offer_id,
-                  "gpu_name": name[:80],
-                  "gpu_count": count,
-                  "dph_total": price,
-                  "gpu_ram": number(offer, "gpu_ram"),
-                  "cpu_cores": number(offer, "cpu_cores"),
-                  "cpu_ram": number(offer, "cpu_ram"),
-                  "disk_space": number(offer, "disk_space"),
-                  "cuda_max_good": number(offer, "cuda_max_good"),
-                  "reliability": number(offer, "reliability"),
-                  "verified": offer.get("verified", offer.get("verification")),
-                  "storage_cost": number(offer, "storage_cost"),
-                  "rentable": True,
-              })
-
-          offers.sort(key=lambda item: (item["gpu_count"], item["dph_total"], str(item["offer_id"])))
-          report = {
-              "checked_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-              "instance_count": len(instances),
-              "verified_rentable_rtx_3060_offers": offers[:40],
-              "state_changed": False,
-          }
-          with open(sys.argv[1], "w", encoding="utf-8") as output:
-              json.dump(report, output, indent=2, sort_keys=True)
-              output.write("\n")
-
-          print("Current Vast account instance count: " + str(len(instances)))
-          print("Rentable RTX 3060 offers: " + str(len(offers)))
-          for count in (2,):
-              cheapest = next((item for item in offers if item["gpu_count"] == count), None)
-              if cheapest is None:
-                  print(f"{count} GPU cheapest offer: unavailable")
-              else:
-                  print(
-                      f"{count} GPU cheapest offer: ${cheapest['dph_total']:.6f}/hour "
-                      f"(offer {cheapest['offer_id']})"
-                  )
-          print(json.dumps(offers[:12], separators=(",", ":")))
-          print("No start, stop, rent, or destroy request was made.")
+          python3 - <<'PY'
+          import json, os
+          from urllib.request import Request, urlopen
+          request = Request("https://console.vast.ai/api/v0/instances/",
+                            headers={"Authorization": "Bearer " + os.environ["VAST_API_KEY"]})
+          with urlopen(request, timeout=20) as reply:
+              instances = json.load(reply)["instances"]
+          rows = [row for row in instances if row.get("label") == os.environ["CONTRACT_LABEL"]]
+          for row in rows:
+              print(json.dumps({"id": row["id"], "status": row.get("actual_status"),
+                                "intended": row.get("intended_status"), "rate": row.get("dph_total"),
+                                "gpus": row.get("num_gpus"), "has_direct_ssh": bool((row.get("ports") or {}).get("22/tcp")),
+                                "has_proxy_ssh": bool((row.get("ssh_host") or row.get("ssh_addr")) and row.get("ssh_port"))}))
+          if not rows:
+              print("No instance with the validation label is present")
           PY
-          jq . "${report}" >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload sanitized status
-        uses: actions/upload-artifact@v4
-        with:
-          name: vast-offers-status-${{ github.run_id }}
-          path: ${{ runner.temp }}/vast-offers-status.json
-          if-no-files-found: error
-          retention-days: 7
