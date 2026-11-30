@@ -5,6 +5,7 @@ on:
     branches: [codex/beam-final-vast-3060]
     paths:
       - .github/workflows/vast-stream5-wire-ab.yml
+      - cuda/dispatcher.cu
       - tools/benchmark_stream5_wire_vast.py
       - tests/stream5_wire_dispatcher_fixture.cuh
 

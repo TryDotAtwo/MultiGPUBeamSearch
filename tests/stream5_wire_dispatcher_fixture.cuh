@@ -180,6 +180,13 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, bool tie_
             variant.streams, local_count, {}, &collective, tie_diagnostic ? nullptr : &launcher);
         if (!depth.depth_drained || depth.stop_requested || depth.frontier_cursor != local_count)
             throw std::runtime_error("Stream5 benchmark did not drain the full step");
+        if (tie_diagnostic) {
+            // Hold the asynchronous copy until the next-layout reset would be
+            // ready, making an unsynchronized reuse of its source observable.
+            cu(cudaLaunchHostFunc(variant.history_stream, [](void*) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            }, nullptr));
+        }
         const auto final = finalize_depth_single_gpu(variant.plan, memory, tables, variant.streams,
             local_count, variant.history, n, variant.history_stream, variant.history_done,
             nullptr, &collective, &depth.final_clean_counts);
@@ -204,7 +211,9 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, bool tie_
             for (unsigned p = 0; p < STATE_STORAGE_LEN; ++p) {
                 const auto value = parents[parent].v[gen[p]];
                 if (output[i].v[p] != value)
-                    throw std::runtime_error("Stream5 candidate failed independent state replay");
+                    throw std::runtime_error("Stream5 candidate failed independent state replay at mode=" +
+                        std::to_string(mode) + " index=" + std::to_string(i) +
+                        " parent=" + std::to_string(parent) + " byte=" + std::to_string(p));
                 const auto part = zobrist[p * STATE_VALUE_PAD + value];
                 expected_hash.lo ^= part.lo;
                 expected_hash.hi ^= part.hi;

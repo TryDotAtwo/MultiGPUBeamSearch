@@ -4495,9 +4495,11 @@ FinalizeDepthState finalize_depth_single_gpu(
             cudaEvent_t done_event,
             std::uint32_t& recv_total_out) {
             const FinalExchangePlan send_plan_snapshot = send_plan;
-            result.remote_materialize_payload_bytes +=
-                static_cast<std::uint64_t>(send_plan.total - send_plan.count[local_rank]) *
-                words_per_item * sizeof(std::uint64_t);
+            for (std::uint32_t peer = 0; peer < world_size; ++peer) {
+                if (peer != local_rank)
+                    result.remote_materialize_payload_bytes +=
+                        static_cast<std::uint64_t>(send_plan.count[peer]) * words_per_item * sizeof(std::uint64_t);
+            }
 #if BEAM_DEBUG_FINAL_EXCHANGE_TRACE
             std::cout << "final_exchange_trace"
                       << " rank=" << local_rank
@@ -5334,6 +5336,11 @@ FinalizeDepthState finalize_depth_single_gpu(
                 streams.stream3), "cudaMemcpyAsync multi next frontier to current");
         }
         check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize multi final materialize");
+        // Stream3's reset writes the overlay used for history staging.
+        if (history_host_buffer != nullptr && local_target_count != 0U) {
+            check_cuda(cudaStreamWaitEvent(streams.stream3, history_copy_done, 0),
+                       "cudaStreamWaitEvent multi final history before scratch reuse");
+        }
 
         result.final_candidate_count = local_target_count;
         result.final_request_count = request_work_total_all;
@@ -5549,6 +5556,11 @@ FinalizeDepthState finalize_depth_single_gpu(
 #else
     check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final materialize");
 #endif
+    // Stream3's reset can overwrite the history copy's source in the overlay.
+    if (history_host_buffer != nullptr && final_candidate_count != 0U) {
+        check_cuda(cudaStreamWaitEvent(streams.stream3, history_copy_done, 0),
+                   "cudaStreamWaitEvent final history before scratch reuse");
+    }
 #if BEAM_DEBUG_STREAM_TIMING
     record_timing_start(streams.stream3, "cudaEventRecord final reset timing start");
 #endif
