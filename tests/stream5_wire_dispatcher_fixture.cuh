@@ -231,15 +231,20 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, bool tie_
         }
         // Each logical result must occur at most once across both ranks. The
         // scored cases also have an independently specified exact winner set.
-        cu(cudaMemcpy(membership, seen.data(), seen.size() * sizeof(*membership), cudaMemcpyHostToDevice));
+        cu(cudaMemcpyAsync(membership, seen.data(), seen.size() * sizeof(*membership),
+                           cudaMemcpyHostToDevice, variant.streams.stream5));
         nc(ncclAllReduce(membership, membership, seen.size(), ncclUint32, ncclSum,
                          collective.comm, variant.streams.stream5));
+        cu(cudaMemcpyAsync(seen.data(), membership, seen.size() * sizeof(*membership),
+                           cudaMemcpyDeviceToHost, variant.streams.stream5));
         cu(cudaStreamSynchronize(variant.streams.stream5));
-        cu(cudaMemcpy(seen.data(), membership, seen.size() * sizeof(*membership), cudaMemcpyDeviceToHost));
-        if (std::any_of(seen.begin(), seen.end(), [&](unsigned count) {
-                return count > 1U || (!tie_diagnostic && count != 1U);
-            }))
-            throw std::runtime_error("Stream5 exact global frontier differs from the oracle");
+        const auto wrong = std::find_if(seen.begin(), seen.end(), [&](unsigned count) {
+            return count > 1U || (!tie_diagnostic && count != 1U);
+        });
+        if (wrong != seen.end())
+            throw std::runtime_error("Stream5 exact global frontier differs from the oracle: mode=" +
+                std::to_string(mode) + " membership_index=" + std::to_string(wrong - seen.begin()) +
+                " count=" + std::to_string(*wrong) + " ties=" + std::to_string(tie_diagnostic));
         const auto expected_threshold = tie_diagnostic ? 0U : std::min<unsigned>(997U, parents.size());
         if (final.final_threshold != expected_threshold)
             throw std::runtime_error("Stream5 exact global threshold differs from the oracle");
