@@ -45,10 +45,11 @@ jobs:
           python3 -m py_compile tools/{benchmark,validate}_final_placement_vast.py
           sed -n '/^REMOTE = r"""/,/^"""$/p' tools/benchmark_final_placement_vast.py | sed '1d;$d' | bash -n
           docker manifest inspect vastai/base-image:stock-ubuntu24.04-py312 >/dev/null
-      - name: Benchmark the existing retained instance
+      - name: Download on Vast and benchmark the retained instance
         id: lease
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/benchmark_final_placement_vast.py "$RUNNER_TEMP/fixture-download/two-gpu-placement.tar.gz" "$SOURCE_SHA" 63317771 46414324149
       - name: Save benchmark data
         if: always()

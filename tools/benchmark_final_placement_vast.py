@@ -5,11 +5,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 from statistics import median
 import subprocess
 import sys
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import validate_final_placement_vast as vast
 
@@ -115,6 +118,54 @@ def summarize(raw):
     return result
 
 
+def artifact_url():
+    class RedirectAsResponse(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    repo = os.environ["GITHUB_REPOSITORY"]
+    request = Request(f"https://api.github.com/repos/{repo}/actions/artifacts/15374424322/zip",
+                      headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+    try:
+        build_opener(RedirectAsResponse).open(request, timeout=15).close()
+    except HTTPError as error:
+        if error.code not in (302, 303, 307):
+            raise RuntimeError(f"Artifact link request failed: HTTP {error.code}") from None
+        url = error.headers["Location"]
+        parsed = urlparse(url)
+        if parsed.scheme == "https" and parsed.hostname and parsed.hostname.endswith(".blob.core.windows.net"):
+            return url
+    raise RuntimeError("GitHub did not issue the expected HTTPS download URL")
+
+
+def transfer_artifact(ssh, sha):
+    # The ephemeral blob URL is scoped to the fixture, and goes through stdin.
+    remote = r"""
+set -euo pipefail
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+curl --fail --silent --show-error --connect-timeout 15 --max-time 360 \
+  --output "$work/fixture.zip" "$1"
+echo 'fe6bb74acceab6527edb479d6b1f09d8deb0240b2ef2141c0cb1b5e8156eb94e  fixture.zip' |
+  (cd "$work" && sha256sum -c)
+mkdir -p /root/beam-final-placement
+python3 -c 'import shutil, sys, zipfile; src=zipfile.ZipFile(sys.argv[1]); shutil.copyfileobj(src.open("two-gpu-placement.tar.gz"), sys.stdout.buffer)' "$work/fixture.zip" |
+  tar -xzf - -C /root/beam-final-placement
+test "$(cat /root/beam-final-placement/source-sha)" = "$2"
+"""
+    url = artifact_url()
+    command = f"bash -s -- {shlex.quote(url)} {shlex.quote(sha)}"
+    # Keep the signed URL out of runner command arguments and exception output.
+    payload = f"{command} <<'TRANSFER'\n{remote}\nTRANSFER\n"
+    verdict = subprocess.run(ssh + ["bash", "-s"], input=payload, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=400)
+    if verdict.returncode:
+        sanitized = verdict.stdout.replace(url, "[signed artifact URL]")
+        print(sanitized[-2000:], flush=True)
+        raise RuntimeError("The Vast-side artifact download did not complete")
+    print("BENCHMARK_BUNDLE_VERIFIED", flush=True)
+
+
 def run(archive, sha, existing=None):
     if not re.fullmatch("[0-9a-f]{40}", sha) or not 0 < archive.stat().st_size < 500 * 1024**2:
         raise ValueError("invalid benchmark artifact")
@@ -144,9 +195,7 @@ def run(archive, sha, existing=None):
         ssh, actual_rate = vast.connect(contract, time.monotonic() + 10 * 60, lease_label)
         receipt["usd_per_hour"] = actual_rate
         vast.save(receipt)
-        with archive.open("rb") as data:
-            subprocess.run(ssh + ["mkdir -p /root/beam-final-placement && tar -xzf - -C /root/beam-final-placement"],
-                           stdin=data, capture_output=True, timeout=300, check=True)
+        transfer_artifact(ssh, sha)
         raw_path = vast.RESULT / "benchmark.log"
         with raw_path.open("w", encoding="utf-8") as out:
             status = subprocess.run(
