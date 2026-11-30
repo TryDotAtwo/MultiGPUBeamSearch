@@ -915,6 +915,8 @@ __global__ void stream3_partition_scatter_kernel(
             }
         }
     }
+    // All warps read the old dirty count as their write base. Publish after every write.
+    __syncthreads();
     if (threadIdx.x == 0) {
         dirty_count[physical_shard] += write_limit;
     }
