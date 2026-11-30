@@ -26,7 +26,7 @@ jobs:
   benchmark:
     needs: ready
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 57
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,7 +45,7 @@ jobs:
           python3 -m py_compile tools/{benchmark,validate}_final_placement_vast.py
           sed -n '/^REMOTE = r"""/,/^"""$/p' tools/benchmark_final_placement_vast.py | sed '1d;$d' | bash -n
           docker manifest inspect vastai/base-image:stock-ubuntu24.04-py312 >/dev/null
-      - name: Download on Vast and benchmark the retained instance
+      - name: Resume the artifact on Vast and benchmark the retained instance
         id: lease
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}

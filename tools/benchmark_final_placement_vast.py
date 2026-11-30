@@ -142,13 +142,17 @@ def transfer_artifact(ssh, sha):
     # The ephemeral blob URL is scoped to the fixture, and goes through stdin.
     remote = r"""
 set -euo pipefail
-work="$(mktemp -d)"
-trap 'rm -rf -- "$work"' EXIT
-curl --fail --silent --show-error --connect-timeout 15 --max-time 360 \
-  --output "$work/fixture.zip" "$1"
-echo 'fe6bb74acceab6527edb479d6b1f09d8deb0240b2ef2141c0cb1b5e8156eb94e  fixture.zip' |
-  (cd "$work" && sha256sum -c)
-mkdir -p /root/beam-final-placement
+work=/root/beam-final-placement/.transport
+mkdir -p "$work"
+verify_bundle() {
+  echo 'fe6bb74acceab6527edb479d6b1f09d8deb0240b2ef2141c0cb1b5e8156eb94e  fixture.zip' |
+    (cd "$work" && sha256sum -c --status)
+}
+if ! verify_bundle; then
+  curl --fail --silent --show-error --connect-timeout 15 --max-time 1100 \
+    --continue-at - --output "$work/fixture.zip" "$1"
+fi
+verify_bundle
 python3 -c 'import shutil, sys, zipfile; src=zipfile.ZipFile(sys.argv[1]); shutil.copyfileobj(src.open("two-gpu-placement.tar.gz"), sys.stdout.buffer)' "$work/fixture.zip" |
   tar -xzf - -C /root/beam-final-placement
 test "$(cat /root/beam-final-placement/source-sha)" = "$2"
@@ -158,7 +162,7 @@ test "$(cat /root/beam-final-placement/source-sha)" = "$2"
     # Keep the signed URL out of runner command arguments and exception output.
     payload = f"{command} <<'TRANSFER'\n{remote}\nTRANSFER\n"
     verdict = subprocess.run(ssh + ["bash", "-s"], input=payload, text=True,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=400)
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1160)
     if verdict.returncode:
         sanitized = verdict.stdout.replace(url, "[signed artifact URL]")
         print(sanitized[-2000:], flush=True)
