@@ -2,6 +2,21 @@
 
 The permutation CUDA dispatcher can use a 24-byte remote Stream5 payload under `BEAM_STREAM5_COMPACT_WIRE=1` on every rank. Stream3 encodes when scattering and decodes when preparing the owner shard input. The wire record keeps both hash words, all native score bits, the move and the rank-local parent index. Source and destination are implicit in the NCCL segment. The 32-byte CandidateMeta storage and final selection/materialization contracts stay unchanged. Both formats allocate only their own bounded exchange buffers.
 
+### Retained Vast contract 63317771, two RTX 3060 GPUs
+
+Both variants used the same deterministic CUDA fixture and birth-aware final placement. Each measured sample covers expansion, scoring, deduplication, placement and history copy. The fixture independently checked the complete selected frontier and replayed every parent/move. Each time is the median of five paired max-rank wall times after warmup. Full-step P2P bytes are the sum of nonlocal Stream5 and finalization payloads and exclude NCCL control traffic. The final exchange capacity was 16,384 records per slot, equal to the final chunk size.
+
+| Input parents | Stream4 sort slots | Stream5 bytes (32 / 24) | Full-step P2P bytes (32 / 24) | Full-step ms (32 / 24) |
+| --- | ---: | ---: | ---: | ---: |
+| 65,536 (balanced) | 2 | 7329792 / 5497344 | 9952432 / 8119984 | 67.3258 / 63.1480 |
+| 524,288 (balanced) | 2 | 49662176 / 37246632 | 70626816 / 58211272 | 427.9990 / 431.0450 |
+| 524,288 (balanced) | 1 | 58701120 / 44025840 | 79665760 / 64990480 | 300.2230 / 303.8610 |
+| 32,768 (one empty rank) | 2 | 3676000 / 2757000 | 8409440 / 7490440 | 28.8017 / 29.3225 |
+
+The fixed code waits for the history copy before reusing its source and publishes Stream3's dirty count after all warps append. Transport packing uses `BEAM_STREAM5_COMPACT_WIRE=1` and stays disabled by default. Birth-aware finalization can run with an exchange slot as small as the final materialization chunk because the round scheduler enforces receiver capacity. This does not reduce the number of entries needed by the earlier Stream5 exchange. The compact format reduces bytes per Stream5 buffer entry from 32 to 24. No trained scorer or physical inter-node tier was benchmarked.
+
+[Runtime run 46429956314](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46429956314) · [JSON receipt and logs](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46429956314/artifacts/15383953192)
+
 ## 2026-11-30 - Final placement A/B on two RTX 3060 GPUs
 
 The production CUDA dispatcher ran both placement modes with the same controlled winners, quotas, and 65,536-candidate materialization chunks on one physical node. Timings are the median of five paired max-rank wall times after warmup. The fixture checked every stored hash, score and parent/move record and sampled the replayed state.
