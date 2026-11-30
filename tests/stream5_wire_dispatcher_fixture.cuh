@@ -97,6 +97,10 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
     config.global_spill_capacity = 2U * config.stream3_batch_candidates;
     config.user_global_beam_width = 2U * n;
     config.final_materialize_chunk_candidates = 16384;
+    config.final_materialize_exchange_scale_ppm = 1'000'000;
+    constexpr auto placement_control_words = 2U * 2U * (2U + 1U);
+    cu(cudaMalloc(&collective.final_placement_control, placement_control_words * sizeof(std::uint32_t)));
+    collective.final_node_ids = {0, 0};
 
     // With one empty rank, allocate enough physical space for the populated
     // rank but start with zero parents on the other one. The beam is the same.
@@ -123,6 +127,7 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
     std::vector<CandidateMeta> baseline_history(n);
     for (unsigned pair = 0; pair < 6; ++pair) {
         std::uint64_t payload[2]{};
+        std::uint64_t final_payload[2]{};
         double time_ms[2]{};
         std::uint32_t threshold[2]{};
         std::uint64_t moved[2]{};
@@ -150,6 +155,7 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
             cu(cudaDeviceSynchronize());
             time_ms[mode] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             payload[mode] = depth.stream5_remote_payload_bytes;
+            final_payload[mode] = final.remote_materialize_payload_bytes;
             threshold[mode] = final.final_threshold;
             if (final.final_global_keep_count != 2ULL * n || final.next_frontier_size != n)
                 throw std::runtime_error("Stream5 benchmark failed exact global quota");
@@ -173,7 +179,7 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
         }
         if (payload[0] % 32U != 0 || payload[0] / 32U * 24U != payload[1] ||
             (local_count != 0 && payload[0] == 0) ||
-            threshold[0] != threshold[1] || moved[0] != moved[1])
+            threshold[0] != threshold[1] || final_payload[0] != final_payload[1] || moved[0] != moved[1])
             throw std::runtime_error("Stream5 benchmark traffic or finalization mismatch");
         if (pair != 0)
             for (unsigned mode = 0; mode < 2; ++mode)
@@ -181,7 +187,7 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
                           << " layout=" << (empty_peer ? "empty_peer" : "balanced")
                           << " mode=" << (mode ? "wire24" : "raw32") << " pair=" << pair
                           << " ms=" << time_ms[mode] << " bytes=" << payload[mode]
-                          << " final_moved=" << moved[mode] << std::endl;
+                          << " final_bytes=" << final_payload[mode] << " final_moved=" << moved[mode] << std::endl;
     }
     for (auto& variant : variants) {
         destroy_cuda_graph_job_templates(variant.graphs);
@@ -196,6 +202,8 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
     cu(cudaFree(device_zobrist));
     cu(cudaFree(device_generators));
     cu(cudaFree(barrier));
+    cu(cudaFree(collective.final_placement_control));
+    collective.final_placement_control = nullptr;
 }
 
 } // namespace

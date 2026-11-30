@@ -289,6 +289,7 @@ struct FinalizeDepthState {
     std::uint32_t final_candidate_count = 0;
     std::uint32_t final_request_count = 0;
     std::uint64_t final_global_keep_count = 0;
+    std::uint64_t remote_materialize_payload_bytes = 0;
     bool tracked_prefinal_enabled = false;
     std::uint32_t tracked_prefinal_matches = 0;
     std::uint32_t tracked_prefinal_best_score_key = UINT32_MAX;

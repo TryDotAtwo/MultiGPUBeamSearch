@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build-and-measure:
@@ -46,6 +47,10 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
             -DBEAM_CUDA_ARCHITECTURES=86 -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_MOVE_COUNT=7 -DCUTLASS_DIR="$PWD/.cutlass"
           cmake --build "$RUNNER_TEMP/build" --parallel 3 --target final_union_dispatcher_cuda_tests
+      - name: Wait for any earlier A/B on this instance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run watch 46423653225 --repo "$GITHUB_REPOSITORY" --interval 15
       - name: Run paired full depths on Vast 63317771
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}

@@ -4495,6 +4495,9 @@ FinalizeDepthState finalize_depth_single_gpu(
             cudaEvent_t done_event,
             std::uint32_t& recv_total_out) {
             const FinalExchangePlan send_plan_snapshot = send_plan;
+            result.remote_materialize_payload_bytes +=
+                static_cast<std::uint64_t>(send_plan.total - send_plan.count[local_rank]) *
+                words_per_item * sizeof(std::uint64_t);
 #if BEAM_DEBUG_FINAL_EXCHANGE_TRACE
             std::cout << "final_exchange_trace"
                       << " rank=" << local_rank

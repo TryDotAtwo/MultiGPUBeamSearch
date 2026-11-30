@@ -52,7 +52,7 @@ def summarize(output):
             key = (case, row["mode"], int(row["pair"]), int(row["rank"]))
             if key in inputs:
                 raise RuntimeError("Duplicate benchmark sample")
-            inputs[key] = (float(row["ms"]), int(row["bytes"]), int(row["final_moved"]))
+            inputs[key] = (float(row["ms"]), int(row["bytes"]), int(row["final_bytes"]), int(row["final_moved"]))
     if len(inputs) != len(CASES) * 2 * 5 * 2:
         raise RuntimeError("Missing benchmark samples")
     results = []
@@ -60,15 +60,17 @@ def summarize(output):
         row = {"layout": case[0], "global_parents": case[1]}
         for mode in ("raw32", "wire24"):
             pairs = [[inputs[case, mode, pair, rank] for rank in range(2)] for pair in range(1, 6)]
-            totals = {(sum(rank[1] for rank in pair), sum(rank[2] for rank in pair)) for pair in pairs}
+            totals = {tuple(sum(rank[field] for rank in pair) for field in (1, 2, 3)) for pair in pairs}
             if len(totals) != 1:
                 raise RuntimeError("Traffic changed across repetitions")
-            payload, moved = totals.pop()
+            payload, final_payload, moved = totals.pop()
             row[mode] = {"median_step_ms": round(median(max(rank[0] for rank in pair) for pair in pairs), 4),
-                         "stream5_payload_bytes": payload, "final_states_moved": moved}
+                         "stream5_payload_bytes": payload, "final_payload_bytes": final_payload,
+                         "total_p2p_payload_bytes": payload + final_payload, "final_states_moved": moved}
         old, new = row["raw32"], row["wire24"]
         if (old["stream5_payload_bytes"] == 0 or
                 3 * old["stream5_payload_bytes"] != 4 * new["stream5_payload_bytes"] or
+                old["final_payload_bytes"] != new["final_payload_bytes"] or
                 old["final_states_moved"] != new["final_states_moved"]):
             raise RuntimeError("Stream5 traffic or final placement differs from its contract")
         row["speedup"] = round(old["median_step_ms"] / new["median_step_ms"], 4)
