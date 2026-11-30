@@ -1,9 +1,7 @@
 name: Two RTX 3060 final placement on Vast
 
 on:
-  push:
-    branches: [codex/beam-final-vast-3060]
-    paths: [.github/workflows/vast-placement-runtime.yml]
+  workflow_dispatch:
 
 permissions:
   contents: read

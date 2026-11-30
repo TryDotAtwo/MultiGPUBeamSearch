@@ -1,3 +1,8 @@
+## 2026-11-30 - Two-rank CUDA/NCCL validation on Vast
+
+- At the PR #11 placement source revision `fded6ed`, an independent fixture exercised the production CUDA dispatcher/finalizer on two RTX 3060 GPUs in one physical node. The full expansion and finalization path and the synthetic inverted-owner case both preserved the frontier, scores, quotas, and parent/move replay. The inverted-owner case transferred two full states before the change and zero after, at a chunk size of one. A case with one initially empty rank retained exactly one required transfer. Distinct node IDs in the latter case were simulated.
+- Pinned build `4009502936cb66aff1f54534e01bfafdb8457251` ([Actions build](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46411057608)); [runtime run 46411382617](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46411382617) and [log/receipt artifact](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46411382617/artifacts/15375626085). Vast contract 63315529 was verified absent on teardown. Estimate at USD 0.14222/hour over roughly five minutes: USD 0.012 for rental. Provider billing reconciliation is pending. The physical inter-node path and throughput at multi-billion frontier width were not measured.
+
 ## 2026-11-30 - Birth-aware final placement for permutation search
 
 - Added optional `BEAM_FINAL_BIRTH_PLACEMENT=1` to the multi-rank production runner. Exact cutoff and per-rank quotas precede placement. Birth-GPU and same-node locality take priority, with rank-sized planning data and receiver-capacity checks for each materialization round. Node locality uses explicitly supplied physical node IDs, which may come from the scheduler.
