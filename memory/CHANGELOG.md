@@ -1,3 +1,23 @@
+## 2026-11-30 - Final placement A/B on two RTX 3060 GPUs
+
+The production CUDA dispatcher ran both placement modes with the same controlled winners, quotas, and 65,536-candidate materialization chunks on one physical node. Timings are the median of five paired max-rank wall times after warmup. The fixture checked every stored hash, score and parent/move record and sampled the replayed state.
+
+| Winners | Baseline remote share | Old ms | New ms | Old / new |
+| ---: | ---: | ---: | ---: | ---: |
+| 131,072 | 0% | 1.9693 | 2.2096 | 0.8912 |
+| 131,072 | 50% | 2.7660 | 2.6069 | 1.0610 |
+| 131,072 | 100% | 3.5303 | 3.0730 | 1.1488 |
+| 1,048,576 | 0% | 11.3516 | 12.7588 | 0.8897 |
+| 1,048,576 | 50% | 17.5053 | 15.7173 | 1.1138 |
+| 1,048,576 | 100% | 21.9637 | 18.3756 | 1.1953 |
+| 4,194,304 | 0% | 43.6733 | 48.5712 | 0.8992 |
+| 4,194,304 | 50% | 68.7001 | 61.6703 | 1.1140 |
+| 4,194,304 | 100% | 88.1730 | 77.0205 | 1.1448 |
+
+The source fixture was built from `366e73ee293d05f40261377d926943c5decf709f` in [run 46413984344](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46413984344). The new mode transferred zero full states in these cases because both ranks had enough local winners. The measurement covers finalization only. Expansion, scoring, Stream 3 metadata routing, and physical inter-node throughput are outside the measured path. The receipt and timings are in the [runtime artifact](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46418027494/artifacts/15378375566).
+
+Vast instance 63317771 remains allocated as requested. The quoted rental was USD 0.1155555556/hour (about USD 1.16 over ten hours). [The lease workflow](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46414324149) scheduled stop without deletion at 22:01 UTC on November 30. The first transport attempt failed and the successful benchmark reused the same instance.
+
 ## 2026-11-30 - Two-rank CUDA/NCCL validation on Vast
 
 - At the PR #11 placement source revision `fded6ed`, an independent fixture exercised the production CUDA dispatcher/finalizer on two RTX 3060 GPUs in one physical node. The full expansion and finalization path and the synthetic inverted-owner case both preserved the frontier, scores, quotas, and parent/move replay. The inverted-owner case transferred two full states before the change and zero after, at a chunk size of one. A case with one initially empty rank retained exactly one required transfer. Distinct node IDs in the latter case were simulated.

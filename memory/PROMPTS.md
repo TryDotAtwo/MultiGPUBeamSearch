@@ -1,3 +1,5 @@
+2026-11-30: Ivan requested the final placement performance test on one Vast instance rented for ten hours and retained afterward. He asked what merging chunks accomplishes and pointed out that uniform hash ownership sends a fraction (world size - 1) / world size of entries away from their birth GPU.
+
 2026-11-30: Ivan authorized one Vast validation with two RTX 3060 GPUs and a total budget of USD 10. He clarified that the coordinating assistant should run the test directly and that the Rust migration owner is a different role. The request was for the graph-independent placement change.
 
 2026-11-30: Ivan requested general final placement for permutation CUDA beam search after the existing dedup and global cut. Keep the current GPU quotas and choose the birth GPU first, then another GPU on its physical node, then another node. Use rank counters and bounded buffers, preserve history and replay, and report limits from physical rank/slot tie-breaks. Validate on GitHub-hosted runners. Physical and paid GPU jobs stay paused.
