@@ -43,7 +43,7 @@ jobs:
         run: |
           cmake -G Ninja -S . -B "$RUNNER_TEMP/build" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
-            -DBEAM_CUDA_ARCHITECTURES=86 -DCUTLASS_DIR="$PWD/.cutlass"
+            -DBEAM_CUDA_ARCHITECTURES=86 -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_MOVE_COUNT=7 -DCUTLASS_DIR="$PWD/.cutlass"
           cmake --build "$RUNNER_TEMP/build" --parallel 3 --target final_union_dispatcher_cuda_tests
           mkdir -p "$RUNNER_TEMP/bundle"
           install -m 755 "$RUNNER_TEMP/build/final_union_dispatcher_cuda_tests" "$RUNNER_TEMP/bundle/test"
