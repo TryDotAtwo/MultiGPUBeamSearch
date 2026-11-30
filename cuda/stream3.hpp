@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.hpp"
+#include "stream5_wire.hpp"
 
 #include <cstddef>
 
@@ -124,7 +125,8 @@ void stream3_restore_owner_split_cuda(
     std::uint32_t world_size,
     std::uint32_t b_micro,
     std::uint32_t max_candidates,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    Stream5WireCandidate* remote_send_wire = nullptr);
 
 // Stable owner partition. Key/value A/B and CUB scratch are borrowed until
 // all enqueued work completes; they must not alias the input or either output.
@@ -140,7 +142,8 @@ void stream3_restore_owner_radix_cuda(
     void* cub_temp_storage, std::size_t cub_temp_storage_bytes,
     std::uint16_t local_rank, std::uint32_t world_size, std::uint32_t b_micro,
     std::uint32_t max_candidates, cudaStream_t stream,
-    std::uint32_t* fatal_error_flag, std::uint64_t* fatal_error_trace);
+    std::uint32_t* fatal_error_flag, std::uint64_t* fatal_error_trace,
+    Stream5WireCandidate* remote_send_wire = nullptr);
 
 void stream3_collect_local_pending_cuda(
     const CandidateMeta* local_pending_buffer,
@@ -284,7 +287,9 @@ void stream3_collect_remote_recv_cuda(
     std::uint32_t global_spill_capacity,
     cudaStream_t stream,
     std::uint32_t* fatal_error_flag = nullptr,
-    std::uint64_t* fatal_error_trace = nullptr);
+    std::uint64_t* fatal_error_trace = nullptr,
+    const Stream5WireCandidate* remote_recv_wire = nullptr,
+    std::uint32_t local_rank = 0);
 
 void stream3_build_ready_shard_queue_cuda(
     const std::uint32_t* clean_count,

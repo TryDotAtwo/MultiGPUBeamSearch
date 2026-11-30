@@ -573,8 +573,13 @@ std::size_t bytes_streams(const RuntimeConfig& config, const DerivedConfig& deri
 #endif
     cursor.take<CandidateMeta>(stream3);
     cursor.take<std::uint32_t>(1);
-    cursor.take<CandidateMeta>(stream5_send);
-    cursor.take<CandidateMeta>(stream5_recv);
+    if (config.stream5_compact_wire) {
+        cursor.take<Stream5WireCandidate>(stream5_send);
+        cursor.take<Stream5WireCandidate>(stream5_recv);
+    } else {
+        cursor.take<CandidateMeta>(stream5_send);
+        cursor.take<CandidateMeta>(stream5_recv);
+    }
     cursor.take<std::uint32_t>(config.world_size);
     cursor.take<std::uint32_t>(static_cast<std::uint64_t>(config.world_size) + 1ULL);
     cursor.take<std::uint32_t>(config.world_size);
@@ -911,10 +916,15 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
 #endif
     memory.streams.local_pending_buffer = streams.take<CandidateMeta>(plan.stream3_count);
     memory.streams.local_pending_count = streams.take<std::uint32_t>(1);
-    memory.streams.remote_send_buffer =
-        streams.take<CandidateMeta>(plan.stream5_slot_count * plan.stream5_send_slot_capacity);
-    memory.streams.remote_recv_buffer =
-        streams.take<CandidateMeta>(plan.stream5_slot_count * plan.stream5_recv_slot_capacity);
+    const auto send_capacity = plan.stream5_slot_count * plan.stream5_send_slot_capacity;
+    const auto recv_capacity = plan.stream5_slot_count * plan.stream5_recv_slot_capacity;
+    if (plan.config.stream5_compact_wire) {
+        memory.streams.remote_send_wire = streams.take<Stream5WireCandidate>(send_capacity);
+        memory.streams.remote_recv_wire = streams.take<Stream5WireCandidate>(recv_capacity);
+    } else {
+        memory.streams.remote_send_buffer = streams.take<CandidateMeta>(send_capacity);
+        memory.streams.remote_recv_buffer = streams.take<CandidateMeta>(recv_capacity);
+    }
     memory.streams.send_count = streams.take<std::uint32_t>(plan.config.world_size);
     memory.streams.send_offset = streams.take<std::uint32_t>(static_cast<std::uint64_t>(plan.config.world_size) + 1ULL);
     memory.streams.recv_count = streams.take<std::uint32_t>(plan.config.world_size);

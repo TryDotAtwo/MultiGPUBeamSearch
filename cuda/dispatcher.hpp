@@ -252,6 +252,7 @@ struct DepthDispatchState {
     double stream4_ms_total = 0.0;
     double stream4_ms_max = 0.0;
     double stream5_ms_total = 0.0;
+    std::uint64_t stream5_remote_payload_bytes = 0;
     std::uint32_t stream4_pending_shards_max = 0;
     std::uint32_t stream4_busy_slots_max = 0;
     std::uint32_t global_spill_peak = 0;

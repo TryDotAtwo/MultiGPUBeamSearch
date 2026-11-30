@@ -1,3 +1,5 @@
+2026-11-30: Ivan asked whether the current beam pipeline already filters before routing. Implement any exact bounded-memory reduction in traffic, compare complete depth time and communication on retained Vast 63317771, and determine whether birth-local finalization changes Stream5 buffer requirements.
+
 2026-11-30: Ivan requested the final placement performance test on one Vast instance rented for ten hours and retained afterward. He asked what merging chunks accomplishes and pointed out that uniform hash ownership sends a fraction (world size - 1) / world size of entries away from their birth GPU.
 
 2026-11-30: Ivan authorized one Vast validation with two RTX 3060 GPUs and a total budget of USD 10. He clarified that the coordinating assistant should run the test directly and that the Rust migration owner is a different role. The request was for the graph-independent placement change.

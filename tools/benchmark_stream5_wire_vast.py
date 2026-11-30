@@ -1,0 +1,113 @@
+"""Run the Stream5 wire A/B on the existing two-GPU lease."""
+
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from statistics import median
+import subprocess
+import sys
+import time
+
+import validate_final_placement_vast as vast
+
+CONTRACT = 63317771
+LABEL = "beam-final-placement-46414324149"
+EXPIRES = datetime(2026, 11, 30, 22, 1, 5, tzinfo=timezone.utc)
+CASES = {("balanced", 65536), ("balanced", 524288), ("empty_peer", 32768)}
+REMOTE = r"""
+set -euo pipefail
+dir="$1"
+test "$(sha256sum "$dir/test" | cut -d' ' -f1)" = "$2"
+export LD_LIBRARY_PATH="/root/beam-final-placement:${LD_LIBRARY_PATH:-}"
+export NCCL_SOCKET_IFNAME=lo NCCL_DEBUG=WARN
+nvidia-smi --query-gpu=index,name,driver_version --format=csv,noheader
+test "$(nvidia-smi --query-gpu=name --format=csv,noheader | grep -c 'NVIDIA GeForce RTX 3060$')" = 2
+ldd "$dir/test"
+for workload in '32768 balanced' '262144 balanced' '32768 empty_peer'; do
+  read -r n layout <<< "$workload"
+  for rank in 0 1; do
+    WORLD_SIZE=2 RANK="$rank" LOCAL_RANK="$rank" timeout 280 "$dir/test" \
+      "$dir/rendezvous-$n-$layout" wire_step "$n" "$layout" > "$dir/$n-$layout-rank-$rank.log" 2>&1 &
+    pids[$rank]=$!
+  done
+  result=0
+  for rank in 0 1; do
+    wait "${pids[$rank]}" || result=1
+    cat "$dir/$n-$layout-rank-$rank.log"
+  done
+  test "$result" = 0
+done
+echo STREAM5_WIRE_AB_PASS
+"""
+
+
+def summarize(output):
+    inputs = {}
+    for line in output.splitlines():
+        if line.startswith("WIRE_STEP "):
+            row = dict(token.split("=", 1) for token in line.split()[1:])
+            case = (row["layout"], int(row["parents"]))
+            key = (case, row["mode"], int(row["pair"]), int(row["rank"]))
+            if key in inputs:
+                raise RuntimeError("Duplicate benchmark sample")
+            inputs[key] = (float(row["ms"]), int(row["bytes"]), int(row["final_moved"]))
+    if len(inputs) != len(CASES) * 2 * 5 * 2:
+        raise RuntimeError("Missing benchmark samples")
+    results = []
+    for case in sorted(CASES):
+        row = {"layout": case[0], "global_parents": case[1]}
+        for mode in ("raw32", "wire24"):
+            pairs = [[inputs[case, mode, pair, rank] for rank in range(2)] for pair in range(1, 6)]
+            totals = {(sum(rank[1] for rank in pair), sum(rank[2] for rank in pair)) for pair in pairs}
+            if len(totals) != 1:
+                raise RuntimeError("Traffic changed across repetitions")
+            payload, moved = totals.pop()
+            row[mode] = {"median_step_ms": round(median(max(rank[0] for rank in pair) for pair in pairs), 4),
+                         "stream5_payload_bytes": payload, "final_states_moved": moved}
+        old, new = row["raw32"], row["wire24"]
+        if (old["stream5_payload_bytes"] == 0 or
+                3 * old["stream5_payload_bytes"] != 4 * new["stream5_payload_bytes"] or
+                old["final_states_moved"] != new["final_states_moved"]):
+            raise RuntimeError("Stream5 traffic or final placement differs from its contract")
+        row["speedup"] = round(old["median_step_ms"] / new["median_step_ms"], 4)
+        results.append(row)
+        print("WIRE_STEP_SUMMARY", json.dumps(row), flush=True)
+    return results
+
+
+def run(exe):
+    deadline = EXPIRES.timestamp()
+    if time.time() + 20 * 60 >= deadline:
+        raise RuntimeError("Retained rental has too little time for a complete A/B")
+    matches = [row for row in vast.our_instances(vast.instances(), LABEL) if int(row["id"]) == CONTRACT]
+    if len(matches) != 1 or matches[0].get("actual_status") != "running" or matches[0].get("num_gpus") != 2:
+        raise RuntimeError("Retained Vast contract is unavailable")
+    vast.RESULT.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(vast.KEY)], check=True)
+    ssh, rate = vast.connect(CONTRACT, time.monotonic() + 120, LABEL)
+    tag = int(os.environ["GITHUB_RUN_ID"])
+    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    directory = f"/root/beam-final-placement/wire-{tag}-{attempt}"
+    digest = sha256(exe.read_bytes()).hexdigest()
+    with exe.open("rb") as binary:
+        subprocess.run(ssh + [f"umask 077; mkdir {directory} && cat > {directory}/test && chmod 700 {directory}/test"],
+                       stdin=binary, timeout=150, check=True)
+    log = vast.RESULT / "full-step.log"
+    with log.open("w", encoding="utf-8") as stream:
+        run = subprocess.run(ssh + [f"bash -s -- {directory} {digest}"],
+                             input=REMOTE, text=True, stdout=stream, stderr=subprocess.STDOUT,
+                             timeout=16 * 60)
+    output = log.read_text(encoding="utf-8")
+    if run.returncode or "STREAM5_WIRE_AB_PASS" not in output:
+        print(output[-6000:], flush=True)
+        raise RuntimeError("Full step A/B failed on the retained two-GPU instance")
+    receipt = {"source_sha": os.environ["GITHUB_SHA"], "fixture_sha256": digest, "contract": CONTRACT,
+               "quoted_usd_per_hour": rate, "stop_after_utc": EXPIRES.isoformat(),
+               "results": summarize(output)}
+    (vast.RESULT / "stream5-wire-ab.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]))

@@ -475,7 +475,8 @@ __global__ void stream3_scatter_owner_kernel(
     CandidateMeta* remote_send_buffer,
     const std::uint32_t* send_offset,
     std::uint16_t local_rank,
-    bool local_only) {
+    bool local_only,
+    Stream5WireCandidate* remote_send_wire) {
     __shared__ std::uint32_t scan[256];
     __shared__ std::uint32_t tile_total;
     const std::uint32_t peer = local_only ? static_cast<std::uint32_t>(local_rank) : blockIdx.x;
@@ -505,6 +506,8 @@ __global__ void stream3_scatter_owner_kernel(
             const std::uint32_t out = running + scan[tid] - 1U;
             if (peer == static_cast<std::uint32_t>(local_rank)) {
                 meta_scratch[out] = candidate;
+            } else if (remote_send_wire != nullptr) {
+                remote_send_wire[send_offset[peer] + out] = pack_stream5_wire(candidate);
             } else {
                 remote_send_buffer[send_offset[peer] + out] = candidate;
             }
@@ -596,7 +599,7 @@ __global__ void stream3_owner_radix_copy_kernel(
     const std::uint32_t* keys, const CandidateMeta* metadata,
     const std::uint32_t* unique_count, const std::uint32_t* local_count,
     const std::uint32_t* send_offset, CandidateMeta* local, CandidateMeta* remote,
-    std::uint32_t local_rank, std::uint32_t world_size,
+    Stream5WireCandidate* remote_wire, std::uint32_t local_rank, std::uint32_t world_size,
     const std::uint32_t* fatal_error_flag) {
     const auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (*fatal_error_flag != 0U) return;
@@ -606,8 +609,13 @@ __global__ void stream3_owner_radix_copy_kernel(
     if (owner >= world_size) { asm("trap;"); return; }
     const auto local_start = send_offset[local_rank];
     const auto local_size = *local_count;
-    if (owner == local_rank) local[i - local_start] = metadata[i];
-    else remote[i - (i >= local_start + local_size ? local_size : 0U)] = metadata[i];
+    if (owner == local_rank) {
+        local[i - local_start] = metadata[i];
+    } else {
+        const auto out = i - (i >= local_start + local_size ? local_size : 0U);
+        if (remote_wire != nullptr) remote_wire[out] = pack_stream5_wire(metadata[i]);
+        else remote[out] = metadata[i];
+    }
 }
 #endif
 
@@ -631,6 +639,26 @@ __global__ void stream3_partition_fill_input_kernel(
         partition_key[i] = shard_count;
         partition_val[i] = CandidateMeta{};
     }
+}
+
+__global__ void stream3_partition_fill_wire_kernel(
+    const Stream5WireCandidate* input, const std::uint32_t* offsets,
+    std::uint32_t* partition_key, CandidateMeta* partition_val,
+    std::uint32_t max_candidates, std::uint32_t shard_count,
+    std::uint32_t world_size, std::uint32_t local_rank) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= max_candidates) return;
+
+    // Pick the first peer with a segment end above i. Empty ranges are skipped.
+    std::uint32_t first = 0, last = world_size - 1;
+    while (first < last) {
+        const auto middle = first + (last - first) / 2U;
+        if (i < offsets[middle + 1U]) last = middle;
+        else first = middle + 1U;
+    }
+    const auto candidate = unpack_stream5_wire(input[i], first, local_rank);
+    partition_key[i] = shard_from_hash128_stream3_device(candidate.hash, shard_count);
+    partition_val[i] = candidate;
 }
 
 __global__ void stream3_partition_fill_active_spill_kernel(
@@ -1380,7 +1408,8 @@ void stream3_restore_owner_split_cuda(
     std::uint32_t world_size,
     std::uint32_t b_micro,
     std::uint32_t max_candidates,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    Stream5WireCandidate* remote_send_wire) {
     NvtxRange range("Stream3_restore_owner_split_launch");
     const std::uint32_t block_size = 256;
     const dim3 block(block_size);
@@ -1429,7 +1458,8 @@ void stream3_restore_owner_split_cuda(
         remote_send_buffer,
         send_offset,
         local_rank,
-        false);
+        false,
+        remote_send_wire);
     stream3_scatter_owner_kernel<<<1, block, 0, stream>>>(
         local_pending_buffer,
         owner_scratch,
@@ -1437,7 +1467,8 @@ void stream3_restore_owner_split_cuda(
         remote_send_buffer,
         send_offset,
         local_rank,
-        true);
+        true,
+        nullptr);
 }
 
 #if BEAM_EXPERIMENTAL_OWNER_RADIX
@@ -1451,7 +1482,8 @@ void stream3_restore_owner_radix_cuda(
     void* cub_temp_storage, std::size_t cub_temp_storage_bytes,
     std::uint16_t local_rank, std::uint32_t world_size, std::uint32_t b_micro,
     std::uint32_t max_candidates, cudaStream_t stream,
-    std::uint32_t* fatal_error_flag, std::uint64_t* fatal_error_trace) {
+    std::uint32_t* fatal_error_flag, std::uint64_t* fatal_error_trace,
+    Stream5WireCandidate* remote_send_wire) {
     NvtxRange range("Stream3_restore_owner_radix_launch");
     if (!world_size || world_size > 256U || local_rank >= world_size || !b_micro ||
         !max_candidates || max_candidates > static_cast<std::uint32_t>(INT_MAX))
@@ -1468,7 +1500,7 @@ void stream3_restore_owner_radix_cuda(
             send_count, send_offset, local_rank, b_micro, fatal_error_flag);
         return;
     }
-    if (!remote_send_buffer || !owner_key_a || !owner_key_b || !owner_val_a || !owner_val_b ||
+    if ((!remote_send_buffer && !remote_send_wire) || !owner_key_a || !owner_key_b || !owner_val_a || !owner_val_b ||
         !cub_temp_storage)
         throw std::invalid_argument("stream3 owner radix requires disjoint fixed workspace");
     unsigned bits = 0;
@@ -1501,7 +1533,7 @@ void stream3_restore_owner_radix_cuda(
     stream3_scan_send_counts_kernel<<<1, 1, 0, stream>>>(send_count, send_offset, world_size);
     stream3_owner_radix_copy_kernel<<<blocks, 256, 0, stream>>>(owner_key_b, owner_val_b,
         unique_count, local_pending_count, send_offset, local_pending_buffer,
-        remote_send_buffer, local_rank, world_size, fatal_error_flag);
+        remote_send_buffer, remote_send_wire, local_rank, world_size, fatal_error_flag);
 }
 #endif
 
@@ -1906,17 +1938,21 @@ void stream3_collect_remote_recv_cuda(
     std::uint32_t global_spill_capacity,
     cudaStream_t stream,
     std::uint32_t* fatal_error_flag,
-    std::uint64_t* fatal_error_trace) {
+    std::uint64_t* fatal_error_trace,
+    const Stream5WireCandidate* remote_recv_wire,
+    std::uint32_t local_rank) {
     NvtxRange range("Stream3_collect_remote_recv_partition_launch");
     const dim3 block(256);
     const dim3 grid((max_candidates + block.x - 1U) / block.x);
-    stream3_partition_fill_input_kernel<<<grid, block, 0, stream>>>(
-        remote_recv_buffer,
-        recv_offset + world_size,
-        partition_key_a,
-        partition_val_a,
-        max_candidates,
-        shard_count);
+    if (remote_recv_wire != nullptr) {
+        stream3_partition_fill_wire_kernel<<<grid, block, 0, stream>>>(
+            remote_recv_wire, recv_offset, partition_key_a, partition_val_a,
+            max_candidates, shard_count, world_size, local_rank);
+    } else {
+        stream3_partition_fill_input_kernel<<<grid, block, 0, stream>>>(
+            remote_recv_buffer, recv_offset + world_size, partition_key_a,
+            partition_val_a, max_candidates, shard_count);
+    }
     stream3_partition_sort_reduce_scatter(
         partition_key_a,
         partition_key_b,

@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "types.hpp"
+#include "stream5_wire.hpp"
 
 #include <cuda_runtime.h>
 
@@ -97,6 +98,8 @@ struct LayoutStreamsView {
     std::uint32_t* local_pending_count = nullptr;
     CandidateMeta* remote_send_buffer = nullptr;
     CandidateMeta* remote_recv_buffer = nullptr;
+    Stream5WireCandidate* remote_send_wire = nullptr;
+    Stream5WireCandidate* remote_recv_wire = nullptr;
     std::uint32_t* send_count = nullptr;
     std::uint32_t* send_offset = nullptr;
     std::uint32_t* recv_count = nullptr;

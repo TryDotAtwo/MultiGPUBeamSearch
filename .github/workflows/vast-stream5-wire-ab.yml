@@ -1,0 +1,60 @@
+name: Measure Stream5 wire and full step on retained Vast instance
+
+on:
+  push:
+    branches: [codex/beam-final-vast-3060]
+    paths:
+      - .github/workflows/vast-stream5-wire-ab.yml
+      - tools/benchmark_stream5_wire_vast.py
+      - tests/stream5_wire_dispatcher_fixture.cuh
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CUDA_HOME: /usr/local/cuda-12.8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/cutlass
+          ref: 7107b05535f8977f5ecb9d01ee203205b1fd9bc4
+          path: .cutlass
+          persist-credentials: false
+      - name: Install CUDA 12.8 and NCCL
+        shell: bash
+        run: |
+          keyring="$RUNNER_TEMP/cuda-keyring.deb"
+          curl -fsSL --retry 3 -o "$keyring" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$keyring"
+          sudo apt-get update
+          nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / {print $3; exit}')"
+          test -n "$nccl_version"
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
+            "libnccl2=$nccl_version" "libnccl-dev=$nccl_version" ninja-build nlohmann-json3-dev
+      - name: Build native two-rank test
+        shell: bash
+        run: |
+          cmake -G Ninja -S . -B "$RUNNER_TEMP/build" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
+            -DBEAM_CUDA_ARCHITECTURES=86 -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_MOVE_COUNT=7 -DCUTLASS_DIR="$PWD/.cutlass"
+          cmake --build "$RUNNER_TEMP/build" --parallel 3 --target final_union_dispatcher_cuda_tests
+      - name: Run paired full depths on Vast 63317771
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/benchmark_stream5_wire_vast.py "$RUNNER_TEMP/build/final_union_dispatcher_cuda_tests"
+      - name: Publish benchmark logs and receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream5-wire-full-step-ab
+          path: ${{ runner.temp }}/placement-result
+          if-no-files-found: ignore
+          retention-days: 21

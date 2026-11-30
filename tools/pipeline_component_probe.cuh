@@ -21,6 +21,21 @@ __global__ void metadata(CandidateMeta* out,std::uint32_t n,std::uint32_t rank) 
     if(i<n) out[i]={Hash128{(i+1ULL)*0x9e3779b97f4a7c15ULL,mix(i+31ULL)>>1},
                    (static_cast<std::uint64_t>(rank)<<48)|i,(i%16)*SCORE_SCALE,0};
 }
+__global__ void wire_metadata(Stream5WireCandidate* out, std::uint32_t n) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = pack_stream5_wire({{i + 1ULL, mix(i + 31ULL)}, i, (i % 16) * SCORE_SCALE, i & 0xffU});
+}
+__global__ void validate_wire_transport(const Stream5WireCandidate* rows, std::uint32_t n,
+                                       std::uint32_t per_peer, std::uint32_t rank, std::uint32_t* error) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const auto expected = rank * per_peer + i % per_peer;
+    const auto row = unpack_stream5_wire(rows[i], i / per_peer, rank);
+    if (row.hash.lo != expected + 1ULL || row.hash.hi != mix(expected + 31ULL) ||
+        row.parent_idx != expected || row.score_key != (expected % 16) * SCORE_SCALE ||
+        (row.route_packed & 0xffU) != (expected & 0xffU))
+        atomicAdd(error, 1U);
+}
 __global__ void rings(LayoutStreamsView v,std::uint32_t n,std::uint32_t parents) {
     const auto i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<n) {v.score_ring[i]=(i%16)*SCORE_SCALE;
@@ -142,14 +157,30 @@ inline nlohmann::json run(const StaticMemoryPlan& p,StaticDeviceMemory& m,ncclCo
     if(c.world_size>1) for(unsigned divisor:{2U,1U}) {
         const auto per_peer=std::max(1U,q/(divisor*c.world_size));const auto items=per_peer*c.world_size;
         if(items>p.stream5_send_slot_capacity || items>p.stream5_recv_slot_capacity) throw std::runtime_error("component transport exceeds admitted slot");
-        auto reset5=[&](){metadata<<<(items+255)/256,256,0,s5>>>(v.remote_send_buffer,items,c.local_rank);};
-        auto work5=[&](){nccl_check(ncclGroupStart());for(unsigned peer=0;peer<c.world_size;++peer) {
-            nccl_check(ncclSend(v.remote_send_buffer+peer*per_peer,per_peer*sizeof(CandidateMeta),ncclUint8,peer,comm,s5));
-            nccl_check(ncclRecv(v.remote_recv_buffer+peer*per_peer,per_peer*sizeof(CandidateMeta),ncclUint8,peer,comm,s5));
-        }nccl_check(ncclGroupEnd());};
-        const auto t5=timings(s5,reset5,work5,true);
-        validate_transport<<<(items+255)/256,256,0,s5>>>(v.remote_recv_buffer,per_peer,c.world_size,c.local_rank,error);
-        BEAM_CUDA_CHECK(cudaStreamSynchronize(s5));transport.push_back({{"items",items},{"seconds",t5}});
+        const bool wire = c.stream5_compact_wire;
+        const auto stride = wire ? sizeof(Stream5WireCandidate) : sizeof(CandidateMeta);
+        auto* send = wire ? reinterpret_cast<std::byte*>(v.remote_send_wire) : reinterpret_cast<std::byte*>(v.remote_send_buffer);
+        auto* recv = wire ? reinterpret_cast<std::byte*>(v.remote_recv_wire) : reinterpret_cast<std::byte*>(v.remote_recv_buffer);
+        auto reset5 = [&]() {
+            if (wire) wire_metadata<<<(items + 255) / 256, 256, 0, s5>>>(v.remote_send_wire, items);
+            else metadata<<<(items + 255) / 256, 256, 0, s5>>>(v.remote_send_buffer, items, c.local_rank);
+        };
+        auto work5 = [&]() {
+            const auto bytes = per_peer * stride;
+            nccl_check(ncclGroupStart());
+            for (unsigned peer = 0; peer < c.world_size; ++peer) {
+                nccl_check(ncclSend(send + peer * bytes, bytes, ncclUint8, peer, comm, s5));
+                nccl_check(ncclRecv(recv + peer * bytes, bytes, ncclUint8, peer, comm, s5));
+            }
+            nccl_check(ncclGroupEnd());
+        };
+        const auto t5 = timings(s5, reset5, work5, true);
+        if (wire) validate_wire_transport<<<(items + 255) / 256, 256, 0, s5>>>(
+            v.remote_recv_wire, items, per_peer, c.local_rank, error);
+        else validate_transport<<<(items + 255) / 256, 256, 0, s5>>>(
+            v.remote_recv_buffer, per_peer, c.world_size, c.local_rank, error);
+        BEAM_CUDA_CHECK(cudaStreamSynchronize(s5));
+        transport.push_back({{"items", items}, {"seconds", t5}});
     }
     std::uint32_t errors=0;BEAM_CUDA_CHECK(cudaMemcpy(&errors,error,4,cudaMemcpyDeviceToHost));
     if(errors) throw std::runtime_error("component sorted/transport correctness gate failed");

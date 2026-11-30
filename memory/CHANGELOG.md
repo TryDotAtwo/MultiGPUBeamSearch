@@ -1,3 +1,7 @@
+## 2026-11-30 - Optional lossless Stream5 wire records
+
+The permutation CUDA dispatcher can use a 24-byte remote Stream5 payload under `BEAM_STREAM5_COMPACT_WIRE=1` on every rank. Stream3 encodes when scattering and decodes when preparing the owner shard input. The wire record keeps both hash words, all native score bits, the move and the rank-local parent index. Source and destination are implicit in the NCCL segment. The 32-byte CandidateMeta storage and final selection/materialization contracts stay unchanged. Both formats allocate only their own bounded exchange buffers.
+
 ## 2026-11-30 - Final placement A/B on two RTX 3060 GPUs
 
 The production CUDA dispatcher ran both placement modes with the same controlled winners, quotas, and 65,536-candidate materialization chunks on one physical node. Timings are the median of five paired max-rank wall times after warmup. The fixture checked every stored hash, score and parent/move record and sampled the replayed state.

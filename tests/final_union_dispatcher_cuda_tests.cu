@@ -19,6 +19,8 @@ static int env(const char* key) {
     return std::stoi(s);
 }
 
+#include "stream5_wire_dispatcher_fixture.cuh"
+
 // Force a legal busy-sibling schedule through the real Stream3 collector.
 // Arrival1 contains x,y; arrival2 repeats x while physical A is unavailable.
 static void collect_two_arrivals(const StaticMemoryPlan& plan, StaticDeviceMemory& memory,
@@ -199,7 +201,8 @@ int main(int argc, char** argv) {
     try {
         const int world = env("WORLD_SIZE");
         const bool benchmark = argc == 5 && world == 2 && std::string(argv[2]) == "final_bench";
-        if ((!benchmark && argc != 2 && argc != 3) || (world != 1 && world != 2)) throw std::runtime_error("requires one/two ranks and rendezvous path");
+        const bool wire_bench = argc == 5 && world == 2 && std::string(argv[2]) == "wire_step";
+        if ((!benchmark && !wire_bench && argc != 2 && argc != 3) || (world != 1 && world != 2)) throw std::runtime_error("requires one/two ranks and rendezvous path");
         const bool flipped_owners = argc == 3 && std::string(argv[2]) == "flipped_owners";
         const bool birth_placement = std::getenv("BEAM_TEST_BIRTH_PLACEMENT") != nullptr;
         const bool simulated_nodes = std::getenv("BEAM_TEST_SIMULATE_NODES") != nullptr;
@@ -233,6 +236,14 @@ int main(int argc, char** argv) {
         }
         DispatcherCollective collective{};
         if (world > 1) nc(ncclCommInitRank(&collective.comm, world, id, rank));
+        if (wire_bench) {
+            const std::string layout = argv[4];
+            if (layout != "balanced" && layout != "empty_peer")
+                throw std::invalid_argument("unknown Stream5 benchmark layout");
+            run_stream5_wire_benchmark(rank, std::stoul(argv[3]), layout == "empty_peer", collective);
+            nc(ncclCommDestroy(collective.comm));
+            return 0;
+        }
         if (benchmark) {
             const auto result = run_final_benchmark(rank, std::stoul(argv[3]), std::stoi(argv[4]), collective);
             nc(ncclCommDestroy(collective.comm));

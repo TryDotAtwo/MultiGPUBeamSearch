@@ -1498,8 +1498,11 @@ void instantiate_cuda_graph_job_templates(
         const std::uint64_t ring_candidate_offset = static_cast<std::uint64_t>(ring) * plan.config.stream3_batch_candidates;
         const std::uint64_t stream5_send_slot =
             plan.config.world_size > 1U ? static_cast<std::uint64_t>(ring) : 0ULL;
-        CandidateMeta* ring_remote_send_buffer =
-            memory.streams.remote_send_buffer + stream5_send_slot * plan.stream5_send_slot_capacity;
+        const auto send_offset = stream5_send_slot * plan.stream5_send_slot_capacity;
+        CandidateMeta* ring_remote_send_buffer = plan.config.stream5_compact_wire
+            ? nullptr : memory.streams.remote_send_buffer + send_offset;
+        Stream5WireCandidate* ring_remote_send_wire = plan.config.stream5_compact_wire
+            ? memory.streams.remote_send_wire + send_offset : nullptr;
         check_cuda(cudaStreamBeginCapture(streams.stream3, cudaStreamCaptureModeGlobal), "cudaStreamBeginCapture stream3_ring_graph");
         if (predict_stats_enabled) {
             stream3_accumulate_score_hist_cuda(
@@ -1561,7 +1564,7 @@ void instantiate_cuda_graph_job_templates(
                 memory.streams.stream3_cub_temp, memory.streams.stream3_cub_temp_bytes,
                 static_cast<std::uint16_t>(plan.config.local_rank), plan.config.world_size,
                 plan.config.b_micro, plan.config.stream3_batch_candidates, streams.stream3,
-                memory.streams.fatal_error_flag, memory.streams.fatal_error_trace);
+                memory.streams.fatal_error_flag, memory.streams.fatal_error_trace, ring_remote_send_wire);
 #else
             stream3_restore_owner_split_cuda(
                 memory.streams.unique_key,
@@ -1578,7 +1581,8 @@ void instantiate_cuda_graph_job_templates(
                 plan.config.world_size,
                 plan.config.b_micro,
                 plan.config.stream3_batch_candidates,
-                streams.stream3);
+                streams.stream3,
+                ring_remote_send_wire);
 #endif
         }
         if (plan.config.shard_buffer_count == 1U) {
@@ -3425,10 +3429,9 @@ DepthDispatchState run_depth_cuda_graphs(
         if (ring >= plan.stream5_slot_count) {
             throw std::runtime_error("stream5 exchange ring exceeds slot count");
         }
-        CandidateMeta* send_buffer =
-            memory.streams.remote_send_buffer + static_cast<std::uint64_t>(ring) * plan.stream5_send_slot_capacity;
-        CandidateMeta* recv_buffer =
-            memory.streams.remote_recv_buffer + static_cast<std::uint64_t>(ring) * plan.stream5_recv_slot_capacity;
+        const auto send_base = static_cast<std::uint64_t>(ring) * plan.stream5_send_slot_capacity;
+        const auto recv_base = static_cast<std::uint64_t>(ring) * plan.stream5_recv_slot_capacity;
+        const bool use_wire = plan.config.stream5_compact_wire;
         if (zero_send) {
             std::fill(host_send_count.begin(), host_send_count.end(), 0U);
             std::fill(host_send_offset.begin(), host_send_offset.end(), 0U);
@@ -3503,20 +3506,25 @@ DepthDispatchState run_depth_cuda_graphs(
             host_recv_offset.data(),
             plan.config.world_size,
             streams.stream5);
-        stream5_exchange_payload_nccl_cuda(
-            send_buffer,
-            memory.streams.send_count,
-            memory.streams.send_offset,
-            recv_buffer,
-            memory.streams.recv_offset,
-            host_send_count.data(),
-            host_send_offset.data(),
-            host_recv_count.data(),
-            host_recv_offset.data(),
-            plan.config.local_rank,
-            plan.config.world_size,
-            collective->comm,
-            streams.stream5);
+        const auto payload_count = host_send_offset.back() - host_send_count[plan.config.local_rank];
+        state.stream5_remote_payload_bytes += static_cast<std::uint64_t>(payload_count) *
+            (use_wire ? sizeof(Stream5WireCandidate) : sizeof(CandidateMeta));
+        if (use_wire) {
+            stream5_exchange_u64_payload_nccl_cuda(
+                memory.streams.remote_send_wire + send_base, memory.streams.remote_recv_wire + recv_base,
+                host_send_count.data(), host_send_offset.data(), host_recv_count.data(),
+                host_recv_offset.data(), sizeof(Stream5WireCandidate) / sizeof(std::uint64_t),
+                plan.config.local_rank, plan.config.world_size,
+                collective->comm, streams.stream5);
+        } else {
+            stream5_exchange_payload_nccl_cuda(
+                memory.streams.remote_send_buffer + send_base,
+                memory.streams.send_count, memory.streams.send_offset,
+                memory.streams.remote_recv_buffer + recv_base, memory.streams.recv_offset,
+                host_send_count.data(), host_send_offset.data(), host_recv_count.data(),
+                host_recv_offset.data(), plan.config.local_rank, plan.config.world_size,
+                collective->comm, streams.stream5);
+        }
 #if BEAM_DEBUG_STREAM_TIMING
         check_cuda(cudaEventRecord(stream5_timing_stop[0], streams.stream5), "cudaEventRecord stream5 exchange timing stop");
 #endif
@@ -3538,7 +3546,7 @@ DepthDispatchState run_depth_cuda_graphs(
         if (recv_total_64 != 0ULL) {
             progress_trace("remote-collect-begin");
             stream3_collect_remote_recv_cuda(
-                recv_buffer,
+                use_wire ? nullptr : memory.streams.remote_recv_buffer + recv_base,
                 memory.streams.recv_count,
                 memory.streams.recv_offset,
                 memory.streams.survivor_shard,
@@ -3572,7 +3580,9 @@ DepthDispatchState run_depth_cuda_graphs(
                 plan.config.global_spill_capacity,
                 streams.stream3,
                 memory.streams.fatal_error_flag,
-                memory.streams.fatal_error_trace);
+                memory.streams.fatal_error_trace,
+                use_wire ? memory.streams.remote_recv_wire + recv_base : nullptr,
+                plan.config.local_rank);
             check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize stream3 remote recv collect");
             progress_trace("remote-collect-ready");
             throw_if_stream_fatal_error("stream3_remote_recv_collect");
