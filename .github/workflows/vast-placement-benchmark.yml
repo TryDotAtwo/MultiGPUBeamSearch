@@ -1,0 +1,102 @@
+name: Measure finalization on retained two-3060 Vast instance
+
+on:
+  push:
+    branches: [codex/beam-final-vast-3060]
+    paths: [.github/workflows/vast-placement-benchmark.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  BUILD_RUN: "46413984344"
+  SOURCE_SHA: "366e73ee293d05f40261377d926943c5decf709f"
+
+jobs:
+  ready:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Wait for pinned native benchmark
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run watch "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --exit-status --interval 10
+
+  benchmark:
+    needs: ready
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      contract: ${{ steps.lease.outputs.contract }}
+      expiry: ${{ steps.lease.outputs.expiry }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: two-gpu-placement
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fixture-download
+      - name: Check build archive and shell before rental
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/fixture-download/two-gpu-placement.tar.gz"
+          [[ "$(tar -xOzf "$archive" ./source-sha)" == "$SOURCE_SHA" ]]
+          python3 -m py_compile tools/{benchmark,validate}_final_placement_vast.py
+          sed -n '/^REMOTE = r"""/,/^"""$/p' tools/benchmark_final_placement_vast.py | sed '1d;$d' | bash -n
+          docker manifest inspect vastai/base-image:stock-ubuntu24.04-py312 >/dev/null
+      - name: Rent and benchmark the retained instance
+        id: lease
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/benchmark_final_placement_vast.py "$RUNNER_TEMP/fixture-download/two-gpu-placement.tar.gz" "$SOURCE_SHA"
+      - name: Save benchmark data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-ab
+          path: ${{ runner.temp }}/placement-result
+          if-no-files-found: ignore
+          retention-days: 21
+
+  wait-first-half:
+    needs: benchmark
+    if: always() && needs.benchmark.outputs.contract != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 315
+    env:
+      EXPIRY: ${{ needs.benchmark.outputs.expiry }}
+    steps:
+      - name: Wait until five hours remain
+        shell: bash
+        run: |
+          [[ "$EXPIRY" =~ ^[0-9]+$ ]]
+          target=$((EXPIRY - 18000))
+          now="$(date +%s)"
+          if (( target > now )); then sleep "$((target - now))"; fi
+
+  stop-retained-instance:
+    needs: [benchmark, wait-first-half]
+    if: always() && needs.benchmark.outputs.contract != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 325
+    env:
+      EXPIRY: ${{ needs.benchmark.outputs.expiry }}
+      CONTRACT: ${{ needs.benchmark.outputs.contract }}
+    steps:
+      - name: Wait until the ten-hour lease deadline
+        shell: bash
+        run: |
+          [[ "$EXPIRY" =~ ^[0-9]+$ && "$CONTRACT" =~ ^[0-9]+$ ]]
+          now="$(date +%s)"
+          if (( EXPIRY > now )); then sleep "$((EXPIRY - now))"; fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stop the pinned Vast instance and preserve its disk
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/benchmark_final_placement_vast.py --stop "$CONTRACT"

@@ -51,12 +51,15 @@ def number(value, default=math.inf):
     return result if math.isfinite(result) and result >= 0 else default
 
 
-def market():
-    rows = api("POST", "/bundles/", {
+def market(min_duration_seconds=0):
+    query = {
         "gpu_name": {"in": [CARD, "RTX_3060"]}, "num_gpus": {"eq": 2},
         "rentable": {"eq": True}, "rented": {"eq": False},
         "type": "on-demand", "allocated_storage": DISK_GB, "limit": 100,
-    }).get("offers", [])
+    }
+    if min_duration_seconds:
+        query["duration"] = {"gte": min_duration_seconds}
+    rows = api("POST", "/bundles/", query).get("offers", [])
     eligible = []
     for row in rows:
         if row.get("gpu_name", "").replace("_", " ") != CARD or row.get("num_gpus") != 2:
