@@ -115,25 +115,38 @@ def summarize(raw):
     return result
 
 
-def run(archive, sha):
+def run(archive, sha, existing=None):
     if not re.fullmatch("[0-9a-f]{40}", sha) or not 0 < archive.stat().st_size < 500 * 1024**2:
         raise ValueError("invalid benchmark artifact")
     vast.RESULT.mkdir(parents=True, exist_ok=True)
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(vast.KEY)], check=True)
-    contract, offer, rate = acquire()
-    expiry = int(time.time()) + LEASE_SECONDS
-    update_outputs(contract, expiry)
+    if existing is None:
+        contract, offer, rate = acquire()
+        expiry = int(time.time()) + LEASE_SECONDS
+        update_outputs(contract, expiry)
+        lease_label = vast.LABEL
+    else:
+        contract, run_id = map(int, existing)
+        lease_label = f"beam-final-placement-{run_id}"
+        rows = [row for row in vast.instances()
+                if int(row["id"]) == contract and row.get("label") == lease_label]
+        if len(rows) != 1 or rows[0].get("num_gpus") != 2:
+            raise RuntimeError("Could not verify the existing two-GPU benchmark contract")
+        offer, rate = None, vast.number(rows[0].get("dph_total"))
+        expiry = int(rows[0]["start_date"]) + LEASE_SECONDS
+        if time.time() >= expiry or rate > vast.RATE_LIMIT:
+            raise RuntimeError("The existing lease is outside its allowed window or rate")
     receipt = {"contract": contract, "offer": offer, "usd_per_hour": rate,
                "stop_after_utc": iso(expiry), "source_sha": sha, "result": "starting"}
     vast.save(receipt)
     print("LEASE_ACTIVE", json.dumps(receipt), flush=True)
     try:
-        ssh, actual_rate = vast.connect(contract, time.monotonic() + 10 * 60)
+        ssh, actual_rate = vast.connect(contract, time.monotonic() + 10 * 60, lease_label)
         receipt["usd_per_hour"] = actual_rate
         vast.save(receipt)
         with archive.open("rb") as data:
             subprocess.run(ssh + ["mkdir -p /root/beam-final-placement && tar -xzf - -C /root/beam-final-placement"],
-                           input=data, capture_output=True, timeout=150, check=True)
+                           stdin=data, capture_output=True, timeout=300, check=True)
         raw_path = vast.RESULT / "benchmark.log"
         with raw_path.open("w", encoding="utf-8") as out:
             status = subprocess.run(
@@ -176,4 +189,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "--stop":
         stop(int(sys.argv[2]))
     else:
-        run(Path(sys.argv[1]), sys.argv[2])
+        run(Path(sys.argv[1]), sys.argv[2], sys.argv[3:5] or None)

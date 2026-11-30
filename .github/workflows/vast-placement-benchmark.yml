@@ -1,9 +1,7 @@
 name: Measure finalization on retained two-3060 Vast instance
 
 on:
-  push:
-    branches: [codex/beam-final-vast-3060]
-    paths: [.github/workflows/vast-placement-benchmark.yml]
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -39,8 +39,8 @@ def instances():
     return api("GET", "/instances/")["instances"]
 
 
-def our_instances(rows):
-    return [row for row in rows if row.get("label") == LABEL]
+def our_instances(rows, label=LABEL):
+    return [row for row in rows if row.get("label") == label]
 
 
 def number(value, default=math.inf):
@@ -126,11 +126,11 @@ def ssh_command(row):
             "-o", "ServerAliveCountMax=2", "root@" + host]
 
 
-def connect(contract, deadline):
+def connect(contract, deadline, label=LABEL):
     pubkey = KEY.with_suffix(".pub").read_text(encoding="ascii").strip()
     attached = False
     while time.monotonic() < deadline:
-        row = next((row for row in our_instances(instances()) if int(row["id"]) == contract), {})
+        row = next((row for row in our_instances(instances(), label) if int(row["id"]) == contract), {})
         if row.get("actual_status") == "running":
             rate = number(row.get("dph_total"))
             if rate > RATE_LIMIT:
