@@ -73,11 +73,15 @@ int main(int argc, char** argv) {
     try {
         const int world = env("WORLD_SIZE");
         if ((argc != 2 && argc != 3) || (world != 1 && world != 2)) throw std::runtime_error("requires one/two ranks and rendezvous path");
+        const bool flipped_owners = argc == 3 && std::string(argv[2]) == "flipped_owners";
+        const bool birth_placement = std::getenv("BEAM_TEST_BIRTH_PLACEMENT") != nullptr;
+        const bool simulated_nodes = std::getenv("BEAM_TEST_SIMULATE_NODES") != nullptr;
+        if ((birth_placement || flipped_owners) && world != 2) throw std::runtime_error("requires two ranks");
         const bool collect_mode = argc == 3 && std::string(argv[2]) == "collect";
         const bool single_full = argc == 3 && world == 1 && std::string(argv[2]) == "single_full";
         const bool empty_rank_mode = argc == 3 && std::string(argv[2]) == "pipeline_empty_rank";
         const bool pipeline_mode = argc == 3 && (std::string(argv[2]) == "pipeline" || empty_rank_mode);
-        if (argc == 3 && !collect_mode && !pipeline_mode && !single_full) throw std::runtime_error("unknown fixture mode");
+        if (argc == 3 && !collect_mode && !pipeline_mode && !single_full && !flipped_owners) throw std::runtime_error("unknown fixture mode");
         const int rank = env("RANK"), device = env("LOCAL_RANK");
         const std::uint64_t local_parent_count = empty_rank_mode && rank == 1 ? 0U : 2U;
         if (rank != device || rank < 0 || rank >= world) throw std::runtime_error("requires distinct local devices");
@@ -102,6 +106,11 @@ int main(int argc, char** argv) {
         }
         DispatcherCollective collective{};
         if (world > 1) nc(ncclCommInitRank(&collective.comm, world, id, rank));
+        if (birth_placement) {
+            constexpr std::size_t control_items = 2 * 2 * (2 + 1);
+            cu(cudaMalloc(&collective.final_placement_control, control_items * sizeof(std::uint32_t)));
+            collective.final_node_ids = {0, simulated_nodes ? 1U : 0U};
+        }
         RuntimeConfig config;
         config.world_size = world; config.local_rank = rank;
         config.b_micro = 1; config.ring_count = 1;
@@ -109,7 +118,7 @@ int main(int argc, char** argv) {
         config.stream4_batch_candidates = 4; config.stream4_batch_alignment = 1;
         config.shard_count = 1; config.shard_buffer_count = 2;
         config.shard_capacity_candidates = 256; config.user_global_beam_width = single_full ? 2 : 4;
-        config.global_spill_capacity = 0; config.final_materialize_chunk_candidates = 2;
+        config.global_spill_capacity = 0; config.final_materialize_chunk_candidates = (birth_placement || flipped_owners) ? 1 : 2;
         if (pipeline_mode) {
             config.ring_count = 2;
             config.stream3_batch_candidates = MOVE_COUNT;
@@ -133,8 +142,11 @@ int main(int argc, char** argv) {
         cu(cudaMemcpy(device_generators, generators.data(), generators.size(), cudaMemcpyHostToDevice));
         DispatcherDeviceTables tables{}; tables.generators = device_generators;
         std::vector<CandidateMeta> candidates(512);
-        candidates[0] = CandidateMeta{Hash128{static_cast<std::uint64_t>(2 * rank + 1), 0}, 0, 1, pack_route(rank, rank, 0)};
-        candidates[1] = CandidateMeta{Hash128{static_cast<std::uint64_t>(2 * rank + 2), 0}, 1, 2, pack_route(rank, rank, 0)};
+        const int birth_rank = flipped_owners ? 1 - rank : rank;
+        candidates[0] = CandidateMeta{Hash128{static_cast<std::uint64_t>(2 * birth_rank + 1), 0}, 0, 1,
+            pack_route(birth_rank, rank, 0)};
+        candidates[1] = CandidateMeta{Hash128{static_cast<std::uint64_t>(2 * birth_rank + 2), 0}, 1, 2,
+            pack_route(birth_rank, rank, 0)};
         candidates[256] = candidates[0];
         if (!collect_mode && !pipeline_mode) {
         cu(cudaMemcpy(memory.streams.survivor_shard, candidates.data(), candidates.size() * sizeof(CandidateMeta), cudaMemcpyHostToDevice));
@@ -205,12 +217,13 @@ int main(int argc, char** argv) {
         cu(cudaDeviceSynchronize());
         std::vector<State128> output(result.next_frontier_size);
         cu(cudaMemcpy(output.data(), memory.current_frontier_states, output.size() * sizeof(State128), cudaMemcpyDeviceToHost));
-        int hits[4]{}, global_hits[4]{};
+        int hits[5]{}, global_hits[5]{}; // four state counts and the number moved
         bool valid = result.next_frontier_size == (empty_rank_mode ? 1U : 2U) &&
             result.final_global_keep_count == (world == 1 || empty_rank_mode ? 2U : 4U) &&
             result.final_threshold == (world == 1 && !single_full ? UINT32_THRESHOLD_MAX : pipeline_mode && !empty_rank_mode ? 0U : empty_rank_mode ? UINT32_THRESHOLD_MAX : 2U);
         for (std::size_t i = 0; i < output.size(); ++i) {
             unsigned value = output[i].v[0];
+            if (i < 2 && unpack_source_rank(history[i].route_packed) != rank) ++hits[4];
             if (value < 1 || value > 4) valid = false; else ++hits[value - 1];
             for (unsigned p = 1; p < STATE_STORAGE_LEN; ++p) if (output[i].v[p] != 0) valid = false;
             if (i < 2 && value != 2 * unpack_source_rank(history[i].route_packed) + history[i].parent_idx + 1) valid = false;
@@ -220,23 +233,30 @@ int main(int argc, char** argv) {
         int *send = nullptr, *recv = nullptr;
         cu(cudaMalloc(&send, sizeof(hits))); cu(cudaMalloc(&recv, sizeof(hits)));
         cu(cudaMemcpy(send, hits, sizeof(hits), cudaMemcpyHostToDevice));
-        if (world > 1) nc(ncclAllReduce(send, recv, 4, ncclInt, ncclSum, collective.comm, streams.stream5));
+        if (world > 1) nc(ncclAllReduce(send, recv, 5, ncclInt, ncclSum, collective.comm, streams.stream5));
         else cu(cudaMemcpyAsync(recv, send, sizeof(hits), cudaMemcpyDeviceToDevice, streams.stream5));
         cu(cudaStreamSynchronize(streams.stream5));
         cu(cudaMemcpy(global_hits, recv, sizeof(global_hits), cudaMemcpyDeviceToHost));
         for (unsigned i = 0; i < 4; ++i)
             if (global_hits[i] != ((world == 1 || empty_rank_mode) && i >= 2 ? 0 : 1)) valid = false;
+        if (flipped_owners && global_hits[4] != (birth_placement ? 0 : 2)) valid = false;
+        if (empty_rank_mode && global_hits[4] != 1) valid = false;
+        if (birth_placement && pipeline_mode && !empty_rank_mode && global_hits[4] != 0) valid = false;
         std::cout << "rank=" << rank << " final_threshold=" << result.final_threshold << " global_hits="
                   << global_hits[0] << ',' << global_hits[1] << ',' << global_hits[2] << ',' << global_hits[3]
                   << " dispatcher_union=" << (valid ? "PASS" : "FAIL")
+                  << " birth_placement=" << birth_placement << " logical_nodes=" << (simulated_nodes ? 2 : 1)
+                  << " moved=" << global_hits[4] << " chunk_capacity=" << config.final_materialize_chunk_candidates
                   << " final_global_keep=" << result.final_global_keep_count
-                  << " input_mode=" << (empty_rank_mode ? "uniform_pipeline_empty_rank" : pipeline_mode ? "uniform_pipeline" : collect_mode ? "stream3_arrivals" : "prefinal") << std::endl;
+                  << " input_mode=" << (empty_rank_mode ? "uniform_pipeline_empty_rank" : pipeline_mode ? "uniform_pipeline" : collect_mode ? "stream3_arrivals" : flipped_owners ? "flipped_owners" : "prefinal") << std::endl;
         cu(cudaFree(send)); cu(cudaFree(recv)); cu(cudaFreeHost(history));
         cu(cudaEventDestroy(history_done)); cu(cudaStreamDestroy(history_stream));
         if (pipeline_mode) { destroy_cuda_graph_job_templates(graphs); destroy_dispatcher_events(events); }
         destroy_dispatcher_streams(streams); free_static_device_memory(memory);
         cu(cudaFree(central)); cu(cudaFree(zobrist_device));
-        cu(cudaFree(device_generators)); if (world > 1) nc(ncclCommDestroy(collective.comm));
+        cu(cudaFree(device_generators));
+        cu(cudaFree(collective.final_placement_control));
+        if (world > 1) nc(ncclCommDestroy(collective.comm));
         return valid ? 0 : 1;
     } catch (const std::exception& e) { std::cerr << "ERROR: " << e.what() << std::endl; return 2; }
 }
