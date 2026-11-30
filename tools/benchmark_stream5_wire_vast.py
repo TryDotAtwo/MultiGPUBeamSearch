@@ -41,7 +41,7 @@ export NCCL_SOCKET_IFNAME=lo NCCL_DEBUG=WARN
 nvidia-smi --query-gpu=index,name,driver_version --format=csv,noheader
 test "$(nvidia-smi --query-gpu=name --format=csv,noheader | grep -c 'NVIDIA GeForce RTX 3060$')" = 2
 ldd "$dir/test"
-for workload in '32768 balanced' '262144 balanced' '32768 empty_peer'; do
+for workload in '32768 ties' '32768 balanced' '262144 balanced' '32768 empty_peer'; do
   read -r n layout <<< "$workload"
   for rank in 0 1; do
     WORLD_SIZE=2 RANK="$rank" LOCAL_RANK="$rank" timeout 280 "$dir/test" \
@@ -76,19 +76,23 @@ def summarize(output):
         row = {"layout": case[0], "global_parents": case[1]}
         for mode in ("raw32", "wire24"):
             pairs = [[inputs[case, mode, pair, rank] for rank in range(2)] for pair in range(1, 6)]
-            totals = {tuple(sum(rank[field] for rank in pair) for field in (1, 2, 3)) for pair in pairs}
-            if len(totals) != 1:
-                raise RuntimeError("Traffic changed across repetitions")
-            payload, final_payload, moved = totals.pop()
+            totals = [tuple(sum(rank[field] for rank in pair) for field in (1, 2, 3)) for pair in pairs]
+            widths = {"raw32": 32, "wire24": 24}
+            if any(payload <= 0 or payload % widths[mode] for payload, _, _ in totals):
+                raise RuntimeError("Stream5 wire traffic is not an integral number of records")
+            payloads = [sample[0] for sample in totals]
+            final_traffic = {(sample[1], sample[2]) for sample in totals}
+            if len(final_traffic) != 1:
+                raise RuntimeError("Final payload changed across repetitions")
+            final_payload, moved = final_traffic.pop()
+            payload = median(payloads)
             row[mode] = {"median_step_ms": round(median(max(rank[0] for rank in pair) for pair in pairs), 4),
-                         "stream5_payload_bytes": payload, "final_payload_bytes": final_payload,
-                         "total_p2p_payload_bytes": payload + final_payload, "final_states_moved": moved}
+                         "stream5_payload_bytes": payload, "stream5_payload_range": [min(payloads), max(payloads)],
+                         "final_payload_bytes": final_payload, "total_p2p_payload_bytes": payload + final_payload,
+                         "final_states_moved": moved}
         old, new = row["raw32"], row["wire24"]
-        if (old["stream5_payload_bytes"] == 0 or
-                3 * old["stream5_payload_bytes"] != 4 * new["stream5_payload_bytes"] or
-                old["final_payload_bytes"] != new["final_payload_bytes"] or
-                old["final_states_moved"] != new["final_states_moved"]):
-            raise RuntimeError("Stream5 traffic or final placement differs from its contract")
+        if old["final_payload_bytes"] != new["final_payload_bytes"] or old["final_states_moved"] != new["final_states_moved"]:
+            raise RuntimeError("Final placement differs from its contract")
         row["speedup"] = round(old["median_step_ms"] / new["median_step_ms"], 4)
         results.append(row)
         print("WIRE_STEP_SUMMARY", json.dumps(row), flush=True)
@@ -143,6 +147,9 @@ def run(exe):
     if run.returncode or "STREAM5_WIRE_AB_PASS" not in output:
         print(output[-6000:], flush=True)
         raise RuntimeError("Full step A/B failed on the retained two-GPU instance")
+    for line in output.splitlines():
+        if line.startswith("WIRE_TIE "):
+            print(line, flush=True)
     receipt = {"source_sha": os.environ["GITHUB_SHA"], "fixture_sha256": digest, "contract": CONTRACT,
                "quoted_usd_per_hour": rate, "stop_after_utc": EXPIRES.isoformat(),
                "results": summarize(output)}

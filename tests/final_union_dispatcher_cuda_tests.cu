@@ -238,9 +238,9 @@ int main(int argc, char** argv) {
         if (world > 1) nc(ncclCommInitRank(&collective.comm, world, id, rank));
         if (wire_bench) {
             const std::string layout = argv[4];
-            if (layout != "balanced" && layout != "empty_peer")
+            if (layout != "balanced" && layout != "empty_peer" && layout != "ties")
                 throw std::invalid_argument("unknown Stream5 benchmark layout");
-            run_stream5_wire_benchmark(rank, std::stoul(argv[3]), layout == "empty_peer", collective);
+            run_stream5_wire_benchmark(rank, std::stoul(argv[3]), layout == "empty_peer", layout == "ties", collective);
             nc(ncclCommDestroy(collective.comm));
             return 0;
         }

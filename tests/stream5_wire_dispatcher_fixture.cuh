@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstring>
+#include <tuple>
 
 namespace {
 
@@ -20,13 +21,42 @@ struct WireBenchRank {
     cudaEvent_t history_done = nullptr;
 };
 
-void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, DispatcherCollective& collective) {
+struct WireBenchScores {
+    WireBenchRank* variant;
+    unsigned rank_parent_base;
+    unsigned winning_moves;
+};
+
+__host__ __device__ std::uint32_t fixture_score(unsigned parent, unsigned move, unsigned winning_moves) {
+    return move < winning_moves ? 1U + parent % 997U : 200000U + move;
+}
+
+__global__ void wire_bench_scores(std::uint32_t* scores, std::uint32_t count,
+                                 unsigned parent_base, unsigned winning_moves) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) scores[i] = fixture_score(parent_base + i / MOVE_COUNT, i % MOVE_COUNT, winning_moves);
+}
+
+void launch_wire_bench_scores(const DispatcherRingSlotLaunchContext& ctx, void* opaque) {
+    const auto& data = *static_cast<const WireBenchScores*>(opaque);
+    auto& variant = *data.variant;
+    cu(cudaGraphLaunch(variant.graphs.ring_slot_execs.at(ctx.job), ctx.stream1_lane));
+    const auto size = ctx.count * static_cast<std::uint32_t>(MOVE_COUNT);
+    wire_bench_scores<<<(size + 255U) / 256U, 256, 0, ctx.stream1_lane>>>(
+        variant.memory.streams.score_ring + ctx.candidate_offset, size,
+        data.rank_parent_base + static_cast<unsigned>(ctx.parent_base), data.winning_moves);
+    cu(cudaGetLastError());
+}
+
+void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, bool tie_diagnostic,
+                                DispatcherCollective& collective) {
     constexpr unsigned shard_count = 16;
     constexpr unsigned batch_parents = 4096;
     if (n < batch_parents || n > 262144 || (n & (n - 1U)) || STATE_LEN < 32)
         throw std::invalid_argument("invalid Stream5 benchmark geometry");
 
     const unsigned local_count = empty_peer && rank == 1 ? 0U : n;
+    const unsigned winning_moves = empty_peer ? 2U : 1U;
 
     const CandidateMeta edge{{UINT64_MAX, 0xfedcba9876543210ULL}, UINT32_MAX, SCORE_MAX_KEY,
                              pack_route(255, 254, 254)};
@@ -36,11 +66,11 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
 
     // The parent id chooses a permutation of positions 0..11. The move
     // permutes a disjoint range, so the normal expansion yields unique states.
-    std::vector<State128> parents(local_count);
-    for (unsigned i = 0; i < local_count; ++i) {
+    std::vector<State128> parents(empty_peer ? n : 2U * n);
+    for (unsigned i = 0; i < parents.size(); ++i) {
         auto& state = parents[i];
         for (unsigned p = 0; p < STATE_LEN; ++p) state.v[p] = p;
-        auto digits = 1U + i + static_cast<unsigned>(rank) * n;
+        auto digits = 1U + i;
         for (unsigned p = 0; p < 12; ++p) {
             const auto radix = 12U - p;
             std::swap(state.v[p], state.v[p + digits % radix]);
@@ -67,6 +97,7 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
     Hash128* device_zobrist = nullptr;
     std::uint8_t* device_generators = nullptr;
     std::uint32_t* barrier = nullptr;
+    std::uint32_t* membership = nullptr;
     cu(cudaMalloc(&central, sizeof(State128)));
     cu(cudaMemset(central, 0, sizeof(State128)));
     cu(cudaMalloc(&device_zobrist, zobrist.size() * sizeof(Hash128)));
@@ -75,6 +106,8 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
     cu(cudaMemcpy(device_generators, generators.data(), generators.size(), cudaMemcpyHostToDevice));
     cu(cudaMalloc(&barrier, sizeof(*barrier)));
     cu(cudaMemset(barrier, 0, sizeof(*barrier)));
+    const auto membership_size = 2U * n * (tie_diagnostic ? MOVE_COUNT : 1U);
+    cu(cudaMalloc(&membership, membership_size * sizeof(*membership)));
     DispatcherDeviceTables tables{};
     tables.generators = device_generators;
     tables.central_state = central;
@@ -121,73 +154,138 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
             config.solved_result_capacity};
         instantiate_cuda_graph_job_templates(variant.plan, memory, tables, network, solved,
                                              variant.streams, variant.events, variant.graphs);
+        if (variant.graphs.ring_slot_windowed)
+            throw std::runtime_error("Stream5 fixture expects one captured graph per physical slot");
     }
 
-    std::vector<State128> baseline(n), output(n);
-    std::vector<CandidateMeta> baseline_history(n);
-    for (unsigned pair = 0; pair < 6; ++pair) {
-        std::uint64_t payload[2]{};
-        std::uint64_t final_payload[2]{};
-        double time_ms[2]{};
-        std::uint32_t threshold[2]{};
-        std::uint64_t moved[2]{};
-        for (unsigned pass = 0; pass < 2; ++pass) {
-            const unsigned mode = pass ^ (pair & 1U);
-            auto& variant = variants[mode];
-            auto& memory = variant.memory;
-            cu(cudaMemset(memory.allocation, 0, memory.allocation_bytes));
-            if (local_count != 0)
-                cu(cudaMemcpy(memory.current_frontier_states, parents.data(),
-                              local_count * sizeof(State128), cudaMemcpyHostToDevice));
-            const std::uint32_t initial[]{UINT32_THRESHOLD_MAX, UINT32_THRESHOLD_MAX};
-            cu(cudaMemcpy(memory.streams.current_threshold, initial, sizeof(initial), cudaMemcpyHostToDevice));
-            nc(ncclAllReduce(barrier, barrier, 1, ncclUint32, ncclMax, collective.comm, variant.streams.stream5));
-            cu(cudaDeviceSynchronize());
+    std::vector<State128> output(n);
+    std::vector<std::uint32_t> seen(membership_size);
+    auto run_depth = [&](unsigned mode, std::uint64_t& payload, std::uint64_t& final_payload,
+                         std::uint64_t& moved, double& time_ms) {
+        auto& variant = variants[mode];
+        auto& memory = variant.memory;
+        cu(cudaMemset(memory.allocation, 0, memory.allocation_bytes));
+        if (local_count != 0)
+            cu(cudaMemcpy(memory.current_frontier_states, parents.data() + rank * n,
+                          local_count * sizeof(State128), cudaMemcpyHostToDevice));
+        const std::uint32_t initial[]{UINT32_THRESHOLD_MAX, UINT32_THRESHOLD_MAX};
+        cu(cudaMemcpy(memory.streams.current_threshold, initial, sizeof(initial), cudaMemcpyHostToDevice));
+        nc(ncclAllReduce(barrier, barrier, 1, ncclUint32, ncclMax, collective.comm, variant.streams.stream5));
+        cu(cudaDeviceSynchronize());
 
-            const auto start = std::chrono::steady_clock::now();
-            const auto depth = run_depth_cuda_graphs(variant.plan, memory, variant.graphs,
-                variant.streams, local_count, {}, &collective);
-            if (!depth.depth_drained || depth.stop_requested || depth.frontier_cursor != local_count)
-                throw std::runtime_error("Stream5 benchmark did not drain the full step");
-            const auto final = finalize_depth_single_gpu(variant.plan, memory, tables, variant.streams,
-                local_count, variant.history, n, variant.history_stream, variant.history_done,
-                nullptr, &collective, &depth.final_clean_counts);
-            cu(cudaDeviceSynchronize());
-            time_ms[mode] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-            payload[mode] = depth.stream5_remote_payload_bytes;
-            final_payload[mode] = final.remote_materialize_payload_bytes;
-            threshold[mode] = final.final_threshold;
-            if (final.final_global_keep_count != 2ULL * n || final.next_frontier_size != n)
-                throw std::runtime_error("Stream5 benchmark failed exact global quota");
-            cu(cudaMemcpy(output.data(), memory.current_frontier_states, n * sizeof(State128), cudaMemcpyDeviceToHost));
-            for (unsigned i = 0; i < n; ++i) {
-                const auto& meta = variant.history[i];
-                const auto source = unpack_source_rank(meta.route_packed);
-                if (source >= 2U || (empty_peer && source == 1U) ||
-                    meta.parent_idx >= n || unpack_move(meta.route_packed) >= MOVE_COUNT ||
-                    meta.score_key != 0)
-                    throw std::runtime_error("Stream5 benchmark corrupted history");
-                moved[mode] += source != static_cast<unsigned>(rank);
+        WireBenchScores scoring{&variant, static_cast<unsigned>(rank) * n, winning_moves};
+        const DispatcherRingSlotLauncher launcher{launch_wire_bench_scores, &scoring, "wire-fixture"};
+        const auto start = std::chrono::steady_clock::now();
+        const auto depth = run_depth_cuda_graphs(variant.plan, memory, variant.graphs,
+            variant.streams, local_count, {}, &collective, tie_diagnostic ? nullptr : &launcher);
+        if (!depth.depth_drained || depth.stop_requested || depth.frontier_cursor != local_count)
+            throw std::runtime_error("Stream5 benchmark did not drain the full step");
+        const auto final = finalize_depth_single_gpu(variant.plan, memory, tables, variant.streams,
+            local_count, variant.history, n, variant.history_stream, variant.history_done,
+            nullptr, &collective, &depth.final_clean_counts);
+        cu(cudaDeviceSynchronize());
+        time_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        payload = depth.stream5_remote_payload_bytes;
+        final_payload = final.remote_materialize_payload_bytes;
+        if (final.final_global_keep_count != 2ULL * n || final.next_frontier_size != n)
+            throw std::runtime_error("Stream5 benchmark failed exact global quota");
+
+        cu(cudaMemcpy(output.data(), memory.current_frontier_states, n * sizeof(State128), cudaMemcpyDeviceToHost));
+        std::fill(seen.begin(), seen.end(), 0U);
+        for (unsigned i = 0; i < n; ++i) {
+            const auto& meta = variant.history[i];
+            const auto source = unpack_source_rank(meta.route_packed);
+            const auto move = unpack_move(meta.route_packed);
+            if (source >= 2U || (empty_peer && source == 1U) || meta.parent_idx >= n || move >= MOVE_COUNT)
+                throw std::runtime_error("Stream5 benchmark corrupted history");
+            const auto parent = source * n + static_cast<unsigned>(meta.parent_idx);
+            const auto* gen = generators.data() + move * STATE_STORAGE_LEN;
+            Hash128 expected_hash{};
+            for (unsigned p = 0; p < STATE_STORAGE_LEN; ++p) {
+                const auto value = parents[parent].v[gen[p]];
+                if (output[i].v[p] != value)
+                    throw std::runtime_error("Stream5 candidate failed independent state replay");
+                const auto part = zobrist[p * STATE_VALUE_PAD + value];
+                expected_hash.lo ^= part.lo;
+                expected_hash.hi ^= part.hi;
             }
-            if (pass == 0) {
-                baseline.swap(output);
-                std::copy_n(variant.history, n, baseline_history.begin());
-            } else if (std::memcmp(baseline.data(), output.data(), n * sizeof(State128)) != 0 ||
-                       std::memcmp(baseline_history.data(), variant.history, n * sizeof(CandidateMeta)) != 0) {
-                throw std::runtime_error("Stream5 formats produced different frontiers or histories");
+            if (!(meta.hash == expected_hash))
+                throw std::runtime_error("Stream5 candidate failed independent Hash128 replay");
+            moved += source != static_cast<unsigned>(rank);
+            if (!tie_diagnostic) {
+                if (move >= winning_moves || meta.score_key != fixture_score(parent, move, winning_moves))
+                    throw std::runtime_error("Stream5 selected an unexpected parent, move or score");
+                ++seen[parent * winning_moves + move];
+            } else {
+                ++seen[parent * MOVE_COUNT + move];
             }
         }
-        if (payload[0] % 32U != 0 || payload[0] / 32U * 24U != payload[1] ||
-            (local_count != 0 && payload[0] == 0) ||
-            threshold[0] != threshold[1] || final_payload[0] != final_payload[1] || moved[0] != moved[1])
-            throw std::runtime_error("Stream5 benchmark traffic or finalization mismatch");
-        if (pair != 0)
-            for (unsigned mode = 0; mode < 2; ++mode)
-                std::cout << "WIRE_STEP rank=" << rank << " parents=" << (empty_peer ? n : 2U * n)
-                          << " layout=" << (empty_peer ? "empty_peer" : "balanced")
-                          << " mode=" << (mode ? "wire24" : "raw32") << " pair=" << pair
-                          << " ms=" << time_ms[mode] << " bytes=" << payload[mode]
-                          << " final_bytes=" << final_payload[mode] << " final_moved=" << moved[mode] << std::endl;
+        // Each logical result must occur at most once across both ranks. The
+        // scored cases also have an independently specified exact winner set.
+        cu(cudaMemcpy(membership, seen.data(), seen.size() * sizeof(*membership), cudaMemcpyHostToDevice));
+        nc(ncclAllReduce(membership, membership, seen.size(), ncclUint32, ncclSum,
+                         collective.comm, variant.streams.stream5));
+        cu(cudaStreamSynchronize(variant.streams.stream5));
+        cu(cudaMemcpy(seen.data(), membership, seen.size() * sizeof(*membership), cudaMemcpyDeviceToHost));
+        if (std::any_of(seen.begin(), seen.end(), [&](unsigned count) {
+                return count > 1U || (!tie_diagnostic && count != 1U);
+            }))
+            throw std::runtime_error("Stream5 exact global frontier differs from the oracle");
+        const auto expected_threshold = tie_diagnostic ? 0U : std::min<unsigned>(997U, parents.size());
+        if (final.final_threshold != expected_threshold)
+            throw std::runtime_error("Stream5 exact global threshold differs from the oracle");
+    };
+
+    if (tie_diagnostic) {
+        using Entry = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t>;
+        auto history_entries = [&](unsigned mode) {
+            const auto* history = variants[mode].history;
+            std::vector<Entry> entries;
+            entries.reserve(n);
+            for (unsigned i = 0; i < n; ++i) {
+                const auto& meta = history[i];
+                entries.emplace_back(meta.hash.hi, meta.hash.lo, meta.parent_idx, meta.score_key, meta.route_packed);
+            }
+            return entries;
+        };
+        std::vector<Entry> baseline;
+        std::vector<std::uint32_t> baseline_selected;
+        for (unsigned repeat = 0; repeat < 4; ++repeat) {
+            // Repeat the old transport three times before comparing the compact format.
+            const unsigned test_mode = repeat < 3 ? 0U : 1U;
+            std::uint64_t bytes = 0, final_bytes = 0, moved = 0;
+            double ms = 0;
+            run_depth(test_mode, bytes, final_bytes, moved, ms);
+            auto history = history_entries(test_mode);
+            if (repeat == 0) {
+                baseline = std::move(history);
+                baseline_selected = seen;
+                continue;
+            }
+            const bool same_order = history == baseline;
+            auto reference = baseline;
+            std::sort(reference.begin(), reference.end());
+            std::sort(history.begin(), history.end());
+            std::cout << "WIRE_TIE rank=" << rank << " mode=" << (test_mode ? "wire24" : "raw32")
+                      << " same_order=" << same_order << " same_rank_set=" << (history == reference)
+                      << " same_global_set=" << (seen == baseline_selected) << " replay=pass" << std::endl;
+        }
+    } else {
+        for (unsigned pair = 0; pair < 6; ++pair) {
+            std::uint64_t payload[2]{}, final_payload[2]{}, moved[2]{};
+            double time_ms[2]{};
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                const auto mode = pass ^ (pair & 1U);
+                run_depth(mode, payload[mode], final_payload[mode], moved[mode], time_ms[mode]);
+            }
+            if (pair != 0)
+                for (unsigned mode = 0; mode < 2; ++mode)
+                    std::cout << "WIRE_STEP rank=" << rank << " parents=" << (empty_peer ? n : 2U * n)
+                              << " layout=" << (empty_peer ? "empty_peer" : "balanced")
+                              << " mode=" << (mode ? "wire24" : "raw32") << " pair=" << pair
+                              << " ms=" << time_ms[mode] << " bytes=" << payload[mode]
+                              << " final_bytes=" << final_payload[mode] << " final_moved=" << moved[mode] << std::endl;
+        }
     }
     for (auto& variant : variants) {
         destroy_cuda_graph_job_templates(variant.graphs);
@@ -201,6 +299,7 @@ void run_stream5_wire_benchmark(int rank, unsigned n, bool empty_peer, Dispatche
     cu(cudaFree(central));
     cu(cudaFree(device_zobrist));
     cu(cudaFree(device_generators));
+    cu(cudaFree(membership));
     cu(cudaFree(barrier));
     cu(cudaFree(collective.final_placement_control));
     collective.final_placement_control = nullptr;

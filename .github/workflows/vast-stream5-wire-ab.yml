@@ -47,10 +47,6 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
             -DBEAM_CUDA_ARCHITECTURES=86 -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_MOVE_COUNT=7 -DCUTLASS_DIR="$PWD/.cutlass"
           cmake --build "$RUNNER_TEMP/build" --parallel 3 --target final_union_dispatcher_cuda_tests
-      - name: Wait for any earlier A/B on this instance
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run watch 46424216379 --repo "$GITHUB_REPOSITORY" --interval 15
       - name: Stage the fixture
         shell: bash
         run: install -D -m 755 "$RUNNER_TEMP/build/final_union_dispatcher_cuda_tests" "$RUNNER_TEMP/wire-fixture/test"
