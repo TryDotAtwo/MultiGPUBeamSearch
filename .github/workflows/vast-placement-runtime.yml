@@ -1,0 +1,69 @@
+name: Two RTX 3060 final placement on Vast
+
+on:
+  push:
+    branches: [codex/beam-final-vast-3060]
+    paths: [.github/workflows/vast-placement-runtime.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: beam-final-placement-vast-3060
+  cancel-in-progress: false
+
+env:
+  BUILD_RUN: "46410504616"
+  SOURCE_SHA: "9cda17a0372d1324de0a50a1c9f8e0cf447af569"
+
+jobs:
+  ready:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Wait for the pinned fixture build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run watch "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --exit-status --interval 10
+  vast:
+    needs: ready
+    runs-on: ubuntu-24.04
+    timeout-minutes: 27
+    env:
+      RESULT_DIR: ${{ runner.temp }}/placement-result
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: two-gpu-placement
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fixture-download
+      - name: Validate fixture and launcher before rental
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/fixture-download/two-gpu-placement.tar.gz"
+          [[ "$(tar -xOzf "$archive" ./source-sha)" == "$SOURCE_SHA" ]]
+          python3 -m py_compile tools/validate_final_placement_vast.py
+          sed -n '/^REMOTE = r"""/,/^"""$/p' tools/validate_final_placement_vast.py | sed '1d;$d' | bash -n
+          docker manifest inspect vastai/base-image:stock-ubuntu24.04-py312 > /dev/null
+      - name: Rent one machine, run the native fixture and remove it
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/validate_final_placement_vast.py "$RUNNER_TEMP/fixture-download/two-gpu-placement.tar.gz" "$SOURCE_SHA"
+      - name: Verify cleanup if the controller was interrupted
+        if: always()
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/validate_final_placement_vast.py --cleanup
+      - name: Upload receipt and runtime output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-vast-runtime
+          path: ${{ runner.temp }}/placement-result
+          if-no-files-found: ignore
+          retention-days: 21
