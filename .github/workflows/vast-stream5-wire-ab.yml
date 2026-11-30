@@ -15,7 +15,7 @@ permissions:
 jobs:
   build-and-measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       CUDA_HOME: /usr/local/cuda-12.8
     steps:
@@ -50,10 +50,24 @@ jobs:
       - name: Wait for any earlier A/B on this instance
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run watch 46423653225 --repo "$GITHUB_REPOSITORY" --interval 15
+        run: gh run watch 46424216379 --repo "$GITHUB_REPOSITORY" --interval 15
+      - name: Stage the fixture
+        shell: bash
+        run: install -D -m 755 "$RUNNER_TEMP/build/final_union_dispatcher_cuda_tests" "$RUNNER_TEMP/wire-fixture/test"
+      - name: Publish the pinned fixture for direct download
+        uses: actions/upload-artifact@v4
+        id: fixture
+        with:
+          name: stream5-wire-fixture
+          path: ${{ runner.temp }}/wire-fixture/test
+          if-no-files-found: error
+          retention-days: 2
       - name: Run paired full depths on Vast 63317771
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_ARTIFACT_ID: ${{ steps.fixture.outputs.artifact-id }}
+          FIXTURE_ARTIFACT_DIGEST: ${{ steps.fixture.outputs.artifact-digest }}
         run: python3 tools/benchmark_stream5_wire_vast.py "$RUNNER_TEMP/build/final_union_dispatcher_cuda_tests"
       - name: Publish benchmark logs and receipt
         if: always()

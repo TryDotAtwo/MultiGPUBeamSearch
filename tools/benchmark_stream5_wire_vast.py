@@ -6,15 +6,31 @@ import json
 import os
 from pathlib import Path
 from statistics import median
+import shlex
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import validate_final_placement_vast as vast
 
 CONTRACT = 63317771
 LABEL = "beam-final-placement-46414324149"
 EXPIRES = datetime(2026, 11, 30, 22, 1, 5, tzinfo=timezone.utc)
+TRANSFER = r"""
+set -euo pipefail
+dir="$1"
+umask 077
+mkdir "$dir"
+curl --fail --silent --show-error --connect-timeout 15 --max-time 300 --retry 3 \
+  --output "$dir/fixture.zip" "$3"
+printf '%s  %s\n' "$2" "$dir/fixture.zip" | sha256sum -c --status
+python3 -c 'import shutil, sys, zipfile; source=zipfile.ZipFile(sys.argv[1]); shutil.copyfileobj(source.open("test"), sys.stdout.buffer)' \
+  "$dir/fixture.zip" > "$dir/test"
+chmod 700 "$dir/test"
+"""
 CASES = {("balanced", 65536), ("balanced", 524288), ("empty_peer", 32768)}
 REMOTE = r"""
 set -euo pipefail
@@ -79,6 +95,27 @@ def summarize(output):
     return results
 
 
+def artifact_url():
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, request, response, code, message, headers, url):
+            return None
+
+    repo = os.environ["GITHUB_REPOSITORY"]
+    artifact = int(os.environ["FIXTURE_ARTIFACT_ID"])
+    request = Request(f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact}/zip",
+                      headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+    try:
+        build_opener(NoRedirect).open(request, timeout=15).close()
+    except HTTPError as error:
+        if error.code not in (302, 303, 307):
+            raise RuntimeError(f"Fixture artifact URL request failed with HTTP {error.code}") from None
+        url = error.headers["Location"]
+        parsed = urlparse(url)
+        if parsed.scheme == "https" and parsed.hostname and parsed.hostname.endswith(".blob.core.windows.net"):
+            return url
+    raise RuntimeError("GitHub did not return the expected signed fixture URL")
+
+
 def run(exe):
     deadline = EXPIRES.timestamp()
     if time.time() + 20 * 60 >= deadline:
@@ -93,9 +130,10 @@ def run(exe):
     attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
     directory = f"/root/beam-final-placement/wire-{tag}-{attempt}"
     digest = sha256(exe.read_bytes()).hexdigest()
-    with exe.open("rb") as binary:
-        subprocess.run(ssh + [f"umask 077; mkdir {directory} && cat > {directory}/test && chmod 700 {directory}/test"],
-                       stdin=binary, timeout=150, check=True)
+    zip_digest = os.environ["FIXTURE_ARTIFACT_DIGEST"].removeprefix("sha256:")
+    url = artifact_url()
+    transfer = f"set -- {shlex.quote(directory)} {shlex.quote(zip_digest)} {shlex.quote(url)}\n{TRANSFER}"
+    subprocess.run(ssh + ["bash", "-s"], input=transfer, text=True, timeout=450, check=True)
     log = vast.RESULT / "full-step.log"
     with log.open("w", encoding="utf-8") as stream:
         run = subprocess.run(ssh + [f"bash -s -- {directory} {digest}"],
