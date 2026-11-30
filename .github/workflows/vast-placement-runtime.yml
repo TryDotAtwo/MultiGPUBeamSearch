@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BUILD_RUN: "46410504616"
-  SOURCE_SHA: "9cda17a0372d1324de0a50a1c9f8e0cf447af569"
+  BUILD_RUN: "46411055107"
+  SOURCE_SHA: "4009502936cb66aff1f54534e01bfafdb8457251"
 
 jobs:
   ready:
@@ -30,8 +30,6 @@ jobs:
     needs: ready
     runs-on: ubuntu-24.04
     timeout-minutes: 27
-    env:
-      RESULT_DIR: ${{ runner.temp }}/placement-result
     steps:
       - uses: actions/checkout@v4
         with:

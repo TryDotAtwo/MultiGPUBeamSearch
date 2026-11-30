@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 BASE = "https://console.vast.ai/api/v0"
 LABEL = "beam-final-placement-" + os.environ["GITHUB_RUN_ID"]
 TEMP = Path(os.environ["RUNNER_TEMP"])
-RESULT = Path(os.environ["RESULT_DIR"])
+RESULT = TEMP / "placement-result"
 RECEIPT = RESULT / "vast-receipt.json"
 KEY = TEMP / "vast-placement-key"
 RATE_LIMIT = 0.60
