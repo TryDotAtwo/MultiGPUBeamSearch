@@ -36,7 +36,7 @@ jobs:
           nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / {print $3; exit}')"
           test -n "$nccl_version"
           sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
             "libnccl2=$nccl_version" "libnccl-dev=$nccl_version" ninja-build nlohmann-json3-dev
       - name: Build native two-rank test
         shell: bash
