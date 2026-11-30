@@ -67,12 +67,139 @@ static void collect_two_arrivals(const StaticMemoryPlan& plan, StaticDeviceMemor
     if (clean[0] != 2 || clean[1] != 1) throw std::runtime_error("Stream3 did not reproduce cross-physical duplicates");
 }
 
+
+__global__ void put_benchmark_inputs(State128* parents, CandidateMeta* candidates,
+                                     std::uint32_t n, std::uint32_t rank, int pattern) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const std::uint64_t id = 2ULL * i + rank + 1ULL;
+    State128 parent{};
+    for (unsigned b = 0; b < 8; ++b) parent.v[b] = static_cast<std::uint8_t>(id >> (8 * b));
+    parents[i] = parent;
+    const std::uint32_t birth = rank ^ (pattern == 2 || (pattern == 1 && (i % 2 == 0)));
+    candidates[i] = CandidateMeta{Hash128{2ULL * i + birth + 1ULL, 0}, i, 1,
+                                  (birth << 16) | (rank << 8)};
+}
+
+static int run_final_benchmark(int rank, unsigned n, int pattern, DispatcherCollective& collective) {
+    if (n < 65536 || n > (1U << 21) || (n & (n - 1)) || pattern < 0 || pattern > 2)
+        throw std::runtime_error("invalid benchmark geometry");
+    RuntimeConfig config;
+    config.world_size = 2;
+    config.local_rank = rank;
+    config.b_micro = 1;
+    config.ring_count = 1;
+    config.stream3_batch_candidates = 4096 * MOVE_COUNT;
+    config.stream4_batch_candidates = 4096;
+    config.stream4_batch_alignment = 1;
+    config.shard_count = 1;
+    config.shard_buffer_count = 2;
+    config.shard_capacity_candidates = n;
+    config.user_global_beam_width = 2ULL * n;
+    config.global_spill_capacity = 0;
+    config.final_materialize_chunk_candidates = 65536;
+    const auto plan = make_static_memory_plan(config);
+    if (plan.derived.global_beam_width_effective != 2ULL * n)
+        throw std::runtime_error("benchmark beam rounded");
+    StaticDeviceMemory memory;
+    allocate_static_device_memory(plan, memory);
+    DispatcherStreams streams{};
+    create_dispatcher_streams(streams);
+    cudaStream_t history_stream;
+    cudaEvent_t history_done;
+    cu(cudaStreamCreate(&history_stream));
+    cu(cudaEventCreateWithFlags(&history_done, cudaEventDisableTiming));
+
+    std::vector<std::uint8_t> generators(MOVE_COUNT * STATE_STORAGE_LEN);
+    for (unsigned move = 0; move < MOVE_COUNT; ++move)
+        for (unsigned p = 0; p < STATE_STORAGE_LEN; ++p) generators[move * STATE_STORAGE_LEN + p] = p;
+    std::uint8_t* device_generators = nullptr;
+    cu(cudaMalloc(&device_generators, generators.size()));
+    cu(cudaMemcpy(device_generators, generators.data(), generators.size(), cudaMemcpyHostToDevice));
+    DispatcherDeviceTables tables{};
+    tables.generators = device_generators;
+    CandidateMeta* history = nullptr;
+    cu(cudaMallocHost(&history, n * sizeof(CandidateMeta)));
+    std::uint32_t* control = nullptr;
+    std::uint32_t* barrier = nullptr;
+    cu(cudaMalloc(&control, 12 * sizeof(std::uint32_t)));
+    cu(cudaMalloc(&barrier, sizeof(std::uint32_t)));
+    cu(cudaMemset(barrier, 0, sizeof(std::uint32_t)));
+
+    std::vector<std::uint32_t> hist(2ULL * SCORE_BIN_COUNT);
+    hist[1] = n;
+    const std::vector<std::uint32_t> clean{n, 0};
+    const std::uint32_t thresholds[2]{UINT32_THRESHOLD_MAX, UINT32_THRESHOLD_MAX};
+    for (int pair = 0; pair <= 5; ++pair) {
+        // Pair zero warms up both paths. Alternate order after warmup.
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool birth_placement = (pass ^ (pair & 1)) != 0;
+            collective.final_placement_control = birth_placement ? control : nullptr;
+            collective.final_node_ids = {0, 0};
+            cu(cudaMemset(memory.allocation, 0, memory.allocation_bytes));
+            put_benchmark_inputs<<<n / 256, 256>>>(
+                memory.current_frontier_states, memory.streams.survivor_shard, n, rank, pattern);
+            cu(cudaGetLastError());
+            cu(cudaMemcpy(memory.streams.clean_count, clean.data(), clean.size() * sizeof(clean[0]), cudaMemcpyHostToDevice));
+            cu(cudaMemcpy(memory.streams.shard_score_hist_a, hist.data(), hist.size() * sizeof(hist[0]), cudaMemcpyHostToDevice));
+            cu(cudaMemcpy(memory.streams.current_threshold, thresholds, sizeof(thresholds), cudaMemcpyHostToDevice));
+            cu(cudaDeviceSynchronize());
+            nc(ncclAllReduce(barrier, barrier, 1, ncclUint32, ncclSum, collective.comm, streams.stream5));
+            cu(cudaStreamSynchronize(streams.stream5));
+            const auto start = std::chrono::steady_clock::now();
+            const auto outcome = finalize_depth_single_gpu(plan, memory, tables, streams, n,
+                history, n, history_stream, history_done, nullptr, &collective, &clean);
+            cu(cudaDeviceSynchronize());
+            const double milliseconds =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+            if (outcome.next_frontier_size != n || outcome.final_global_keep_count != 2ULL * n)
+                throw std::runtime_error("benchmark quota mismatch");
+            std::uint64_t moved = 0;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto& meta = history[i];
+                const auto source = unpack_source_rank(meta.route_packed);
+                if (source > 1 || meta.parent_idx >= n || meta.score_key != 1 ||
+                        unpack_move(meta.route_packed) != 0 || meta.hash.hi != 0 ||
+                        meta.hash.lo != 2ULL * meta.parent_idx + source + 1ULL)
+                    throw std::runtime_error("benchmark history mismatch");
+                moved += source != rank;
+            }
+            for (const auto i : {0U, n / 2, n - 1}) {
+                State128 state{};
+                cu(cudaMemcpy(&state, memory.current_frontier_states + i,
+                              sizeof(state), cudaMemcpyDeviceToHost));
+                for (unsigned b = 0; b < STATE_STORAGE_LEN; ++b) {
+                    const auto expected = b < 8 ?
+                        static_cast<std::uint8_t>(history[i].hash.lo >> (8 * b)) : 0U;
+                    if (state.v[b] != expected) throw std::runtime_error("benchmark replay mismatch");
+                }
+            }
+            const auto expected_moved = birth_placement || pattern == 0 ? 0U :
+                pattern == 1 ? n / 2 : n;
+            if (moved != expected_moved) throw std::runtime_error("benchmark transfers mismatch");
+            if (pair != 0)
+                std::cout << "FINAL_BENCH rank=" << rank << " total=" << 2ULL * n
+                          << " pattern=" << pattern << " mode=" << (birth_placement ? "birth" : "ordinal")
+                          << " pair=" << pair << " ms=" << milliseconds << " moved=" << moved
+                          << " chunk=" << config.final_materialize_chunk_candidates << std::endl;
+        }
+    }
+    collective.final_placement_control = nullptr;
+    cu(cudaFree(barrier)); cu(cudaFree(control)); cu(cudaFreeHost(history)); cu(cudaFree(device_generators));
+    cu(cudaEventDestroy(history_done)); cu(cudaStreamDestroy(history_stream));
+    destroy_dispatcher_streams(streams);
+    free_static_device_memory(memory);
+    return 0;
+}
+
 // Real final selection, NCCL materialization and history, with synthetic
 // prefinal candidates. This is not an inference or Stream3 scheduling test.
 int main(int argc, char** argv) {
     try {
         const int world = env("WORLD_SIZE");
-        if ((argc != 2 && argc != 3) || (world != 1 && world != 2)) throw std::runtime_error("requires one/two ranks and rendezvous path");
+        const bool benchmark = argc == 5 && world == 2 && std::string(argv[2]) == "final_bench";
+        if ((!benchmark && argc != 2 && argc != 3) || (world != 1 && world != 2)) throw std::runtime_error("requires one/two ranks and rendezvous path");
         const bool flipped_owners = argc == 3 && std::string(argv[2]) == "flipped_owners";
         const bool birth_placement = std::getenv("BEAM_TEST_BIRTH_PLACEMENT") != nullptr;
         const bool simulated_nodes = std::getenv("BEAM_TEST_SIMULATE_NODES") != nullptr;
@@ -106,6 +233,11 @@ int main(int argc, char** argv) {
         }
         DispatcherCollective collective{};
         if (world > 1) nc(ncclCommInitRank(&collective.comm, world, id, rank));
+        if (benchmark) {
+            const auto result = run_final_benchmark(rank, std::stoul(argv[3]), std::stoi(argv[4]), collective);
+            nc(ncclCommDestroy(collective.comm));
+            return result;
+        }
         if (birth_placement) {
             constexpr std::size_t control_items = 2 * 2 * (2 + 1);
             cu(cudaMalloc(&collective.final_placement_control, control_items * sizeof(std::uint32_t)));
