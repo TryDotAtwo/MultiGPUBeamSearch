@@ -67,7 +67,7 @@ jobs:
           nvcc="$CUDA_HOME/bin/nvcc"
           "$nvcc" --version | tee -a "$log"
           flags=(
-            -std=c++17 -arch=sm_86 --expt-relaxed-constexpr
+            -std=c++17 -arch=sm_86 --expt-relaxed-constexpr -DBEAM_ENABLE_DEBUG=0
             -I src -I cuda -I native -I "$nccl_build/include" -I "$CUDA_HOME/include/cccl"
             -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128
             -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=7

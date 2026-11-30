@@ -1,6 +1,6 @@
 ## 2026-11-30 - Birth-aware final placement for permutation search
 
-- Added optional `BEAM_FINAL_BIRTH_PLACEMENT=1` to the multi-rank production runner. Exact cutoff and per-rank quotas precede placement. Birth-GPU and same-node locality take priority, with rank-sized planning data and receiver-capacity checks for each materialization round.
+- Added optional `BEAM_FINAL_BIRTH_PLACEMENT=1` to the multi-rank production runner. Exact cutoff and per-rank quotas precede placement. Birth-GPU and same-node locality take priority, with rank-sized planning data and receiver-capacity checks for each materialization round. Node locality uses explicitly supplied physical node IDs, which may come from the scheduler.
 - The CPU fixture covers exact quotas, topology, transfer minima, bounded rounds, ordering, and replay of the original parent and move in a small permutation graph. CUDA/NCCL runtime acceptance remains pending. Later layers can resolve equal-score duplicates differently after a physical rank or slot changes.
 
 ## 2026-11-21 - Make CNOT runtime acceptance select Rust explicitly

@@ -3309,28 +3309,21 @@ std::vector<std::array<std::uint64_t, N>> gather_cluster_fields(
     return rows;
 }
 
-// Linux ranks on the same host normally observe the same boot UUID. Missing
-// or malformed values make the node partition unknown for the whole group.
-std::array<std::uint64_t, 2> read_host_boot_uuid() {
-    std::ifstream input("/proc/sys/kernel/random/boot_id");
-    std::string uuid;
-    if (!(input >> uuid) || uuid.size() != 36U) return {};
-    std::array<std::uint64_t, 2> result{};
-    std::size_t digits = 0U;
-    for (std::size_t i = 0; i < uuid.size(); ++i) {
-        const auto c = uuid[i];
-        if (i == 8U || i == 13U || i == 18U || i == 23U) {
-            if (c != '-') return {};
-            continue;
-        }
-        unsigned int digit;
-        if (c >= '0' && c <= '9') digit = static_cast<unsigned int>(c - '0');
-        else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned int>(c - 'a') + 10U;
-        else return {};
-        auto& word = result[digits++ / 16U];
-        word = (word << 4U) | digit;
+// A deployment can supply its physical host identity even when ranks
+// have different hostnames or kernel boot IDs (for example in guests).
+constexpr std::uint64_t unknown_final_node =
+    static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) + 1U;
+
+std::uint64_t read_final_node_id() {
+    const char* text = std::getenv("BEAM_FINAL_PHYSICAL_NODE_ID");
+    if (text == nullptr || *text == '\0') return unknown_final_node;
+    std::uint64_t value = 0;
+    for (; *text != '\0'; ++text) {
+        if (*text < '0' || *text > '9') return unknown_final_node;
+        value = value * 10U + static_cast<unsigned>(*text - '0');
+        if (value >= unknown_final_node) return unknown_final_node;
     }
-    return result;
+    return value;
 }
 
 std::uint32_t propagate_stop_flag(
@@ -3677,20 +3670,19 @@ int run_production_runner(int argc, char** argv) {
         placement_control(nullptr, free_placement_control);
     if (world_size > 1U) {
         const bool enabled = env_bool("BEAM_FINAL_BIRTH_PLACEMENT", false);
-        const auto boot = enabled ? read_host_boot_uuid() : std::array<std::uint64_t, 2>{};
-        const auto rows = gather_cluster_fields<3>(
-            {static_cast<std::uint64_t>(enabled), boot[0], boot[1]}, world_size, nccl_runtime.comm);
+        const auto rows = gather_cluster_fields<2>(
+            {static_cast<std::uint64_t>(enabled), enabled ? read_final_node_id() : unknown_final_node},
+            world_size, nccl_runtime.comm);
         if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row[0] != enabled; })) {
             throw std::runtime_error("BEAM_FINAL_BIRTH_PLACEMENT differs across ranks");
         }
         if (enabled) {
-            if (std::all_of(rows.begin(), rows.end(), [](const auto& row) { return row[1] || row[2]; })) {
-                collective.final_node_ids.resize(world_size);
-                for (std::uint32_t r = 0; r < world_size; ++r) {
-                    // Rank of the first member is a stable label, not a rank
-                    // range. Ranks of one node may be interleaved.
-                    collective.final_node_ids[r] = static_cast<std::uint32_t>(
-                        std::find(rows.begin(), rows.end(), rows[r]) - rows.begin());
+            if (std::all_of(rows.begin(), rows.end(), [](const auto& row) {
+                    return row[1] < unknown_final_node;
+                })) {
+                collective.final_node_ids.reserve(world_size);
+                for (const auto& row : rows) {
+                    collective.final_node_ids.push_back(static_cast<std::uint32_t>(row[1]));
                 }
             }
             std::uint32_t* control = nullptr;

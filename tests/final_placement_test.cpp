@@ -155,10 +155,11 @@ void bounded_rounds() {
 void staged_stripes() {
     constexpr std::size_t world = 4;
     // IDs 1..6 beat the cutoff. IDs 7..12 are the accepted equal-score
-    // prefix. Dedup rank 2 has no winners in either phase.
+    // prefix. Dedup rank 2 has no winners in either phase. IDs 11 and 9
+    // share a target but originate on different GPUs, in reverse birth order.
     const std::vector<std::vector<std::uint32_t>> donors{
         {1, 2, 3}, {4, 5}, {}, {6},
-        {7, 8}, {9}, {}, {10, 11, 12},
+        {7, 8}, {10}, {}, {11, 9, 12},
     };
     const std::array<std::uint32_t, 13> births{0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 2, 2, 2};
     const std::vector<std::uint32_t> quotas(world, 3);
@@ -188,7 +189,7 @@ void staged_stripes() {
         std::next_permutation(child.begin(), child.end());
     }
 
-    const std::vector<std::vector<std::uint32_t>> expected{{1, 2, 3}, {4, 5, 8}, {6, 7, 10}, {9, 11, 12}};
+    const std::vector<std::vector<std::uint32_t>> expected{{1, 2, 3}, {4, 5, 8}, {6, 7, 10}, {11, 9, 12}};
     for (std::size_t stripe_width : {1, 2}) {
         auto placement = plan(winners, quotas, {0, 0, 1, 1});
         require(placement.moved == 6 && placement.inter_node == 1, "fixture movement differs");
