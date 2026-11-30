@@ -3309,6 +3309,30 @@ std::vector<std::array<std::uint64_t, N>> gather_cluster_fields(
     return rows;
 }
 
+// Linux ranks on the same host normally observe the same boot UUID. Missing
+// or malformed values make the node partition unknown for the whole group.
+std::array<std::uint64_t, 2> read_host_boot_uuid() {
+    std::ifstream input("/proc/sys/kernel/random/boot_id");
+    std::string uuid;
+    if (!(input >> uuid) || uuid.size() != 36U) return {};
+    std::array<std::uint64_t, 2> result{};
+    std::size_t digits = 0U;
+    for (std::size_t i = 0; i < uuid.size(); ++i) {
+        const auto c = uuid[i];
+        if (i == 8U || i == 13U || i == 18U || i == 23U) {
+            if (c != '-') return {};
+            continue;
+        }
+        unsigned int digit;
+        if (c >= '0' && c <= '9') digit = static_cast<unsigned int>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned int>(c - 'a') + 10U;
+        else return {};
+        auto& word = result[digits++ / 16U];
+        word = (word << 4U) | digit;
+    }
+    return result;
+}
+
 std::uint32_t propagate_stop_flag(
     StaticDeviceMemory& memory,
     DispatcherStreams& streams,
@@ -3648,6 +3672,34 @@ int run_production_runner(int argc, char** argv) {
               << " cuda_ordinal=" << device_local_rank << '\n';
     NcclRuntime nccl_runtime = create_nccl_runtime(world_size, rank);
     DispatcherCollective collective{nccl_runtime.comm};
+    const auto free_placement_control = [](std::uint32_t* ptr) { cudaFree(ptr); };
+    std::unique_ptr<std::uint32_t, decltype(free_placement_control)>
+        placement_control(nullptr, free_placement_control);
+    if (world_size > 1U) {
+        const bool enabled = env_bool("BEAM_FINAL_BIRTH_PLACEMENT", false);
+        const auto boot = enabled ? read_host_boot_uuid() : std::array<std::uint64_t, 2>{};
+        const auto rows = gather_cluster_fields<3>(
+            {static_cast<std::uint64_t>(enabled), boot[0], boot[1]}, world_size, nccl_runtime.comm);
+        if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row[0] != enabled; })) {
+            throw std::runtime_error("BEAM_FINAL_BIRTH_PLACEMENT differs across ranks");
+        }
+        if (enabled) {
+            if (std::all_of(rows.begin(), rows.end(), [](const auto& row) { return row[1] || row[2]; })) {
+                collective.final_node_ids.resize(world_size);
+                for (std::uint32_t r = 0; r < world_size; ++r) {
+                    // Rank of the first member is a stable label, not a rank
+                    // range. Ranks of one node may be interleaved.
+                    collective.final_node_ids[r] = static_cast<std::uint32_t>(
+                        std::find(rows.begin(), rows.end(), rows[r]) - rows.begin());
+                }
+            }
+            std::uint32_t* control = nullptr;
+            BEAM_CUDA_CHECK(cudaMalloc(&control, 2ULL * world_size * (world_size + 1ULL)
+                                                  * sizeof(std::uint32_t)));
+            placement_control.reset(control);
+            collective.final_placement_control = control;
+        }
+    }
     const DispatcherCollective* collective_ptr = world_size > 1U ? &collective : nullptr;
     std::size_t free_before = 0;
     std::size_t total_before = 0;

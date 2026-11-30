@@ -1,3 +1,5 @@
+2026-11-30: Ivan requested general final placement for permutation CUDA beam search after the existing dedup and global cut. Keep the current GPU quotas and choose the birth GPU first, then another GPU on its physical node, then another node. Use rank counters and bounded buffers, preserve history and replay, and report limits from physical rank/slot tie-breaks. Validate on GitHub-hosted runners. Physical and paid GPU jobs stay paused.
+
 2026-11-19: Ivan authorized installing the repository Actions secret `VAST_API_KEY`. The current hosted Actions environment has already authenticated with this secret; the existing value must not be exposed in code, command arguments, or logs.
 
 2026-11-19: Ivan asked to continue the Rust + CUDA/C++ rewrite, including CNOT, without optimization; preserve multi-GPU architecture and Python compatibility, and synchronize verified changes with GitHub.

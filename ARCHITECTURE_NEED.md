@@ -1371,6 +1371,13 @@ WORLD_SIZE == 1 final path uses the existing single-GPU request/materialize path
 WORLD_SIZE > 1 final path does not allocate full final_request_buffer or full final_response_buffer.
 ```
 
+Experimental birth-aware placement in the permutation production runner:
+
+- Set `BEAM_FINAL_BIRTH_PLACEMENT=1` consistently for every rank of a direct multi-rank `beam_production_runner` launch. The default uses the existing global-index destination mapping. The one-GPU path is shared.
+- Exact selection finishes first. Each destination keeps its original ceil-prefix quota. Placement keeps as many winners as possible on their birth GPU, fills remaining room within each known node, then sends the remainder to other nodes. This moves exactly the sum of GPU surpluses. With verified node identities, the cross-node count equals the sum of node surpluses. The runner groups matching Linux boot IDs. Missing IDs disable node-aware routing. Virtualized boot IDs identify kernel domains, which may differ from physical host boundaries.
+- Placement uses per-phase dedup-rank × birth-rank counts, bounded stripes, and the existing three GPU exchange slots. Host control scratch scales with rank count and is reused within the depth. The per-rank limits cover source work, including local materialization, and destination history and response fan-in independently. Metadata and full states stay in the existing NCCL data plane.
+- Target slots retain the relative order of the selected winners assigned to that target. Each history record carries the original birth rank, parent slot and move. Physical placement changes the rank and slot used as tie-break inputs by later layers. An equal-score duplicate can therefore keep a different valid predecessor on a later layer. Bitwise history parity with the default path is outside this mode's contract.
+
 Layout 3 chunk lifetime:
 
 ```text

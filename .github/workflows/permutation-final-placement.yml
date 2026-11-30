@@ -1,0 +1,87 @@
+name: Permutation final placement
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - codex/beam-final-placement
+    paths:
+      - .github/workflows/permutation-final-placement.yml
+      - src/final_placement.hpp
+      - src/distributed_rank.hpp
+      - src/config.hpp
+      - src/types.hpp
+      - cuda/dispatcher.cu
+      - cuda/dispatcher.hpp
+      - cuda/final_materialize.cu
+      - cuda/final_materialize.hpp
+      - cuda/static_memory.hpp
+      - tools/production_runner.cu
+      - tests/final_placement_test.cpp
+
+permissions:
+  contents: read
+
+jobs:
+  final-placement:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CUDA_HOME: /usr/local/cuda-12.8
+      RESULT_DIR: test_results/permutation-final-placement
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test placement on CPU
+        shell: bash
+        run: |
+          mkdir -p "$RESULT_DIR"
+          g++ -std=c++17 -Wall -Wextra -I src tests/final_placement_test.cpp \
+            -o "$RUNNER_TEMP/final_placement_test" 2>&1 | tee "$RESULT_DIR/cpu.log"
+          "$RUNNER_TEMP/final_placement_test" 2>&1 | tee -a "$RESULT_DIR/cpu.log"
+      - name: Install CUDA compiler and headers
+        shell: bash
+        run: |
+          keyring="$RUNNER_TEMP/cuda-keyring.deb"
+          curl --fail --silent --show-error --location --retry 3 --output "$keyring" \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$keyring"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8
+      - name: Check out NCCL header sources
+        uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/nccl
+          ref: 593de54e52679b51428571c13271e2ea9f91b1b1 # v2.27.7-1
+          path: .nccl
+          persist-credentials: false
+      - name: Compile CUDA finalization
+        shell: bash
+        run: |
+          log="$RESULT_DIR/cuda-compile.log"
+          nccl_build="$RUNNER_TEMP/nccl-headers"
+          make -C .nccl/src BUILDDIR="$nccl_build" "$nccl_build/include/nccl.h" 2>&1 | tee "$log"
+          nvcc="$CUDA_HOME/bin/nvcc"
+          "$nvcc" --version | tee -a "$log"
+          flags=(
+            -std=c++17 -arch=sm_86 --expt-relaxed-constexpr
+            -I src -I cuda -I native -I "$nccl_build/include" -I "$CUDA_HOME/include/cccl"
+            -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128
+            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=7
+          )
+          for source in cuda/dispatcher.cu cuda/final_materialize.cu tools/production_runner.cu; do
+            echo "Compiling $source" | tee -a "$log"
+            "$nvcc" "${flags[@]}" -c "$source" -o "$RUNNER_TEMP/$(basename "$source" .cu).o" \
+              2>&1 | tee -a "$log"
+          done
+      - name: Upload checks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: permutation-final-placement
+          path: test_results/permutation-final-placement
+          if-no-files-found: ignore
+          retention-days: 7
