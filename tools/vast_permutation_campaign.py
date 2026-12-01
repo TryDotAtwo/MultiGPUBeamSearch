@@ -73,6 +73,9 @@ def show(instance_id, deadline):
     if result.get("success") is False and result.get("error") == "not_found":
         return None
     instance = result.get("instances")
+    if "instances" in result and instance is None and result.get("success") is not False and "error" not in result:
+        # The Vast CLI also recognizes an explicit null record for a removed instance.
+        return None
     if not isinstance(instance, dict) or positive_id(instance.get("id")) != instance_id:
         raise RuntimeError("Vast did not return the requested instance")
     return instance
@@ -95,6 +98,28 @@ def discover(label, deadline):
     return None
 
 
+def read_campaign_instance(label, instance_id, deadline):
+    row = show(instance_id, deadline)
+    if row is None:
+        rows = inventory(deadline)
+        match = labelled(rows, label)
+        if match is not None and positive_id(match.get("id")) != instance_id:
+            raise RuntimeError("owned campaign label moved to another instance")
+        row = next((item for item in rows if str(item.get("id")) == str(instance_id)), None)
+    if row is not None and row.get("label") != label:
+        raise RuntimeError("Vast instance is outside this campaign")
+    return row
+
+
+def verify_absence(label, instance_id, deadline):
+    for read in range(2):
+        if read:
+            time.sleep(5)
+        if read_campaign_instance(label, instance_id, deadline) is not None:
+            raise RuntimeError(f"Vast instance {instance_id} is still present")
+    return {"label": label, "instance_id": instance_id, "state": "absent"}
+
+
 def destroy(label, instance_id, deadline):
     if instance_id is None:
         instance_id = discover(label, min(deadline - 50, time.time() + 35))
@@ -105,15 +130,7 @@ def destroy(label, instance_id, deadline):
     absent_reads = 0
     while True:
         try:
-            row = show(instance_id, deadline)
-            if row is None:
-                rows = inventory(deadline)
-                match = labelled(rows, label)
-                if match is not None and positive_id(match.get("id")) != instance_id:
-                    raise RuntimeError("owned campaign label moved to another instance")
-                row = next((item for item in rows if str(item.get("id")) == str(instance_id)), None)
-            if row is not None and row.get("label") != label:
-                raise RuntimeError("refusing to destroy an instance outside this campaign")
+            row = read_campaign_instance(label, instance_id, deadline)
             absent_reads = absent_reads + 1 if row is None else 0
             if delete_attempted and absent_reads >= 2:
                 return {"label": label, "instance_id": instance_id, "state": "destroyed"}
@@ -406,9 +423,11 @@ def run(options, label):
             write_report(directory, "campaign.json", receipt)
 
 
-def cleanup(options, label, instance_id=None, deadline=None):
+def cleanup(options, label, instance_id=None, deadline=None, *, verify_only=False):
+    deadline = deadline or time.time() + DESTROY_SECONDS
     try:
-        result = destroy(label, instance_id, deadline or time.time() + DESTROY_SECONDS)
+        operation = verify_absence if verify_only else destroy
+        result = operation(label, instance_id, deadline)
     except Exception:
         write_report(options.result_dir, "cleanup.json",
                      {"label": label, "instance_id": instance_id, "state": "unconfirmed"})
@@ -433,6 +452,8 @@ def main():
     launch.add_argument("--deadline-epoch", type=int)
     clean = modes.add_parser("cleanup")
     clean.add_argument("--at-epoch", type=int)
+    clean.add_argument("--verify-absent-instance", type=positive_id,
+                       help="read-only verification of the exact instance and campaign label")
     for mode in (launch, clean):
         mode.add_argument("--result-dir", required=True, type=Path)
         mode.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID"))
@@ -450,7 +471,8 @@ def main():
                     raise ValueError("--at-epoch must be within the next hour")
                 if delay > 0:
                     time.sleep(delay)
-            cleanup(options, label)
+            instance_id = options.verify_absent_instance
+            cleanup(options, label, instance_id, verify_only=instance_id is not None)
     except HTTPError as error:
         raise SystemExit(f"Vast API HTTP {error.code}") from None
 

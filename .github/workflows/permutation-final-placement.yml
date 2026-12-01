@@ -19,6 +19,9 @@ on:
       campaign_run_id:
         type: string
         description: Exact original Actions run ID for independent cleanup
+      campaign_instance_id:
+        type: string
+        description: Exact instance ID for read-only absence verification
   push:
     branches:
       - main
@@ -231,15 +234,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Test the cleanup readback contract
+        run: python3 tools/test_vast_permutation_campaign.py
       - name: Verify absence for the exact campaign label and recover cleanup if needed
         shell: bash
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
           CAMPAIGN: ${{ inputs.campaign_run_id }}
+          INSTANCE: ${{ inputs.campaign_instance_id }}
         run: |
-          [[ "$CAMPAIGN" =~ ^[0-9]+$ ]]
-          python3 tools/vast_permutation_campaign.py cleanup \
-            --run-id "$CAMPAIGN" --attempt 1 --result-dir test_results/permutation-final-placement/cleanup
+          [[ "$CAMPAIGN" =~ ^[1-9][0-9]*$ ]]
+          args=(--run-id "$CAMPAIGN" --attempt 1 --result-dir test_results/permutation-final-placement/cleanup)
+          if [[ -n "$INSTANCE" ]]; then
+            [[ "$INSTANCE" =~ ^[1-9][0-9]*$ ]]
+            args+=(--verify-absent-instance "$INSTANCE")
+          fi
+          python3 tools/vast_permutation_campaign.py cleanup "${args[@]}"
       - name: Upload cleanup evidence
         if: always()
         uses: actions/upload-artifact@v4

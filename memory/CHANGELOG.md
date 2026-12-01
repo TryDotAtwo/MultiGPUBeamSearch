@@ -1,3 +1,8 @@
+## 2026-12-01 - Verify permutation final placement on two RTX 3060 GPUs
+
+- [Actions 46690512138](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46690512138) ran both CUDA/NCCL placement modes from `28b6754` on one two-GPU node. The two saturated layers retained identical states and score keys, met the 3/2 quotas, and passed independent history replay. The new mode moved the minimum of two complete states per layer with a source capacity of one per round.
+- Handle Vast's explicit null instance detail after deletion, corroborate absence in the owned inventory, and support a read-only recovery check for the original instance ID and campaign label. The watchdog already observed the label absent in the physical run. The hosted readback change does not modify the tested runner.
+
 ## 2026-12-01 - Prepare the physical CUDA placement test
 
 - Build the sm86 rank runner on GitHub-hosted CPU, verify the native build inputs, and run the paired final-placement fixture with a deterministic scorer on 2× RTX 3060. The fixture checks the cutoff, quotas, frontier, replay, round capacities, and actual NCCL state traffic.

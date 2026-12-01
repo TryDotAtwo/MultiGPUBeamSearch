@@ -32,7 +32,7 @@ class CampaignTest(unittest.TestCase):
                 return {"instances": list(rows.values())}
             if (method, path) == ("GET", "/instances/41/"):
                 if 41 not in rows:
-                    raise HTTPError("", 404, "not found", {}, None)
+                    return {"instances": None}
                 return {"instances": rows[41]}
             if (method, path) == ("DELETE", "/instances/41/"):
                 del rows[41]
@@ -66,6 +66,30 @@ class CampaignTest(unittest.TestCase):
         self.assertEqual(calls.count(("PUT", "/asks/12/")), 1)
         delete = calls.index(("DELETE", "/instances/41/"))
         self.assertGreaterEqual(calls[delete + 1:].count(("GET", "/instances/41/")), 2)
+
+    def test_exact_absence_is_read_only_and_rejects_a_stale_detail(self):
+        label = campaign.campaign_label(1234, 1)
+        row = {"id": 41, "label": label}
+        detail = {"instances": None}
+        empty_inventory = {"instances": [{"id": 40, "label": "another-campaign"}]}
+        with patch.object(campaign.time, "sleep"):
+            with patch.object(campaign, "api", side_effect=[detail, empty_inventory] * 2) as api:
+                result = campaign.verify_absence(label, 41, campaign.time.time() + 120)
+                self.assertEqual(result, {"label": label, "instance_id": 41, "state": "absent"})
+                self.assertEqual([call.args for call in api.call_args_list],
+                                 [("GET", "/instances/41/"), ("GET", "/instances/")] * 2)
+            with patch.object(campaign, "api", side_effect=[detail, {"instances": [row]}]):
+                with self.assertRaisesRegex(RuntimeError, "still present"):
+                    campaign.verify_absence(label, 41, campaign.time.time() + 120)
+
+    def test_detail_does_not_treat_an_error_or_malformed_response_as_absence(self):
+        deadline = campaign.time.time() + 120
+        for value in ({}, {"instances": None, "error": "unauthorized"}, {"instances": {"id": 40}}):
+            with self.subTest(value=value), patch.object(campaign, "api", return_value=value):
+                with self.assertRaisesRegex(RuntimeError, "did not return the requested instance"):
+                    campaign.show(41, deadline)
+        with patch.object(campaign, "api", side_effect=HTTPError("", 404, "not found", {}, None)):
+            self.assertIsNone(campaign.show(41, deadline))
 
     def test_uses_whole_ssh_endpoint_pairs(self):
         row = {"public_ipaddr": "192.0.2.12", "ports": {"22/tcp": [{"HostPort": "1022"}]},
