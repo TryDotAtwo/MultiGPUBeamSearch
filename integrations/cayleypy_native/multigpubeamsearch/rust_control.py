@@ -1028,6 +1028,31 @@ def refine_maximum_frontier(capacity, previous, tune, discover, max_rounds):
     return refine(capacity, previous, tune, discover, max(0, index(max_rounds)))
 
 
+def choose_working_frontier(beam, pipeline, inspect, minimum, compare, max_rounds):
+    """Let Rust choose the measured working width using the current providers."""
+    from operator import index
+    from sys import maxsize
+
+    try:
+        native = extension()
+    except NativeUnavailable as error:
+        if 'incompatible' in str(error) or 'could not be loaded' in str(error):
+            raise NativeBackendError("Rust working-frontier runtime could not be loaded") from error
+        return None
+    except ImportError:
+        return None
+    choose = getattr(native, "choose_working_frontier", None)
+    version = getattr(native, "WORKING_FRONTIER_VERSION", None)
+    if version is None and not callable(choose):
+        return None
+    if version != 1 or not callable(choose):
+        raise NativeBackendError("Rust working-frontier ABI is incompatible")
+    rounds = index(max_rounds)
+    if rounds > maxsize:
+        return None
+    return choose(beam, pipeline, inspect, minimum, compare, max(0, rounds))
+
+
 def validate_search_controls(params):
     """Delegate normalized public search-control checks to beam-core when available."""
     beam_mode = params["beam_mode"]

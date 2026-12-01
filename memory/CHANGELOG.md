@@ -1,3 +1,8 @@
+## 2026-12-01 - Select the measured maximum working width in Rust
+
+- Share one bounded working-width decision loop between the public permutation API and native calibration. It checks compatible cached evidence first and measures at half the current width when needed, using the existing 80% throughput threshold.
+- Keep receipt loading and measurement providers on the Python side. The installed public API test covers fresh and cached choices, callback errors, and delivery of the selected width to both CPU fixture ranks.
+
 ## 2026-12-01 - Reconcile maximum-width inference and admission in Rust
 
 - The public `beam_width="max"` path uses the Rust refinement loop for exact-width inference measurement, capacity readmission and convergence. The existing measurement and admission providers pass their original reports through PyO3.

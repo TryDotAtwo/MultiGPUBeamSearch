@@ -236,7 +236,59 @@ fn refine_maximum_frontier<'py>(
     Ok((result.capacity, result.calibration))
 }
 
+#[pyfunction]
+fn choose_working_frontier<'py>(
+    beam: u64,
+    pipeline: Bound<'py, PyDict>,
+    inspect: &Bound<'py, PyAny>,
+    minimum: &Bound<'py, PyAny>,
+    compare: &Bound<'py, PyAny>,
+    max_rounds: usize,
+) -> PyResult<(u64, Bound<'py, PyDict>, Bound<'py, PyDict>)> {
+    use beam_runtime::working_capacity::{self, Comparison, WorkingError};
+
+    let choice = working_capacity::select(
+        beam,
+        pipeline,
+        max_rounds,
+        |beam, pipeline| {
+            let evidence = inspect.call1((beam, pipeline))?.downcast_into::<PyDict>()?;
+            let cached = if evidence.as_any().get_item("efficiency_verified")?.is_truthy()? {
+                let retention = evidence.as_any().get_item("throughput_retention")?.extract()?;
+                Some(Comparison { retention, evidence })
+            } else {
+                None
+            };
+            Ok((cached, ()))
+        },
+        || minimum.call0()?.extract(),
+        |beam, width, pipeline, ()| {
+            let (reference, evidence): (Bound<'py, PyDict>, Bound<'py, PyDict>) =
+                compare.call1((beam, width, pipeline))?.extract()?;
+            let retention = evidence.as_any().get_item("throughput_retention")?.extract()?;
+            Ok((reference, Comparison { retention, evidence }))
+        },
+    )
+    .map_err(|error| match error {
+        WorkingError::Source(error) => error,
+        WorkingError::UnsaturatedReference => {
+            PyValueError::new_err("working boundary has no smaller saturated comparison")
+        }
+        WorkingError::DidNotConverge => {
+            PyValueError::new_err("bounded working-frontier comparison did not find stable scaling")
+        }
+    })?;
+    let accepted = match choice.cached.as_ref().or_else(|| choice.comparisons.last()) {
+        Some(accepted) => accepted.copy()?,
+        None => return Err(PyRuntimeError::new_err("Rust working frontier missing accepted evidence")),
+    };
+    accepted.set_item("comparisons", choice.comparisons)?;
+    Ok((choice.beam, choice.pipeline, accepted))
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("WORKING_FRONTIER_VERSION", 1)?;
+    module.add_function(wrap_pyfunction!(choose_working_frontier, module)?)?;
     module.add("MAXIMUM_REFINEMENT_VERSION", 1)?;
     module.add_function(wrap_pyfunction!(refine_maximum_frontier, module)?)?;
     module.add_class::<PlanningSession>()?;

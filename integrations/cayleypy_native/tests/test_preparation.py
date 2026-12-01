@@ -75,7 +75,7 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
 
 
 
-@pytest.mark.parametrize("pipeline_phase", [None, "component_calibrated", "diagnostic_only", "maximum"])
+@pytest.mark.parametrize("pipeline_phase", [None, "component_calibrated", "diagnostic_only", "maximum", "maximum_cached"])
 def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     configured, monkeypatch, tmp_path, pipeline_phase,
 ):
@@ -86,7 +86,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     from multigpubeamsearch import beam_search, disable_native, enable_native
     from multigpubeamsearch import (
         autotune, backend, dispatch, inference_admission, local_launcher, maximum_beam,
-        persistent, pipeline_autotune, rust_control, working_capacity,
+        persistent, pipeline_autotune, pipeline_cache, rust_control, working_capacity,
     )
 
     if os.name != "posix":
@@ -103,18 +103,28 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     assert runtime_extension.FIXED_SOLVE_LAUNCH_VERSION == 1
     native_launch = runtime_extension.resolve_fixed_solve_launch
     rust_launches = []
-    maximum = pipeline_phase == "maximum"
+    maximum = pipeline_phase in ("maximum", "maximum_cached")
+    cached = pipeline_phase == "maximum_cached"
     rust_refinements = []
+    rust_working = []
     if maximum:
         assert runtime_extension.MAXIMUM_REFINEMENT_VERSION == 1
+        assert runtime_extension.WORKING_FRONTIER_VERSION == 1
         native_refine = runtime_extension.refine_maximum_frontier
+        native_working = runtime_extension.choose_working_frontier
 
         def observe_refinement(*args):
             result = native_refine(*args)
             rust_refinements.append(result)
             return result
 
+        def observe_working(*args):
+            result = native_working(*args)
+            rust_working.append(result)
+            return result
+
         monkeypatch.setattr(runtime_extension, "refine_maximum_frontier", observe_refinement)
+        monkeypatch.setattr(runtime_extension, "choose_working_frontier", observe_working)
 
     def observe_rust_launch(request):
         response = native_launch(request)
@@ -174,11 +184,22 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     beam = 3
     measures = []
     admissions = []
+    reference_widths = []
     if pipeline_phase is not None:
         beam = "max" if maximum else 11
         search_options = replace(search_options, autotune=True, calibration_discover_capacity=not maximum,
                                  report_calibration=False)
         metadata["calibration_binary_name"] = "stream1_native_mlp_benchmark"
+        identity = dict.fromkeys((
+            "graph", "models", "inference_backend", "runner", "probe", "gpu_uuids", "torch",
+            "cuda", "precision", "topology_sha256", "hardware_sha256",
+        ), "prepared-runner-fixture")
+        identity["world_size"] = 2
+
+        def full_step(width, median, selection="full"):
+            return dict(phase="pipeline_measured", pipeline_verified=True,
+                        measurement_scope="full_requested_frontier", requested_beam_effective=width,
+                        selection=selection, estimate={"median": median}, environment={"BEAM_B_MICRO": "10"})
 
         def measure(*args):
             width = args[5]
@@ -188,7 +209,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
                 assert width == beam
                 parent_batch, reserve = 1, 20
             report = dict(parent_batch=parent_batch, reserve_bytes=reserve,
-                          estimate={"median": .0001}, signature={"requested_beam_width": width})
+                          estimate={"median": .0001}, signature=dict(identity, requested_beam_width=width))
             measures.append(report)
             return report
 
@@ -197,7 +218,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             if maximum:
                 assert kwargs["working"]
                 batch = int(env["BEAM_ENSEMBLE_INFERENCE_MICRO"])
-                capacity = dict(effective_beam={1: 16, 2: 11}[batch],
+                capacity = dict(effective_beam={1: 32, 2: 24}[batch],
                                 profile={"BEAM_B_MICRO": env["BEAM_B_MICRO"]},
                                 plans=({"used_bytes": 1}, {"used_bytes": 2}))
                 admissions.append(capacity)
@@ -216,28 +237,43 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
 
         def pipeline(contract, model, runtime, options, devices, width, run_dir, env, runner,
                      calibration, *, planning_session=None):
-            assert width == 11
+            assert width == (24 if maximum else 11)
             assert env["BEAM_B_MICRO"] == "6"
             if maximum:
                 assert calibration is measures[-1]
-                phase = "pipeline_measured"
-            else:
-                phase = pipeline_phase
-            return {"phase": phase, "environment": {"BEAM_B_MICRO": "10"}}
+                assert isinstance(admissions[-1]["plans"], tuple)
+                return full_step(width, 5.0)
+            return {"phase": pipeline_phase, "environment": {"BEAM_B_MICRO": "10"}}
 
         monkeypatch.setattr(autotune, "tune_inference", measure)
         monkeypatch.setattr(maximum_beam, "capacity_seed", lambda data: data)
         monkeypatch.setattr(maximum_beam, "discover_capacity", probe_capacity)
         monkeypatch.setattr(inference_admission, "admit_inference", admit)
         monkeypatch.setattr(pipeline_autotune, "tune_downstream", pipeline)
-        if maximum:
-            def choose(capacity, downstream, calibration, cache, *, measure):
-                assert capacity is admissions[-1]
-                assert calibration is measures[-1]
-                assert isinstance(capacity["plans"], tuple)
-                return 7, downstream, {"test_working_width": 7}
+        if cached:
+            profiles = search_options.cache_dir / "pipeline-profiles"
+            profiles.mkdir(parents=True, exist_ok=True)
+            # Model the receipt-validation boundary while exercising the actual
+            # cache scan, cohort matching and largest eligible reference.
+            monkeypatch.setattr(pipeline_cache, "valid_receipt", lambda *args: True)
+            for name, width, model_identity in (
+                ("smaller", 8, identity["models"]), ("largest", 10, identity["models"]),
+                ("wrong-model", 16, "different-model"),
+            ):
+                receipt = full_step(width, 4.0)
+                receipt["cache_identity"] = dict(
+                    full_frontier=True, parent_batch=2, signature=dict(identity, models=model_identity),
+                )
+                (profiles / f"{name}.json").write_text(json.dumps(receipt), encoding="utf-8")
+            monkeypatch.setattr(working_capacity, "measure_reference", forbidden)
+        elif maximum:
+            def reference(contract, model, runtime, options, devices, runner, env, profile, width, run_dir):
+                reference_widths.append(width)
+                report = full_step(width, {12: 2.0, 6: 1.6}[width], "working-reference")
+                assert report["environment"] == profile["environment"]
+                return report
 
-            monkeypatch.setattr(working_capacity, "choose_working_capacity", choose)
+            monkeypatch.setattr(working_capacity, "measure_reference", reference)
 
     search = dict(predictor=prepared.model, start_state=start, beam_width=beam, max_steps=1, return_path=True)
     direct = beam_search(graph, backend="native", native_options=search_options, **search)
@@ -246,25 +282,26 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         hooked = graph.beam_search(backend="auto", **search)
     finally:
         disable_native()
+    effective_beam = (24 if cached else 12) if maximum else beam
     for result in (direct, hooked):
         assert result.path_found and contract.replay(result.path)
         assert result.native_metadata["devices"] == [0, 1]
         assert result.native_metadata["worker_logs_complete"]
         assert len(result.native_metadata["worker_streams"]) == 4
-        assert result.native_metadata["effective_beam_width"] == (7 if maximum else beam)
+        assert result.native_metadata["effective_beam_width"] == effective_beam
         assert result.native_metadata["execution_parameters"]["NATIVE_FORWARD_DEPTH"] == 1
         if pipeline_phase is not None:
-            selected = pipeline_phase in ("component_calibrated", "maximum")
+            selected = maximum or pipeline_phase == "component_calibrated"
             expected_rows = 10 if selected else 6
             microbatch = result.native_metadata["microbatch"]
             assert result.native_metadata["profile"]["pipeline_autotuned"] is selected
             capacity = result.native_metadata["profile"]["maximum_beam"]
             if maximum:
                 assert result.native_metadata["requested_beam_width"] == "max"
-                assert capacity["full_step_boundary_beam"] == 11
+                assert capacity["full_step_boundary_beam"] == 24
                 assert capacity["inference_refinement"] == [
-                    dict(beam=16, parent_batch=2, reserve_bytes=40, readmitted=True),
-                    dict(beam=11, parent_batch=2, reserve_bytes=40, readmitted=False),
+                    dict(beam=32, parent_batch=2, reserve_bytes=40, readmitted=True),
+                    dict(beam=24, parent_batch=2, reserve_bytes=40, readmitted=False),
                 ]
             else:
                 assert capacity["execution_width_changed"] is False
@@ -276,7 +313,32 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     if maximum:
         assert len(rust_refinements) == 2
         assert not rust_launches
-        assert [row["signature"]["requested_beam_width"] for row in measures] == [1_048_576, 16, 11] * 2
+        assert [row["signature"]["requested_beam_width"] for row in measures] == [1_048_576, 32, 24] * 2
+        assert len(rust_working) == 2
+        for chosen, report, efficiency in rust_working:
+            assert chosen == report["requested_beam_effective"] == effective_beam
+            assert efficiency["throughput_retention"] == pytest.approx(0.8)
+            if cached:
+                assert efficiency["reference"]["receipt"] == "largest.json"
+                assert efficiency["comparisons"] == []
+            else:
+                assert efficiency["reference"]["beam"] == 6
+                assert [row["tested_beam"] for row in efficiency["comparisons"]] == [24, 12]
+        if cached:
+            return
+        assert reference_widths == [12, 6] * 2
+
+        marker = ValueError("working reference failed")
+
+        def failed_reference(*args):
+            raise marker
+
+        with pytest.raises(ValueError, match="working reference failed") as raised:
+            working_capacity.choose_working_capacity(
+                {"effective_beam": 24}, full_step(24, 5.0), measures[-1], tmp_path / "no-receipts",
+                measure=failed_reference,
+            )
+        assert raised.value is marker
 
         with pytest.raises(RuntimeError, match="did not converge"):
             maximum_beam.refine_maximum({}, {}, tune=forbidden, discover=forbidden, max_rounds=0)

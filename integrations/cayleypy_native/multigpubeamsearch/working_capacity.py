@@ -120,23 +120,42 @@ def measure_reference(contract,model,runtime,options,devices,runner,environment,
     return result
 
 
-def choose_working_capacity(capacity,pipeline,inference,cache_dir,*,measure,max_rounds=3):
-    """Largest tested width retaining 80% throughput; never a numeric-width path."""
-    current=capacity['effective_beam'];history=[]
+def choose_working_capacity(capacity, pipeline, inference, cache_dir, *, measure, max_rounds=3):
+    """Largest tested width retaining 80% throughput. Only used for maximum beam."""
+    from .rust_control import choose_working_frontier
+
+    def inspect(width, profile):
+        return record_evidence({"effective_beam": width}, profile, inference, cache_dir)
+
+    def minimum():
+        return inference["parent_batch"] * inference["signature"]["world_size"]
+
+    def compare(current, width, profile):
+        reference = measure(width, profile)
+        lower = require_full_step(width, reference)
+        evidence = assess_efficiency(current, require_full_step(current, profile), dict(
+            beam=width, seconds_per_parent=lower, profile=reference["selection"],
+            receipt=f"working-reference-{width}",
+        ))
+        return reference, evidence
+
+    current = capacity["effective_beam"]
+    result = choose_working_frontier(current, pipeline, inspect, minimum, compare, max_rounds)
+    if result is not None:
+        return result
+
+    # Compatibility with wheels without the working-frontier selector.
+    history = []
     for _ in range(max_rounds):
-        evidence=record_evidence({'effective_beam':current},pipeline,inference,cache_dir)
-        if evidence['efficiency_verified'] and evidence['near_linear']:
-            return current,pipeline,dict(evidence,comparisons=history)
-        width=current//2
-        if width<inference['parent_batch']*inference['signature']['world_size']:
-            raise ValueError('working boundary has no smaller saturated comparison')
-        reference=measure(width,pipeline)
-        lower=require_full_step(width,reference)
-        evidence=assess_efficiency(current,require_full_step(current,pipeline),
-            dict(beam=width,seconds_per_parent=lower,profile=reference['selection'],
-                 receipt='working-reference-'+str(width)))
+        evidence = inspect(current, pipeline)
+        if evidence["efficiency_verified"] and evidence["near_linear"]:
+            return current, pipeline, dict(evidence, comparisons=history)
+        width = current // 2
+        if width < minimum():
+            raise ValueError("working boundary has no smaller saturated comparison")
+        reference, evidence = compare(current, width, pipeline)
         history.append(evidence)
-        if evidence['near_linear']:
-            return current,pipeline,dict(evidence,comparisons=history.copy())
-        current,pipeline=width,reference
-    raise ValueError('bounded working-frontier comparison did not find stable scaling')
+        if evidence["near_linear"]:
+            return current, pipeline, dict(evidence, comparisons=history.copy())
+        current, pipeline = width, reference
+    raise ValueError("bounded working-frontier comparison did not find stable scaling")
