@@ -1006,6 +1006,17 @@ def resolve_fixed_solve_launch(request):
     return launch
 
 
+def prepare_fixed_solve_after_snapshot(request, *, discovery, admit, tune):
+    from .calibration_session import _rust_probe_runtime
+
+    prepare = getattr(_rust_probe_runtime(), "prepare_fixed_solve_after_snapshot", None)
+    if not callable(prepare):
+        return None
+    # The coarse providers raise the same errors as the older path.
+    launch, reports = prepare(json.dumps(request, allow_nan=False), discovery, admit, tune)
+    return json.loads(launch), reports
+
+
 def refine_maximum_frontier(capacity, previous, tune, discover, max_rounds):
     """Use the Rust maximum-width controller when the installed wheel exports it."""
     from operator import index

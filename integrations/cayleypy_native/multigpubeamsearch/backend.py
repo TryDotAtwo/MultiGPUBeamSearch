@@ -1019,7 +1019,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     # A capacity probe is diagnostic for a fixed-width request. Keep its
     # environment and width separate from execution, including when the probe
     # stopped at its time budget and found only a safe lower bound.
-    if "capacity_discovery" in phase_plan:
+    def fixed_discovery(width):
         if not calibrate:raise NativeUnavailable('capacity discovery requires a supported inference calibrator')
         from .maximum_beam import discover_capacity,capacity_seed
         seed=capacity_seed(calibration)
@@ -1028,11 +1028,43 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             BEAM_ENSEMBLE_RESERVE_BYTES=str(seed['reserve_bytes']))
         capacity=discover_capacity(contract,runtime,devices,capacity_env,runner,run_dir,
             seconds=min(60.0,options.calibration_pipeline_seconds*.25))
-        capacity.update(requested_execution_beam=beam_width,
+        capacity.update(requested_execution_beam=width,
             inference_parent_batch=seed['parent_batch'],execution_width_changed=False,
             capacity_scope='native memory admission with measured inference reserve; full step verified only at requested width')
         runtime.profile['maximum_beam']=capacity
         (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
+
+    def fixed_admission(width):
+        from .inference_admission import admit_inference
+
+        return admit_inference(contract,model,runtime,options,devices,
+            width,run_dir,env,runner,calibration,retain_session=True)
+
+    def fixed_downstream(width, inference, planning_session):
+        from .pipeline_autotune import tune_downstream
+
+        return tune_downstream(contract,model,runtime,options,devices,width,
+            run_dir,env,runner,inference,planning_session=planning_session)
+
+    def solve_pipeline(report, inference):
+        return dict(phase=report.get("phase"), environment=report.get("environment"),
+            current_row_budget=env["BEAM_B_MICRO"], rows_per_parent=rows_per_parent,
+            move_count=contract.move_count, inference_parent_batch=inference['parent_batch'])
+
+    def measure_fixed(width, inference, planning_session):
+        report = fixed_downstream(width, inference, planning_session)
+        return json.dumps(solve_pipeline(report, inference), allow_nan=False), report
+
+    fixed = None
+    if not maximum_requested:
+        fixed = rust_control.prepare_fixed_solve_after_snapshot(dict(
+            plan=dict(execution_plan, schema_version=1), runner=str(runner),
+            forward_depth=forward_depth_limit,
+        ), discovery=fixed_discovery, admit=fixed_admission, tune=measure_fixed)
+    if fixed is not None:
+        solve_launch, fixed_reports = fixed
+    elif "capacity_discovery" in phase_plan:
+        fixed_discovery(beam_width)
     if "maximum_frontier_search" in phase_plan:
         if not calibrate:raise NativeUnavailable('maximum beam requires a supported inference calibrator')
         from .maximum_beam import capacity_seed,discover_capacity,refine_maximum
@@ -1074,22 +1106,20 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                 run_dir,env,runner,calibration)
         else:
-            from .inference_admission import admit_inference
-            calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
-                beam_width,run_dir,env,runner,calibration,retain_session=True)
-            try:
-                downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
-                    run_dir,env,runner,calibration,planning_session=planning_session)
-            finally:
-                planning_session.close()
+            if fixed is not None:
+                calibration, downstream = fixed_reports
+            else:
+                calibration, planning_session = fixed_admission(beam_width)
+                try:
+                    downstream = fixed_downstream(beam_width, calibration, planning_session)
+                finally:
+                    planning_session.close()
             microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
                 derived_parent_batch=calibration['parent_batch'],
                 derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
-        solve_launch = _fixed_solve_launch(runner, forward_depth_limit, beam_width, dict(
-            phase=downstream.get("phase"), environment=downstream.get("environment"),
-            current_row_budget=env["BEAM_B_MICRO"], rows_per_parent=rows_per_parent,
-            move_count=contract.move_count, inference_parent_batch=calibration['parent_batch'],
-        ))
+        if solve_launch is None:
+            solve_launch = _fixed_solve_launch(runner, forward_depth_limit, beam_width,
+                solve_pipeline(downstream, calibration))
         applied = solve_launch["applied_pipeline"]
         selected = applied is not None
         if applied is not None:

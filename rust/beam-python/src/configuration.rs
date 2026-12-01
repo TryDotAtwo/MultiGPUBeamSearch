@@ -101,6 +101,53 @@ fn resolve_fixed_solve_launch(request: &str) -> PyResult<String> {
     serde_json::to_string(&launch).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+type FixedPreparationReports = (Py<PyAny>, Py<PyAny>);
+
+fn fixed_preparation_error(py: Python<'_>, reason: impl std::fmt::Display) -> PyErr {
+    let exception = py
+        .import("multigpubeamsearch.errors")
+        .and_then(|module| module.getattr("NativeBackendError"))
+        .and_then(|class| class.call1((format!("Rust fixed-width solve preparation failed: {reason}"),)));
+    match exception {
+        Ok(value) => PyErr::from_value(value),
+        Err(error) => error,
+    }
+}
+
+#[pyfunction]
+fn prepare_fixed_solve_after_snapshot(
+    py: Python<'_>,
+    request: &str,
+    discovery: &Bound<'_, PyAny>,
+    admit: &Bound<'_, PyAny>,
+    tune: &Bound<'_, PyAny>,
+) -> PyResult<(String, Option<FixedPreparationReports>)> {
+    use beam_runtime::search_plan::{self, FixedPreparationError};
+
+    let request = serde_json::from_str(request)
+        .map_err(|error| fixed_preparation_error(py, error))?;
+    let (launch, reports) = search_plan::prepare_fixed_solve(
+        request,
+        |width| discovery.call1((width,)).map(|_| ()),
+        |width| admit.call1((width,))?.extract::<FixedPreparationReports>(),
+        |width, (inference, planner)| {
+            let result = tune.call1((width, inference.bind(py), planner.bind(py)))?;
+            let (wire, downstream): (String, Py<PyAny>) = result.extract()?;
+            let pipeline = serde_json::from_str(&wire)
+                .map_err(|error| fixed_preparation_error(py, error))?;
+            Ok((pipeline, (inference.clone_ref(py), downstream)))
+        },
+        |(_, planner)| planner.bind(py).call_method0("close").map(|_| ()),
+    )
+    .map_err(|error| match error {
+        FixedPreparationError::Plan(reason) => fixed_preparation_error(py, reason),
+        FixedPreparationError::Stage(error) => error,
+    })?;
+    let launch = serde_json::to_string(&launch)
+        .map_err(|error| fixed_preparation_error(py, error))?;
+    Ok((launch, reports))
+}
+
 #[pyfunction]
 fn validate_search_controls(request: &str) -> PyResult<(String, String)> {
     let controls: beam_core::search::PublicSearchControls =
@@ -313,6 +360,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         beam_runtime::search_plan::FIXED_SOLVE_LAUNCH_VERSION,
     )?;
     module.add_function(wrap_pyfunction!(resolve_fixed_solve_launch, module)?)?;
+    module.add_function(wrap_pyfunction!(prepare_fixed_solve_after_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(validate_pipeline_profile_receipt, module)?)?;
     module.add_function(wrap_pyfunction!(build_graph_contract, module)?)?;
     module.add_function(wrap_pyfunction!(write_search_inputs, module)?)?;

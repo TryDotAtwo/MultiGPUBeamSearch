@@ -1,3 +1,8 @@
+## 2026-12-01 - Prepare fixed-width permutation solves under the Rust phase plan
+
+- Carry the requested width through diagnostic capacity, retained inference admission, downstream tuning and solve command selection. Hold the admitted planner across downstream measurement and close it on either outcome.
+- Exercise the public prepared runner with a rejected two-rank batch, a retained rank cohort, a successful exact-width search and downstream failure cleanup.
+
 ## 2026-12-01 - Select measured public calibration profiles in Rust
 
 - Use the same seed, bootstrap order, timing cohorts, rejection reasons and 2% full-step or 5% component threshold at the installed Rust boundary. Keep custom statistics options and older wheels on the existing Python path.

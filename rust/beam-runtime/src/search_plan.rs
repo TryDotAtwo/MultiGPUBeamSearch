@@ -213,6 +213,62 @@ fn apply_solve_pipeline(calibration: FixedSolvePipeline) -> Result<AppliedSolveP
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedPreparationRequest {
+    pub plan: PermutationSearchExecutionPlan,
+    pub runner: String,
+    pub forward_depth: u64,
+}
+
+pub enum FixedPreparationError<E> {
+    Plan(String),
+    Stage(E),
+}
+
+/// Execute the fixed-width phases after the runner and inference inputs are
+/// ready. The admission lease is returned to its provider even if measuring
+/// downstream fails. A diagnostic may record capacity but cannot set width.
+pub fn prepare_fixed_solve<Lease, Receipt, E>(
+    request: FixedPreparationRequest,
+    diagnostic: impl FnOnce(u64) -> Result<(), E>,
+    admit: impl FnOnce(u64) -> Result<Lease, E>,
+    measure: impl FnOnce(u64, &Lease) -> Result<(FixedSolvePipeline, Receipt), E>,
+    release: impl FnOnce(Lease) -> Result<(), E>,
+) -> Result<(FixedSolveLaunch, Option<Receipt>), FixedPreparationError<E>> {
+    use PermutationSearchPhase::*;
+    let phases = &request.plan.phases;
+    if request.plan.schema_version != EXECUTION_PLAN_SCHEMA_VERSION
+        || !matches!(phases.as_slice(),
+            [Execute] | [CapacityDiscovery, Execute]
+            | [InferenceCalibration, PipelineCalibration, Execute]
+            | [InferenceCalibration, CapacityDiscovery, PipelineCalibration, Execute])
+    {
+        return Err(FixedPreparationError::Plan("invalid fixed-width preparation phases".into()));
+    }
+    let width = request.plan.calibration_beam_width;
+    if phases.contains(&CapacityDiscovery) {
+        diagnostic(width).map_err(FixedPreparationError::Stage)?;
+    }
+    let (pipeline, receipt) = if phases.contains(&PipelineCalibration) {
+        let lease = admit(width).map_err(FixedPreparationError::Stage)?;
+        let measured = measure(width, &lease);
+        release(lease).map_err(FixedPreparationError::Stage)?;
+        let (pipeline, receipt) = measured.map_err(FixedPreparationError::Stage)?;
+        (Some(pipeline), Some(receipt))
+    } else {
+        (None, None)
+    };
+    let launch = resolve_fixed_solve_launch(FixedSolveLaunchRequest {
+        runner: request.runner,
+        forward_depth: request.forward_depth,
+        beam_width: width,
+        pipeline,
+    })
+    .map_err(FixedPreparationError::Plan)?;
+    Ok((launch, receipt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
