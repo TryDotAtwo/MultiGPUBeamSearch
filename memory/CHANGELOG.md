@@ -1,3 +1,7 @@
+## 2026-12-01 - Compile the installed permutation wheel for sm86 on hosted Linux
+
+- Add a manual hosted compilation check that reuses a successful installed wheel artifact. Build the saturated fixture's CUTLASS production runner and CUDA shared library with trace support from the wheel's sources. Inspect the library layout using the installed Rust worker. This check covers compilation and ABI loading without physical GPUs or CUDA Torch calibration.
+
 ## 2026-12-01 - Validate standalone permutation wheel reports
 
 - Use the same paired CUDA report validator in the standalone permutation wheel bundle and the combined campaign. Bind the saturated and smoke results to the source, installed wheel and run ID. The standalone validator requires only Python's standard library and checks the exact cutoff, replay, rank identity and session reuse evidence.

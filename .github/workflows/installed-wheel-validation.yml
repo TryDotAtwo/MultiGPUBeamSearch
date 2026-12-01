@@ -4,10 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: Run all installed checks or only the permutation path on hosted CPU
+        description: Select installed tests or compile the tested wheel for sm86
         type: choice
-        options: [all, permutation]
+        options: [all, permutation, permutation-sm86-compile]
         default: all
+      wheel_run_id:
+        description: Successful permutation wheel run ID for sm86 compilation
+        type: string
+      wheel_source_sha:
+        description: Exact source SHA of that wheel
+        type: string
   push:
     branches:
       - main
@@ -83,6 +89,7 @@ permissions:
 
 jobs:
   installed-wheel:
+    if: inputs.suite != 'permutation-sm86-compile'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -592,3 +599,91 @@ jobs:
           path: ${{ runner.temp }}/mgbs-private-cnot-handoff-endpoint.log
           if-no-files-found: ignore
           retention-days: 14
+
+  compile-installed-sm86:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'permutation-sm86-compile'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    env:
+      WHEEL_RUN_ID: ${{ inputs.wheel_run_id }}
+      WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha }}
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Identify the successful wheel producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$WHEEL_RUN_ID" =~ ^[1-9][0-9]*$ && "$WHEEL_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$WHEEL_RUN_ID" | jq -e \
+            --arg sha "$WHEEL_SOURCE_SHA" --arg repo "$GITHUB_REPOSITORY" \
+            '.head_sha == $sha and .head_repository.full_name == $repo
+             and .conclusion == "success" and .path == ".github/workflows/installed-wheel-validation.yml"'
+      - uses: actions/download-artifact@v4
+        with:
+          name: permutation-wheel-${{ inputs.wheel_source_sha }}
+          path: ${{ runner.temp }}/mgbs-permutation-wheel
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.wheel_run_id }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install and verify the selected wheel
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/mgbs-permutation-wheel"
+          [[ "$(<"$bundle/source.sha")" == "$WHEEL_SOURCE_SHA" ]]
+          shopt -s nullglob
+          wheels=("$bundle"/multigpubeamsearch-*.whl)
+          [[ "${#wheels[@]}" == 1 ]]
+          wheel_sha="$(sha256sum -- "${wheels[0]}" | cut -d' ' -f1)"
+          [[ "$wheel_sha" == "$(<"$bundle/wheel.sha256")" ]]
+          python -m pip install --no-index --no-deps "${wheels[0]}"
+          printf 'MGBS_WHEEL_SHA=%s\n' "$wheel_sha" >> "$GITHUB_ENV"
+      - name: Prepare hosted CUDA compiler and Linux runtime dependencies
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb \
+            -o "$RUNNER_TEMP/cuda-keyring.deb"
+          sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 ninja-build
+          python -m pip install numpy cayleypy==0.1.0
+          python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+          printf '%s\n' 'nvidia-nccl-cu12==2.27.7 --hash=sha256:de5ba5562f08029a19cb1cd659404b18411ed0d6c90ac5f52f30bf99ad5809aa' \
+            > "$RUNNER_TEMP/nccl.requirements.txt"
+          python -m pip install --only-binary=:all: --no-deps --require-hashes -r "$RUNNER_TEMP/nccl.requirements.txt"
+      - name: Compile the saturated permutation runner and load its ABI with Rust
+        env:
+          CUDACXX: /usr/local/cuda-12.8/bin/nvcc
+          MGBS_ACCEPTANCE_RANK_TRACE: '1'
+          MGBS_ACCEPTANCE_CASE_ID: permutation-sm86-compile
+          MGBS_ACCEPTANCE_SOURCE_SHA: ${{ inputs.wheel_source_sha }}
+        run: |
+          set -euo pipefail
+          results="$GITHUB_WORKSPACE/test_results/permutation-sm86-compile"
+          mkdir -p "$results" "$RUNNER_TEMP/mgbs-sm86-work"
+          cd "$RUNNER_TEMP/mgbs-sm86-work"
+          unset PYTHONPATH PYTHONHOME
+          export MGBS_ACCEPTANCE_RUN_ID="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export MGBS_ACCEPTANCE_WHEEL_SHA256="$MGBS_WHEEL_SHA"
+          python "$GITHUB_WORKSPACE/tools/verify_permutation_cuda.py" --compile-sm86 \
+            --cache-dir "$RUNNER_TEMP/mgbs-sm86-cache" | tee "$results/abi-layout.json"
+      - name: Upload compilation logs and ABI layout
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-permutation-sm86-compile
+          path: |
+            test_results/permutation-sm86-compile/
+            ${{ runner.temp }}/mgbs-sm86-cache/sm86/*.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -316,8 +316,11 @@ def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_
                 os.environ[name] = old_value
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture-only", action="store_true",
-                        help="check both models through the installed wheel on CPU")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fixture-only", action="store_true",
+                      help="check both models through the installed wheel on CPU")
+    mode.add_argument("--compile-sm86", action="store_true",
+                      help="compile the installed CUTLASS runner and inspect its Rust ABI without a GPU")
     parser.add_argument("--source-dir", type=Path,
                         help="optional checkout override; defaults to verified native sources in the wheel")
     parser.add_argument("--cache-dir", type=Path, required=True)
@@ -328,7 +331,7 @@ def main():
     parser.add_argument("--wheel-sha256")
     parser.add_argument("--acceptance-run-id")
     args = parser.parse_args()
-    if not args.fixture_only:
+    if not (args.fixture_only or args.compile_sm86):
         for name in ("cutlass_dir", "output", "source_sha", "wheel_sha256", "acceptance_run_id"):
             if getattr(args, name) is None:
                 parser.error(f"--{name.replace('_', '-')} is required unless --fixture-only is set")
@@ -374,6 +377,31 @@ def main():
             prepared = prepare_model(artifact, geometry, NativeOptions(), run_dir)
             print(f"PERMUTATION_FIXTURE_PREPARED state_len={geometry.state_len} "
                   f"artifact_sha256={prepared.artifact_hash}")
+        return
+
+    if args.compile_sm86:
+        from multigpubeamsearch.build import ensure_runner
+        from multigpubeamsearch.native_library import ensure_native_library
+
+        run_dir = args.cache_dir / "sm86"
+        run_dir.mkdir(parents=True)
+        options = prepare_sources(NativeOptions(
+            source_dir=args.source_dir, cutlass_dir=args.cutlass_dir, cache_dir=args.cache_dir,
+            inference_backend="cutlass", autotune=False,
+        ))
+        model = prepare_model(saturated_model, saturated_contract, options, run_dir)
+        runner, metadata = ensure_runner(saturated_contract, model, options, (86,), run_dir)
+        _, receipt = ensure_native_library(
+            saturated_contract, model, options, (86,), run_dir, runner, metadata
+        )
+        print(json.dumps({
+            "cuda_architectures": metadata["cuda_architectures"],
+            "inference_backend": metadata["inference_backend"],
+            "acceptance_rank_trace": metadata.get("acceptance_rank_trace", False),
+            "runner_sha256": metadata["binary_sha256"],
+            "library_sha256": receipt["library_sha256"],
+            "layout": receipt["layout"],
+        }, sort_keys=True))
         return
 
     cutlass_dir = args.cutlass_dir.resolve()
