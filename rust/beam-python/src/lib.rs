@@ -19,6 +19,7 @@ mod configuration;
 mod inference;
 mod inference_backend;
 mod interrupt;
+mod managed_runner;
 mod mlp_snapshot;
 mod pipeline;
 mod planning;
@@ -151,6 +152,7 @@ fn _beam_runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
     inference::register(module)?;
     inference_backend::register(module)?;
     search_session::register(module)?;
+    managed_runner::register(module)?;
     shared_profiles::register(module)?;
     configuration::register(module)?;
     mlp_snapshot::register(module)?;

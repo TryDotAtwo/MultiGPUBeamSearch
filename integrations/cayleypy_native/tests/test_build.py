@@ -328,6 +328,7 @@ def test_installed_rust_supervises_native_build(tmp_path, monkeypatch):
     import os
     import time
 
+    import torch
     from multigpubeamsearch import backend, build, rust_control
     from multigpubeamsearch.options import NativeOptions
 
@@ -335,13 +336,18 @@ def test_installed_rust_supervises_native_build(tmp_path, monkeypatch):
         native = rust_control.extension()
     except NativeUnavailable:
         native = None
-    if not callable(getattr(native, "run_logged_command", None)):
+    if not callable(getattr(native, "ensure_managed_runner", None)):
         if os.environ.get("REQUIRE_RUST_BUILD_SUPERVISOR") == "1":
-            pytest.fail("the installed extension lacks the Rust build supervisor")
-        pytest.skip("requires the installed Rust build supervisor")
-    monkeypatch.setattr(backend, "_run_process_python", lambda *a, **k: pytest.fail(
-        "the installed Rust runtime must supervise CMake"
+            pytest.fail("the installed extension lacks the Rust managed runner build")
+        pytest.skip("requires the installed Rust managed runner build")
+    monkeypatch.setattr(build, "_ensure_managed_runner_legacy", lambda *a, **k: pytest.fail(
+        "the installed Rust runtime must own the managed build"
     ))
+    monkeypatch.setattr(backend, "run_process", lambda *a, **k: pytest.fail(
+        "managed CMake must be executed inside the Rust build"
+    ))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 6))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "NVIDIA GeForce RTX 3060")
     source = tmp_path / "source"
     prepare_native_source_tree(source)
     (source / "CMakeLists.txt").write_text("production_runner", encoding="utf-8")
@@ -359,6 +365,8 @@ import time
 
 assert sys.stdin.read() == ""
 argv = sys.argv[1:]
+with Path("cmake-calls.txt").open("a") as calls:
+    print(argv[0], file=calls)
 if argv[0] == "-S":
     print(Path.cwd(), flush=True)
     print("configure diagnostics", file=sys.stderr, flush=True)
@@ -389,9 +397,9 @@ else:
 
     def ensure(timeout=None):
         build_options = options if timeout is None else replace(options, build_timeout_seconds=timeout)
-        return build.ensure_runner(
-            contract(), SimpleNamespace(backend="mlp"), build_options, (86,), build_run,
-        )
+        model = SimpleNamespace(backend="mlp", manifest={"output_dim": 1, "dtype": "fp16"})
+        runtime = backend.prepare_runtime(contract(), model, build_options, build_run, (0,))
+        return runtime.runner, runtime.build_metadata
 
     monkeypatch.setenv("MGBS_TEST_BUILD_TIMEOUT", "1")
     with pytest.raises(NativeBackendError, match="native process timed out"):
@@ -399,12 +407,21 @@ else:
     configure_log = build_run / "cmake-configure.log"
     assert "child started" in configure_log.read_text(encoding="utf-8")
     assert not (build_run / "cmake-build.log").exists()
+    assert not list((options.cache_dir / "builds").glob("*/native-build.json"))
     assert not list((options.cache_dir / "builds").glob("*.lock"))
 
     monkeypatch.delenv("MGBS_TEST_BUILD_TIMEOUT")
     runner, metadata = ensure()
     assert metadata["binary_sha256"] == file_sha256(runner)
+    specification = {key: value for key, value in metadata.items() if key not in ("build_key", "binary_sha256")}
+    assert build_key(specification) == metadata["build_key"] == runner.parent.name
     assert ensure() == (runner, metadata)
+    calls = build_run / "cmake-calls.txt"
+    assert calls.read_text(encoding="utf-8").splitlines() == ["-S", "-S", "--build"]
+    runner.write_bytes(b"tampered runner")
+    with pytest.raises(NativeBackendError, match="native runner SHA256 differs"):
+        ensure()
+    assert calls.read_text(encoding="utf-8").splitlines() == ["-S", "-S", "--build"]
     assert configure_log.read_text(encoding="utf-8").splitlines() == [
         str(build_run), "configure diagnostics",
     ]

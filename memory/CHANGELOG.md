@@ -1,3 +1,8 @@
+## 2026-12-02 - Give Rust ownership of the managed CUDA runner build
+
+- Use one Rust transaction for the managed runner cache key and admission, build lock, supervised CMake configure and build, executable digests and atomic receipt. Preserve the existing cache key bytes, CMake options, receipt fields and command logs.
+- Keep toolchain and model observations in the Python adapter and preserve the explicit runner and legacy wheel paths. The hosted installed-wheel fixture exercises a configure timeout, successful retry, cache reuse and rejection of a changed executable through normal runtime preparation.
+
 ## 2026-12-02 - Run the staged permutation wheel from an unpacked guest payload
 
 - Add a guest entry that checks the requested wheel source and runs the launcher from that producer bundle. Keep its exit code, delivered acceptance report, and selected build and rank diagnostics under the transport result directory. A fresh work directory keeps diagnostics tied to the current attempt. Collector failures preserve a failed launch's exit code.

@@ -123,9 +123,12 @@ def shape_contract(contract) -> dict[str, int]:
             "move_count": contract.move_count, "alignment": alignment}
 
 
+def _encode_build_specification(specification: dict[str, Any]) -> str:
+    return json.dumps(specification, sort_keys=True, separators=(",", ":"))
+
+
 def build_key(specification: dict[str, Any]) -> str:
-    encoded = json.dumps(specification, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(_encode_build_specification(specification).encode()).hexdigest()
 
 
 def prerequisites(options) -> dict[str, str]:
@@ -343,14 +346,78 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
         specification["torch"] = {"version": torch.__version__, "cuda": torch.version.cuda,
                                   "cxx11_abi": bool(torch._C._GLIBCXX_USE_CXX11_ABI),
                                   "cmake_prefix": str(torch.utils.cmake_prefix_path)}
+    def configuration(build_dir):
+        from .backend import child_environment
+
+        env = child_environment((), run_dir)
+        env["CXX"], env["CUDACXX"] = programs["cxx"], programs["nvcc"]
+        # FindTorch otherwise injects every architecture compiled into its
+        # wheel, overriding our device-specific CMake CUDA architecture list.
+        env["TORCH_CUDA_ARCH_LIST"] = ";".join(f"{sm // 10}.{sm % 10}" for sm in architectures)
+        command = configure_command(
+            source, build_dir, cutlass, contract, model.backend, architectures, programs, nccl=nccl,
+            inference_backend=options.inference_backend, calibration=bool(calibration_target),
+            experimental_index_sort=options.experimental_index_sort, acceptance_rank_trace=acceptance_trace,
+        )
+        return command, env
+
+    def recheck_inputs():
+        if specification["source_digest"] != source_digest(source) or specification["cutlass_digest"] != source_digest(cutlass, cutlass=True):
+            raise NativeBackendError("source changed during native build; refusing ambiguous binary")
+        try:
+            current_nccl = _nccl_identity(Path(nccl["include_dir"]), Path(nccl["library"]))
+        except NativeUnavailable as exc:
+            raise NativeBackendError("NCCL became unavailable during native build") from exc
+        if nccl != current_nccl:
+            raise NativeBackendError("NCCL changed during native build; refusing ambiguous binary")
+
+    def validate(runner):
+        metadata = validate_runner(runner, contract, model.backend, architectures)
+        _validate_index_sort(metadata, options.experimental_index_sort)
+        _validate_acceptance_rank_trace(metadata, acceptance_trace)
+        return metadata
+
+    from .rust_control import extension
+
+    try:
+        native = extension() if os.name == "posix" else None
+    except (NativeUnavailable, ImportError):
+        native = None
+    ensure = getattr(native, "ensure_managed_runner", None)
+    if callable(ensure):
+        request = json.dumps({
+            "specification": _encode_build_specification(specification),
+            "cache_dir": str(options.cache_dir),
+            "run_dir": str(run_dir),
+            "build_jobs": options.build_jobs,
+            "timeout_seconds": options.build_timeout_seconds,
+        })
+        try:
+            runner, metadata = ensure(
+                request, configuration, recheck_inputs, lambda runner: json.dumps(validate(runner))
+            )
+        except (NativeUnavailable, NativeBackendError):
+            raise
+        except (RuntimeError, ValueError) as exc:
+            raise NativeBackendError(str(exc)) from exc
+        return runner, json.loads(metadata)
+
+    return _ensure_managed_runner_legacy(
+        options, run_dir, specification, configuration, recheck_inputs, validate
+    )
+
+
+def _ensure_managed_runner_legacy(options, run_dir, specification, configuration, recheck_inputs, validate):
+    from .backend import run_process
+
+    target = specification["target"]
+    calibration_target = specification["calibration_binary_name"]
     key = build_key(specification)
     build_dir = options.cache_dir / "builds" / key
     runner = build_dir / target
     if (build_dir / "native-build.json").is_file():
-        metadata = validate_runner(runner, contract, model.backend, architectures)
-        _validate_index_sort(metadata, options.experimental_index_sort)
-        _validate_acceptance_rank_trace(metadata, acceptance_trace)
-        if metadata.get('build_key') != key or any(metadata.get(k) != v for k, v in specification.items()):
+        metadata = validate(runner)
+        if metadata.get("build_key") != key or any(metadata.get(k) != v for k, v in specification.items()):
             raise NativeBackendError("cached native runner build key or provenance does not match the request")
         return runner, metadata
     build_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -360,38 +427,23 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
     except FileExistsError as exc:
         raise NativeBackendError(f"native build is already active or has a retained lock: {lock}") from exc
     try:
-        from .backend import child_environment, run_process
         build_dir.mkdir(parents=True, exist_ok=True)
-        env = child_environment((), run_dir)
-        env["CXX"], env["CUDACXX"] = programs["cxx"], programs["nvcc"]
-        # FindTorch otherwise injects every architecture compiled into its
-        # wheel, overriding our device-specific CMake CUDA architecture list.
-        env["TORCH_CUDA_ARCH_LIST"] = ";".join(f"{sm // 10}.{sm % 10}" for sm in architectures)
-        run_process(configure_command(source, build_dir, cutlass, contract, model.backend, architectures, programs, nccl=nccl,
-                                     inference_backend=options.inference_backend, calibration=bool(calibration_target),
-                                     experimental_index_sort=options.experimental_index_sort,
-                                      acceptance_rank_trace=acceptance_trace),
-                    cwd=run_dir, env=env, timeout=options.build_timeout_seconds, log_path=run_dir / "cmake-configure.log")
-        targets=[target]+([calibration_target] if calibration_target else [])
-        run_process([programs["cmake"], "--build", str(build_dir), "--target", *targets,
+        command, env = configuration(build_dir)
+        run_process(command, cwd=run_dir, env=env, timeout=options.build_timeout_seconds,
+                    log_path=run_dir / "cmake-configure.log")
+        targets = [target] + ([calibration_target] if calibration_target else [])
+        run_process([command[0], "--build", str(build_dir), "--target", *targets,
                      "--parallel", str(options.build_jobs)], cwd=run_dir, env=env,
                     timeout=options.build_timeout_seconds, log_path=run_dir / "cmake-build.log")
-        if specification["source_digest"] != source_digest(source) or specification["cutlass_digest"] != source_digest(cutlass, cutlass=True):
-            raise NativeBackendError("source changed during native build; refusing ambiguous binary")
-        try:
-            current_nccl = _nccl_identity(Path(nccl["include_dir"]), Path(nccl["library"]))
-        except NativeUnavailable as exc:
-            raise NativeBackendError("NCCL became unavailable during native build") from exc
-        if nccl != current_nccl:
-            raise NativeBackendError("NCCL changed during native build; refusing ambiguous binary")
+        recheck_inputs()
         if not runner.is_file():
             raise NativeBackendError("native build completed without producing the requested executable")
         metadata = dict(specification, build_key=key, binary_sha256=file_sha256(runner))
         if calibration_target:
-            metadata["calibration_binary_sha256"]=file_sha256(build_dir / calibration_target)
+            metadata["calibration_binary_sha256"] = file_sha256(build_dir / calibration_target)
         temporary = build_dir / "native-build.json.tmp"
         temporary.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         temporary.replace(build_dir / "native-build.json")
-        return runner, validate_runner(runner, contract, model.backend, architectures)
+        return runner, validate(runner)
     finally:
         lock.rmdir()
