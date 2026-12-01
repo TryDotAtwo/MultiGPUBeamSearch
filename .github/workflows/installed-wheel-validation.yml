@@ -273,7 +273,8 @@ jobs:
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"
           env -u PYTHONPATH python -m pytest -vv \
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_build.py" \
-            -k 'vendored_headers or native_source_bundle or native_resident_library_rebuilds_legacy_acceptance_trace or installed_rust_supervises_native_build' \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_public_index_sort_build.py" \
+            -k 'vendored_headers or native_source_bundle or native_resident_library_rebuilds_legacy_acceptance_trace or installed_rust_supervises_native_build or index_sort or index_mode' \
             2>&1 | tee "${RUNNER_TEMP}/mgbs-private-fingerprint-test.log"
       - name: Check Rust serde output against the shared CNOT event fixture
         if: inputs.suite != 'permutation'

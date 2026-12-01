@@ -1,3 +1,9 @@
+## Rust-managed permutation runner builds — 2026-12-02
+
+The public runtime preparation path hands the managed CUDA runner build to Rust as one transaction. Rust hashes the existing canonical build specification, owns the per-key build lock, supervises CMake configure and build, and atomically publishes the verified executable digests. The Python adapter still observes the toolchain, generates configure arguments and validates the existing runner contract. Explicit prebuilt runners and older wheels keep their current paths. The separate resident shared library build remains in the Python adapter.
+
+The installed CPU fixture exercises the preparation entry with synthetic CMake commands and checks timeout cleanup, a successful retry, cache reuse and rejection of a changed executable. This covers build orchestration. Physical CUDA/NCCL search remains a separate acceptance step.
+
 ## Rust-owned single-host rank supervision — 2026-11-23
 
 `local_launcher.run_local_ranks` now sends matching installed wheels to one Rust runtime call. Rust starts all local ranks with the established `world_size, rank` argv suffix and rank environment, supervises timeout and cancellation, and reaps each worker process group on completion or failure. Python retains the compatibility supervisor for extensions without this API. Search stages, CUDA kernels, NCCL transport, ordering, and numerical policy are unchanged.

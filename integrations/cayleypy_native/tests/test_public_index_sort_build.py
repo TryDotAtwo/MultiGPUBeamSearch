@@ -57,7 +57,9 @@ def test_managed_builds_separate_index_mode_and_reject_tampered_receipt(tmp_path
     monkeypatch.setattr(build, 'toolchain_identity', lambda programs: {'identity': 'test'})
     monkeypatch.setattr(build, 'discover_nccl', lambda **kwargs: nccl)
     monkeypatch.setattr(build, '_nccl_identity', lambda *args, **kwargs: nccl)
-    from multigpubeamsearch import backend
+    from multigpubeamsearch import backend, rust_control
+    # This fixture intercepts the compatibility command adapter.
+    monkeypatch.setattr(rust_control, 'extension', lambda: SimpleNamespace())
     monkeypatch.setattr(backend, 'child_environment', lambda *args: {})
     commands = []
     def fake_process(command, **kwargs):
