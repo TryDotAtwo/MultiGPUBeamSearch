@@ -584,6 +584,23 @@ def resolve_scheduler_rank(environment):
     return rank
 
 
+def run_logged_command(command, *, cwd, environment, timeout, log_path):
+    """Submit a build command to the installed Rust supervisor."""
+    if os.name != "posix":
+        return None
+    try:
+        native = extension()
+    except (NativeUnavailable, ImportError):
+        return None
+    runner = getattr(native, "run_logged_command", None)
+    if not callable(runner):
+        return None
+    try:
+        return runner(list(map(os.fsdecode, command)), cwd, environment, timeout, log_path)
+    except (OSError, RuntimeError, ValueError, TypeError, OverflowError) as error:
+        raise NativeBackendError(str(error)) from error
+
+
 def run_local_search_ranks(command, *, world_size, cwd, timeout, log_path, worker_logs, environment):
     """Run one local multi-rank native job under the Rust runtime supervisor."""
     if type(command) not in (tuple, list) or not command or any(type(item) is not str for item in command):

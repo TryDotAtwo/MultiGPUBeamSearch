@@ -616,6 +616,80 @@ impl Drop for LocalOwnedChild {
     }
 }
 
+/// Run a single build command with its own process group and diagnostic log.
+pub fn run_logged_command(
+    command: &[String],
+    cwd: &Path,
+    environment: &BTreeMap<String, String>,
+    timeout_seconds: f64,
+    log_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<f64> {
+    let Some((program, arguments)) = command.split_first() else {
+        return Err(ClusterError::Invalid("empty native process command".into()));
+    };
+    let timeout = Duration::try_from_secs_f64(timeout_seconds)
+        .ok()
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| {
+            ClusterError::Invalid("native process timeout must be finite and positive".into())
+        })?;
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut sidecar = log_path.as_os_str().to_os_string();
+    sidecar.push(".command.json");
+    let mut command_json = serde_json::to_vec(command)?;
+    command_json.push(b'\n');
+    fs::write(sidecar, command_json)?;
+
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(timeout)
+        .ok_or_else(|| ClusterError::Invalid("native process deadline overflow".into()))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(ClusterError::Runtime("native process cancelled".into()));
+    }
+    let mut process = Command::new(program);
+    process
+        .args(arguments)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment);
+    let execute_error = |error: io::Error| {
+        ClusterError::Runtime(format!(
+            "cannot execute native process; log={}: {error}",
+            log_path.display()
+        ))
+    };
+    let mut child = LocalOwnedChild::launch_to_log(process, log_path).map_err(execute_error)?;
+    let status = child
+        .wait_before(deadline, cancel)
+        .map_err(execute_error)?
+        .ok_or_else(|| {
+            ClusterError::Runtime(format!(
+                "native process timed out after {timeout_seconds}s; log={}",
+                log_path.display()
+            ))
+        })?;
+    if !status.success() {
+        let code = status.code().unwrap_or_else(|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                return -status.signal().unwrap_or(1);
+            }
+            #[cfg(not(unix))]
+            -1
+        });
+        return Err(ClusterError::Runtime(format!(
+            "native process failed rc={code}; log={}", log_path.display()
+        )));
+    }
+    child.release_after_exit();
+    Ok(started.elapsed().as_secs_f64())
+}
+
 /// Spawn and supervise every local rank in one coarse Rust runtime call.
 /// The working directory, rank variables, argv suffix, and log layout match
 /// the public Python launcher contract.

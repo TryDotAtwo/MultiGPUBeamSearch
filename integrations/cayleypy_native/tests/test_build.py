@@ -321,3 +321,83 @@ def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monk
     assert traced["library_sha256"] != earlier["library_sha256"]
     assert ensure()[1] == traced and len(commands) == 4
 
+
+
+def test_installed_rust_supervises_native_build(tmp_path, monkeypatch):
+    import time
+
+    from multigpubeamsearch import backend, build, rust_control
+    from multigpubeamsearch.options import NativeOptions
+
+    assert callable(rust_control.extension().run_logged_command)
+    monkeypatch.setattr(backend, "_run_process_python", lambda *a, **k: pytest.fail(
+        "the installed Rust runtime must supervise CMake"
+    ))
+    source = tmp_path / "source"
+    prepare_native_source_tree(source)
+    (source / "CMakeLists.txt").write_text("production_runner", encoding="utf-8")
+    cutlass = tmp_path / "cutlass"
+    cutlass.mkdir()
+    build_run = tmp_path / "real build cwd"
+    build_run.mkdir()
+    cmake = tmp_path / "fixture-cmake"
+    cmake.write_text(f"#!{sys.executable}\n" + """
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+assert sys.stdin.read() == ""
+argv = sys.argv[1:]
+if argv[0] == "-S":
+    print(Path.cwd(), flush=True)
+    print("configure diagnostics", file=sys.stderr, flush=True)
+    if os.getenv("MGBS_TEST_BUILD_TIMEOUT") == "1":
+        child = "import time; from pathlib import Path; time.sleep(1.4); Path('orphan').touch()"
+        subprocess.Popen([sys.executable, "-c", child])
+        print("child started", flush=True)
+        time.sleep(30)
+else:
+    assert argv[:1] == ["--build"]
+    runner = Path(argv[1]) / argv[argv.index("--target") + 1]
+    runner.write_bytes(b"compiled fixture")
+    runner.chmod(0o700)
+""", encoding="utf-8")
+    cmake.chmod(0o700)
+    monkeypatch.setattr(build, "prerequisites", lambda options: {
+        "cmake": str(cmake), "cxx": "fixture-cxx", "nvcc": "fixture-nvcc",
+    })
+    monkeypatch.setattr(build, "toolchain_identity", lambda programs: {"fixture": "1"})
+    nccl = {"include_dir": "include", "library": "libnccl.so.2",
+            "header_sha256": "a" * 64, "library_sha256": "b" * 64}
+    monkeypatch.setattr(build, "discover_nccl", lambda: nccl)
+    monkeypatch.setattr(build, "_nccl_identity", lambda *args, **kwargs: nccl)
+    options = NativeOptions(
+        cache_dir=tmp_path / "cache", source_dir=source, cutlass_dir=cutlass,
+        inference_backend="cutlass", autotune=False, build_timeout_seconds=0.8,
+    )
+
+    def ensure():
+        return build.ensure_runner(contract(), SimpleNamespace(backend="mlp"), options, (86,), build_run)
+
+    monkeypatch.setenv("MGBS_TEST_BUILD_TIMEOUT", "1")
+    with pytest.raises(NativeBackendError, match="native process timed out"):
+        ensure()
+    configure_log = build_run / "cmake-configure.log"
+    assert "child started" in configure_log.read_text(encoding="utf-8")
+    assert not (build_run / "cmake-build.log").exists()
+    assert not list((options.cache_dir / "builds").glob("*.lock"))
+
+    monkeypatch.delenv("MGBS_TEST_BUILD_TIMEOUT")
+    runner, metadata = ensure()
+    assert metadata["binary_sha256"] == file_sha256(runner)
+    assert ensure() == (runner, metadata)
+    assert configure_log.read_text(encoding="utf-8").splitlines() == [
+        str(build_run), "configure diagnostics",
+    ]
+    argv = json.loads((build_run / "cmake-build.log.command.json").read_text(encoding="utf-8"))
+    assert argv[:3] == [str(cmake), "--build", str(runner.parent)]
+    assert argv[argv.index("--target") + 1] == "production_runner"
+    time.sleep(1.5)
+    assert not (build_run / "orphan").exists()

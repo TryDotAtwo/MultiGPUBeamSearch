@@ -1,3 +1,7 @@
+## 2026-12-01 - Supervise native CMake commands in Rust
+
+- Use the Rust process owner for lazy runner and native library builds from the installed wheel. Preserve the CMake arguments, working directory, command and combined output logs, timeout errors and process-group cleanup. Retain the Python launcher for environments with an older or unavailable extension.
+
 ## 2026-12-01 - Bind prepared permutation ranks in the Rust runtime
 
 - Derive CUDA visibility, device order and the NCCL rendezvous from the prepared session and its launch directory for both the Python API and the Rust CLI. Keep the rendezvous for the lifetime of the rank group. The installed-wheel fixture observes these values inside both rank processes, including a repeated request on the same workers.

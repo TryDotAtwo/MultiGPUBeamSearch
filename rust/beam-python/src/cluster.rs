@@ -100,6 +100,24 @@ fn resolve_cuda_ordinal(local_rank: i64, visible_devices: u64) -> PyResult<i64> 
 }
 
 #[pyfunction]
+fn run_logged_command(
+    py: Python<'_>,
+    command: Vec<String>,
+    cwd: PathBuf,
+    environment: BTreeMap<String, String>,
+    timeout: f64,
+    log_path: PathBuf,
+) -> PyResult<f64> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    crate::interrupt::run(py, &cancel, || {
+        beam_runtime::cluster::run_logged_command(
+            &command, &cwd, &environment, timeout, &log_path, &cancel,
+        )
+        .map_err(cluster_error)
+    })
+}
+
+#[pyfunction]
 fn run_local_search_ranks(
     py: Python<'_>,
     command: Vec<String>,
@@ -198,6 +216,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("CLUSTER_CHILD_ENVIRONMENT_VERSION", 1)?;
     module.add_function(wrap_pyfunction!(run_cluster_rank, module)?)?;
     module.add_function(wrap_pyfunction!(run_local_search_ranks, module)?)?;
+    module.add_function(wrap_pyfunction!(run_logged_command, module)?)?;
     module.add_function(wrap_pyfunction!(validate_cluster_rank, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_scheduler_rank, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_cuda_ordinal, module)?)?;

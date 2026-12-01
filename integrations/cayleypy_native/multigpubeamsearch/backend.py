@@ -555,6 +555,16 @@ def _stop_process_tree(process: subprocess.Popen) -> None:
 
 def run_process(command: list[str], *, cwd: Path, env: dict[str, str], timeout: float, log_path: Path) -> float:
     """Run shell-free with bounded lifetime; preserve stdout/stderr and command."""
+    from .rust_control import run_logged_command
+
+    elapsed = run_logged_command(command, cwd=cwd, environment=env,
+                                 timeout=timeout, log_path=log_path)
+    if elapsed is not None:
+        return elapsed
+    return _run_process_python(command, cwd=cwd, env=env, timeout=timeout, log_path=log_path)
+
+
+def _run_process_python(command, *, cwd, env, timeout, log_path):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.with_suffix(log_path.suffix + ".command.json").write_text(json.dumps(command) + "\n", encoding="utf-8")
     started = time.monotonic()
