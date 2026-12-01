@@ -169,13 +169,20 @@ pub struct SolveMicrobatchPatch {
 
 /// Turn the existing calibration output into the exact fixed-width search command.
 /// Diagnostic results cannot override the admitted inference profile.
-pub fn resolve_fixed_solve_launch(request: FixedSolveLaunchRequest) -> Result<FixedSolveLaunch, String> {
+pub fn resolve_fixed_solve_launch(
+    request: FixedSolveLaunchRequest,
+) -> Result<FixedSolveLaunch, String> {
     if request.runner.is_empty() || request.forward_depth == 0 || request.beam_width == 0 {
         return Err("invalid fixed-width solve geometry".into());
     }
-    let applied_pipeline = request.pipeline
-        .filter(|calibration| matches!(calibration.phase.as_deref(),
-            Some("pipeline_measured" | "component_calibrated")))
+    let applied_pipeline = request
+        .pipeline
+        .filter(|calibration| {
+            matches!(
+                calibration.phase.as_deref(),
+                Some("pipeline_measured" | "component_calibrated")
+            )
+        })
         .map(apply_solve_pipeline)
         .transpose()?;
     Ok(FixedSolveLaunch {
@@ -190,7 +197,9 @@ pub fn resolve_fixed_solve_launch(request: FixedSolveLaunchRequest) -> Result<Fi
 }
 
 fn apply_solve_pipeline(calibration: FixedSolvePipeline) -> Result<AppliedSolvePipeline, String> {
-    let environment = calibration.environment.ok_or("missing selected pipeline environment")?;
+    let environment = calibration
+        .environment
+        .ok_or("missing selected pipeline environment")?;
     let configured_row_budget = environment
         .get("BEAM_B_MICRO")
         .unwrap_or(&calibration.current_row_budget)
@@ -239,12 +248,22 @@ pub fn prepare_fixed_solve<Lease, Receipt, E>(
     use PermutationSearchPhase::*;
     let phases = &request.plan.phases;
     if request.plan.schema_version != EXECUTION_PLAN_SCHEMA_VERSION
-        || !matches!(phases.as_slice(),
-            [Execute] | [CapacityDiscovery, Execute]
-            | [InferenceCalibration, PipelineCalibration, Execute]
-            | [InferenceCalibration, CapacityDiscovery, PipelineCalibration, Execute])
+        || !matches!(
+            phases.as_slice(),
+            [Execute]
+                | [CapacityDiscovery, Execute]
+                | [InferenceCalibration, PipelineCalibration, Execute]
+                | [
+                    InferenceCalibration,
+                    CapacityDiscovery,
+                    PipelineCalibration,
+                    Execute
+                ]
+        )
     {
-        return Err(SolvePreparationError::Plan("invalid fixed-width preparation phases".into()));
+        return Err(SolvePreparationError::Plan(
+            "invalid fixed-width preparation phases".into(),
+        ));
     }
     let width = request.plan.calibration_beam_width;
     if phases.contains(&CapacityDiscovery) {
@@ -285,15 +304,20 @@ pub fn prepare_maximum_solve<Admitted, Pipeline, Selected, E>(
 ) -> Result<(FixedSolveLaunch, u64, Selected), SolvePreparationError<E>> {
     use PermutationSearchPhase::*;
     if request.plan.schema_version != EXECUTION_PLAN_SCHEMA_VERSION
-        || !matches!(request.plan.phases.as_slice(), [
-            InferenceCalibration,
-            MaximumFrontierSearch,
-            PipelineCalibration,
-            WorkingCapacitySelection,
-            Execute,
-        ])
+        || !matches!(
+            request.plan.phases.as_slice(),
+            [
+                InferenceCalibration,
+                MaximumFrontierSearch,
+                PipelineCalibration,
+                WorkingCapacitySelection,
+                Execute,
+            ]
+        )
     {
-        return Err(SolvePreparationError::Plan("invalid maximum-width preparation phases".into()));
+        return Err(SolvePreparationError::Plan(
+            "invalid maximum-width preparation phases".into(),
+        ));
     }
     let admitted = bootstrap().map_err(SolvePreparationError::Stage)?;
     let (boundary, admitted) = refine(admitted).map_err(SolvePreparationError::Stage)?;
@@ -305,8 +329,13 @@ pub fn prepare_maximum_solve<Admitted, Pipeline, Selected, E>(
         pipeline: Some(profile),
     })
     .map_err(SolvePreparationError::Plan)?;
-    let (width, selected) = working(boundary, admitted, measured, initial.applied_pipeline.as_ref())
-        .map_err(SolvePreparationError::Stage)?;
+    let (width, selected) = working(
+        boundary,
+        admitted,
+        measured,
+        initial.applied_pipeline.as_ref(),
+    )
+    .map_err(SolvePreparationError::Stage)?;
     if width > boundary {
         return Err(SolvePreparationError::Plan(
             "working width exceeds admitted maximum".into(),

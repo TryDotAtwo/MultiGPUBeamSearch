@@ -116,6 +116,14 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     failed_downstream = pipeline_phase == 'downstream_failure'
     fatal_admission = pipeline_phase == 'fatal_admission'
     actual_admission = pipeline_phase in ('component_calibrated', 'downstream_failure', 'fatal_admission')
+    strict_trace = pipeline_phase == 'component_calibrated'
+    trace_scope = {
+        "MGBS_ACCEPTANCE_RANK_TRACE": "1",
+        "MGBS_ACCEPTANCE_RUN_ID": "installed-preparation",
+        "MGBS_ACCEPTANCE_CASE_ID": "two-rank-phase-scope",
+        "MGBS_ACCEPTANCE_SOURCE_SHA": "c" * 40,
+        "MGBS_ACCEPTANCE_WHEEL_SHA256": "d" * 64,
+    }
     rust_admissions = []
     diagnostic_runs = []
     if actual_admission:
@@ -206,6 +214,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "from pathlib import Path\n"
             "rank = int(os.environ['RANK'])\n"
             "if os.environ.get('BEAM_CALIBRATION_PLAN_SESSION') == '1':\n"
+            "    assert not any(key.startswith('MGBS_ACCEPTANCE_') for key in os.environ)\n"
             "    root = Path(os.environ['BEAM_NCCL_ID_FILE']).parent\n"
             "    assert sys.argv[1:] == ['0', '1', '1024', '2', str(rank)]\n"
             "    batch = int(os.environ['BEAM_ENSEMBLE_INFERENCE_MICRO'])\n"
@@ -229,6 +238,10 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "    assert all((Path.cwd() / 'inference-admission' / str(batch) / f'closed-{peer}').is_file() "
             "for batch in (1, 2) for peer in (0, 1))\n"
             "assert sys.argv[4:] == [os.environ['WORLD_SIZE'], os.environ['RANK']]\n"
+            "if os.environ.get('MGBS_TEST_STRICT_TRACE') == '1':\n"
+            "    trace = {key: value for key, value in os.environ.items() if key.startswith('MGBS_ACCEPTANCE_')}\n"
+            "    assert os.environ['BEAM_SHARD_COUNT'] == '64'\n"
+            "    (Path.cwd() / f'trace-rank-{rank}.json').write_text(json.dumps(trace))\n"
             "print('GLOBAL_BEAM_WIDTH_EFFECTIVE=' + sys.argv[3])\n"
             "print('BEAM_B_MICRO=' + os.environ['BEAM_B_MICRO'])\n"
             "print('NATIVE_FORWARD_DEPTH=' + sys.argv[2])\n"
@@ -247,6 +260,11 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     nccl = tmp_path / "fixture-nccl"
     nccl.write_bytes(b"fixture only: the Python executable uses no NCCL")
     metadata["nccl"] = {"library": str(nccl), "library_sha256": hashlib.sha256(nccl.read_bytes()).hexdigest()}
+    if strict_trace:
+        for key, value in trace_scope.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("MGBS_TEST_STRICT_TRACE", "1")
+        metadata.update(acceptance_rank_trace=True, build_key="a" * 64)
 
     def verify_prepared_runtime(contract, model, options, run_dir, devices, **kwargs):
         assert options.runner_path == runner
@@ -447,6 +465,13 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         assert len(result.native_metadata["worker_streams"]) == 4
         assert result.native_metadata["effective_beam_width"] == effective_beam
         assert result.native_metadata["execution_parameters"]["NATIVE_FORWARD_DEPTH"] == 1
+        if strict_trace:
+            run_directory = Path(result.native_metadata["log_path"]).parent
+            expected_trace = dict(trace_scope, MGBS_ACCEPTANCE_BUILD_KEY=metadata["build_key"],
+                                  MGBS_ACCEPTANCE_BINARY_SHA256=metadata["binary_sha256"])
+            for rank in (0, 1):
+                trace_path = run_directory / f"trace-rank-{rank}.json"
+                assert json.loads(trace_path.read_text()) == expected_trace
         if pipeline_phase is not None:
             selected = maximum or pipeline_phase == "component_calibrated"
             expected_rows = 10 if selected else 6

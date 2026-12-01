@@ -124,8 +124,8 @@ fn prepare_fixed_solve_after_snapshot(
 ) -> PyResult<(String, Option<SolvePreparationReports>)> {
     use beam_runtime::search_plan::{self, SolvePreparationError};
 
-    let request = serde_json::from_str(request)
-        .map_err(|error| solve_preparation_error(py, error))?;
+    let request =
+        serde_json::from_str(request).map_err(|error| solve_preparation_error(py, error))?;
     let (launch, reports) = search_plan::prepare_fixed_solve(
         request,
         |width| discovery.call1((width,)).map(|_| ()),
@@ -133,8 +133,8 @@ fn prepare_fixed_solve_after_snapshot(
         |width, (inference, planner)| {
             let result = tune.call1((width, inference.bind(py), planner.bind(py)))?;
             let (wire, downstream): (String, Py<PyAny>) = result.extract()?;
-            let pipeline = serde_json::from_str(&wire)
-                .map_err(|error| solve_preparation_error(py, error))?;
+            let pipeline =
+                serde_json::from_str(&wire).map_err(|error| solve_preparation_error(py, error))?;
             Ok((pipeline, (inference.clone_ref(py), downstream)))
         },
         |(_, planner)| planner.bind(py).call_method0("close").map(|_| ()),
@@ -143,8 +143,8 @@ fn prepare_fixed_solve_after_snapshot(
         SolvePreparationError::Plan(reason) => solve_preparation_error(py, reason),
         SolvePreparationError::Stage(error) => error,
     })?;
-    let launch = serde_json::to_string(&launch)
-        .map_err(|error| solve_preparation_error(py, error))?;
+    let launch =
+        serde_json::to_string(&launch).map_err(|error| solve_preparation_error(py, error))?;
     Ok((launch, reports))
 }
 
@@ -159,8 +159,8 @@ fn prepare_maximum_solve_after_snapshot(
 ) -> PyResult<(String, u64, SolvePreparationReports)> {
     use beam_runtime::search_plan::{self, SolvePreparationError};
 
-    let request = serde_json::from_str(request)
-        .map_err(|error| solve_preparation_error(py, error))?;
+    let request =
+        serde_json::from_str(request).map_err(|error| solve_preparation_error(py, error))?;
     let (launch, width, reports) = search_plan::prepare_maximum_solve(
         request,
         || bootstrap.call0()?.extract::<SolvePreparationReports>(),
@@ -172,15 +172,19 @@ fn prepare_maximum_solve_after_snapshot(
         |width, (_, inference)| {
             let result = tune.call1((width, inference.bind(py)))?;
             let (wire, downstream): (String, Py<PyAny>) = result.extract()?;
-            let pipeline = serde_json::from_str(&wire)
-                .map_err(|error| solve_preparation_error(py, error))?;
+            let pipeline =
+                serde_json::from_str(&wire).map_err(|error| solve_preparation_error(py, error))?;
             Ok((pipeline, downstream))
         },
         |width, (capacity, inference), downstream, applied| {
             let applied = serde_json::to_string(&applied)
                 .map_err(|error| solve_preparation_error(py, error))?;
             let result = working.call1((
-                width, capacity.bind(py), inference.bind(py), downstream.bind(py), applied,
+                width,
+                capacity.bind(py),
+                inference.bind(py),
+                downstream.bind(py),
+                applied,
             ))?;
             let (width, selected): (u64, Py<PyAny>) = result.extract()?;
             Ok((width, (inference, selected)))
@@ -190,8 +194,8 @@ fn prepare_maximum_solve_after_snapshot(
         SolvePreparationError::Plan(reason) => solve_preparation_error(py, reason),
         SolvePreparationError::Stage(error) => error,
     })?;
-    let launch = serde_json::to_string(&launch)
-        .map_err(|error| solve_preparation_error(py, error))?;
+    let launch =
+        serde_json::to_string(&launch).map_err(|error| solve_preparation_error(py, error))?;
     Ok((launch, width, reports))
 }
 
@@ -407,8 +411,14 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         beam_runtime::search_plan::FIXED_SOLVE_LAUNCH_VERSION,
     )?;
     module.add_function(wrap_pyfunction!(resolve_fixed_solve_launch, module)?)?;
-    module.add_function(wrap_pyfunction!(prepare_fixed_solve_after_snapshot, module)?)?;
-    module.add_function(wrap_pyfunction!(prepare_maximum_solve_after_snapshot, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        prepare_fixed_solve_after_snapshot,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        prepare_maximum_solve_after_snapshot,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(validate_pipeline_profile_receipt, module)?)?;
     module.add_function(wrap_pyfunction!(build_graph_contract, module)?)?;
     module.add_function(wrap_pyfunction!(write_search_inputs, module)?)?;

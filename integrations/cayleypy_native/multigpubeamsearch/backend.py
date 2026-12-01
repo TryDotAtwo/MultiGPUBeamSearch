@@ -1282,7 +1282,6 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 "replay_valid": path is not None, "log_path": str(log), **log_metadata, **terminal_metadata}
     if mlp_host_binding:
         metadata['mlp_host_binding'] = {'artifact_hash': model.artifact_hash, 'ranks': len(devices)}
-    import re
     execution_parameters = {}
     for file in [log, *run_dir.glob('resident-session/bootstrap-*.log')]:
         for name, value in re.findall(r'^([A-Z][A-Z0-9_]+)=(\d+)$', file.read_text(errors='replace'), re.M):

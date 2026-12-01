@@ -1,3 +1,7 @@
+## 2026-12-01 - Correct strict permutation runner admission
+
+- Use the module-level regex implementation when validating build and runner digests before launch. The installed prepared-runner regression binds the same acceptance identity to both solve ranks and verifies that the planner receives none of the acceptance trace environment.
+
 ## 2026-12-01 - Move public Stream 1 sweep control to Rust
 
 - Drive the installed permutation calibration's coarse probes, capacity-only fallback, deadline, shared-profile stop and refinement scheduling from the Rust runtime. Keep the existing per-rank measurement and telemetry formats and Python compatibility for older wheels.
