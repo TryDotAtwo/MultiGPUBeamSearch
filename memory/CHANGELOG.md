@@ -1,3 +1,8 @@
+## 2026-12-01 - Prepare the physical CUDA placement test
+
+- Build the sm86 rank runner on GitHub-hosted CPU, verify the native build inputs, and run the paired final-placement fixture with a deterministic scorer on 2× RTX 3060. The fixture checks the cutoff, quotas, frontier, replay, round capacities, and actual NCCL state traffic.
+- Added a single scoped Vast lease with fresh quoting, a shared deadline, result retrieval, and exact-label cleanup with provider readback. The test needs no private models or datasets.
+
 ## 2026-11-30 - Birth-aware final placement for permutation search
 
 - Added optional `BEAM_FINAL_BIRTH_PLACEMENT=1` to the multi-rank production runner. Exact cutoff and per-rank quotas precede placement. Birth-GPU and same-node locality take priority, with rank-sized planning data and receiver-capacity checks for each materialization round. Node locality uses explicitly supplied physical node IDs, which may come from the scheduler.
