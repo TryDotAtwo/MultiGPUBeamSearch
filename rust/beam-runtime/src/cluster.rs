@@ -918,6 +918,9 @@ fn run_rank(
         writeln!(manifest)?;
         let log_path = directory.join("native.log");
         let log = File::create(&log_path)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(ClusterError::Runtime("native rank cancelled".into()));
+        }
         let started = Instant::now();
         let child = Command::new(executable)
             .args(&request.command[1..])
@@ -930,7 +933,11 @@ fn run_rank(
             .spawn()?;
         owned_child = Some(OwnedChild(child));
         loop {
-            if let Some(status) = owned_child.as_mut().expect("owned child").0.try_wait()? {
+            let status = owned_child.as_mut().expect("owned child").0.try_wait()?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(ClusterError::Runtime("native rank cancelled".into()));
+            }
+            if let Some(status) = status {
                 if status.success() {
                     return Ok(directory.clone());
                 }
@@ -952,9 +959,6 @@ fn run_rank(
                     "a peer failed; see {}",
                     failed.display()
                 )));
-            }
-            if cancel.load(Ordering::Acquire) {
-                return Err(ClusterError::Runtime("native rank cancelled".into()));
             }
             let remaining = request.timeout - started.elapsed().as_secs_f64();
             if remaining <= 0.0 {

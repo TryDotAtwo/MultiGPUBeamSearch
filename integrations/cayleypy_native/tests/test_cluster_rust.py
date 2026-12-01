@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -254,37 +255,81 @@ def test_torchrun_local_rank_flag_aliases_preserve_scheduler_assignment(tmp_path
     assert json.loads(log.read_text()) == ["1", "1", "2"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux rank CLI")
+def test_native_rank_cli_requires_shared_dir_value(tmp_path):
+    worker = subprocess.run(
+        [*rank_cli_args("native"), "--shared-dir", "--local-rank=1", "--", sys.executable, "-c", "pass"],
+        cwd=tmp_path, env=torch_env(0, 1, 1), capture_output=True, text=True, timeout=20,
+    )
+    assert worker.returncode != 0
+    assert "missing value for --shared-dir" in worker.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX SIGTERM semantics")
-@pytest.mark.parametrize("engine", RANK_CLI_ENGINES)
+@pytest.mark.parametrize("engine", [
+    *RANK_CLI_ENGINES,
+    pytest.param("native-group", marks=pytest.mark.skipif(
+        not hasattr(os, "pidfd_open"), reason="Linux pidfd needed to order process exits",
+    )),
+])
 def test_worker_sigterm_publishes_failure_and_reaps_child(tmp_path, engine):
+    signal_group = engine == "native-group"
+    if signal_group:
+        engine = "native"
     ready = tmp_path / "ready"
     terminated = tmp_path / "terminated"
     probe = """
-import pathlib, signal, sys, time
+import os, pathlib, signal, sys, time
 def stop(*_):
     pathlib.Path(sys.argv[2]).write_text('terminated')
     raise SystemExit(0)
 signal.signal(signal.SIGTERM, stop)
-pathlib.Path(sys.argv[1]).write_text('ready')
+ready = pathlib.Path(sys.argv[1])
+staging = ready.with_suffix(".tmp")
+staging.write_text(str(os.getpid()))
+staging.replace(ready)
 while True: time.sleep(.02)
 """
     worker = subprocess.Popen([*rank_cli_args(engine),
         "--shared-dir", str(tmp_path), "--", sys.executable,
         "-c", probe, str(ready), str(terminated)], env=torch_env(0, 1, 1),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=signal_group)
     try:
         deadline = time.monotonic() + 15
         while not ready.exists() and time.monotonic() < deadline and worker.poll() is None:
             time.sleep(.02)
         assert ready.exists(), worker.communicate(timeout=2) if worker.poll() is not None else "worker did not start"
-        worker.send_signal(signal.SIGTERM)
+        if signal_group:
+            # Torch Elastic signals the whole group. Resume the supervisor only
+            # once the child has exited successfully, to exercise the race.
+            pidfd = os.pidfd_open(int(ready.read_text()))
+            try:
+                worker.send_signal(signal.SIGSTOP)
+                _, status = os.waitpid(worker.pid, os.WUNTRACED)
+                assert os.WIFSTOPPED(status)
+                os.killpg(worker.pid, signal.SIGTERM)
+                poll = select.poll()
+                poll.register(pidfd, select.POLLIN)
+                assert poll.poll(5000), "the native child did not exit"
+                worker.send_signal(signal.SIGCONT)
+            finally:
+                os.close(pidfd)
+        else:
+            worker.send_signal(signal.SIGTERM)
         worker.communicate(timeout=10)
         assert worker.returncode == 128 + signal.SIGTERM
         assert terminated.read_text() == "terminated"
-        assert (tmp_path / "cluster-test/attempt-0/FAILED").is_file()
+        failure = tmp_path / "cluster-test/attempt-0/FAILED"
+        assert failure.is_file()
+        if engine == "native":
+            assert "native rank cancelled" in failure.read_text()
     finally:
         if worker.poll() is None:
-            worker.kill()
+            if signal_group:
+                os.killpg(worker.pid, signal.SIGKILL)
+            else:
+                worker.kill()
             worker.wait()
 
 def test_installed_rust_scheduler_rank_resolves_torchrun_and_slurm():
