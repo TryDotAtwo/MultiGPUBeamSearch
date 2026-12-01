@@ -666,17 +666,6 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             assert microbatch["derived_candidates_per_slot"] == (9 if selected else 6)
             assert result.native_metadata["execution_parameters"]["BEAM_B_MICRO"] == expected_rows
 
-    if pipeline_phase is None and bundle_case is None and not legacy_terminal:
-        monkeypatch.setenv("MGBS_TEST_CONTRADICTORY_TERMINAL", "1")
-        with pytest.raises(NativeBackendError, match="contradictory terminal paths"):
-            beam_search(graph, backend="native", native_options=search_options, **search)
-        assert len(rust_terminal_calls) == 3
-        bad_log, bad_start, bad_limit = rust_terminal_calls[-1]
-        assert bad_log not in result_logs and bad_start == list(contract.start) and bad_limit == 1
-        assert "puzzle_solved=0" in bad_log.read_text(encoding="utf-8")
-        assert not (bad_log.parent / "native-outcome.json").exists()
-        assert not (bad_log.parent / "adapter-result.json").exists()
-
     if pipeline_phase == "component_calibrated":
         if legacy_batch:
             assert not batch_projections
@@ -785,6 +774,17 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         assert rust_admissions == [[2, 1], [2, 1]]
         assert len(live_planners) == 2
         assert all(owner.exit_codes() == [0, 0] for owner, _ in live_planners)
+
+    if pipeline_phase is None and bundle_case is None and not legacy_terminal:
+        monkeypatch.setenv("MGBS_TEST_CONTRADICTORY_TERMINAL", "1")
+        with pytest.raises(NativeBackendError, match="contradictory terminal paths"):
+            beam_search(graph, backend="native", native_options=search_options, **search)
+        assert len(rust_terminal_calls) == 3
+        bad_log, bad_start, bad_limit = rust_terminal_calls[-1]
+        assert bad_log not in result_logs and bad_start == list(contract.start) and bad_limit == 1
+        assert "puzzle_solved=0" in bad_log.read_text(encoding="utf-8")
+        assert not (bad_log.parent / "native-outcome.json").exists()
+        assert not (bad_log.parent / "adapter-result.json").exists()
 
 
 def test_same_size_snapshot_mutation_is_error_not_fallback(configured):
