@@ -76,7 +76,8 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
 
 
 @pytest.mark.parametrize("pipeline_phase", [
-    None, "component_calibrated", "diagnostic_only", "downstream_failure", "maximum", "maximum_cached",
+    None, "component_calibrated", "diagnostic_only", "downstream_failure",
+    "maximum", "maximum_cached", "maximum_cached_legacy", "maximum_working_failure",
 ])
 def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     configured, monkeypatch, tmp_path, pipeline_phase,
@@ -114,8 +115,12 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     live_planners = []
     failed_downstream = pipeline_phase == 'downstream_failure'
     actual_admission = pipeline_phase in ('component_calibrated', 'downstream_failure')
-    maximum = pipeline_phase in ("maximum", "maximum_cached")
-    cached = pipeline_phase == "maximum_cached"
+    legacy_maximum = pipeline_phase == 'maximum_cached_legacy'
+    failed_reference = pipeline_phase == 'maximum_working_failure'
+    cached = pipeline_phase in ('maximum_cached', 'maximum_cached_legacy')
+    maximum = pipeline_phase == 'maximum' or cached or failed_reference
+    rust_maximum_calls = []
+    rust_maximum_launches = []
     rust_refinements = []
     rust_working = []
     if maximum:
@@ -123,6 +128,22 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         assert runtime_extension.WORKING_FRONTIER_VERSION == 1
         native_refine = runtime_extension.refine_maximum_frontier
         native_working = runtime_extension.choose_working_frontier
+        native_maximum = getattr(runtime_extension, 'prepare_maximum_solve_after_snapshot', None)
+        if not callable(native_maximum):
+            if os.environ.get('REQUIRE_RUST_MAXIMUM_PREPARATION') == '1':
+                pytest.fail('installed wheel lacks maximum-width Rust preparation')
+            pytest.skip('installed Rust maximum-width preparation required')
+
+        def observe_maximum(request, *providers):
+            rust_maximum_calls.append(json.loads(request))
+            response = native_maximum(request, *providers)
+            rust_maximum_launches.append((json.loads(response[0]), response[1]))
+            return response
+
+        if legacy_maximum:
+            monkeypatch.delattr(runtime_extension, 'prepare_maximum_solve_after_snapshot')
+        else:
+            monkeypatch.setattr(runtime_extension, 'prepare_maximum_solve_after_snapshot', observe_maximum)
 
         def observe_refinement(*args):
             result = native_refine(*args)
@@ -224,6 +245,8 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     measures = []
     admissions = []
     reference_widths = []
+    reference_failure_dirs = []
+    reference_failure = ValueError("working reference failed")
     if pipeline_phase is not None:
         beam = "max" if maximum else 11
         search_options = replace(search_options, autotune=True, calibration_discover_capacity=not maximum,
@@ -330,9 +353,11 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         elif maximum:
             def reference(contract, model, runtime, options, devices, runner, env, profile, width, run_dir):
                 reference_widths.append(width)
-                report = full_step(width, {12: 2.0, 6: 1.6}[width], "working-reference")
                 assert env["BEAM_B_MICRO"] == profile["environment"]["BEAM_B_MICRO"] == "10"
-                return report
+                if failed_reference:
+                    reference_failure_dirs.append(run_dir)
+                    raise reference_failure
+                return full_step(width, {12: 2.0, 6: 1.6}[width], "working-reference")
 
             monkeypatch.setattr(working_capacity, "measure_reference", reference)
 
@@ -346,6 +371,23 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         planner, run_dir = live_planners[0]
         assert planner.exit_codes() == [0, 0]
         assert not (run_dir / 'launcher.log').exists()
+        return
+
+    if failed_reference:
+        with pytest.raises(NativeBackendError, match="working reference failed") as raised:
+            beam_search(graph, backend="native", native_options=search_options, **search)
+        assert raised.value.__cause__ is reference_failure
+        assert len(rust_maximum_calls) == len(rust_refinements) == 1
+        assert not rust_maximum_launches and not rust_launches
+        assert reference_widths == [12]
+        assert len(reference_failure_dirs) == 1
+        run_dir = reference_failure_dirs[0]
+        evidence = json.loads((run_dir / "maximum-beam.json").read_text(encoding="utf-8"))
+        assert evidence["effective_beam"] == 24 and evidence["full_step_verified"] is True
+        assert evidence["capacity_scope"] == "full-step verified; efficiency unconfirmed"
+        assert evidence["working_capacity_failure"] == str(reference_failure)
+        assert "working_capacity" not in evidence
+        assert not (run_dir / "launcher.log").exists()
         return
 
     direct = beam_search(graph, backend="native", native_options=search_options, **search)
@@ -371,6 +413,10 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             if maximum:
                 assert result.native_metadata["requested_beam_width"] == "max"
                 assert capacity["full_step_boundary_beam"] == 24
+                assert capacity["effective_beam"] == effective_beam
+                assert capacity["execution_profile"] == {"BEAM_B_MICRO": "10"}
+                assert result.native_metadata["profile"]["pipeline_calibration"]["requested_beam_effective"] == effective_beam
+                assert result.native_metadata["profile"]["inference_calibration"]["signature"]["requested_beam_width"] == 24
                 assert capacity["inference_refinement"] == [
                     dict(beam=32, parent_batch=2, reserve_bytes=40, readmitted=True),
                     dict(beam=24, parent_batch=2, reserve_bytes=40, readmitted=False),
@@ -386,16 +432,22 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
 
     if maximum:
         assert len(rust_refinements) == 2
-        assert [request["beam_width"] for request, _ in rust_launches] == (
-            [24, 24] if cached else [24, 12, 24, 12]
-        )
-        for request, launch in rust_launches:
-            assert launch["command"][1:] == ["0", "1", str(request["beam_width"])]
-            if request["beam_width"] == 24:
+        if legacy_maximum:
+            assert not rust_maximum_calls
+            assert [request["beam_width"] for request, _ in rust_launches] == [24, 24]
+            launches = [(launch, request["beam_width"]) for request, launch in rust_launches]
+        else:
+            assert not rust_launches
+            assert len(rust_maximum_calls) == len(rust_maximum_launches) == 2
+            assert all(row["plan"]["calibration_beam_width"] == 1_048_576 for row in rust_maximum_calls)
+            launches = rust_maximum_launches
+        for launch, width in launches:
+            assert width == effective_beam
+            assert launch["command"][1:] == ["0", "1", str(width)]
+            if cached:
                 assert launch["applied_pipeline"]["environment"] == {"BEAM_B_MICRO": "10"}
                 assert launch["applied_pipeline"]["microbatch"]["derived_parent_batch"] == 3
             else:
-                assert request["pipeline"] is None
                 assert launch["applied_pipeline"] is None
         assert [row["signature"]["requested_beam_width"] for row in measures] == [1_048_576, 32, 24] * 2
         assert len(rust_working) == 2
@@ -409,18 +461,19 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
                 assert efficiency["reference"]["beam"] == 6
                 assert [row["tested_beam"] for row in efficiency["comparisons"]] == [24, 12]
         if cached:
+            assert not reference_widths
             return
         assert reference_widths == [12, 6] * 2
 
         marker = ValueError("working reference failed")
 
-        def failed_reference(*args):
+        def failed_provider(*args):
             raise marker
 
         with pytest.raises(ValueError, match="working reference failed") as raised:
             working_capacity.choose_working_capacity(
                 {"effective_beam": 24}, full_step(24, 5.0), measures[-1], tmp_path / "no-receipts",
-                measure=failed_reference,
+                measure=failed_provider,
             )
         assert raised.value is marker
 

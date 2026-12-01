@@ -215,13 +215,13 @@ fn apply_solve_pipeline(calibration: FixedSolvePipeline) -> Result<AppliedSolveP
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FixedPreparationRequest {
+pub struct SolvePreparationRequest {
     pub plan: PermutationSearchExecutionPlan,
     pub runner: String,
     pub forward_depth: u64,
 }
 
-pub enum FixedPreparationError<E> {
+pub enum SolvePreparationError<E> {
     Plan(String),
     Stage(E),
 }
@@ -230,12 +230,12 @@ pub enum FixedPreparationError<E> {
 /// ready. The admission lease is returned to its provider even if measuring
 /// downstream fails. A diagnostic may record capacity but cannot set width.
 pub fn prepare_fixed_solve<Lease, Receipt, E>(
-    request: FixedPreparationRequest,
+    request: SolvePreparationRequest,
     diagnostic: impl FnOnce(u64) -> Result<(), E>,
     admit: impl FnOnce(u64) -> Result<Lease, E>,
     measure: impl FnOnce(u64, &Lease) -> Result<(FixedSolvePipeline, Receipt), E>,
     release: impl FnOnce(Lease) -> Result<(), E>,
-) -> Result<(FixedSolveLaunch, Option<Receipt>), FixedPreparationError<E>> {
+) -> Result<(FixedSolveLaunch, Option<Receipt>), SolvePreparationError<E>> {
     use PermutationSearchPhase::*;
     let phases = &request.plan.phases;
     if request.plan.schema_version != EXECUTION_PLAN_SCHEMA_VERSION
@@ -244,17 +244,17 @@ pub fn prepare_fixed_solve<Lease, Receipt, E>(
             | [InferenceCalibration, PipelineCalibration, Execute]
             | [InferenceCalibration, CapacityDiscovery, PipelineCalibration, Execute])
     {
-        return Err(FixedPreparationError::Plan("invalid fixed-width preparation phases".into()));
+        return Err(SolvePreparationError::Plan("invalid fixed-width preparation phases".into()));
     }
     let width = request.plan.calibration_beam_width;
     if phases.contains(&CapacityDiscovery) {
-        diagnostic(width).map_err(FixedPreparationError::Stage)?;
+        diagnostic(width).map_err(SolvePreparationError::Stage)?;
     }
     let (pipeline, receipt) = if phases.contains(&PipelineCalibration) {
-        let lease = admit(width).map_err(FixedPreparationError::Stage)?;
+        let lease = admit(width).map_err(SolvePreparationError::Stage)?;
         let measured = measure(width, &lease);
-        release(lease).map_err(FixedPreparationError::Stage)?;
-        let (pipeline, receipt) = measured.map_err(FixedPreparationError::Stage)?;
+        release(lease).map_err(SolvePreparationError::Stage)?;
+        let (pipeline, receipt) = measured.map_err(SolvePreparationError::Stage)?;
         (Some(pipeline), Some(receipt))
     } else {
         (None, None)
@@ -265,8 +265,65 @@ pub fn prepare_fixed_solve<Lease, Receipt, E>(
         beam_width: width,
         pipeline,
     })
-    .map_err(FixedPreparationError::Plan)?;
+    .map_err(SolvePreparationError::Plan)?;
     Ok((launch, receipt))
+}
+
+/// Run the maximum-width stages using the measured full-step profile before
+/// comparing working frontiers. The selected working width owns the command.
+pub fn prepare_maximum_solve<Admitted, Pipeline, Selected, E>(
+    request: SolvePreparationRequest,
+    bootstrap: impl FnOnce() -> Result<Admitted, E>,
+    refine: impl FnOnce(Admitted) -> Result<(u64, Admitted), E>,
+    measure: impl FnOnce(u64, &Admitted) -> Result<(FixedSolvePipeline, Pipeline), E>,
+    working: impl FnOnce(
+        u64,
+        Admitted,
+        Pipeline,
+        Option<&AppliedSolvePipeline>,
+    ) -> Result<(u64, Selected), E>,
+) -> Result<(FixedSolveLaunch, u64, Selected), SolvePreparationError<E>> {
+    use PermutationSearchPhase::*;
+    if request.plan.schema_version != EXECUTION_PLAN_SCHEMA_VERSION
+        || !matches!(request.plan.phases.as_slice(), [
+            InferenceCalibration,
+            MaximumFrontierSearch,
+            PipelineCalibration,
+            WorkingCapacitySelection,
+            Execute,
+        ])
+    {
+        return Err(SolvePreparationError::Plan("invalid maximum-width preparation phases".into()));
+    }
+    let admitted = bootstrap().map_err(SolvePreparationError::Stage)?;
+    let (boundary, admitted) = refine(admitted).map_err(SolvePreparationError::Stage)?;
+    let (profile, measured) = measure(boundary, &admitted).map_err(SolvePreparationError::Stage)?;
+    let initial = resolve_fixed_solve_launch(FixedSolveLaunchRequest {
+        runner: request.runner.clone(),
+        forward_depth: request.forward_depth,
+        beam_width: boundary,
+        pipeline: Some(profile),
+    })
+    .map_err(SolvePreparationError::Plan)?;
+    let (width, selected) = working(boundary, admitted, measured, initial.applied_pipeline.as_ref())
+        .map_err(SolvePreparationError::Stage)?;
+    if width > boundary {
+        return Err(SolvePreparationError::Plan(
+            "working width exceeds admitted maximum".into(),
+        ));
+    }
+    let launch = if width == boundary {
+        initial
+    } else {
+        resolve_fixed_solve_launch(FixedSolveLaunchRequest {
+            runner: request.runner,
+            forward_depth: request.forward_depth,
+            beam_width: width,
+            pipeline: None,
+        })
+        .map_err(SolvePreparationError::Plan)?
+    };
+    Ok((launch, width, selected))
 }
 
 #[cfg(test)]

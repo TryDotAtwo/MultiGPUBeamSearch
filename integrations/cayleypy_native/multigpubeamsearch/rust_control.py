@@ -1017,6 +1017,17 @@ def prepare_fixed_solve_after_snapshot(request, *, discovery, admit, tune):
     return json.loads(launch), reports
 
 
+def prepare_maximum_solve_after_snapshot(request, *, bootstrap, refine, tune, working):
+    from .calibration_session import _rust_probe_runtime
+
+    prepare = getattr(_rust_probe_runtime(), "prepare_maximum_solve_after_snapshot", None)
+    if not callable(prepare):
+        return None
+    launch, width, reports = prepare(json.dumps(request, allow_nan=False),
+                                     bootstrap, refine, tune, working)
+    return json.loads(launch), width, reports
+
+
 def refine_maximum_frontier(capacity, previous, tune, discover, max_rounds):
     """Use the Rust maximum-width controller when the installed wheel exports it."""
     from operator import index

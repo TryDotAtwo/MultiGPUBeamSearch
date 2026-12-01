@@ -1,3 +1,8 @@
+## 2026-12-01 - Prepare maximum-width permutation solves under the Rust phase plan
+
+- Run bootstrap, exact inference refinement, the measured full step and the working-width comparison in the Rust-controlled order. Rebuild the solve command at the selected width while retaining the measured profile.
+- Verify fresh and cached working-frontier selection, the older wheel route and failure evidence at the public prepared search entry.
+
 ## 2026-12-01 - Prepare fixed-width permutation solves under the Rust phase plan
 
 - Carry the requested width through diagnostic capacity, retained inference admission, downstream tuning and solve command selection. Hold the admitted planner across downstream measurement and close it on either outcome.
