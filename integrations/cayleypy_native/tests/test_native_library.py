@@ -13,6 +13,8 @@ from multigpubeamsearch.options import NativeOptions
 
 def fixture(tmp_path, monkeypatch):
     from multigpubeamsearch import native_library
+    # These fixtures intercept the legacy Python command and ABI adapters.
+    monkeypatch.setattr(native_library, 'extension', lambda: SimpleNamespace())
     source = tmp_path / 'source'
     (source / 'src').mkdir(parents=True)
     (source / 'CMakeLists.txt').write_text('cmake')

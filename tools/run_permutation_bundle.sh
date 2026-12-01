@@ -33,7 +33,7 @@ collect_results() {
     cp -- "$run_dir/$report" "$results/" || return
   fi
   for path in \
-    "$run_dir"/permutation-cache/runs/*/{cmake-configure.log,cmake-build.log,native.log,resident-protocol.log,adapter-error.json} \
+    "$run_dir"/permutation-cache/runs/*/{cmake-configure.log,cmake-build.log,native-library-configure.log,native-library-build.log,native-library-abi.log,native-library-abi.json,native.log,resident-protocol.log,adapter-error.json} \
     "$run_dir"/permutation-cache/runs/*/resident-session/bootstrap-*.log \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-torchrun.log \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-status/rank-*.json \

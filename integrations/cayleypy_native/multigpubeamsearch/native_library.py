@@ -107,8 +107,6 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
     worker = worker_executable().resolve()
     _check_inputs(options, metadata, programs, worker)
     target = 'beam_native_libtorch' if resolved_backend == 'libtorch' or model.backend != 'mlp' else 'beam_native'
-    library = build_dir / f'lib{target}.so'
-    sidecar = build_dir / 'native-library-build.json'
     specification = dict(abi_version=1, target=target, runner_build_key=metadata.get('build_key'),
                          runner_sha256=metadata['binary_sha256'], worker_sha256=file_sha256(worker),
                          shape=metadata['shape'], backend=model.backend,
@@ -118,16 +116,64 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
                          torch=metadata.get('torch'))
     if options.experimental_index_sort:
         specification['experimental_index_sort'] = True
-    untraced_specification = dict(specification)
     if trace:
         specification['acceptance_rank_trace'] = True
+
+    def configuration(directory):
+        env = child_environment((), run_dir)
+        env['CXX'], env['CUDACXX'] = programs['cxx'], programs['nvcc']
+        env['TORCH_CUDA_ARCH_LIST'] = ';'.join(f'{sm // 10}.{sm % 10}' for sm in metadata['cuda_architectures'])
+        command = configure_command(
+            options.source_dir, Path(directory), options.cutlass_dir,
+            contract, model.backend, tuple(metadata['cuda_architectures']), programs,
+            nccl=metadata['nccl'], inference_backend=resolved_backend,
+            calibration=bool(metadata.get('calibration_binary_name')),
+            experimental_index_sort=options.experimental_index_sort,
+            acceptance_rank_trace=trace,
+        )
+        return command, env
+
+    def recheck_inputs():
+        _check_inputs(options, metadata, programs, worker)
+
+    try:
+        ensure = getattr(extension(), 'ensure_managed_library', None)
+    except NativeUnavailable:
+        ensure = None
+    if callable(ensure):
+        request = json.dumps(dict(
+            runner=str(runner), worker=str(worker), run_dir=str(run_dir),
+            specification=specification, build_jobs=options.build_jobs,
+            timeout_seconds=options.build_timeout_seconds,
+            inspection_environment=child_environment((), run_dir),
+        ))
+        try:
+            library, receipt = ensure(request, configuration, recheck_inputs)
+        except (NativeUnavailable, NativeBackendError):
+            raise
+        except (RuntimeError, ValueError) as error:
+            raise NativeBackendError(str(error)) from error
+        return library, json.loads(receipt)
+
+    return _ensure_native_library_legacy(
+        runner, worker, run_dir, specification, options, configuration, recheck_inputs,
+    )
+
+
+def _ensure_native_library_legacy(runner, worker, run_dir, specification, options, configuration, recheck_inputs):
+    build_dir = runner.parent
+    target = specification['target']
+    library = build_dir / f'lib{target}.so'
+    sidecar = build_dir / 'native-library-build.json'
+    untraced_specification = dict(specification)
+    trace = untraced_specification.pop('acceptance_rank_trace', False)
 
     def validated(receipt):
         if not isinstance(receipt, dict) or receipt.get('schema_version') != 1 or receipt.get('specification') != specification:
             raise NativeBackendError('native library metadata does not match the requested build')
         if not library.is_file() or receipt.get('library_sha256') != file_sha256(library):
             raise NativeBackendError('native library SHA256 differs from its build metadata')
-        if _inspect(worker, library, metadata['shape'], run_dir) != receipt.get('layout'):
+        if _inspect(worker, library, specification['shape'], run_dir) != receipt.get('layout'):
             raise NativeBackendError('native library layout differs from its build metadata')
         if file_sha256(worker) != specification['worker_sha256'] or file_sha256(library) != receipt['library_sha256']:
             raise NativeBackendError('native library or worker changed during ABI inspection')
@@ -159,26 +205,18 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
         result = cached()
         if result is not None:
             return result
-        env = child_environment((), run_dir)
-        env['CXX'], env['CUDACXX'] = programs['cxx'], programs['nvcc']
-        env['TORCH_CUDA_ARCH_LIST'] = ';'.join(f'{sm // 10}.{sm % 10}' for sm in metadata['cuda_architectures'])
-        run_process(configure_command(options.source_dir, build_dir, options.cutlass_dir,
-                                      contract, model.backend, tuple(metadata['cuda_architectures']), programs,
-                                      nccl=metadata['nccl'], inference_backend=resolved_backend,
-                                      calibration=bool(metadata.get('calibration_binary_name')),
-                                      experimental_index_sort=options.experimental_index_sort,
-                                      acceptance_rank_trace=trace),
-                    cwd=run_dir, env=env, timeout=options.build_timeout_seconds,
+        command, env = configuration(build_dir)
+        run_process(command, cwd=run_dir, env=env, timeout=options.build_timeout_seconds,
                     log_path=run_dir / 'native-library-configure.log')
-        run_process([programs['cmake'], '--build', str(build_dir), '--target', target,
+        run_process([command[0], '--build', str(build_dir), '--target', target,
                      '--parallel', str(options.build_jobs)], cwd=run_dir, env=env,
                     timeout=options.build_timeout_seconds, log_path=run_dir / 'native-library-build.log')
-        _check_inputs(options, metadata, programs, worker)
+        recheck_inputs()
         if file_sha256(worker) != specification['worker_sha256'] or file_sha256(runner) != specification['runner_sha256']:
             raise NativeBackendError('worker or runner changed during native library build')
         if not library.is_file():
             raise NativeBackendError('native build did not produce the requested shared library')
-        layout = _inspect(worker, library, metadata['shape'], run_dir)
+        layout = _inspect(worker, library, specification['shape'], run_dir)
         receipt = dict(schema_version=1, specification=specification, library_sha256=file_sha256(library), layout=layout)
         temporary = build_dir / 'native-library-build.json.tmp'
         temporary.write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')

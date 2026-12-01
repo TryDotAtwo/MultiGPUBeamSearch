@@ -544,12 +544,16 @@ impl LocalOwnedChild {
     }
 
     /// Launch with one open file shared by stdout and stderr and null stdin.
-    pub(crate) fn launch_to_log(mut command: Command, path: &Path) -> io::Result<Self> {
+    pub(crate) fn launch_to_log(command: Command, path: &Path) -> io::Result<Self> {
         let log = File::create(path)?;
+        Self::launch_with_output(command, log.try_clone()?, log)
+    }
+
+    fn launch_with_output(mut command: Command, stdout: File, stderr: File) -> io::Result<Self> {
         command
             .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log));
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -625,6 +629,18 @@ pub fn run_logged_command(
     log_path: &Path,
     cancel: &AtomicBool,
 ) -> Result<f64> {
+    run_command_output(command, cwd, environment, timeout_seconds, log_path, None, cancel)
+}
+
+pub(crate) fn run_command_output(
+    command: &[String],
+    cwd: &Path,
+    environment: &BTreeMap<String, String>,
+    timeout_seconds: f64,
+    log_path: &Path,
+    stdout_path: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<f64> {
     let Some((program, arguments)) = command.split_first() else {
         return Err(ClusterError::Invalid("empty native process command".into()));
     };
@@ -662,7 +678,13 @@ pub fn run_logged_command(
             log_path.display()
         ))
     };
-    let mut child = LocalOwnedChild::launch_to_log(process, log_path).map_err(execute_error)?;
+    let mut child = match stdout_path {
+        Some(path) => File::create(path).and_then(|stdout| {
+            LocalOwnedChild::launch_with_output(process, stdout, File::create(log_path)?)
+        }),
+        None => LocalOwnedChild::launch_to_log(process, log_path),
+    }
+    .map_err(execute_error)?;
     let result = child
         .wait_before(deadline, cancel)
         .map_err(execute_error)

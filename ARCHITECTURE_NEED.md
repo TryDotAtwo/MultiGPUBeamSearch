@@ -1,6 +1,12 @@
+## Rust-managed resident CUDA library builds — 2026-12-02
+
+The resident session adapter passes the verified runner and worker, library specification, and build settings to Rust. Rust owns the per-library cache and lock, CMake command sequence, ABI inspection and receipt. The inspection runs in a separate Rust worker, with JSON stdout and a diagnostic stderr log, and checks the library and worker digests across the inspection. The trace upgrade and compatibility path for older extensions remain supported.
+
+The installed CPU fixture checks both the Rust and compatibility paths, including cache reuse, trace upgrade, layout failure and modified library bytes. Compiling and inspecting the CUDA library on a hosted CPU runner qualifies the binary and ABI for the tested architecture. The physical search and NCCL checks are separate.
+
 ## Rust-managed permutation runner builds — 2026-12-02
 
-The public runtime preparation path hands the managed CUDA runner build to Rust as one transaction. Rust hashes the existing canonical build specification, owns the per-key build lock, supervises CMake configure and build, and atomically publishes the verified executable digests. The Python adapter still observes the toolchain, generates configure arguments and validates the existing runner contract. Explicit prebuilt runners and older wheels keep their current paths. The separate resident shared library build remains in the Python adapter.
+The public runtime preparation path hands the managed CUDA runner build to Rust as one transaction. Rust hashes the existing canonical build specification, owns the per-key build lock, supervises CMake configure and build, and atomically publishes the verified executable digests. The Python adapter still observes the toolchain, generates configure arguments and validates the existing runner contract. Explicit prebuilt runners and older wheels keep their current paths.
 
 The installed CPU fixture exercises the preparation entry with synthetic CMake commands and checks timeout cleanup, a successful retry, cache reuse and rejection of a changed executable. This covers build orchestration. Physical CUDA/NCCL search remains a separate acceptance step.
 

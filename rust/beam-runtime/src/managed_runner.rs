@@ -24,7 +24,23 @@ pub struct Configure {
     pub environment: BTreeMap<String, String>,
 }
 
-struct BuildLock(PathBuf);
+pub(crate) struct BuildLock(PathBuf);
+
+impl BuildLock {
+    pub(crate) fn acquire(path: PathBuf, operation: &str) -> crate::Result<Self> {
+        fs::create_dir(&path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                message(format!(
+                    "{operation} is already active or has a retained lock: {}",
+                    path.display()
+                ))
+            } else {
+                error.into()
+            }
+        })?;
+        Ok(Self(path))
+    }
+}
 
 impl Drop for BuildLock {
     fn drop(&mut self) {
@@ -34,6 +50,57 @@ impl Drop for BuildLock {
 
 fn message(value: impl Into<String>) -> Error {
     Error::Message(value.into())
+}
+
+pub(crate) struct CmakeBuild<'a> {
+    pub directory: &'a Path,
+    pub run_dir: &'a Path,
+    pub build_jobs: u32,
+    pub timeout_seconds: f64,
+    pub log_stem: &'a str,
+}
+
+impl CmakeBuild<'_> {
+    pub fn run<'target>(
+        &self,
+        configure: Configure,
+        targets: impl IntoIterator<Item = &'target str>,
+        cancel: &AtomicBool,
+    ) -> crate::Result<()> {
+        let Configure {
+            command,
+            environment,
+        } = configure;
+        let cmake = command
+            .first()
+            .ok_or_else(|| message("empty native process command"))?;
+        let run = |argv: &[String], phase: &str| {
+            cluster::run_logged_command(
+                argv,
+                self.run_dir,
+                &environment,
+                self.timeout_seconds,
+                &self.run_dir.join(format!("{}-{phase}.log", self.log_stem)),
+                cancel,
+            )
+            .map_err(|error| message(error.to_string()))
+        };
+        run(&command, "configure")?;
+        let directory_argument = self
+            .directory
+            .to_str()
+            .ok_or_else(|| message("native build directory is not valid UTF-8"))?;
+        let mut build = vec![
+            cmake.clone(),
+            "--build".into(),
+            directory_argument.into(),
+            "--target".into(),
+        ];
+        build.extend(targets.into_iter().map(str::to_owned));
+        build.extend(["--parallel".into(), self.build_jobs.to_string()]);
+        run(&build, "build")?;
+        Ok(())
+    }
 }
 
 pub fn ensure<E: From<Error>>(
@@ -89,56 +156,25 @@ pub fn ensure<E: From<Error>>(
     }
 
     fs::create_dir_all(&root).map_err(Error::from)?;
-    let lock = root.join(format!("{key}.lock"));
-    fs::create_dir(&lock).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            message(format!(
-                "native build is already active or has a retained lock: {}",
-                lock.display()
-            ))
-        } else {
-            error.into()
-        }
-    })?;
-    let _lock = BuildLock(lock);
+    let _lock = BuildLock::acquire(root.join(format!("{key}.lock")), "native build")?;
     // Another builder may have committed between the initial lookup and the lock.
     if receipt.is_file() {
         return validate();
     }
 
     fs::create_dir_all(&directory).map_err(Error::from)?;
-    let Configure {
-        command,
-        environment,
-    } = configure(&directory)?;
-    let cmake = command
-        .first()
-        .ok_or_else(|| message("empty native process command"))?;
-    let run = |argv: &[String], log_name: &str| {
-        cluster::run_logged_command(
-            argv,
-            &request.run_dir,
-            &environment,
-            request.timeout_seconds,
-            &request.run_dir.join(log_name),
-            cancel,
-        )
-        .map_err(|error| message(error.to_string()))
-    };
-    run(&command, "cmake-configure.log")?;
-    let directory_argument = directory
-        .to_str()
-        .ok_or_else(|| message("native build directory is not valid UTF-8"))?;
-    let mut build = vec![
-        cmake.clone(),
-        "--build".into(),
-        directory_argument.into(),
-        "--target".into(),
-        target.into(),
-    ];
-    build.extend(calibration_target.map(str::to_owned));
-    build.extend(["--parallel".into(), request.build_jobs.to_string()]);
-    run(&build, "cmake-build.log")?;
+    CmakeBuild {
+        directory: &directory,
+        run_dir: &request.run_dir,
+        build_jobs: request.build_jobs,
+        timeout_seconds: request.timeout_seconds,
+        log_stem: "cmake",
+    }
+    .run(
+        configure(&directory)?,
+        std::iter::once(target).chain(calibration_target),
+        cancel,
+    )?;
 
     recheck_inputs()?;
     if !runner.is_file() {

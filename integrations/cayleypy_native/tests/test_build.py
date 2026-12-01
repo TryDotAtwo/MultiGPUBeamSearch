@@ -257,9 +257,23 @@ def test_build_prerequisites_do_not_download_missing_source(tmp_path):
         prerequisites(NativeOptions(source_dir=tmp_path, cache_dir=tmp_path / "cache"))
     assert list(tmp_path.iterdir()) == []
 
-def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monkeypatch):
-    from multigpubeamsearch import native_library
+@pytest.mark.parametrize("managed", ["legacy", "rust"])
+def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monkeypatch, managed):
+    import os
+    from multigpubeamsearch import native_library, rust_control
     from multigpubeamsearch.options import NativeOptions
+
+    if managed == "rust":
+        try:
+            extension = rust_control.extension()
+        except NativeUnavailable:
+            extension = None
+        if not callable(getattr(extension, "ensure_managed_library", None)):
+            if os.environ.get("REQUIRE_RUST_BUILD_SUPERVISOR") == "1":
+                pytest.fail("the installed extension lacks the Rust managed library build")
+            pytest.skip("requires the installed Rust managed library build")
+    else:
+        monkeypatch.setattr(native_library, "extension", lambda: SimpleNamespace())
 
     directory = tmp_path / "cmake"
     directory.mkdir()
@@ -267,7 +281,22 @@ def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monk
     runner = directory / "production_runner"
     runner.write_bytes(b"runner")
     worker = tmp_path / "worker"
-    worker.write_bytes(b"worker")
+    worker.write_text(f"#!{sys.executable}\n" + """
+import json
+import os
+from pathlib import Path
+import sys
+
+assert sys.argv[1:] == ["--native-abi-info"]
+assert Path(os.environ["BEAM_NATIVE_LIBRARY"]).is_file()
+print("synthetic ABI diagnostic", file=sys.stderr)
+print(json.dumps(dict(
+    abi_version=1, state_len=88, storage_len=96, state_alignment=16, move_count=24,
+    candidate_bytes=32, candidate_alignment=16 if os.getenv("MGBS_TEST_BAD_ABI") else 32,
+    hash_bytes=16, hash_alignment=16,
+)))
+""")
+    worker.chmod(0o700)
     library = directory / "libbeam_native.so"
     graph = contract()
     model = SimpleNamespace(backend="mlp")
@@ -278,22 +307,37 @@ def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monk
         cutlass_digest="cutlass", toolchain={"identity": "test"},
         nccl={"include_dir": "nccl-header", "library": "nccl-library"},
     )
-    programs = dict(cmake="cmake", cxx="c++", nvcc="nvcc")
+    cmake = tmp_path / "cmake-fixture"
+    cmake.write_text(f"#!{sys.executable}\n" + """
+import json
+from pathlib import Path
+import sys
+
+argv = sys.argv[1:]
+with Path("commands.jsonl").open("a") as stream:
+    stream.write(json.dumps(argv) + "\\n")
+if argv[0] == "--build":
+    target = argv[argv.index("--target") + 1]
+    assert target == "beam_native"
+    Path(argv[1], f"lib{target}.so").write_bytes(Path("commands.jsonl").read_bytes())
+else:
+    assert argv[0] == "-S"
+""")
+    cmake.chmod(0o700)
+    programs = dict(cmake=str(cmake), cxx="c++", nvcc="nvcc")
     monkeypatch.setattr(native_library, "validate_runner", lambda *args: metadata)
     monkeypatch.setattr(native_library, "prerequisites", lambda *args: programs)
     monkeypatch.setattr(native_library, "worker_executable", lambda: worker)
     monkeypatch.setattr(native_library, "_check_inputs", lambda *args: None)
-    monkeypatch.setattr(native_library, "_inspect", lambda *args: {"abi_version": 1})
+    if managed == "rust":
+        def unexpected(*args, **kwargs):
+            pytest.fail("the Rust build must own CMake, cache and ABI inspection")
+        monkeypatch.setattr(native_library, "_ensure_native_library_legacy", unexpected)
+        monkeypatch.setattr(native_library, "run_process", unexpected)
+        monkeypatch.setattr(native_library, "_inspect", unexpected)
 
-    commands = []
-
-    def run(command, **kwargs):
-        commands.append(command)
-        if "--build" in command:
-            assert command[command.index("--target") + 1] == "beam_native"
-            library.write_bytes(str(commands[-2]).encode())
-
-    monkeypatch.setattr(native_library, "run_process", run)
+    def commands():
+        return [json.loads(line) for line in (tmp_path / "logs/commands.jsonl").read_text().splitlines()]
 
     def ensure():
         return native_library.ensure_native_library(
@@ -302,10 +346,10 @@ def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monk
 
     cached_path, earlier = ensure()
     assert cached_path == library
-    assert "-DBEAM_DEBUG_DEPTH_FLOW_TRACE=OFF" in commands[0]
+    assert "-DBEAM_DEBUG_DEPTH_FLOW_TRACE=OFF" in commands()[0]
     assert "acceptance_rank_trace" not in earlier["specification"]
     assert ensure()[1] == earlier
-    assert len(commands) == 2
+    assert len(commands()) == 2
 
     monkeypatch.setenv("MGBS_ACCEPTANCE_RANK_TRACE", "1")
     monkeypatch.setenv("MGBS_ACCEPTANCE_RUN_ID", "installed-build")
@@ -316,10 +360,21 @@ def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monk
         ensure()
     metadata["acceptance_rank_trace"] = True
     _, traced = ensure()
-    assert "-DBEAM_DEBUG_DEPTH_FLOW_TRACE=ON" in commands[2]
+    assert "-DBEAM_DEBUG_DEPTH_FLOW_TRACE=ON" in commands()[2]
     assert traced["specification"]["acceptance_rank_trace"] is True
     assert traced["library_sha256"] != earlier["library_sha256"]
-    assert ensure()[1] == traced and len(commands) == 4
+    assert ensure()[1] == traced and len(commands()) == 4
+
+    monkeypatch.setenv("MGBS_TEST_BAD_ABI", "1")
+    with pytest.raises(NativeBackendError, match="layout mismatch"):
+        ensure()
+    monkeypatch.delenv("MGBS_TEST_BAD_ABI")
+    assert ensure()[1] == traced and len(commands()) == 4
+
+    library.write_bytes(b"tampered library")
+    with pytest.raises(NativeBackendError, match="SHA256"):
+        ensure()
+    assert len(commands()) == 4
 
 
 

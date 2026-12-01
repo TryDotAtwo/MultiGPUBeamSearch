@@ -1,3 +1,8 @@
+## 2026-12-02 - Build and admit the resident CUDA library in Rust
+
+- Use the managed runner's Rust CMake and process supervision for the resident shared library. Preserve its cache path, receipt, trace upgrade, target names and older-wheel compatibility.
+- Inspect the library in a separate worker under Rust supervision. Separate stdout JSON from stderr, validate layout and bind worker and library bytes before publishing the build receipt. The installed fixture checks trace upgrade, cache reuse, bad layouts and tampered library bytes.
+
 ## 2026-12-02 - Give Rust ownership of the managed CUDA runner build
 
 - Use one Rust transaction for the managed runner cache key and admission, build lock, supervised CMake configure and build, executable digests and atomic receipt. Preserve the existing cache key bytes, CMake options, receipt fields and command logs.

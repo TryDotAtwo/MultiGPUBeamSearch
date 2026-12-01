@@ -20,6 +20,7 @@ pub mod inference_admission;
 pub mod inference_backend;
 pub mod inference_job;
 pub mod inference_tuning;
+pub mod managed_library;
 pub mod managed_runner;
 pub mod maximum_beam;
 pub mod microbatch;
