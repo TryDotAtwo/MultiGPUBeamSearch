@@ -180,6 +180,7 @@ jobs:
           REQUIRE_RUST_PUBLIC_CALIBRATION_STATS: "1"
           REQUIRE_RUST_FIXED_PREPARATION: "1"
           REQUIRE_RUST_MAXIMUM_PREPARATION: "1"
+          REQUIRE_RUST_PUBLIC_INFERENCE_ADMISSION: "1"
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"

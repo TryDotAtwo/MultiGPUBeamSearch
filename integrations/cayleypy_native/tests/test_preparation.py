@@ -76,7 +76,7 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
 
 
 @pytest.mark.parametrize("pipeline_phase", [
-    None, "component_calibrated", "diagnostic_only", "downstream_failure",
+    None, "component_calibrated", "diagnostic_only", "downstream_failure", "fatal_admission",
     "maximum", "maximum_cached", "maximum_cached_legacy", "maximum_working_failure",
 ])
 def test_installed_public_prepared_runner_uses_rust_local_supervisor(
@@ -114,7 +114,32 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     rust_preparations = []
     live_planners = []
     failed_downstream = pipeline_phase == 'downstream_failure'
-    actual_admission = pipeline_phase in ('component_calibrated', 'downstream_failure')
+    fatal_admission = pipeline_phase == 'fatal_admission'
+    actual_admission = pipeline_phase in ('component_calibrated', 'downstream_failure', 'fatal_admission')
+    rust_admissions = []
+    diagnostic_runs = []
+    if actual_admission:
+        native_admit = getattr(runtime_extension, 'admit_public_inference', None)
+        if not callable(native_admit):
+            if os.environ.get('REQUIRE_RUST_PUBLIC_INFERENCE_ADMISSION') == '1':
+                pytest.fail('installed wheel lacks Rust inference admission')
+            pytest.skip('installed Rust inference admission required')
+
+        def observe_admission(candidates, admit, rejected_type):
+            attempted = []
+            rust_admissions.append(attempted)
+            def attempt(candidate):
+                attempted.append(candidate['parent_batch'])
+                return admit(candidate)
+            return native_admit(candidates, attempt, rejected_type)
+
+        def unexpected_admission_fallback(*args):
+            pytest.fail('installed Rust inference admission fell back to Python')
+
+        monkeypatch.setattr(runtime_extension, 'admit_public_inference', observe_admission)
+        monkeypatch.setattr(inference_admission, '_admit_python', unexpected_admission_fallback)
+    if fatal_admission:
+        monkeypatch.setenv('BEAM_FIXTURE_INVALID_ADMISSION', '1')
     legacy_maximum = pipeline_phase == 'maximum_cached_legacy'
     failed_reference = pipeline_phase == 'maximum_working_failure'
     cached = pipeline_phase in ('maximum_cached', 'maximum_cached_legacy')
@@ -189,7 +214,10 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "        request = json.loads(line)\n"
             "        assert request['beam'] == 11\n"
             "        if batch == 2 and rank == 1:\n"
-            "            row = dict(capacity_rejected=True, reason='required=12 available=11')\n"
+            "            if os.environ.get('BEAM_FIXTURE_INVALID_ADMISSION') == '1':\n"
+            "                row = dict(admitted=False)\n"
+            "            else:\n"
+            "                row = dict(capacity_rejected=True, reason='required=12 available=11')\n"
             "        else:\n"
             "            row = dict(admitted=True, plan=dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=11, "
             "BEAM_WIDTH_ALIGNMENT=1, WORLD_SIZE=2, LOCAL_RANK=rank, B_MICRO=batch*3, SHARD_COUNT=1, "
@@ -293,6 +321,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
                 return capacity
             # Run on a detached diagnostic environment and report a different width.
             env["BEAM_TEST_DIAGNOSTIC_MARKER"] = "1"
+            diagnostic_runs.append(args[5])
             return dict(effective_beam=23, profile={"BEAM_TEST_DIAGNOSTIC_MARKER": "1"})
 
         def admit(contract, model, runtime, options, devices, width, run_dir, env, runner, calibration,
@@ -363,10 +392,24 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
 
     search = dict(predictor=prepared.model, start_state=start, beam_width=beam, max_steps=1, return_path=True)
     measurement_failure = ValueError("downstream fixture measurement failed")
+    if fatal_admission:
+        with pytest.raises(RuntimeError, match="native planner returned invalid admission receipt") as raised:
+            beam_search(graph, backend="native", native_options=search_options, **search)
+        assert type(raised.value) is RuntimeError
+        assert rust_admissions == [[2]] and not live_planners
+        assert len(diagnostic_runs) == 1
+        run_dir = diagnostic_runs[0]
+        admission_dir = run_dir / 'inference-admission'
+        assert all((admission_dir / '2' / f'closed-{rank}').is_file() for rank in (0, 1))
+        assert not (admission_dir / '1').exists()
+        assert not (run_dir / 'launcher.log').exists()
+        return
+
     if failed_downstream:
         with pytest.raises(ValueError, match="downstream fixture measurement failed") as raised:
             beam_search(graph, backend="native", native_options=search_options, **search)
         assert raised.value is measurement_failure
+        assert rust_admissions == [[2, 1]]
         assert len(live_planners) == 1
         planner, run_dir = live_planners[0]
         assert planner.exit_codes() == [0, 0]
@@ -520,6 +563,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         assert launch["command"][1:] == ["0", "1", str(beam)]
         assert (launch["applied_pipeline"] is not None) is (pipeline_phase == "component_calibrated")
     if actual_admission:
+        assert rust_admissions == [[2, 1], [2, 1]]
         assert len(live_planners) == 2
         assert all(owner.exit_codes() == [0, 0] for owner, _ in live_planners)
 

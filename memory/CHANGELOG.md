@@ -1,3 +1,8 @@
+## 2026-12-01 - Own measured inference admission retry in Rust
+
+- Use the same capacity-only retry loop for public retained inference and the Rust-native calibration path. Keep the public measured order, reserves, receipt format and admitted rank cohort.
+- Exercise the public fixed-width path with both a capacity rejection and an invalid rank receipt. An invalid receipt closes the rank group and stops before retry or solve.
+
 ## 2026-12-01 - Prepare maximum-width permutation solves under the Rust phase plan
 
 - Run bootstrap, exact inference refinement, the measured full step and the working-width comparison in the Rust-controlled order. Rebuild the solve command at the selected width while retaining the measured profile.

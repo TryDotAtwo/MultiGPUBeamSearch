@@ -78,6 +78,35 @@ pub fn capacity_seed(data: &Value, max_batch: u64) -> Result<Value> {
         "unconstrained_batch":data["parent_batch"]});
     Ok(result)
 }
+pub enum AdmissionOutcome<T> {
+    Accepted(T),
+    CapacityRejected(String),
+}
+
+pub struct AdmissionChoice<C, T> {
+    pub candidate: C,
+    pub output: T,
+    pub rejected: Vec<(C, String)>,
+}
+
+/// Retain the first admitted cohort in measured order. A capacity rejection
+/// permits another attempt; every other failure immediately stops admission.
+pub fn try_measured_admission<C, T, E>(
+    candidates: impl IntoIterator<Item = C>,
+    mut admit: impl FnMut(&C) -> std::result::Result<AdmissionOutcome<T>, E>,
+) -> std::result::Result<Option<AdmissionChoice<C, T>>, E> {
+    let mut rejected = Vec::new();
+    for candidate in candidates {
+        match admit(&candidate)? {
+            AdmissionOutcome::Accepted(output) => {
+                return Ok(Some(AdmissionChoice { candidate, output, rejected }));
+            }
+            AdmissionOutcome::CapacityRejected(reason) => rejected.push((candidate, reason)),
+        }
+    }
+    Ok(None)
+}
+
 pub fn select_admitted(
     data: &Value,
     max_batch: u64,
@@ -89,35 +118,35 @@ pub fn select_admitted(
             "inference admission requires exact requested frontier".into(),
         ));
     }
-    let mut attempts = vec![];
-    for candidate in measured_candidates(data, max_batch)? {
-        let plans = match admit(&candidate) {
-            Ok(plans) => plans,
-            Err(Error::CapacityRejected(reason)) => {
-                attempts.push(json!({"candidate":candidate,"admitted":false,"reason":reason}));
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let typed: Vec<RankPlan> = serde_json::from_value(json!(plans))?;
-        validate_rank_plans(&typed, beam)?;
-        if data["signature"]["world_size"].as_u64() != Some(typed.len() as u64)
-            || typed
-                .iter()
-                .enumerate()
-                .any(|(rank, plan)| plan.rank != Some(rank as u32))
-        {
-            return Err(Error::Message(
-                "inference admission does not contain the requested ordered rank cohort".into(),
-            ));
+    let choice = try_measured_admission(measured_candidates(data, max_batch)?, |candidate| {
+        match admit(candidate) {
+            Ok(plans) => Ok(AdmissionOutcome::Accepted(plans)),
+            Err(Error::CapacityRejected(reason)) => Ok(AdmissionOutcome::CapacityRejected(reason)),
+            Err(error) => Err(error),
         }
-        attempts.push(json!({"candidate":candidate,"admitted":true}));
-        let mut result = with_candidate(data, &candidate);
-        result["inference_admission"] = json!({"unconstrained_batch":data["parent_batch"],
-            "unconstrained_estimate":data["estimate"],"attempts":attempts,"requested_beam":beam,"plans":plans});
-        return Ok((result, plans));
-    }
-    Err(Error::CapacityRejected(format!(
+    })?
+    .ok_or_else(|| Error::CapacityRejected(format!(
         "no measured inference batch admits requested frontier {beam}"
-    )))
+    )))?;
+    let plans = choice.output;
+    let typed: Vec<RankPlan> = serde_json::from_value(json!(plans))?;
+    validate_rank_plans(&typed, beam)?;
+    if data["signature"]["world_size"].as_u64() != Some(typed.len() as u64)
+        || typed
+            .iter()
+            .enumerate()
+            .any(|(rank, plan)| plan.rank != Some(rank as u32))
+    {
+        return Err(Error::Message(
+            "inference admission does not contain the requested ordered rank cohort".into(),
+        ));
+    }
+    let mut attempts: Vec<_> = choice.rejected.into_iter().map(|(candidate, reason)| {
+        json!({"candidate":candidate,"admitted":false,"reason":reason})
+    }).collect();
+    attempts.push(json!({"candidate":choice.candidate,"admitted":true}));
+    let mut result = with_candidate(data, &choice.candidate);
+    result["inference_admission"] = json!({"unconstrained_batch":data["parent_batch"],
+        "unconstrained_estimate":data["estimate"],"attempts":attempts,"requested_beam":beam,"plans":plans});
+    Ok((result, plans))
 }

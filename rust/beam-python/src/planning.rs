@@ -6,7 +6,7 @@ use beam_runtime::frontier_job::{self, InferenceFootprint, MaximumMeasurement, M
 use pyo3::{
     exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
-    types::PyDict,
+    types::{PyDict, PyType},
 };
 use std::{
     collections::BTreeMap,
@@ -301,6 +301,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.py().get_type::<CapacityRejected>(),
     )?;
     module.add_function(wrap_pyfunction!(shortlist_profiles, module)?)?;
+    module.add_function(wrap_pyfunction!(admit_public_inference, module)?)?;
     module.add_function(wrap_pyfunction!(estimate_public_profile, module)?)?;
     module.add_function(wrap_pyfunction!(select_public_profile, module)?)?;
     module.add_function(wrap_pyfunction!(select_profile, module)?)?;
@@ -319,6 +320,30 @@ fn shortlist_profiles(
 ) -> PyResult<Vec<usize>> {
     beam_core::planning::shortlist_profiles(&metrics, baseline, challengers)
         .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+type PublicAdmission = (Py<PyDict>, Py<PyAny>, Vec<(Py<PyDict>, String)>);
+
+#[pyfunction]
+fn admit_public_inference(
+    py: Python<'_>,
+    candidates: Vec<Py<PyDict>>,
+    admit: &Bound<'_, PyAny>,
+    capacity_rejected: &Bound<'_, PyType>,
+) -> PyResult<Option<PublicAdmission>> {
+    use beam_runtime::inference_admission::{try_measured_admission, AdmissionOutcome};
+
+    let choice = try_measured_admission(candidates, |candidate| {
+        match admit.call1((candidate.bind(py),)) {
+            Ok(plans) => Ok(AdmissionOutcome::Accepted(plans.unbind())),
+            Err(error) if error.matches(py, capacity_rejected) => {
+                let reason = error.value(py).str()?.to_str()?.to_owned();
+                Ok(AdmissionOutcome::CapacityRejected(reason))
+            }
+            Err(error) => Err(error),
+        }
+    })?;
+    Ok(choice.map(|choice| (choice.candidate, choice.output, choice.rejected)))
 }
 
 type InputMeasurement = (String, u64, Vec<f64>, bool, bool, bool);

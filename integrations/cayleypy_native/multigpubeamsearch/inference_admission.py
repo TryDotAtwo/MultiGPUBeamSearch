@@ -49,21 +49,37 @@ def measured_candidates(calibration):
     return candidates
 
 
+def _admit_python(candidates, admit):
+    rejected = []
+    for candidate in candidates:
+        try:
+            plans = admit(candidate)
+        except CapacityRejected as error:
+            rejected.append((candidate, str(error)))
+            continue
+        return candidate, plans, rejected
+    return None
+
+
 def select_admitted(calibration, admit):
     """A rejection changes the measured batch, never the requested beam."""
-    attempts=[]
-    for candidate in measured_candidates(calibration):
-        try:
-            plans=admit(candidate)
-        except CapacityRejected as error:
-            attempts.append(dict(candidate,admitted=False,reason=str(error)))
-            continue
-        attempts.append(dict(candidate,admitted=True))
-        result=dict(calibration,**candidate,
-            inference_admission=dict(unconstrained_batch=calibration["parent_batch"],
-                unconstrained_estimate=calibration["estimate"],attempts=attempts))
-        return result,plans
-    raise NativeBackendError("no measured inference batch admits the requested frontier")
+    from .calibration_session import _rust_probe_runtime
+
+    candidates = measured_candidates(calibration)
+    operation = getattr(_rust_probe_runtime(), "admit_public_inference", None)
+    if callable(operation):
+        choice = operation(candidates, admit, CapacityRejected)
+    else:
+        choice = _admit_python(candidates, admit)
+    if choice is None:
+        raise NativeBackendError("no measured inference batch admits the requested frontier")
+    candidate, plans, rejected = choice
+    attempts = [dict(row, admitted=False, reason=reason) for row, reason in rejected]
+    attempts.append(dict(candidate, admitted=True))
+    result = dict(calibration, **candidate, inference_admission=dict(
+        unconstrained_batch=calibration["parent_batch"],
+        unconstrained_estimate=calibration["estimate"], attempts=attempts))
+    return result, plans
 
 
 def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environment,runner,calibration,
