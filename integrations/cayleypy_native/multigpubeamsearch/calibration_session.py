@@ -1,6 +1,7 @@
 """Explicit single-owner persistent inference probes, one process per GPU."""
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
@@ -129,3 +130,48 @@ class EnsembleProbePool:
             except Exception as error:
                 if failure is None:failure=error
         if failure is not None:raise failure
+
+
+class _RustEnsembleProbePool:
+    def __init__(self, pool):
+        self._pool = pool
+
+    @property
+    def starts(self):
+        return self._pool.starts
+
+    def measure(self, batch, parents, deadline):
+        reply = json.loads(self._pool.measure(batch, parents, max(.001, deadline - time.monotonic())))
+        failures = []
+        for failure in reply["failures"]:
+            message = failure["error"]
+            if failure["capacity"] and not message.startswith("CUDA capacity rejected before readiness:"):
+                message = f"CUDA capacity rejected: {message}"
+            failures.append(f"rank {failure['rank']}: {message}")
+        return reply["rows"], failures
+
+    def close(self):
+        self._pool.close()
+
+
+def open_ensemble_probe_pool(helper, inputs, capacity, parents, world, environment, directory, deadline):
+    """Use the installed Rust owner for the public session wire protocol."""
+    from .errors import NativeBackendError, NativeUnavailable
+    from .rust_control import extension
+
+    try:
+        native = extension()
+    except NativeUnavailable as error:
+        if "incompatible" in str(error) or "could not be loaded" in str(error):
+            raise NativeBackendError("Rust inference probe runtime could not be loaded") from error
+        native = None
+    except ImportError:
+        native = None
+    factory = getattr(getattr(native, "InferencePool", None), "for_public_session", None)
+    if not callable(factory):
+        return EnsembleProbePool(helper, inputs, capacity, parents, world, environment, directory, deadline)
+
+    config = dict(command=[str(helper)], inputs=str(inputs), capacity=capacity, parents=parents,
+                  world=world, environment=environment, cwd=os.getcwd(), directory=str(directory),
+                  protocol="json-session-v1")
+    return _RustEnsembleProbePool(factory(json.dumps(config), max(.001, deadline - time.monotonic())))

@@ -175,6 +175,15 @@ impl ProbeSession {
         Ok(())
     }
     pub(crate) fn try_receive(&mut self) -> Result<Option<Value>> {
+        let value = self.try_receive_buffered()?;
+        if value.is_none() && Instant::now() >= self.deadline {
+            return Err(Error::Message("probe timed out".into()));
+        }
+        Ok(value)
+    }
+
+    /// Let a caller enforce its own deadline after consuming any queued reply.
+    pub(crate) fn try_receive_buffered(&mut self) -> Result<Option<Value>> {
         self.owner()?;
         if self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Message("probe cancelled".into()));
@@ -189,12 +198,7 @@ impl ProbeSession {
             Err(TryRecvError::Disconnected) => {
                 Err(Error::Message("probe exited; inspect its log".into()))
             }
-            Err(TryRecvError::Empty) => {
-                if Instant::now() >= self.deadline {
-                    return Err(Error::Message("probe timed out".into()));
-                }
-                Ok(None)
-            }
+            Err(TryRecvError::Empty) => Ok(None),
         }
     }
     pub fn receive(&mut self, timeout: Duration) -> Result<Value> {

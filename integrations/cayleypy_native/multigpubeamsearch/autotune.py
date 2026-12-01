@@ -226,9 +226,13 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     # A prior admitted batch must not size the next calibration's lane arena.
     # The helper's explicit capacity argument owns that arena instead.
     probe_environment.pop('BEAM_ENSEMBLE_INFERENCE_MICRO',None)
-    from .calibration_session import EnsembleProbePool
-    pool=EnsembleProbePool(helper,probe_dir,workspace_capacity,parents,len(devices),probe_environment,directory,deadline) if (
-        runtime.build_metadata.get('calibration_protocol')=='json-session-v1') else None
+    pool = None
+    if runtime.build_metadata.get('calibration_protocol') == 'json-session-v1':
+        from .calibration_session import open_ensemble_probe_pool
+        pool = open_ensemble_probe_pool(
+            helper, probe_dir, workspace_capacity, parents, len(devices),
+            probe_environment, directory, deadline,
+        )
     try:
         for index,batch in enumerate(candidates):
             if time.monotonic()>=deadline:break

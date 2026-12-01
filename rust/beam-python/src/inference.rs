@@ -1,5 +1,5 @@
 use pyo3::{
-    exceptions::{PyRuntimeError, PyValueError},
+    exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
 };
 use std::{
@@ -22,24 +22,51 @@ fn duration(seconds: f64) -> PyResult<Duration> {
 struct InferencePool {
     inner: Mutex<beam_runtime::inference::InferencePool>,
     cancel: Arc<AtomicBool>,
+    public_session: bool,
+}
+impl InferencePool {
+    fn open(py: Python<'_>, config: &str, timeout: f64, public_session: bool) -> PyResult<Self> {
+        let config =
+            serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let timeout = duration(timeout)?;
+        use beam_runtime::inference::InferencePool as Pool;
+        let inner = py
+            .allow_threads(|| {
+                if public_session {
+                    Pool::for_public_session(config, timeout)
+                } else {
+                    Pool::new(config, timeout)
+                }
+            })
+            .map_err(error)?;
+        Ok(Self {
+            cancel: inner.cancellation(),
+            inner: Mutex::new(inner),
+            public_session,
+        })
+    }
 }
 #[pymethods]
 impl InferencePool {
     #[new]
     fn new(py: Python<'_>, config: &str, timeout: f64) -> PyResult<Self> {
-        let config =
-            serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let timeout = duration(timeout)?;
-        let inner = py
-            .allow_threads(|| beam_runtime::inference::InferencePool::new(config, timeout))
-            .map_err(error)?;
-        Ok(Self {
-            cancel: inner.cancellation(),
-            inner: Mutex::new(inner),
-        })
+        Self::open(py, config, timeout, false)
+    }
+    #[staticmethod]
+    fn for_public_session(py: Python<'_>, config: &str, timeout: f64) -> PyResult<Self> {
+        Self::open(py, config, timeout, true)
     }
     fn measure(&self, py: Python<'_>, batch: u64, parents: u64, timeout: f64) -> PyResult<String> {
         let timeout = duration(timeout)?;
+        if self.public_session {
+            return crate::interrupt::run(py, &self.cancel, || {
+                let rows = self.inner.lock().map_err(error)?
+                    .measure_public_session(batch, parents, timeout)
+                    .map_err(error)?
+                    .ok_or_else(|| PyTimeoutError::new_err("persistent inference probe timed out"))?;
+                serde_json::to_string(&rows).map_err(error)
+            });
+        }
         py.allow_threads(|| {
             let rows = self
                 .inner
