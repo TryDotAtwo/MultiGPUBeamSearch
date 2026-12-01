@@ -884,6 +884,31 @@ def _resolve_search_execution_plan(options, model, runtime, requested_beam_width
     }
 
 
+def _fixed_solve_launch(runner, forward_depth, beam_width, pipeline=None):
+    """Prepare one fixed-width command and its optional measured profile."""
+    from . import rust_control
+
+    request = dict(runner=str(runner), forward_depth=forward_depth,
+                   beam_width=beam_width, pipeline=pipeline)
+    launch = rust_control.resolve_fixed_solve_launch(request)
+    if launch is not None:
+        return launch
+
+    # Older wheels expose the phase plan without the solve launch resolver.
+    applied_pipeline = None
+    if pipeline is not None and pipeline["phase"] in ("pipeline_measured", "component_calibrated"):
+        environment = pipeline["environment"]
+        row_budget = int(environment.get("BEAM_B_MICRO", pipeline["current_row_budget"]))
+        parents = row_budget // pipeline["rows_per_parent"]
+        applied_pipeline = dict(environment=environment, microbatch=dict(
+            configured_row_budget=row_budget, derived_parent_batch=parents,
+            derived_candidates_per_slot=parents * pipeline["move_count"],
+            inference_parent_batch=pipeline["inference_parent_batch"],
+        ))
+    return dict(command=[str(runner), "0", str(forward_depth), str(beam_width)],
+                applied_pipeline=applied_pipeline)
+
+
 def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime=None) -> NativeOutcome:
     maximum_requested=type(beam_width) is str and beam_width=='max'
     if (not maximum_requested and (type(beam_width) is not int or beam_width <= 0)) or type(max_steps) is not int or max_steps < 0:

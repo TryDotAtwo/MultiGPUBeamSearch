@@ -998,9 +998,12 @@ def resolve_fixed_solve_launch(request):
     if version != 1 or not callable(resolver):
         raise NativeBackendError("Rust fixed-width solve launch ABI is incompatible")
     try:
-        return json.loads(resolver(json.dumps(request, allow_nan=False)))
+        launch = json.loads(resolver(json.dumps(request, allow_nan=False)))
     except (TypeError, ValueError, OverflowError, RuntimeError) as error:
         raise NativeBackendError(f"Rust fixed-width solve launch failed: {error}") from error
+    if type(launch) is not dict or set(launch) != {"command", "applied_pipeline"}:
+        raise NativeBackendError("Rust fixed-width solve launch returned an invalid schema")
+    return launch
 
 
 def validate_search_controls(params):
