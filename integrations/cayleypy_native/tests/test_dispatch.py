@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
+import threading
 import warnings
 from types import SimpleNamespace
 
@@ -10,6 +12,7 @@ from cayleypy.algo.beam_search_result import BeamSearchResult
 import cayleypy_native.dispatch as dispatch
 from cayleypy_native.errors import NativeBackendError, NativeFallbackWarning, NativeUnavailable
 from cayleypy_native.options import NativeOptions, NativeOutcome
+from cayleypy_native.persistent import NativeSession
 
 
 @pytest.fixture(autouse=True)
@@ -46,6 +49,78 @@ def test_auto_fallback_preserves_original_result_and_reason(tmp_path, monkeypatc
     assert isinstance(result, BeamSearchResult)
     assert result.path == [2]
     assert torch.equal(g.apply_path([1, 0, 2, 3, 4], result.path).reshape(-1), g.central_state)
+
+
+@pytest.mark.parametrize("backend", ["native", "auto"])
+def test_public_rust_session_cancels_preparation(tmp_path, monkeypatch, backend):
+    preparing = threading.Event()
+    resume = threading.Event()
+
+    def prepare(*args, **kwargs):
+        preparing.set()
+        assert resume.wait(8), "test did not release runtime preparation"
+        if backend == "auto":
+            raise NativeUnavailable("test: preparation finished without a native runtime")
+        return SimpleNamespace(build_metadata={})
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("cancellation must prevent native launch and Torch fallback")
+
+    monkeypatch.setattr(dispatch, "runtime_devices", lambda *args: (0,))
+    monkeypatch.setattr(dispatch, "prepare_model", lambda *args: SimpleNamespace(
+        artifact_hash="test-model", manifest={"output_dim": 1}))
+    monkeypatch.setattr(dispatch, "prepare_runtime", prepare)
+    monkeypatch.setattr(dispatch, "run_native", unexpected)
+    monkeypatch.setattr(dispatch, "_torch_call", unexpected)
+
+    session = NativeSession(engine="rust")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        search = pool.submit(session.beam_search, graph(), backend=backend,
+                             native_options=NativeOptions(cache_dir=tmp_path),
+                             start_state=[1, 0, 2, 3, 4], max_steps=2)
+        try:
+            assert preparing.wait(8)
+            assert session.cancel() is True
+        finally:
+            resume.set()
+        with pytest.raises(NativeBackendError, match="native session cancelled"):
+            search.result(timeout=8)
+    assert session.closed
+    assert session.cancel() is False
+
+
+@pytest.mark.parametrize("backend", ["torch", "auto"])
+def test_public_rust_session_torch_handoff_cannot_be_cancelled(tmp_path, monkeypatch, backend):
+    entered = threading.Event()
+    resume = threading.Event()
+    expected = object()
+
+    def unavailable(*args):
+        raise NativeUnavailable("test: no native runtime")
+
+    def torch_search(*args, **kwargs):
+        entered.set()
+        assert resume.wait(8), "test did not release the Torch callback"
+        return expected
+
+    monkeypatch.setattr(dispatch, "runtime_devices", unavailable)
+    monkeypatch.setattr(dispatch, "_torch_call", torch_search)
+    options = NativeOptions(cache_dir=tmp_path, warn_on_fallback=False)
+    session = NativeSession(engine="rust")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            search = pool.submit(session.beam_search, graph(), backend=backend,
+                                 native_options=options,
+                                 start_state=[1, 0, 2, 3, 4], max_steps=2)
+            try:
+                assert entered.wait(8)
+                assert session.cancel() is False
+            finally:
+                resume.set()
+            assert search.result(timeout=8) is expected
+        assert not session.closed
+    finally:
+        session.close()
 
 
 def test_auto_cpu_fallback_does_not_touch_unavailable_cache(tmp_path, monkeypatch):

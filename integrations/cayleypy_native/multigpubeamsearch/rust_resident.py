@@ -146,13 +146,16 @@ class RustResidentWorkers:
         self._terminal = None
         return True
 
+    @property
+    def can_cancel(self):
+        return callable(getattr(self._owner, 'cancel', None))
+
     def cancel(self):
         """Forward cancellation to a capable Rust session owner."""
-        cancel = getattr(self._owner, 'cancel', None)
-        if not callable(cancel):
+        if not self.can_cancel:
             return False
         try:
-            cancel()
+            self._owner.cancel()
         except RuntimeError as error:
             raise NativeBackendError(f'Rust resident cancellation failed: {error}') from error
         return True

@@ -195,7 +195,7 @@ def _search(original, graph, kwargs, options, mode):
                 with rust_session.search_scope():
                     return _search_impl(original, graph, kwargs, options, mode)
         return _search_impl(original, graph, kwargs, options, mode)
-    with session.search_scope():
+    with session.search_scope(cancellable=mode != "torch"):
         return _search_impl(original, graph, kwargs, options, mode)
 
 
@@ -221,6 +221,10 @@ def _search_impl(original, graph, kwargs, options, mode):
         options = replace(options, **{native_fields[name]: value for name, value in supplied.items()})
     if mode == "torch":
         return _torch_call(original, graph, kwargs)
+    from .persistent import current_session
+    session = current_session()
+    if session is not None:
+        session._cancel_if_requested()
     # NativeUnavailable is recoverable only inside the capability/preparation phase.
     run_dir = None
     model_snapshot_info = None
@@ -237,8 +241,6 @@ def _search_impl(original, graph, kwargs, options, mode):
             from .bootstrap import prepare_sources
             options = prepare_sources(options)
             run_dir = _create_run_dir(options)
-            from .persistent import current_session
-            session = current_session()
             if session is not None and session.model_snapshot_cache is not None:
                 session.model_snapshot_cache.last = None
             predictor = params["predictor"]
@@ -260,17 +262,23 @@ def _search_impl(original, graph, kwargs, options, mode):
                     runtime_kwargs["nccl_digest_cache"] = digest_cache
                     runtime = prepare_runtime(contract, model, options, run_dir, devices, **runtime_kwargs)
     except NativeUnavailable as exc:
+        if session is not None:
+            session._cancel_if_requested()
         if mode == "native":
             raise
         _discard_fallback_run(run_dir)
         predictor = kwargs.get("predictor")
         if isinstance(predictor, (NativeModel, NativeEnsemble)) and predictor.fallback is None:
             raise NativeUnavailable(f"{exc}; NativeModel has no fallback predictor") from exc
+        if session is not None:
+            session.commit_torch_fallback()
         if options.warn_on_fallback:
             warnings.warn(f"CayleyPy native unavailable; using torch search: {exc}", NativeFallbackWarning, stacklevel=3)
         return _torch_call(original, graph, kwargs)
 
     try:
+        if session is not None:
+            session._cancel_if_requested()
         if route == "already_at_goal":
             outcome = NativeOutcome((), 0.0, None, run_dir, {"execution": route})
         elif route == "zero_depth_budget":

@@ -1,3 +1,8 @@
+## 2026-12-02 - Cancel a public Rust permutation session during preparation
+
+- Accept cancellation from public native dispatch through result assembly. A request during preparation is kept until the preparation returns, then prevents worker launch and closes the session.
+- Commit the Torch handoff before entering its callback. A pending native cancellation prevents fallback. Explicit Torch searches keep their previous behavior.
+
 ## 2026-12-02 - Reap resident permutation rank groups after a rank exits
 
 - On Linux the Rust session observes rank exit without reaping its leader. Shutdown keeps ownership of the group ID until it has signalled any remaining descendants, then reaps the leader.

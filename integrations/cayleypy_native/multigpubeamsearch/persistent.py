@@ -87,6 +87,8 @@ class NativeSession:
         self._operation_lock = threading.Lock()
         self._operation_owner = None
         self._run_owner = None
+        self._cancel_lock = threading.Lock()
+        self._operation_cancellable = False
         self._cancel_requested = threading.Event()
 
     def _check_owner(self):
@@ -137,7 +139,7 @@ class NativeSession:
             return beam_search(graph,**kwargs)
 
     @contextmanager
-    def search_scope(self):
+    def search_scope(self, *, cancellable=True):
         """Reserve the session from public dispatch through result assembly."""
         self._check_owner()
         if not self._operation_lock.acquire(blocking=False):
@@ -147,11 +149,31 @@ class NativeSession:
                 raise RuntimeError('concurrent native session searches are unsupported')
             try:
                 if self.closed:raise RuntimeError('native session is closed')
-                self._operation_owner = threading.get_ident()
+                with self._cancel_lock:
+                    self._cancel_requested.clear()
+                    self._operation_owner = threading.get_ident()
+                    self._operation_cancellable = cancellable
             finally:self._lock.release()
-            try:yield
-            finally:self._operation_owner = None
+            try:
+                yield
+            finally:
+                with self._cancel_lock:
+                    self._operation_cancellable = False
+                    cancelled = self._cancel_requested.is_set()
+                try:
+                    if cancelled and not self.closed:
+                        self._close_owned()
+                finally:
+                    self._operation_owner = None
+            if cancelled:
+                raise NativeBackendError('native session cancelled')
         finally:self._operation_lock.release()
+
+    def commit_torch_fallback(self):
+        """Stop accepting native cancellation before entering the Torch callback."""
+        with self._cancel_lock:
+            self._operation_cancellable = False
+        self._cancel_if_requested()
 
     @contextmanager
     def prepare_nccl_identity(self):
@@ -190,19 +212,19 @@ class NativeSession:
     def cancel(self):
         """Request cancellation of the active Rust search; the session then closes."""
         self._check_owner()
-        if self.closed or self._engine != 'rust' or self._run_owner is None:
-            return False
-        workers = self._workers
-        if workers is None:
+        with self._cancel_lock:
+            if self.closed or self._engine != 'rust':
+                return False
+            if not self._operation_cancellable and self._run_owner is None:
+                return False
+            workers = self._workers if self._run_owner is not None else None
+            notify = getattr(workers, 'cancel', None)
+            if workers is not None and (
+                    not callable(notify) or not getattr(workers, 'can_cancel', True)):
+                return False
             self._cancel_requested.set()
-            return True
-        cancel = getattr(workers, 'cancel', None)
-        if not callable(cancel):
-            return False
-        requested = cancel()
-        if requested is not True:
-            return False
-        self._cancel_requested.set()
+        if notify is not None:
+            notify()
         return True
 
     def _cancel_if_requested(self):
@@ -214,6 +236,12 @@ class NativeSession:
             cancel()
         raise NativeBackendError('native session cancelled')
 
+    def _close_owned(self):
+        self._release()
+        if self.nccl_digest_cache is not None:self.nccl_digest_cache.clear()
+        if self.model_snapshot_cache is not None:self.model_snapshot_cache.clear()
+        self.closed = True
+
     def close(self):
         self._check_owner()
         if self.closed:return
@@ -223,10 +251,7 @@ class NativeSession:
             if not self._lock.acquire(blocking=False):
                 raise RuntimeError('cannot close a native session during a search')
             try:
-                self._release()
-                if self.nccl_digest_cache is not None:self.nccl_digest_cache.clear()
-                if self.model_snapshot_cache is not None:self.model_snapshot_cache.clear()
-                self.closed = True
+                self._close_owned()
             finally:self._lock.release()
         finally:self._operation_lock.release()
 
@@ -332,9 +357,13 @@ class NativeSession:
         except BaseException:
             self._lock.release()
             raise
-        self._cancel_requested.clear()
-        self._run_owner = threading.get_ident()
+        with self._cancel_lock:
+            scoped = self._operation_owner is not None
+            if not scoped:
+                self._cancel_requested.clear()
+            self._run_owner = threading.get_ident()
         try:
+            self._cancel_if_requested()
             # Runtime preparation already verifies executable bytes. Start state
             # is intentionally absent; all other search geometry stays fixed.
             binding_scope = requires_mlp_host_binding(self.model_snapshot_cache, model, contract,
@@ -486,6 +515,7 @@ class NativeSession:
                 reused=bool(self._workers is not None
                     and getattr(self._workers, '_last_reused', False))
             else:
+                self._cancel_if_requested()
                 directory=Path(run_dir)
                 elapsed=self._workers.submit(contract.start,directory,timeout=options.timeout_seconds)
                 rust_outcome_owned = self._engine == 'rust' and self._rust_metadata_owned
@@ -555,18 +585,19 @@ class NativeSession:
                     elapsed_seconds=outcome.elapsed_seconds,effective_beam_width=outcome.effective_beam_width,
                     metadata=outcome.metadata),indent=2),encoding='utf-8')
             self._cancel_if_requested()
-            return outcome
         except BaseException:
             self._release()
             raise
         finally:
-            try:
-                if self._cancel_requested.is_set():
-                    self._release()
-                    if self.nccl_digest_cache is not None:self.nccl_digest_cache.clear()
-                    if self.model_snapshot_cache is not None:self.model_snapshot_cache.clear()
-                    self.closed = True
-            finally:
+            with self._cancel_lock:
                 self._run_owner = None
+                cancelled = self._cancel_requested.is_set()
+            try:
+                if cancelled and not scoped:
+                    self._close_owned()
+            finally:
                 self._lock.release()
+        if cancelled:
+            raise NativeBackendError('native session cancelled')
+        return outcome
 
