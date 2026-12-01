@@ -52,6 +52,19 @@ fn resolve_runtime_device_plan(
     .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+#[pyclass(frozen)]
+pub(crate) struct PermutationAdmission {
+    pub(crate) budget: beam_runtime::search_session::AdmittedSearchBudget,
+}
+
+#[pymethods]
+impl PermutationAdmission {
+    fn describe(&self) -> PyResult<String> {
+        serde_json::to_string(self.budget.budget())
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+}
+
 #[pyfunction]
 fn resolve_permutation_admission(
     at_goal: bool,
@@ -60,16 +73,28 @@ fn resolve_permutation_admission(
     radius: u32,
     max_entries: u64,
 ) -> PyResult<(&'static str, Option<String>)> {
-    use beam_core::search::{
-        permutation_route, search_budget, PermutationRoute, TOUCH_BFS_SUFFIX_PACKING,
-    };
+    let (route, admitted) =
+        admit_permutation_search(at_goal, max_steps, move_count, radius, max_entries)?;
+    Ok((route, admitted.map(|value| value.describe()).transpose()?))
+}
+
+#[pyfunction]
+fn admit_permutation_search(
+    at_goal: bool,
+    max_steps: u32,
+    move_count: u32,
+    radius: u32,
+    max_entries: u64,
+) -> PyResult<(&'static str, Option<PermutationAdmission>)> {
+    use beam_core::search::{permutation_route, PermutationRoute, TOUCH_BFS_SUFFIX_PACKING};
     use beam_core::ContractError;
+    use beam_runtime::search_session::AdmittedSearchBudget;
 
     match permutation_route(at_goal, max_steps) {
         PermutationRoute::AlreadyAtGoal => Ok(("already_at_goal", None)),
         PermutationRoute::ZeroDepthBudget => Ok(("zero_depth_budget", None)),
         PermutationRoute::Search => {
-            let budget = search_budget(max_steps, radius, move_count, max_entries)
+            let budget = AdmittedSearchBudget::new(max_steps, radius, move_count, max_entries)
                 .map_err(|error| {
                     let message = match error {
                         ContractError::Invalid(TOUCH_BFS_SUFFIX_PACKING) =>
@@ -81,9 +106,7 @@ fn resolve_permutation_admission(
                     };
                     PyValueError::new_err(message)
                 })?;
-            let budget = serde_json::to_string(&budget)
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-            Ok(("search", Some(budget)))
+            Ok(("search", Some(PermutationAdmission { budget })))
         }
     }
 }
@@ -485,6 +508,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add_function(wrap_pyfunction!(resolve_runtime_devices, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_runtime_device_plan, module)?)?;
+    module.add_class::<PermutationAdmission>()?;
+    module.add_function(wrap_pyfunction!(admit_permutation_search, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_permutation_admission, module)?)?;
     module.add_function(wrap_pyfunction!(native_depth_budget, module)?)?;
     module.add_function(wrap_pyfunction!(touch_bfs_worst_case_entries, module)?)?;

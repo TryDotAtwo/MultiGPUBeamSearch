@@ -1254,7 +1254,7 @@ while not (session / "stop").exists():
     native_calls = []
 
     def run_native_once(contract, current_model, current_options, beam_width, max_steps,
-                        run_dir, devices, *, runtime=None):
+                        run_dir, devices, *, runtime=None, admitted_budget=None):
         session = persistent_module.current_session()
         assert session is not None and session._engine == "rust"
         native_calls.append(contract.graph_hash)
@@ -1528,16 +1528,19 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
         pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
     native = rust_control.extension()
     assert native.RESIDENT_PREPARED_LAUNCH_VERSION == 1
-    resolve = native.resolve_permutation_admission
+    admit = native.admit_permutation_search
     budgets = []
 
     def observe_admission(*args):
-        route, budget = resolve(*args)
+        route, budget = admit(*args)
         assert route == "search"
-        budgets.append(json.loads(budget))
+        budgets.append(json.loads(budget.describe()))
         return route, budget
 
-    monkeypatch.setattr(native, "resolve_permutation_admission", observe_admission)
+    monkeypatch.setattr(native, "admit_permutation_search", observe_admission)
+    monkeypatch.setattr(native, "resolve_permutation_admission", lambda *args: pytest.fail(
+        "the installed runtime must use the admitted budget handle"
+    ))
     library = Path(library_path)
     worker = rust_control.worker_executable()
     center = list(range(96))
@@ -1622,6 +1625,15 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
     ranks = None
     initial_dir = None
     with NativeSession(engine="rust"):
+        if receipt is None:
+            # Hold depth and radius fixed so only native request binding can reject this.
+            def different_move_count(at_goal, max_steps, moves, radius, max_entries):
+                return admit(at_goal, max_steps, moves + 1, radius, max_entries)
+
+            with monkeypatch.context() as mismatch:
+                mismatch.setattr(native, "admit_permutation_search", different_move_count)
+                with pytest.raises(NativeBackendError, match="budget does not match the resident request"):
+                    solve()
         if receipt in ("missing", "wrong", "duplicate"):
             problem = "missing" if receipt == "missing" else "invalid"
             with pytest.raises(NativeBackendError, match=f"receipt {problem} for rank 1"):
@@ -1652,7 +1664,7 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             assert session["worker_pids"] == ranks
             _assert_prepared_rank_environment(job_dir, initial_dir, "GPU-first,GPU-second", "<unset>")
     assert misleading_commands
-    assert budgets
+    assert len(budgets) == (3 if receipt in ("missing", "wrong", "duplicate") else 2)
     assert all(budget["native_forward_depth_limit"] == 3
                and budget["effective_touch_bfs_radius"] == 2 for budget in budgets)
 

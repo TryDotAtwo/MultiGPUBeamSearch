@@ -231,12 +231,11 @@ def _search_impl(original, graph, kwargs, options, mode):
     try:
         params = _parameters(kwargs)
         contract = GraphContract.from_graph(graph, params["start_state"])
-        route, search_budget = resolve_permutation_admission(
+        route, admitted_budget = resolve_permutation_admission(
             contract, options, params["max_steps"], at_goal=contract.start == contract.center
         )
         devices, model, runtime = (), None, None
         if route == "search":
-            effective_touch_bfs_radius = search_budget["effective_touch_bfs_radius"]
             devices = runtime_devices(graph, options)
             from .bootstrap import prepare_sources
             options = prepare_sources(options)
@@ -254,7 +253,7 @@ def _search_impl(original, graph, kwargs, options, mode):
             if model.manifest["output_dim"] != 1 and not params["use_child_scores"]:
                 raise NativeUnavailable("native Q models require use_child_scores=True")
             digest_cache = None if session is None else session.nccl_digest_cache
-            runtime_kwargs = {"touch_bfs_radius": effective_touch_bfs_radius}
+            runtime_kwargs = {"admitted_budget": admitted_budget}
             if digest_cache is None:
                 runtime = prepare_runtime(contract, model, options, run_dir, devices, **runtime_kwargs)
             else:
@@ -285,7 +284,7 @@ def _search_impl(original, graph, kwargs, options, mode):
             outcome = NativeOutcome(None, 0.0, None, run_dir, {"execution": route})
         else:
             outcome = run_native(contract, model, options, params["beam_width"], params["max_steps"], run_dir, devices,
-                                 runtime=runtime)
+                                 runtime=runtime, admitted_budget=admitted_budget)
         found = outcome.path is not None
         if found and not contract.replay(outcome.path):
             raise NativeBackendError("native solution failed independent graph replay")

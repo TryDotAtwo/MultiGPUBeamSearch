@@ -256,7 +256,7 @@ class NativeSession:
         finally:self._operation_lock.release()
 
     def launch(self, command, *, contract, run_dir, env, world, timeout, runtime=None,
-               solve_width=None):
+               solve_width=None, admitted_budget=None):
         self._check_owner()
         if self._run_owner == threading.get_ident():
             self._cancel_if_requested()
@@ -264,7 +264,7 @@ class NativeSession:
             self._check_operation_owner()
             return self._launch(command, contract=contract, run_dir=run_dir, env=env,
                                 world=world, timeout=timeout, runtime=runtime,
-                                solve_width=solve_width)
+                                solve_width=solve_width, admitted_budget=admitted_budget)
         if not self._operation_lock.acquire(blocking=False):
             raise RuntimeError('concurrent native session searches are unsupported')
         try:
@@ -276,7 +276,7 @@ class NativeSession:
                 try:
                     return self._launch(command, contract=contract, run_dir=run_dir, env=env,
                                         world=world, timeout=timeout, runtime=runtime,
-                                        solve_width=solve_width)
+                                        solve_width=solve_width, admitted_budget=admitted_budget)
                 except BaseException as error:
                     if previous_workers is None and self._workers is not None:
                         try:self._release()
@@ -288,7 +288,7 @@ class NativeSession:
         finally:self._operation_lock.release()
 
     def _launch(self, command, *, contract, run_dir, env, world, timeout, runtime=None,
-                solve_width=None):
+                solve_width=None, admitted_budget=None):
         from .resident_transport import ResidentWorkers
         import subprocess
         if self._engine == 'rust':
@@ -305,6 +305,8 @@ class NativeSession:
                 session_identity=prepared['session_identity'])
             if solve_width is not None:
                 launch_inputs.update(solve_width=solve_width, requested_beam=prepared['requested_beam'])
+            if admitted_budget is not None:
+                launch_inputs['admitted_budget'] = admitted_budget
             if self._workers is None:
                 self._workers = RustResidentWorkers(command, **launch_inputs)
             else:

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, replace, field
+from functools import partial
 
 from .errors import NativeBackendError, NativeUnavailable
 from .models import verify_prepared_model
@@ -220,12 +221,14 @@ def _resolve_inference_plan(request):
 
 
 def prepare_runtime(contract, model, options, run_dir, devices, *,
-                    touch_bfs_radius: int | None = None, nccl_digest_cache=None) -> PreparedRuntime:
+                    touch_bfs_radius: int | None = None, nccl_digest_cache=None,
+                    admitted_budget=None) -> PreparedRuntime:
     """Resolve/build before dispatch closes its capability fallback window."""
-    radius = options.touch_bfs_radius if touch_bfs_radius is None else touch_bfs_radius
-    if type(radius) is not int or radius < 0:
-        raise ValueError("effective touch_bfs_radius must be a nonnegative integer")
-    validate_touch_bfs_contract(contract, radius, options.touch_bfs_max_entries)
+    if admitted_budget is None:
+        radius = options.touch_bfs_radius if touch_bfs_radius is None else touch_bfs_radius
+        if type(radius) is not int or radius < 0:
+            raise ValueError("effective touch_bfs_radius must be a nonnegative integer")
+        validate_touch_bfs_contract(contract, radius, options.touch_bfs_max_entries)
     if model.backend in ("cube444_transformer", "cube444_mlp", "cube555_transformer", "cube555_mlp"):
         raise NativeUnavailable("Cube heads require NativeEnsemble, including a single-head ensemble")
     # Stream1's scalar head has a separate kernel. The Q head uses unpadded
@@ -761,26 +764,37 @@ def native_depth_budget(max_steps: int, touch_bfs_radius: int) -> tuple[int, int
     return max_steps - effective_radius, effective_radius
 
 
+@dataclass(frozen=True)
+class _AdmittedBudget:
+    fields: dict
+    native: object = None
+
+
 def resolve_permutation_admission(contract, options, max_steps, *, at_goal):
     """Return the early result or the validated forward/touch search budget."""
     from .rust_control import extension
 
     try:
-        native = getattr(extension(), "resolve_permutation_admission", None)
+        module = extension()
     except NativeUnavailable:
-        native = None
+        module = None
 
+    admit = getattr(module, "admit_permutation_search", None)
+    resolve_legacy = getattr(module, "resolve_permutation_admission", None)
     moves = getattr(contract, "move_count", 0)
-    if (native is not None and 0 <= max_steps <= 0xffff_ffff
+    if ((admit is not None or resolve_legacy is not None) and 0 <= max_steps <= 0xffff_ffff
             and type(moves) is int and 0 <= moves <= 255
             and 0 <= options.touch_bfs_radius <= 0xffff_ffff
             and 0 < options.touch_bfs_max_entries <= 0xffff_ffff_ffff_ffff):
+        args = (at_goal, max_steps, moves, options.touch_bfs_radius, options.touch_bfs_max_entries)
         try:
-            route, data = native(at_goal, max_steps, moves, options.touch_bfs_radius,
-                                 options.touch_bfs_max_entries)
+            if admit is not None:
+                route, handle = admit(*args)
+                return route, None if handle is None else _AdmittedBudget(json.loads(handle.describe()), handle)
+            route, data = resolve_legacy(*args)
         except ValueError as error:
             raise NativeUnavailable(str(error)) from error
-        return route, None if data is None else json.loads(data)
+        return route, None if data is None else _AdmittedBudget(json.loads(data))
 
     if at_goal:
         return "already_at_goal", None
@@ -788,14 +802,14 @@ def resolve_permutation_admission(contract, options, max_steps, *, at_goal):
         return "zero_depth_budget", None
     forward, radius = native_depth_budget(max_steps, options.touch_bfs_radius)
     entries = validate_touch_bfs_contract(contract, radius, options.touch_bfs_max_entries)
-    return "search", {
+    return "search", _AdmittedBudget({
         "requested_max_steps": max_steps,
         "native_forward_depth_limit": forward,
         "configured_touch_bfs_radius": options.touch_bfs_radius,
         "effective_touch_bfs_radius": radius,
         "touch_bfs_max_entries": options.touch_bfs_max_entries,
         "touch_bfs_worst_case_entries": entries,
-    }
+    })
 
 
 def _persist_native_outcome(run_dir: Path, outcome: NativeOutcome) -> bool:
@@ -815,12 +829,18 @@ def _persist_native_outcome(run_dir: Path, outcome: NativeOutcome) -> bool:
     return True
 
 
-def run_native(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime=None) -> NativeOutcome:
+def run_native(contract, model, options, beam_width, max_steps, run_dir, devices, *,
+               runtime=None, admitted_budget=None) -> NativeOutcome:
     from .persistent import current_session
-    session=current_session()
+
+    execute = _run_native_once
+    if admitted_budget is not None:
+        execute = partial(execute, admitted_budget=admitted_budget)
+    session = current_session()
     if session is not None:
-        return session.run(_run_native_once,contract,model,options,beam_width,max_steps,run_dir,devices,runtime=runtime)
-    return _run_native_once(contract,model,options,beam_width,max_steps,run_dir,devices,runtime=runtime)
+        return session.run(execute, contract, model, options, beam_width, max_steps,
+                           run_dir, devices, runtime=runtime)
+    return execute(contract, model, options, beam_width, max_steps, run_dir, devices, runtime=runtime)
 
 
 def _search_policy_environment_python(options):
@@ -956,7 +976,8 @@ def _fixed_solve_launch(runner, forward_depth, beam_width, pipeline=None):
                 applied_pipeline=applied_pipeline)
 
 
-def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime=None) -> NativeOutcome:
+def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, devices, *,
+                     runtime=None, admitted_budget=None) -> NativeOutcome:
     maximum_requested=type(beam_width) is str and beam_width=='max'
     if (not maximum_requested and (type(beam_width) is not int or beam_width <= 0)) or type(max_steps) is not int or max_steps < 0:
         raise NativeUnavailable("native beam_width must be positive and max_steps nonnegative integers")
@@ -964,20 +985,22 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if not options.autotune:raise NativeUnavailable('maximum beam requires autotuning')
         from .working_capacity import maximum_options
         options=maximum_options(options)
-    route, search_budget = resolve_permutation_admission(
-        contract, options, max_steps, at_goal=contract.replay(())
-    )
-    if route == "already_at_goal":
-        return NativeOutcome((), 0.0, None, None, {"already_solved": True, "replay_valid": True})
-    if route == "zero_depth_budget":
-        return NativeOutcome(None, 0.0, None, None, {"budget_exhausted": True})
+    if admitted_budget is None:
+        route, admitted_budget = resolve_permutation_admission(
+            contract, options, max_steps, at_goal=contract.replay(())
+        )
+        if route == "already_at_goal":
+            return NativeOutcome((), 0.0, None, None, {"already_solved": True, "replay_valid": True})
+        if route == "zero_depth_budget":
+            return NativeOutcome(None, 0.0, None, None, {"budget_exhausted": True})
+    search_budget = admitted_budget.fields
     run_dir = Path(run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     forward_depth_limit = search_budget["native_forward_depth_limit"]
     effective_touch_bfs_radius = search_budget["effective_touch_bfs_radius"]
     if runtime is None:
         runtime = prepare_runtime(contract, model, options, run_dir, devices,
-                                  touch_bfs_radius=effective_touch_bfs_radius)
+                                  admitted_budget=admitted_budget)
     else:
         from .build import shape_contract
         if (runtime.build_metadata.get("shape") != shape_contract(contract)
@@ -1010,7 +1033,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             env.pop(acceptance_name, None)
     env.update(runtime_search_environment(
         puzzle, inputs, model.weights_dir, run_dir,
-        effective_touch_bfs_radius, options.touch_bfs_max_entries
+        effective_touch_bfs_radius, search_budget["touch_bfs_max_entries"]
     ))
     from .persistent import current_session
     from .model_snapshot import requires_mlp_host_binding
@@ -1286,7 +1309,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if resident_session is not None:
             elapsed=resident_session.launch(args,contract=contract,run_dir=run_dir,env=env,
                 world=len(devices),timeout=options.timeout_seconds,runtime=runtime,
-                solve_width=beam_width)
+                solve_width=beam_width, admitted_budget=admitted_budget.native)
         else:
             from .local_launcher import run_local_ranks
             elapsed = run_local_ranks(args, world_size=len(devices), cwd=run_dir, env=env,

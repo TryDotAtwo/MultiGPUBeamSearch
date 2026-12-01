@@ -1,3 +1,7 @@
+## Rust-owned permutation depth budget — 2026-12-02
+
+Public permutation search resolves the route and touch-BFS capacity before model or CUDA preparation. A matching wheel carries the Rust admission value into the resident launch and binds it to that session's requested depth, generator count and touch-BFS configuration. Reused workers retain the same launch budget under the existing session identity. The Python adapter uses the budget's existing six metadata fields for reporting. Direct preparation and the prepared file launch retain their existing validation.
+
 ## Rust-managed resident CUDA library builds — 2026-12-02
 
 The resident session adapter passes the verified runner and worker, library specification, and build settings to Rust. Rust owns the per-library cache and lock, CMake command sequence, ABI inspection and receipt. The inspection runs in a separate Rust worker, with separate JSON stdout and a diagnostic stderr log for each inspection, and checks the library and worker digests across the inspection. The trace upgrade and compatibility path for older extensions remain supported.

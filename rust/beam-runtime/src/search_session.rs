@@ -8,7 +8,7 @@ use crate::{
 };
 use beam_core::search::{
     permutation_graph_hash, permutation_route, search_budget, PermutationGraph, PermutationRoute,
-    TerminalParser, TerminalResult,
+    SearchBudget, TerminalParser, TerminalResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -272,17 +272,71 @@ struct PreparedSolveOptions {
     max_collected_solutions: u64,
 }
 
+/// A budget produced by admission in this process and bound to its move count.
+pub struct AdmittedSearchBudget {
+    budget: SearchBudget,
+    moves: u32,
+}
+
+impl AdmittedSearchBudget {
+    pub fn new(
+        max_steps: u32,
+        radius: u32,
+        moves: u32,
+        max_entries: u64,
+    ) -> std::result::Result<Self, beam_core::ContractError> {
+        Ok(Self {
+            budget: search_budget(max_steps, radius, moves, max_entries)?,
+            moves,
+        })
+    }
+
+    pub fn budget(&self) -> &SearchBudget {
+        &self.budget
+    }
+
+    fn check_request(&self, max_steps: u32, moves: u32, policy: &PreparedSolveOptions) -> Result<()> {
+        if self.budget.requested_max_steps != max_steps
+            || self.moves != moves
+            || self.budget.configured_touch_bfs_radius != policy.touch_bfs_radius
+            || self.budget.touch_bfs_max_entries != policy.touch_bfs_max_entries
+        {
+            return Err(Error::Message(
+                "admitted permutation budget does not match the resident request".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl LaunchSpec {
     pub fn into_launch(self, identity: &SessionIdentity, start: &[u8]) -> Result<Launch> {
+        self.into_launch_with_budget(identity, start, None)
+    }
+
+    pub fn into_launch_with_budget(
+        self,
+        identity: &SessionIdentity,
+        start: &[u8],
+        admitted: Option<&AdmittedSearchBudget>,
+    ) -> Result<Launch> {
         match self {
-            Self::Prepared(launch) => launch.into_launch(identity, start),
-            Self::Compatibility(launch) => Ok(launch),
+            Self::Prepared(launch) => launch.into_launch(identity, start, admitted),
+            Self::Compatibility(launch) if admitted.is_none() => Ok(launch),
+            Self::Compatibility(_) => Err(Error::Message(
+                "admitted permutation budget requires a prepared resident launch".into(),
+            )),
         }
     }
 }
 
 impl PreparedLaunch {
-    fn into_launch(self, identity: &SessionIdentity, start: &[u8]) -> Result<Launch> {
+    fn into_launch(
+        self,
+        identity: &SessionIdentity,
+        start: &[u8],
+        admitted: Option<&AdmittedSearchBudget>,
+    ) -> Result<Launch> {
         if matches!(self.requested_beam, RequestedBeam::Exact(width) if width != identity.beam_width) {
             return Err(Error::Message(
                 "resident final beam width differs from the requested width".into(),
@@ -302,13 +356,24 @@ impl PreparedLaunch {
             });
         }
         let policy: PreparedSolveOptions = serde_json::from_value(identity.options.clone())?;
-        let budget = search_budget(
-            identity.max_steps,
-            policy.touch_bfs_radius,
-            u32::try_from(identity.graph.generators.len())
-                .map_err(|_| Error::Message("resident move count exceeds uint32".into()))?,
-            policy.touch_bfs_max_entries,
-        )?;
+        let moves = u32::try_from(identity.graph.generators.len())
+            .map_err(|_| Error::Message("resident move count exceeds uint32".into()))?;
+        let legacy_budget;
+        let budget = match admitted {
+            Some(admitted) => {
+                admitted.check_request(identity.max_steps, moves, &policy)?;
+                admitted.budget()
+            }
+            None => {
+                legacy_budget = search_budget(
+                    identity.max_steps,
+                    policy.touch_bfs_radius,
+                    moves,
+                    policy.touch_bfs_max_entries,
+                )?;
+                &legacy_budget
+            }
+        };
         let command = crate::search_plan::resolve_fixed_solve_launch(
             crate::search_plan::FixedSolveLaunchRequest {
                 runner: self.worker.clone(),
@@ -344,7 +409,7 @@ impl PreparedLaunch {
         );
         environment.insert(
             "BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES".into(),
-            policy.touch_bfs_max_entries.to_string(),
+            budget.touch_bfs_max_entries.to_string(),
         );
         environment.extend(
             crate::cluster::search_policy_environment(

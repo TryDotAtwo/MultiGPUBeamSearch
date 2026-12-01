@@ -1,3 +1,4 @@
+use crate::configuration::PermutationAdmission;
 use beam_core::search::PermutationGraph;
 use beam_runtime::search_session::{
     LaunchSpec, PreparationIdentity, RequestedBeam, ResolvedInferencePlanIdentity, SessionIdentity,
@@ -133,6 +134,7 @@ impl SearchSession {
             inner: Mutex::new(inner),
         }
     }
+    #[pyo3(signature=(identity, launch, start, run_dir, timeout, metadata, admitted_budget=None))]
     fn run(
         &self,
         py: Python<'_>,
@@ -142,6 +144,7 @@ impl SearchSession {
         run_dir: PathBuf,
         timeout: f64,
         metadata: &str,
+        admitted_budget: Option<PyRef<'_, PermutationAdmission>>,
     ) -> PyResult<String> {
         if !timeout.is_finite() || timeout <= 0. {
             return Err(PyValueError::new_err("timeout must be finite and positive"));
@@ -150,7 +153,11 @@ impl SearchSession {
         let identity = serde_json::from_str(identity).map_err(error)?;
         let launch = serde_json::from_str::<LaunchSpec>(launch)
             .map_err(error)?
-            .into_launch(&identity, &start)
+            .into_launch_with_budget(
+                &identity,
+                &start,
+                admitted_budget.as_ref().map(|admitted| &admitted.budget),
+            )
             .map_err(error)?;
         let metadata = serde_json::from_str(metadata).map_err(error)?;
         crate::interrupt::run(py, &self.cancel, || {

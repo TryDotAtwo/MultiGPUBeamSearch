@@ -1,3 +1,8 @@
+## 2026-12-02 - Carry one permutation depth budget into the Rust rank session
+
+- Resolve the forward depth and touch-BFS bound once per public search and carry the admitted budget through preparation. A matching extension keeps the Rust value through resident launch and checks its depth, generator count and touch configuration against the session request.
+- Preserve the six result fields, the previous extension resolver and the prepared file format. Direct preparation without a search and older extensions retain their validation paths.
+
 ## 2026-12-02 - Build and admit the resident CUDA library in Rust
 
 - Use the managed runner's Rust CMake and process supervision for the resident shared library. Preserve its cache path, receipt, trace upgrade, target names and older-wheel compatibility.

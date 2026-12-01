@@ -180,7 +180,7 @@ def fake_native(monkeypatch, tmp_path, path=(2,)):
     monkeypatch.setattr(dispatch, "prepare_model", lambda *args: SimpleNamespace(artifact_hash="model-sha", manifest={"output_dim": 1}))
     monkeypatch.setattr(dispatch, "prepare_runtime", lambda *args, **kwargs: SimpleNamespace(build_metadata={}))
     calls = []
-    def run(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime=None):
+    def run(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime=None, admitted_budget=None):
         calls.append((contract, beam_width, max_steps, devices))
         return NativeOutcome(path, 0.01, 1024, run_dir, {"fixture": True})
     monkeypatch.setattr(dispatch, "run_native", run)
@@ -240,8 +240,8 @@ def test_dispatch_clamps_touch_bfs_to_the_requested_step_budget(tmp_path, monkey
     fake_native(monkeypatch, tmp_path)
     observed = []
 
-    def prepare(*args, touch_bfs_radius=None):
-        observed.append(touch_bfs_radius)
+    def prepare(*args, admitted_budget):
+        observed.append(admitted_budget.fields["effective_touch_bfs_radius"])
         return SimpleNamespace(build_metadata={})
 
     monkeypatch.setattr(dispatch, "prepare_runtime", prepare)
@@ -367,7 +367,7 @@ def test_prepared_session_reuses_worker_then_rejects_changed_nccl(tmp_path, monk
 
     monkeypatch.setattr(resident_transport, "ResidentWorkers", FixtureWorkers)
 
-    def execute(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime):
+    def execute(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime, admitted_budget=None):
         session = current_session()
         elapsed = session.launch([str(runner)], contract=contract, run_dir=run_dir, env={},
                                  world=len(devices), timeout=5, runtime=runtime)

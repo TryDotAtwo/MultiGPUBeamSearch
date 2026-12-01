@@ -25,7 +25,7 @@ class RustResidentWorkers:
 
     def __init__(self, command, *, contract, model, options, max_steps, devices,
                  runtime, run_dir, env, world, session_identity=None,
-                 solve_width=None, requested_beam=None):
+                 solve_width=None, requested_beam=None, admitted_budget=None):
         self._owner = None
         self.sequence = 0
         self._terminal = None
@@ -37,11 +37,11 @@ class RustResidentWorkers:
         self.configure(command, contract=contract, model=model, options=options,
             max_steps=max_steps, devices=devices, runtime=runtime, run_dir=run_dir,
             env=env, world=world, session_identity=session_identity,
-            solve_width=solve_width, requested_beam=requested_beam)
+            solve_width=solve_width, requested_beam=requested_beam, admitted_budget=admitted_budget)
 
     def configure(self, command, *, contract, model, options, max_steps, devices,
                   runtime, run_dir, env, world, session_identity=None,
-                  solve_width=None, requested_beam=None):
+                  solve_width=None, requested_beam=None, admitted_budget=None):
         if runtime is None or len(command) != 4 or world != len(devices):
             raise NativeBackendError("Rust resident launch has incomplete prepared inputs")
         from .native_library import ensure_native_library
@@ -98,6 +98,7 @@ class RustResidentWorkers:
         self._owner = owner
         self._identity = identity_json
         self._launch = json.dumps(launch)
+        self._admitted_budget = admitted_budget if rust_launch else None
         self._terminal = None
         self._outcome = None
         self._metadata_owned = False
@@ -170,8 +171,10 @@ class RustResidentWorkers:
         self._outcome = None
         self._last_reused = False
         try:
-            result = json.loads(self._owner.run(self._identity, self._launch, list(start),
-                                                Path(directory), timeout, '{}'))
+            args = (self._identity, self._launch, list(start), Path(directory), timeout, '{}')
+            if self._admitted_budget is not None:
+                args += (self._admitted_budget,)
+            result = json.loads(self._owner.run(*args))
             metadata = result['metadata']
             persistent = metadata.get('persistent_session') if type(metadata) is dict else None
             reused = persistent.get('reused') if type(persistent) is dict else None
