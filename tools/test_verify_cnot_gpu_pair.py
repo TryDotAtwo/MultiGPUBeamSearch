@@ -620,12 +620,17 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
     def test_standalone_permutation_report_cli(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+
+            def write_report(report):
+                report["report_sha256"] = _permutation_report_sha256(report)
+                _write_permutation_report(root, report)
+
             bundle = root / "bundle"
             bundle.mkdir()
             for name in ("permutation_acceptance.py", "verify_permutation_report.py"):
                 shutil.copyfile(TOOLS / name, bundle / name)
             report = _build_permutation_report()
-            _write_permutation_report(root, report)
+            write_report(report)
             command = [
                 sys.executable, "-E", "-S", str(bundle / "verify_permutation_report.py"),
                 "--report", "permutation-1-and-2-gpu.json",
@@ -660,7 +665,7 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
                     for rank in (0, 1)
                 ],
             }
-            _write_permutation_report(root, report)
+            write_report(report)
             accepted = subprocess.run(strict, cwd=root, capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(accepted.stdout)["external_torchrun"], report["external_torchrun"])
 
@@ -679,11 +684,11 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
                     external = changed["external_torchrun"]
                     row = external if target is None else external["rank_devices"][target]
                     row[field] = value
-                    _write_permutation_report(root, changed)
+                    write_report(changed)
                     rejected = subprocess.run(strict, cwd=root, capture_output=True, text=True)
                     self.assertNotEqual(rejected.returncode, 0)
                     self.assertIn(error, rejected.stderr)
-            _write_permutation_report(root, report)
+            write_report(report)
 
             for argument, foreign in (
                 ("--source-sha", "f" * 40),
