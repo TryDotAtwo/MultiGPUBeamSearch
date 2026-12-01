@@ -1,5 +1,8 @@
 //! Incremental terminal receipts; every returned path is replayed independently.
-pub use crate::permutation::{search_budget, PermutationGraph, SearchBudget};
+pub use crate::permutation::{
+    permutation_route, search_budget, PermutationGraph, PermutationRoute, SearchBudget,
+    TOUCH_BFS_SUFFIX_PACKING,
+};
 use crate::ContractError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

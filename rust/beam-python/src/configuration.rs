@@ -60,7 +60,7 @@ fn resolve_permutation_admission(
     radius: u32,
     max_entries: u64,
 ) -> PyResult<(&'static str, Option<String>)> {
-    use beam_core::permutation::{
+    use beam_core::search::{
         permutation_route, search_budget, PermutationRoute, TOUCH_BFS_SUFFIX_PACKING,
     };
     use beam_core::ContractError;

@@ -3,9 +3,9 @@ use crate::{
     calibration::Environment, probes::ProbeSession, resident_image::ImageDigests, Error,
     ResidentWorkers, Result,
 };
-use beam_core::{
-    permutation::{permutation_route, search_budget, PermutationRoute},
-    search::{permutation_graph_hash, PermutationGraph, TerminalParser, TerminalResult},
+use beam_core::search::{
+    permutation_graph_hash, permutation_route, search_budget, PermutationGraph, PermutationRoute,
+    TerminalParser, TerminalResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
