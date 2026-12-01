@@ -34,26 +34,24 @@ def offers():
     rows = api("POST", "/bundles/", {
         "gpu_name": {"in": ["RTX_3060", "RTX 3060"]},
         "num_gpus": {"eq": 2},
-        "verified": {"eq": True},
         "rentable": {"eq": True},
         "rented": {"eq": False},
         "type": "ondemand",
         "allocated_storage": DISK_GB,
-        "disk_space": {"gte": DISK_GB},
-        "duration": {"gte": 5400},
         "limit": 100,
         "order": [["dph_total", "asc"]],
     })["offers"]
     money = ("dph_total", "inet_down_cost", "inet_up_cost")
     fields = ("id", "gpu_name", "num_gpus", *money, "storage_cost",
               "storage_total_cost", "cpu_cores_effective", "cpu_ram",
-              "cuda_max_good", "disk_space", "reliability", "end_date")
+              "cuda_max_good", "disk_space", "reliability", "end_date",
+              "duration", "verified", "verification", "gpu_ram")
     quotes = []
     for row in rows:
         if (
             row.get("gpu_name", "").replace("_", " ").lower() != "rtx 3060"
-            or row.get("num_gpus") != 2 or row.get("verified") is not True
-            or row.get("rentable") is not True or row.get("rented") is not False
+            or row.get("num_gpus") != 2
+            or row.get("rentable") is not True or row.get("rented") is True
             or not all(type(row.get(k)) in (int, float) and math.isfinite(row[k])
                        and row[k] >= 0 for k in money)
             or row["dph_total"] <= 0
@@ -78,7 +76,10 @@ def main():
         "storage_gb": DISK_GB,
         "planning_download_gb": DOWNLOAD_GB,
         "planning_upload_gb": UPLOAD_GB,
-        "verified_dual_rtx_3060_count": len(rows),
+        "rentable_dual_rtx_3060_count": len(rows),
+        "verified_dual_rtx_3060_count": sum(
+            row["verified"] is True or row["verification"] == "verified" for row in rows
+        ),
         "offers": rows[:15],
     }, indent=2))
 

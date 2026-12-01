@@ -5,7 +5,7 @@ on:
     inputs:
       operation:
         type: choice
-        options: [compile, quote]
+        options: [compile, quote, build-runtime]
         default: compile
   push:
     branches:
@@ -38,9 +38,41 @@ jobs:
         with:
           persist-credentials: false
       - name: Read live Vast offers
+        shell: bash
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
         run: python3 tools/vast_permutation_offer.py | tee "$GITHUB_STEP_SUMMARY"
+
+  build-runtime:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'build-runtime'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the sm86 production runner on hosted CPU
+        shell: bash
+        run: |
+          mkdir -p test_results/permutation-final-placement
+          bash tools/build_final_placement_runtime.sh "$RUNNER_TEMP/runtime" \
+            2>&1 | tee test_results/permutation-final-placement/runtime-build.log
+      - name: Upload the tested build
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-runtime
+          path: ${{ runner.temp }}/runtime
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-runtime-build-log
+          path: test_results/permutation-final-placement
+          if-no-files-found: ignore
+          retention-days: 7
 
   final-placement:
     if: github.event_name == 'push' || inputs.operation == 'compile'
