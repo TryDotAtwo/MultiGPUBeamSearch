@@ -1,5 +1,6 @@
 #pragma once
 
+#include "final_placement.hpp"
 #include "types.hpp"
 
 #include <cstddef>
@@ -44,6 +45,26 @@ void final_build_materialize_chunk_cuda(
     FinalRequest* requests,
     FinalHistoryRecord* history_records,
     cudaStream_t stream);
+
+void final_count_births_cuda(
+    const CandidateMeta* candidates, std::uint32_t count, std::uint32_t world,
+    std::uint32_t* counts, cudaStream_t stream);
+
+void final_index_births_cuda(
+    const CandidateMeta* candidates, std::uint32_t count, std::uint32_t* keys,
+    FinalRequest* indices, cudaStream_t stream);
+
+void final_index_targets_cuda(
+    const FinalRequest* birth_order, std::uint32_t count,
+    const final_placement::Span* spans, std::uint32_t span_count,
+    std::uint32_t* keys, FinalRequest* indices, cudaStream_t stream);
+
+void final_build_placed_chunk_cuda(
+    const CandidateMeta* candidates, const FinalRequest* birth_order,
+    const std::uint32_t* sorted_targets, const FinalRequest* target_order,
+    const std::uint32_t* target_offsets, const std::uint32_t* target_bases,
+    FinalRequest* requests_by_birth, FinalHistoryRecord* history_by_target,
+    std::uint32_t count, cudaStream_t stream);
 
 void final_sort_requests_by_key_cuda(
     const std::uint32_t* keys_in,

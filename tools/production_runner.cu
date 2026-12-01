@@ -3309,6 +3309,23 @@ std::vector<std::array<std::uint64_t, N>> gather_cluster_fields(
     return rows;
 }
 
+// A deployment can supply its physical host identity even when ranks
+// have different hostnames or kernel boot IDs (for example in guests).
+constexpr std::uint64_t unknown_final_node =
+    static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) + 1U;
+
+std::uint64_t read_final_node_id() {
+    const char* text = std::getenv("BEAM_FINAL_PHYSICAL_NODE_ID");
+    if (text == nullptr || *text == '\0') return unknown_final_node;
+    std::uint64_t value = 0;
+    for (; *text != '\0'; ++text) {
+        if (*text < '0' || *text > '9') return unknown_final_node;
+        value = value * 10U + static_cast<unsigned>(*text - '0');
+        if (value >= unknown_final_node) return unknown_final_node;
+    }
+    return value;
+}
+
 std::uint32_t propagate_stop_flag(
     StaticDeviceMemory& memory,
     DispatcherStreams& streams,
@@ -3648,6 +3665,33 @@ int run_production_runner(int argc, char** argv) {
               << " cuda_ordinal=" << device_local_rank << '\n';
     NcclRuntime nccl_runtime = create_nccl_runtime(world_size, rank);
     DispatcherCollective collective{nccl_runtime.comm};
+    const auto free_placement_control = [](std::uint32_t* ptr) { cudaFree(ptr); };
+    std::unique_ptr<std::uint32_t, decltype(free_placement_control)>
+        placement_control(nullptr, free_placement_control);
+    if (world_size > 1U) {
+        const bool enabled = env_bool("BEAM_FINAL_BIRTH_PLACEMENT", false);
+        const auto rows = gather_cluster_fields<2>(
+            {static_cast<std::uint64_t>(enabled), enabled ? read_final_node_id() : unknown_final_node},
+            world_size, nccl_runtime.comm);
+        if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row[0] != enabled; })) {
+            throw std::runtime_error("BEAM_FINAL_BIRTH_PLACEMENT differs across ranks");
+        }
+        if (enabled) {
+            if (std::all_of(rows.begin(), rows.end(), [](const auto& row) {
+                    return row[1] < unknown_final_node;
+                })) {
+                collective.final_node_ids.reserve(world_size);
+                for (const auto& row : rows) {
+                    collective.final_node_ids.push_back(static_cast<std::uint32_t>(row[1]));
+                }
+            }
+            std::uint32_t* control = nullptr;
+            BEAM_CUDA_CHECK(cudaMalloc(&control, 2ULL * world_size * (world_size + 1ULL)
+                                                  * sizeof(std::uint32_t)));
+            placement_control.reset(control);
+            collective.final_placement_control = control;
+        }
+    }
     const DispatcherCollective* collective_ptr = world_size > 1U ? &collective : nullptr;
     std::size_t free_before = 0;
     std::size_t total_before = 0;

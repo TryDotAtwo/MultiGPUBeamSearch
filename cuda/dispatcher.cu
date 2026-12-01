@@ -4,6 +4,7 @@
 #include "config.hpp"
 #include "distributed_rank.hpp"
 #include "final_materialize.hpp"
+#include "final_placement.hpp"
 #include "hash.hpp"
 #include "nvtx_ranges.hpp"
 #include "stream3.hpp"
@@ -20,6 +21,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -4730,6 +4732,7 @@ FinalizeDepthState finalize_depth_single_gpu(
 
         std::uint64_t running_equal_prefix = 0;
         std::uint32_t max_selected_count = 0;
+        std::array<std::uint32_t, kFinalExchangeMaxWorldSize> selected_equal_counts{};
         for (std::uint32_t rank = 0; rank < world_size; ++rank) {
             const std::uint64_t equal_global_begin = global_less + running_equal_prefix;
             const std::uint64_t equal_room =
@@ -4741,15 +4744,12 @@ FinalizeDepthState finalize_depth_single_gpu(
             if (selected_for_rank > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
                 throw std::runtime_error("final selected count exceeds uint32 range");
             }
+            selected_equal_counts[rank] = static_cast<std::uint32_t>(selected_equal);
             max_selected_count = std::max(max_selected_count, static_cast<std::uint32_t>(selected_for_rank));
             running_equal_prefix += equal_counts[rank];
         }
         if (selected_count !=
-            less_counts[local_rank] + static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                equal_counts[local_rank],
-                global_keep_count > global_less + equal_prefix
-                    ? global_keep_count - (global_less + equal_prefix)
-                    : 0ULL))) {
+            less_counts[local_rank] + selected_equal_counts[local_rank]) {
             throw std::runtime_error("final selected count does not match score phase counts");
         }
 
@@ -4872,57 +4872,18 @@ FinalizeDepthState finalize_depth_single_gpu(
             slot_response_pending[slot] = false;
         };
 
-        for (std::uint32_t round = 0; round < global_chunk_rounds; ++round) {
-            const std::uint32_t slot = round % slot_count;
-            drain_response_slot(slot);
-            const std::uint32_t chunk_begin = round * chunk_capacity;
-            const std::uint32_t chunk_count =
-                chunk_begin < selected_count ? std::min(chunk_capacity, selected_count - chunk_begin) : 0U;
-            const std::uint64_t slot_exchange_offset =
-                static_cast<std::uint64_t>(slot) * exchange_capacity;
-            const std::uint64_t slot_chunk_offset =
-                static_cast<std::uint64_t>(slot) * chunk_capacity;
-            std::uint32_t* key_a = memory.final.final_mat_key_a + slot_exchange_offset;
-            std::uint32_t* key_b = memory.final.final_mat_key_b + slot_exchange_offset;
-            FinalRequest* request_a = memory.final.final_mat_request_a + slot_exchange_offset;
-            FinalRequest* request_b = memory.final.final_mat_request_b + slot_exchange_offset;
-            FinalRequest* request_recv_slot = memory.final.final_mat_request_recv + slot_exchange_offset;
-            FinalResponse* response_send_slot = memory.final.final_mat_response_send + slot_exchange_offset;
-            FinalResponse* response_recv_slot = memory.final.final_mat_response_recv + slot_exchange_offset;
-            FinalHistoryRecord* history_send_slot = memory.final.final_mat_history_send + slot_chunk_offset;
-            FinalHistoryRecord* history_recv_slot = memory.final.final_mat_history_recv + slot_exchange_offset;
-
-            if (chunk_count != 0U) {
-                final_build_materialize_chunk_cuda(
-                    selected_device,
-                    chunk_begin,
-                    chunk_count,
-                    less_counts[local_rank],
-                    less_prefix,
-                    global_less,
-                    equal_prefix,
-                    global_keep_count,
-                    local_rank,
-                    world_size,
-                    key_a,
-                    request_a,
-                    history_send_slot,
-                    streams.stream3);
-            }
-            check_cuda(
-                cudaEventRecord(streams.final_build_done[slot], streams.stream3),
-                "cudaEventRecord final chunk build done");
-            check_cuda(
-                cudaStreamWaitEvent(streams.stream5, streams.final_build_done[slot], 0),
-                "cudaStreamWaitEvent final chunk build done");
-
-            const FinalExchangePlan history_plan = fill_target_plan_for_chunk(chunk_begin, chunk_count);
+        const auto exchange_history_chunk = [&](
+            std::uint32_t slot,
+            const FinalExchangePlan& history_plan,
+            FinalHistoryRecord* history_send) {
+            auto* history_recv_slot = memory.final.final_mat_history_recv
+                + static_cast<std::uint64_t>(slot) * exchange_capacity;
             std::uint32_t history_recv_total = 0;
             exchange_u64_items(
                 "history_chunk",
                 nullptr,
                 history_plan,
-                history_send_slot,
+                history_send,
                 chunk_capacity,
                 history_recv_slot,
                 exchange_capacity,
@@ -4931,39 +4892,27 @@ FinalizeDepthState finalize_depth_single_gpu(
                 streams.final_history_done[slot],
                 history_recv_total);
             history_recv_total_all += history_recv_total;
+            return history_recv_total;
+        };
 
-            if (chunk_count != 0U) {
-                final_sort_requests_by_key_cuda(
-                    key_a,
-                    key_b,
-                    request_a,
-                    request_b,
-                    chunk_count,
-                    memory.final.final_mat_cub_temp,
-                    memory.final.final_mat_cub_temp_bytes,
-                    streams.stream3);
-                final_count_sorted_rank_keys_cuda(
-                    key_b,
-                    chunk_count,
-                    memory.final.final_send_count,
-                    memory.final.final_send_offset,
-                    world_size,
-                    streams.stream3);
-            } else {
-                check_cuda(cudaMemsetAsync(
-                    memory.final.final_send_count,
-                    0,
-                    static_cast<std::uint64_t>(world_size) * sizeof(std::uint32_t),
-                    streams.stream3), "cudaMemsetAsync zero source counts");
-                check_cuda(cudaMemsetAsync(
-                    memory.final.final_send_offset,
-                    0,
-                    (static_cast<std::uint64_t>(world_size) + 1ULL) * sizeof(std::uint32_t),
-                    streams.stream3), "cudaMemsetAsync zero source offsets");
-            }
-            check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final request grouping");
-
-            FinalExchangePlan request_plan = make_device_count_plan("request_chunk_send_counts", chunk_count);
+        // All ranks enter this sequence once per admitted round. A staged
+        // donor's send buffers may belong to a different slot from the work
+        // buffers used for incoming requests and outgoing responses.
+        const auto run_materialize_round = [&](
+            std::uint32_t slot,
+            std::uint32_t history_recv_total,
+            FinalExchangePlan request_plan,
+            FinalRequest* request_send) {
+            const std::uint64_t slot_exchange_offset =
+                static_cast<std::uint64_t>(slot) * exchange_capacity;
+            std::uint32_t* key_a = memory.final.final_mat_key_a + slot_exchange_offset;
+            std::uint32_t* key_b = memory.final.final_mat_key_b + slot_exchange_offset;
+            FinalRequest* request_a = memory.final.final_mat_request_a + slot_exchange_offset;
+            FinalRequest* request_b = memory.final.final_mat_request_b + slot_exchange_offset;
+            FinalRequest* request_recv_slot = memory.final.final_mat_request_recv + slot_exchange_offset;
+            FinalResponse* response_send_slot = memory.final.final_mat_response_send + slot_exchange_offset;
+            FinalResponse* response_recv_slot = memory.final.final_mat_response_recv + slot_exchange_offset;
+            FinalHistoryRecord* history_recv_slot = memory.final.final_mat_history_recv + slot_exchange_offset;
             const std::uint32_t local_source_count = request_plan.count[local_rank];
             const std::uint32_t local_source_offset = request_plan.offset[local_rank];
             request_plan.count[local_rank] = 0U;
@@ -4972,7 +4921,7 @@ FinalizeDepthState finalize_depth_single_gpu(
                 "request_chunk",
                 nullptr,
                 request_plan,
-                request_b,
+                request_send,
                 exchange_capacity,
                 request_recv_slot,
                 exchange_capacity,
@@ -4996,7 +4945,7 @@ FinalizeDepthState finalize_depth_single_gpu(
             if (local_source_count != 0U) {
                 check_cuda(cudaMemcpyAsync(
                     request_a,
-                    request_b + local_source_offset,
+                    request_send + local_source_offset,
                     static_cast<std::uint64_t>(local_source_count) * sizeof(FinalRequest),
                     cudaMemcpyDeviceToDevice,
                     streams.stream3), "cudaMemcpyAsync local source requests to response work");
@@ -5093,6 +5042,245 @@ FinalizeDepthState finalize_depth_single_gpu(
                 response_recv_total);
             slot_response_recv_total[slot] = response_recv_total;
             slot_response_pending[slot] = true;
+        };
+
+        if (collective->final_placement_control != nullptr && global_keep_count != 0U) {
+            auto* control = collective->final_placement_control;
+            const auto gather_control = [&](std::uint32_t columns, std::uint32_t* rows) {
+                check_nccl_dispatcher(ncclAllGather(control, control + columns, columns,
+                    ncclUint32, collective->comm, streams.stream5), "ncclAllGather final placement control");
+                check_cuda(cudaMemcpyAsync(rows, control + columns,
+                    static_cast<std::size_t>(world_size) * columns * sizeof(*control),
+                    cudaMemcpyDeviceToHost, streams.stream5), "cudaMemcpyAsync final placement rows");
+                check_cuda(cudaStreamSynchronize(streams.stream5), "cudaStreamSynchronize final placement rows");
+            };
+            const auto upload_control = [&](const std::uint32_t* row, std::uint32_t columns) {
+                check_cuda(cudaMemcpyAsync(control, row, columns * sizeof(*row),
+                    cudaMemcpyHostToDevice, streams.stream5), "cudaMemcpyAsync final placement control");
+            };
+            const std::size_t matrix = static_cast<std::size_t>(world_size) * world_size;
+            std::vector<std::uint32_t> winners(2U * matrix);
+            std::vector<std::uint32_t> birth_rows(matrix + world_size);
+            std::array<std::uint32_t, 2> phase_max{};
+            for (std::uint32_t phase = 0U; phase < 2U; ++phase) {
+                const auto& phase_counts = phase == 0U ? less_counts : selected_equal_counts;
+                const auto* phase_input = selected_device + (phase == 0U ? 0U : less_counts[local_rank]);
+                final_count_births_cuda(
+                    phase_input, phase_counts[local_rank], world_size, control, streams.stream3);
+                check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final births");
+                gather_control(world_size + 1U, birth_rows.data());
+                for (std::uint32_t donor = 0U; donor < world_size; ++donor) {
+                    const auto* row = birth_rows.data() + donor * (world_size + 1U);
+                    if (row[world_size] != 0U ||
+                        std::accumulate(row, row + world_size, std::uint64_t{0}) != phase_counts[donor]) {
+                        throw std::runtime_error("final placement birth counts do not match selected winners");
+                    }
+                    std::copy_n(row, world_size, winners.data() + phase * matrix + donor * world_size);
+                    phase_max[phase] = std::max(phase_max[phase], phase_counts[donor]);
+                }
+            }
+
+            std::vector<std::uint32_t> quotas(world_size);
+            for (std::uint32_t rank = 0U; rank < world_size; ++rank) {
+                const auto begin = ceil_div_local(rank * global_keep_count, world_size);
+                const auto end = ceil_div_local((rank + 1U) * global_keep_count, world_size);
+                quotas[rank] = static_cast<std::uint32_t>(end - begin);
+            }
+            auto placement = final_placement::plan(winners, quotas, collective->final_node_ids);
+            if (local_rank == 0U) {
+                std::cout << "final_birth_placement winners=" << global_keep_count
+                          << " moved=" << placement.moved << " inter_node=";
+                if (placement.inter_node.has_value()) std::cout << *placement.inter_node;
+                else std::cout << "unknown";
+                std::cout << '\n';
+            }
+
+            const std::array<std::uint32_t, 2> local_caps{chunk_capacity, exchange_capacity};
+            std::vector<std::uint32_t> caps(world_size * 2U);
+            upload_control(local_caps.data(), local_caps.size());
+            gather_control(local_caps.size(), caps.data());
+            std::vector<std::uint32_t> exchange_caps(world_size);
+            std::uint32_t stripe_capacity = std::numeric_limits<std::uint32_t>::max();
+            for (std::uint32_t rank = 0; rank < world_size; ++rank) {
+                exchange_caps[rank] = caps[2U * rank + 1U];
+                stripe_capacity = std::min({stripe_capacity, caps[2U * rank], exchange_caps[rank]});
+            }
+            if (stripe_capacity == 0U) throw std::runtime_error("final placement has a zero slot capacity");
+
+            // Slot 0 retains this rank's send buffers until its stripe is
+            // admitted. Slot 1 carries each exchange. Slot 2 provides a second
+            // stable grouping, restoring original selected order within each
+            // destination after the birth grouping.
+            constexpr std::uint32_t work_slot = 1U;
+            const auto target_sort_offset = 2ULL * exchange_capacity;
+            auto* staged_requests = memory.final.final_mat_request_a;
+            auto* staged_history = memory.final.final_mat_history_send;
+            auto* birth_order = memory.final.final_mat_request_b;
+            auto* target_order_in = memory.final.final_mat_request_a + target_sort_offset;
+            auto* target_order = memory.final.final_mat_request_b + target_sort_offset;
+            auto* keys_in = memory.final.final_mat_key_a;
+            auto* keys_out = memory.final.final_mat_key_b;
+            auto* placement_spans = reinterpret_cast<final_placement::Span*>(control);
+            std::vector<final_placement::Span> spans;
+            spans.reserve(matrix);
+            std::vector<std::uint32_t> chunk_rows(2U * matrix);
+            std::vector<std::uint32_t> target_bases(world_size);
+            std::vector<std::size_t> route_cursor(world_size);
+            std::vector<std::uint32_t> local_row(2U * world_size);
+            final_placement::RoundSchedule schedule(world_size);
+            std::array<std::uint32_t, kFinalExchangeMaxWorldSize> zeros{};
+            const auto no_send = make_final_exchange_plan(zeros.data(), world_size);
+
+            for (std::uint32_t phase = 0U; phase < 2U; ++phase) {
+                const auto local_begin = phase == 0U ? 0U : less_counts[local_rank];
+                const auto local_count = phase == 0U ? less_counts[local_rank] : selected_equal_counts[local_rank];
+                const auto row_offset = phase * matrix + local_rank * world_size;
+                std::copy_n(placement.target_bases.data() + row_offset, world_size, target_bases.begin());
+                std::fill(route_cursor.begin(), route_cursor.end(), 0U);
+                for (std::uint64_t begin = 0; begin < phase_max[phase]; begin += stripe_capacity) {
+                    const auto count = begin < local_count
+                        ? std::min(stripe_capacity, local_count - static_cast<std::uint32_t>(begin)) : 0U;
+                    const auto* input = selected_device + local_begin + std::min<std::uint64_t>(begin, local_count);
+                    FinalExchangePlan requests = no_send;
+                    FinalExchangePlan history = no_send;
+                    std::fill(local_row.begin(), local_row.end(), 0U);
+                    drain_response_slot(work_slot);
+                    if (count != 0U) {
+                        final_index_births_cuda(input, count, keys_in, staged_requests, streams.stream3);
+                        final_sort_requests_by_key_cuda(
+                            keys_in, keys_out, staged_requests, birth_order, count,
+                            memory.final.final_mat_cub_temp, memory.final.final_mat_cub_temp_bytes, streams.stream3);
+                        final_count_sorted_rank_keys_cuda(keys_out, count, memory.final.final_send_count,
+                            memory.final.final_send_offset, world_size, streams.stream3);
+                        check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final placement birth sort");
+                        requests = make_device_count_plan("placed_request_counts", count);
+                        std::copy_n(requests.count.data(), world_size, local_row.begin());
+                        final_placement::consume_stripe(placement, row_offset, requests.count.data(),
+                            route_cursor, spans, local_row.data() + world_size);
+                        history = make_final_exchange_plan(local_row.data() + world_size, world_size);
+                        if (history.total != count || spans.empty() || spans.back().end != count ||
+                            spans.size() > matrix) {
+                            throw std::runtime_error("final placement spans do not cover the staged stripe");
+                        }
+                        // Spans are two u32 words each. The control allocation
+                        // also has room for a world-sized target base vector.
+                        static_assert(sizeof(final_placement::Span) == 2U * sizeof(*control));
+                        auto* device_bases = control + 2U * spans.size();
+                        check_cuda(cudaMemcpyAsync(placement_spans, spans.data(),
+                            spans.size() * sizeof(final_placement::Span), cudaMemcpyHostToDevice,
+                            streams.stream3), "cudaMemcpyAsync final placement spans");
+                        check_cuda(cudaMemcpyAsync(device_bases, target_bases.data(),
+                            world_size * sizeof(*control), cudaMemcpyHostToDevice,
+                            streams.stream3), "cudaMemcpyAsync final placement target bases");
+                        final_index_targets_cuda(birth_order, count, placement_spans,
+                            static_cast<std::uint32_t>(spans.size()), keys_in, target_order_in, streams.stream3);
+                        final_sort_requests_by_key_cuda(
+                            keys_in, keys_out, target_order_in, target_order, count,
+                            memory.final.final_mat_cub_temp, memory.final.final_mat_cub_temp_bytes, streams.stream3);
+                        final_count_sorted_rank_keys_cuda(keys_out, count, memory.final.final_send_count,
+                            memory.final.final_send_offset, world_size, streams.stream3);
+                        final_build_placed_chunk_cuda(input, birth_order, keys_out, target_order,
+                            memory.final.final_send_offset, device_bases, staged_requests, staged_history,
+                            count, streams.stream3);
+                        check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final placement stage");
+                        for (std::uint32_t target = 0U; target < world_size; ++target) {
+                            target_bases[target] += history.count[target];
+                        }
+                    }
+                    upload_control(local_row.data(), 2U * world_size);
+                    gather_control(2U * world_size, chunk_rows.data());
+                    schedule.prepare(chunk_rows, exchange_caps);
+                    for (std::size_t round = 0; round < schedule.size(); ++round) {
+                        drain_response_slot(work_slot);
+                        const bool send = schedule.sends(round, local_rank);
+                        const auto received = exchange_history_chunk(
+                            work_slot, send ? history : no_send, staged_history);
+                        run_materialize_round(
+                            work_slot, received, send ? requests : no_send, staged_requests);
+                    }
+                }
+                for (std::uint32_t birth = 0U; birth < world_size; ++birth) {
+                    if (route_cursor[birth] != placement.cells[row_offset + birth].size()) {
+                        throw std::runtime_error("final placement left unconsumed birth routes");
+                    }
+                }
+            }
+        } else {
+            for (std::uint32_t round = 0; round < global_chunk_rounds; ++round) {
+                const std::uint32_t slot = round % slot_count;
+                drain_response_slot(slot);
+                const std::uint32_t chunk_begin = round * chunk_capacity;
+                const std::uint32_t chunk_count =
+                    chunk_begin < selected_count ? std::min(chunk_capacity, selected_count - chunk_begin) : 0U;
+                const std::uint64_t slot_exchange_offset =
+                    static_cast<std::uint64_t>(slot) * exchange_capacity;
+                const std::uint64_t slot_chunk_offset =
+                    static_cast<std::uint64_t>(slot) * chunk_capacity;
+                std::uint32_t* key_a = memory.final.final_mat_key_a + slot_exchange_offset;
+                std::uint32_t* key_b = memory.final.final_mat_key_b + slot_exchange_offset;
+                FinalRequest* request_a = memory.final.final_mat_request_a + slot_exchange_offset;
+                FinalRequest* request_b = memory.final.final_mat_request_b + slot_exchange_offset;
+                FinalHistoryRecord* history_send_slot = memory.final.final_mat_history_send + slot_chunk_offset;
+
+                if (chunk_count != 0U) {
+                    final_build_materialize_chunk_cuda(
+                        selected_device,
+                        chunk_begin,
+                        chunk_count,
+                        less_counts[local_rank],
+                        less_prefix,
+                        global_less,
+                        equal_prefix,
+                        global_keep_count,
+                        local_rank,
+                        world_size,
+                        key_a,
+                        request_a,
+                        history_send_slot,
+                        streams.stream3);
+                }
+                check_cuda(
+                    cudaEventRecord(streams.final_build_done[slot], streams.stream3),
+                    "cudaEventRecord final chunk build done");
+                check_cuda(
+                    cudaStreamWaitEvent(streams.stream5, streams.final_build_done[slot], 0),
+                    "cudaStreamWaitEvent final chunk build done");
+                const FinalExchangePlan history_plan = fill_target_plan_for_chunk(chunk_begin, chunk_count);
+                const auto received = exchange_history_chunk(slot, history_plan, history_send_slot);
+                if (chunk_count != 0U) {
+                    final_sort_requests_by_key_cuda(
+                        key_a,
+                        key_b,
+                        request_a,
+                        request_b,
+                        chunk_count,
+                        memory.final.final_mat_cub_temp,
+                        memory.final.final_mat_cub_temp_bytes,
+                        streams.stream3);
+                    final_count_sorted_rank_keys_cuda(
+                        key_b,
+                        chunk_count,
+                        memory.final.final_send_count,
+                        memory.final.final_send_offset,
+                        world_size,
+                        streams.stream3);
+                } else {
+                    check_cuda(cudaMemsetAsync(
+                        memory.final.final_send_count,
+                        0,
+                        static_cast<std::uint64_t>(world_size) * sizeof(std::uint32_t),
+                        streams.stream3), "cudaMemsetAsync zero source counts");
+                    check_cuda(cudaMemsetAsync(
+                        memory.final.final_send_offset,
+                        0,
+                        (static_cast<std::uint64_t>(world_size) + 1ULL) * sizeof(std::uint32_t),
+                        streams.stream3), "cudaMemsetAsync zero source offsets");
+                }
+                check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final request grouping");
+
+                FinalExchangePlan request_plan = make_device_count_plan("request_chunk_send_counts", chunk_count);
+                run_materialize_round(slot, received, request_plan, request_b);
+            }
         }
         for (std::uint32_t slot = 0; slot < slot_count; ++slot) {
             drain_response_slot(slot);

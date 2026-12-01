@@ -1,0 +1,323 @@
+name: Permutation final placement
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [compile, quote, build-runtime, preflight, rent, cleanup]
+        default: compile
+      runtime_run_id:
+        type: string
+        description: Successful hosted build run ID
+      offer_id:
+        type: string
+        description: Exact dual RTX 3060 offer ID
+      max_rate:
+        type: string
+        description: Maximum quoted dollars per hour including disk
+      campaign_run_id:
+        type: string
+        description: Exact original Actions run ID for independent cleanup
+      campaign_instance_id:
+        type: string
+        description: Exact instance ID for read-only absence verification
+  push:
+    branches:
+      - main
+      - codex/beam-final-placement
+    paths:
+      - .github/workflows/permutation-final-placement.yml
+      - src/final_placement.hpp
+      - src/distributed_rank.hpp
+      - src/config.hpp
+      - src/types.hpp
+      - cuda/dispatcher.cu
+      - cuda/dispatcher.hpp
+      - cuda/final_materialize.cu
+      - cuda/final_materialize.hpp
+      - cuda/static_memory.hpp
+      - tools/production_runner.cu
+      - tests/final_placement_test.cpp
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  quote:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'quote'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read live Vast offers
+        shell: bash
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/vast_permutation_offer.py | tee "$GITHUB_STEP_SUMMARY"
+
+  build-runtime:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'build-runtime'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the sm86 production runner on hosted CPU
+        shell: bash
+        run: |
+          mkdir -p test_results/permutation-final-placement
+          bash tools/build_final_placement_runtime.sh "$RUNNER_TEMP/runtime" \
+            2>&1 | tee test_results/permutation-final-placement/runtime-build.log
+      - name: Upload the tested build
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-runtime
+          path: ${{ runner.temp }}/runtime
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-runtime-build-log
+          path: test_results/permutation-final-placement
+          if-no-files-found: ignore
+          retention-days: 7
+
+  preflight:
+    if: github.event_name == 'workflow_dispatch' && (inputs.operation == 'rent' || inputs.operation == 'preflight')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      deadline: ${{ steps.package.outputs.deadline }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: final-placement-runtime
+          path: ${{ runner.temp }}/package/runtime
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.runtime_run_id }}
+      - name: Verify and package the runner and CUDA fixture
+        id: package
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/package"
+          (cd "$work/runtime" && sha256sum -c SHA256SUMS)
+          native_inputs="$(git ls-tree -r HEAD CMakeLists.txt cmake cuda native src third_party tools \
+            | awk '$4 ~ /\.(cpp|cu|h|hpp|cuh|cmake)$/ || $4 == "CMakeLists.txt"' \
+            | sha256sum | cut -d" " -f1)"
+          test "$native_inputs" = "$(cat "$work/runtime/native-inputs.sha")"
+          test "$(du -sb "$work/runtime" | cut -f1)" -lt 1200000000
+          chmod 0755 "$work/runtime/production_runner"
+          export LD_LIBRARY_PATH="$work/runtime"
+          "$work/runtime/production_runner" --build-info
+          python3 tools/test_vast_permutation_campaign.py
+          bash -n tools/vast_permutation_remote.sh
+          python3 tools/verify_final_birth_placement_cuda.py --fixture-only --output "$RUNNER_TEMP/cpu-fixture"
+          mkdir -p "$work/tools"
+          cp tools/verify_final_birth_placement_cuda.py tools/vast_permutation_remote.sh "$work/tools/"
+          if [[ "$OPERATION" == rent ]]; then
+            tar -czf "$RUNNER_TEMP/source.tar.gz" -C "$work" runtime tools
+            printf 'deadline=%s\n' "$(( $(date +%s) + 2400 ))" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          OPERATION: ${{ inputs.operation }}
+      - name: Stage the GPU campaign input
+        if: inputs.operation == 'rent'
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-campaign-input
+          path: ${{ runner.temp }}/source.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
+  rent:
+    name: Run physical permutation placement
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rent' && github.run_attempt == '1' && github.ref_name == 'codex/beam-final-placement'
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: permutation-final-placement-paid
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: final-placement-campaign-input
+          path: ${{ runner.temp }}/campaign-input
+      - name: Execute one bounded campaign
+        shell: bash
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          OFFER: ${{ inputs.offer_id }}
+          MAX_RATE: ${{ inputs.max_rate }}
+          DEADLINE: ${{ needs.preflight.outputs.deadline }}
+          RESULTS: test_results/permutation-final-placement/campaign
+        run: |
+          for try in {1..12}; do
+            state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" \
+              --jq '.jobs[] | select(.name == "Watch the paid placement deadline") | .status')"
+            if [[ "$state" == in_progress ]]; then
+              break
+            fi
+            sleep 5
+          done
+          [[ "$state" == in_progress ]]
+          python3 tools/vast_permutation_campaign.py run --offer "$OFFER" --max-rate "$MAX_RATE" \
+            --source "$RUNNER_TEMP/campaign-input/source.tar.gz" --result-dir "$RESULTS" \
+            --deadline-epoch "$DEADLINE"
+      - name: Upload CUDA and lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-campaign-results
+          path: test_results/permutation-final-placement/campaign
+          if-no-files-found: warn
+          retention-days: 7
+
+  watchdog:
+    name: Watch the paid placement deadline
+    if: ${{ always() && needs.preflight.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.operation == 'rent' && github.run_attempt == '1' && github.ref_name == 'codex/beam-final-placement' }}
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify or recover cleanup if the campaign exits or exceeds its deadline
+        if: always()
+        shell: bash
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          DEADLINE: ${{ needs.preflight.outputs.deadline }}
+        run: |
+          while (( $(date +%s) < DEADLINE )); do
+            if state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" \
+              --jq '.jobs[] | select(.name == "Run physical permutation placement") | .status')" \
+              && [[ "$state" == completed ]]; then
+              break
+            fi
+            sleep 15
+          done
+          python3 tools/vast_permutation_campaign.py cleanup \
+            --result-dir test_results/permutation-final-placement/watchdog
+      - name: Upload watchdog result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-watchdog
+          path: test_results/permutation-final-placement/watchdog
+          if-no-files-found: warn
+          retention-days: 7
+
+  independent-cleanup:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'cleanup' && github.ref_name == 'codex/beam-final-placement'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the cleanup readback contract
+        run: python3 tools/test_vast_permutation_campaign.py
+      - name: Verify absence for the exact campaign label and recover cleanup if needed
+        shell: bash
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          CAMPAIGN: ${{ inputs.campaign_run_id }}
+          INSTANCE: ${{ inputs.campaign_instance_id }}
+        run: |
+          [[ "$CAMPAIGN" =~ ^[1-9][0-9]*$ ]]
+          args=(--run-id "$CAMPAIGN" --attempt 1 --result-dir test_results/permutation-final-placement/cleanup)
+          if [[ -n "$INSTANCE" ]]; then
+            [[ "$INSTANCE" =~ ^[1-9][0-9]*$ ]]
+            args+=(--verify-absent-instance "$INSTANCE")
+          fi
+          python3 tools/vast_permutation_campaign.py cleanup "${args[@]}"
+      - name: Upload cleanup evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-placement-independent-cleanup
+          path: test_results/permutation-final-placement/cleanup
+          if-no-files-found: warn
+          retention-days: 7
+
+  final-placement:
+    if: github.event_name == 'push' || inputs.operation == 'compile'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CUDA_HOME: /usr/local/cuda-12.8
+      RESULT_DIR: test_results/permutation-final-placement
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test placement on CPU
+        shell: bash
+        run: |
+          mkdir -p "$RESULT_DIR"
+          g++ -std=c++17 -Wall -Wextra -I src tests/final_placement_test.cpp \
+            -o "$RUNNER_TEMP/final_placement_test" 2>&1 | tee "$RESULT_DIR/cpu.log"
+          "$RUNNER_TEMP/final_placement_test" 2>&1 | tee -a "$RESULT_DIR/cpu.log"
+      - name: Install CUDA compiler and headers
+        shell: bash
+        run: |
+          keyring="$RUNNER_TEMP/cuda-keyring.deb"
+          curl --fail --silent --show-error --location --retry 3 --output "$keyring" \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$keyring"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8
+      - name: Check out NCCL header sources
+        uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/nccl
+          ref: 593de54e52679b51428571c13271e2ea9f91b1b1 # v2.27.7-1
+          path: .nccl
+          persist-credentials: false
+      - name: Compile CUDA finalization
+        shell: bash
+        run: |
+          log="$RESULT_DIR/cuda-compile.log"
+          nccl_build="$RUNNER_TEMP/nccl-headers"
+          make -C .nccl/src BUILDDIR="$nccl_build" "$nccl_build/include/nccl.h" 2>&1 | tee "$log"
+          nvcc="$CUDA_HOME/bin/nvcc"
+          "$nvcc" --version | tee -a "$log"
+          flags=(
+            -std=c++17 -arch=sm_86 --expt-relaxed-constexpr -DBEAM_ENABLE_DEBUG=0
+            -I src -I cuda -I native -I "$nccl_build/include" -I "$CUDA_HOME/include/cccl"
+            -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128
+            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=7
+          )
+          for source in cuda/dispatcher.cu cuda/final_materialize.cu tools/production_runner.cu; do
+            echo "Compiling $source" | tee -a "$log"
+            "$nvcc" "${flags[@]}" -c "$source" -o "$RUNNER_TEMP/$(basename "$source" .cu).o" \
+              2>&1 | tee -a "$log"
+          done
+      - name: Upload checks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: permutation-final-placement
+          path: test_results/permutation-final-placement
+          if-no-files-found: ignore
+          retention-days: 7

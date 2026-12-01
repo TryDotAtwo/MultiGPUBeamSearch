@@ -1,3 +1,18 @@
+## 2026-12-01 - Verify permutation final placement on two RTX 3060 GPUs
+
+- [Actions 46690512138](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/46690512138) ran both CUDA/NCCL placement modes from `28b6754` on one two-GPU node. The two saturated layers retained identical states and score keys, met the 3/2 quotas, and passed independent history replay. The new mode moved the minimum of two complete states per layer with a source capacity of one per round.
+- Handle Vast's explicit null instance detail after deletion, corroborate absence in the owned inventory, and support a read-only recovery check for the original instance ID and campaign label. The watchdog already observed the label absent in the physical run. The hosted readback change does not modify the tested runner.
+
+## 2026-12-01 - Prepare the physical CUDA placement test
+
+- Build the sm86 rank runner on GitHub-hosted CPU, verify the native build inputs, and run the paired final-placement fixture with a deterministic scorer on 2× RTX 3060. The fixture checks the cutoff, quotas, frontier, replay, round capacities, and actual NCCL state traffic.
+- Added a single scoped Vast lease with fresh quoting, a shared deadline, result retrieval, and exact-label cleanup with provider readback. The test needs no private models or datasets.
+
+## 2026-11-30 - Birth-aware final placement for permutation search
+
+- Added optional `BEAM_FINAL_BIRTH_PLACEMENT=1` to the multi-rank production runner. Exact cutoff and per-rank quotas precede placement. Birth-GPU and same-node locality take priority, with rank-sized planning data and receiver-capacity checks for each materialization round. Node locality uses explicitly supplied physical node IDs, which may come from the scheduler.
+- The CPU fixture covers exact quotas, topology, transfer minima, bounded rounds, ordering, and replay of the original parent and move in a small permutation graph. CUDA/NCCL runtime acceptance remains pending. Later layers can resolve equal-score duplicates differently after a physical rank or slot changes.
+
 ## 2026-11-21 - Make CNOT runtime acceptance select Rust explicitly
 
 - `tools/verify_cnot.py` accepts `--engine`, reports the selected engine and scorer runtime type, and `--require-rust-scorer` requires both the Rust controller and the PyO3 Rust-owned TQP scorer for trained checkpoint cases. The search algorithm and scorer numerics are unchanged.
