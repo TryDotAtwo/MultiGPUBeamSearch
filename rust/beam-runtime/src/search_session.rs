@@ -68,6 +68,20 @@ impl SessionIdentity {
         }
     }
 
+    fn native_geometry(&self) -> Result<Geometry> {
+        let state_alignment = self
+            .runtime_build
+            .get("shape")
+            .and_then(|shape| shape.get("alignment"))
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()?;
+        Ok(Geometry {
+            state_len: self.graph.center.len() as u32,
+            move_count: self.graph.generators.len() as u32,
+            state_alignment,
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.graph.validate()?;
         let hash = |s: &str| {
@@ -100,10 +114,11 @@ impl SessionIdentity {
                 "graph hash does not match permutation graph".into(),
             ));
         }
+        let geometry = self.native_geometry()?;
         let physical = beam_core::Domain::permutation(
-            self.graph.center.len() as u64,
-            self.graph.generators.len() as u32,
-            16,
+            u64::from(geometry.state_len),
+            geometry.move_count,
+            geometry.state_alignment.unwrap_or(16),
         )?
         .state_bytes()?;
         self.beam_width
@@ -614,10 +629,7 @@ impl SearchSession {
             environment.insert("BEAM_REQUIRE_LOADED_GRAPH_BINDING".into(), "1".into());
             environment.insert(
                 EXPECTED_GEOMETRY_ENV.into(),
-                serde_json::to_string(&Geometry {
-                    state_len: identity.graph.center.len() as u32,
-                    move_count: identity.graph.generators.len() as u32,
-                })?,
+                serde_json::to_string(&identity.native_geometry()?)?,
             );
             let mut probe = ProbeSession::launch(
                 &launch.protocol_command,

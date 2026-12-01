@@ -55,7 +55,7 @@ fn run_worker(
             layout.checked_domain(
                 expected.state_len,
                 expected.move_count,
-                layout.state_alignment,
+                expected.state_alignment.unwrap_or(layout.state_alignment),
             )?
         }
         Err(env::VarError::NotPresent) => layout.domain()?,

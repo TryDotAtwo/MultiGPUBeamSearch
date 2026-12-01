@@ -11,6 +11,7 @@ pub(crate) const EXPECTED_GEOMETRY_ENV: &str = "BEAM_EXPECTED_NATIVE_GEOMETRY";
 pub(crate) struct Geometry {
     pub state_len: u32,
     pub move_count: u32,
+    pub state_alignment: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]

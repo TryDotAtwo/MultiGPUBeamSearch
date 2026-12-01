@@ -1798,6 +1798,26 @@ def test_installed_prepared_search_cli(tmp_path, monkeypatch):
     assert "RESIDENT_IMAGE_FIXTURE_PREPARED" not in bootstrap
     assert not (mismatch_dir / "native-outcome.json").exists()
 
+    aligned_environment = dict(job["environment"], MGBS_TEST_OVERALIGNED_LAYOUT="1")
+    aligned_dir = tmp_path / "custom-alignment"
+    custom = invoke(dict(job, environment=aligned_environment, run_dir=str(aligned_dir)))
+    assert custom.returncode == 0, custom.stderr
+    assert json.loads(custom.stdout)["path"] == [0]
+    built = dict(job["identity"], runtime_build=dict(
+        job["identity"]["runtime_build"], shape=shape,
+    ))
+    alignment_dir = tmp_path / "wrong-native-alignment"
+    rejected = invoke(dict(job, identity=built, environment=aligned_environment,
+                           run_dir=str(alignment_dir)))
+    assert rejected.returncode != 0 and rejected.stdout == ""
+    bootstrap = "\n".join(
+        log.read_text(encoding="utf-8")
+        for log in (alignment_dir / "resident-session").glob("bootstrap-*.log")
+    )
+    assert "native ABI layout mismatch" in bootstrap
+    assert "state_alignment: 16" in bootstrap and "state_alignment: 32" in bootstrap
+    assert "RESIDENT_IMAGE_FIXTURE_PREPARED" not in bootstrap
+
     wide_graph = rust_control.build_graph_contract(
         center, start, [start] * 33, [f"g{index}" for index in range(33)],
     )
