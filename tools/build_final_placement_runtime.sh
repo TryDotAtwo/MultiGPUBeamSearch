@@ -11,7 +11,7 @@ curl --fail --silent --show-error --location --retry 3 \
 sudo dpkg -i "$tmp/cuda-keyring.deb"
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 ninja-build
+  cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 ninja-build
 
 cutlass=afa1772203677c5118fcd82537a9c8fefbcc7008
 curl --fail --silent --show-error --location --retry 3 \
