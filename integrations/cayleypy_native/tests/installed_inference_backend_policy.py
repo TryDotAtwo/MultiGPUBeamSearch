@@ -404,14 +404,20 @@ with tempfile.TemporaryDirectory(prefix="beam-rust-execution-plan-") as temporar
         manifest={"output_dim": 1, "heuristic": "fixture"},
         weights_dir=root / "weights",
     )
-    prepared_runtime = SimpleNamespace(
-        build_metadata={
+    runner = root / "runner"
+    runner.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+    nccl = root / "libnccl.so"
+    nccl.write_bytes(b"unused NCCL fixture")
+    prepared_runtime = backend.PreparedRuntime(
+        runner,
+        {
             "shape": "fixture-shape",
             "backend": "transformer",
             "calibration_binary_name": None,
-            "binary_sha256": "c" * 64,
+            "binary_sha256": build.file_sha256(runner),
+            "nccl": {"library": str(nccl), "library_sha256": build.file_sha256(nccl)},
         },
-        profile={},
+        architectures=(86,),
     )
     execution_options = NativeOptions(
         cache_dir=root / "cache",
@@ -429,8 +435,6 @@ with tempfile.TemporaryDirectory(prefix="beam-rust-execution-plan-") as temporar
             patch.object(model_snapshot, "requires_mlp_host_binding", return_value=False),
             patch.object(backend, "search_model_environment", return_value={}),
             patch.object(backend, "microbatch_environment", side_effect=record_microbatch),
-            patch.object(backend, "snapshot_runtime_nccl", return_value=root / "libnccl.so"),
-            patch.object(backend, "snapshot_runtime_runner", return_value=root / "runner"),
             patch.object(
                 backend, "_python_search_phase_plan",
                 side_effect=AssertionError("installed runner unexpectedly used Python execution planning"),
