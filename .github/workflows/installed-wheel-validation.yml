@@ -657,7 +657,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 \
-            cuda-driver-dev-12-8 cuda-nvrtc-dev-12-8 libcublas-dev-12-8 libcufft-dev-12-8 \
+            cuda-driver-dev-12-8 cuda-nvrtc-dev-12-8 libnvjitlink-dev-12-8 libcublas-dev-12-8 libcufft-dev-12-8 \
             libcurand-dev-12-8 libcusparse-dev-12-8 libcusolver-dev-12-8 libcufile-dev-12-8 ninja-build
           sudo apt-get clean
           python -m pip install torch==2.9.0+cu128 --index-url https://download.pytorch.org/whl/cu128
@@ -678,10 +678,23 @@ jobs:
           cd "$RUNNER_TEMP/mgbs-sm86-work"
           unset PYTHONPATH PYTHONHOME
           export PATH="$CUDA_HOME/bin:$PATH"
+          # LibTorch's CMake link also passes toolkit cuSPARSE, which depends
+          # on the matching toolkit nvJitLink in a separate Ubuntu package.
+          test -f "$CUDA_HOME/lib64/libnvJitLink.so.12"
+          export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export MGBS_ACCEPTANCE_RUN_ID="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           export MGBS_ACCEPTANCE_WHEEL_SHA256="$MGBS_WHEEL_SHA"
           python "$GITHUB_WORKSPACE/tools/verify_permutation_cuda.py" --compile-sm86 \
-            --cache-dir "$RUNNER_TEMP/mgbs-sm86-cache" | tee "$results/abi-layout.json"
+            --cache-dir "$RUNNER_TEMP/mgbs-sm86-cache" | tee "$results/abi-layout.json" || {
+              status=$?
+              for log in "$RUNNER_TEMP"/mgbs-sm86-cache/sm86/*.log; do
+                if [[ -f "$log" ]]; then
+                  printf '\n%s\n' "${log##*/}"
+                  tail -n 30 "$log"
+                fi
+              done
+              exit "$status"
+            }
       - name: Upload compilation logs and ABI layout
         if: always()
         uses: actions/upload-artifact@v4
