@@ -15,6 +15,7 @@ import cayleypy as cp
 import torch
 from multigpubeamsearch import NativeModel, NativeOptions, NativeSession, beam_search
 from multigpubeamsearch.contracts import GraphContract
+from multigpubeamsearch.models import prepare_model
 from multigpubeamsearch.results import resolve_move_path
 from multigpubeamsearch.build import shape_contract
 from permutation_acceptance import (
@@ -72,7 +73,7 @@ def write_zero_mlp(root, contract):
     }
     (root / "manifest.json").write_text(json.dumps(manifest) + "\n", encoding="utf-8")
     sizes = {
-        "input_weight_hxk": 4 * contract.num_classes * 16,
+        "input_weight_hxk": contract.state_len * contract.num_classes * manifest["hd1"],
         "input_bias": 16,
         "hidden_weight_hxk": 16 * 8,
         "hidden_bias": 8,
@@ -307,27 +308,31 @@ def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_
                 os.environ[name] = old_value
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-dir", type=Path, required=True)
+    parser.add_argument("--fixture-only", action="store_true",
+                        help="check both models through the installed wheel on CPU")
+    parser.add_argument("--source-dir", type=Path)
     parser.add_argument("--cache-dir", type=Path, required=True)
-    parser.add_argument("--cutlass-dir", type=Path, required=True,
+    parser.add_argument("--cutlass-dir", type=Path,
                         help="verified, pinned CUTLASS source prepared before the GPU smoke")
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--source-sha", required=True)
-    parser.add_argument("--wheel-sha256", required=True)
-    parser.add_argument("--acceptance-run-id", required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--source-sha")
+    parser.add_argument("--wheel-sha256")
+    parser.add_argument("--acceptance-run-id")
     args = parser.parse_args()
-    if re.fullmatch(r"[0-9a-f]{40}", args.source_sha) is None:
-        raise SystemExit("--source-sha must be a lowercase 40-digit Git SHA")
-    if re.fullmatch(r"[0-9a-f]{64}", args.wheel_sha256) is None:
-        raise SystemExit("--wheel-sha256 must be a lowercase SHA256")
-    if re.fullmatch(r"[A-Za-z0-9_.-]+", args.acceptance_run_id) is None:
-        raise SystemExit("--acceptance-run-id must be a portable nonempty label")
-
-    if not (args.cutlass_dir / "include/cutlass/cutlass.h").is_file():
-        raise SystemExit(f"verified CUTLASS headers are missing: {args.cutlass_dir}")
-
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
-        raise SystemExit("the acceptance fixture requires the existing two-GPU CUDA instance")
+    if not args.fixture_only:
+        for name in ("source_dir", "cutlass_dir", "output", "source_sha", "wheel_sha256", "acceptance_run_id"):
+            if getattr(args, name) is None:
+                parser.error(f"--{name.replace('_', '-')} is required unless --fixture-only is set")
+        if re.fullmatch(r"[0-9a-f]{40}", args.source_sha) is None:
+            parser.error("--source-sha must be a lowercase 40-digit Git SHA")
+        if re.fullmatch(r"[0-9a-f]{64}", args.wheel_sha256) is None:
+            parser.error("--wheel-sha256 must be a lowercase SHA256")
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", args.acceptance_run_id) is None:
+            parser.error("--acceptance-run-id must be a portable nonempty label")
+        if not (args.cutlass_dir / "include/cutlass/cutlass.h").is_file():
+            parser.error(f"verified CUTLASS headers are missing: {args.cutlass_dir}")
+        if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+            parser.error("the acceptance fixture requires the existing two-GPU CUDA instance")
 
     graph = cp.CayleyGraph(cp.PermutationGroups.lrx(4), device="cpu")
     base = GraphContract.from_graph(graph, graph.definition.central_state)
@@ -349,6 +354,18 @@ def main():
     saturated_model_dir = args.cache_dir.resolve() / "zero-mlp-saturated-lrx5"
     write_zero_mlp(saturated_model_dir, saturated_contract)
     saturated_model = NativeModel(saturated_model_dir, saturated_contract.graph_hash)
+
+    if args.fixture_only:
+        for weights, artifact, geometry in (
+            (model_dir, model, contract),
+            (saturated_model_dir, saturated_model, saturated_contract),
+        ):
+            run_dir = weights.with_name(weights.name + "-prepared")
+            run_dir.mkdir()
+            prepared = prepare_model(artifact, geometry, NativeOptions(), run_dir)
+            print(f"PERMUTATION_FIXTURE_PREPARED state_len={geometry.state_len} "
+                  f"artifact_sha256={prepared.artifact_hash}")
+        return
 
     reports = [
         run_layout(graph, contract, model, args.source_dir.resolve(), args.cache_dir.resolve(),

@@ -1,3 +1,8 @@
+## 2026-12-01 - Validate installed permutation fixtures before CUDA
+
+- Generate the synthetic FP16 input matrix from graph geometry. The saturated LRX(5) case previously wrote LRX(4)-sized weights.
+- Pass both synthetic models through model preparation in the installed wheel on GitHub-hosted CPU. The optional `permutation` suite checks the permutation path independently of CNOT.
+
 ## 2026-11-23 - Verify cancellation of an installed permutation Rust session
 
 - Extended the installed-wheel NativeSession fixture to hold the active resident request, cancel it through the public API, and check coordinated worker shutdown and process reaping at one and two synthetic CPU ranks.
