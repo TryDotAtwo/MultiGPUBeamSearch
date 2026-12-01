@@ -3,15 +3,20 @@
 set -euo pipefail
 
 if [[ $# != 3 && $# != 4 ]]; then
-  echo "usage: $0 RUN_DIR ACCEPTANCE_RUN_ID --fixture-only | --cutlass-dir CUTLASS_DIR" >&2
+  echo "usage: $0 RUN_DIR ACCEPTANCE_RUN_ID --fixture-only | --bundle-fixture | --bundled-cutlass | --cutlass-dir CUTLASS_DIR" >&2
   exit 2
 fi
 run_dir="$1"
 run_id="$2"
-case "$3" in
-  --fixture-only)
+mode="$3"
+case "$mode" in
+  --fixture-only|--bundle-fixture)
     [[ $# == 3 ]]
     verifier_args=(--fixture-only)
+    ;;
+  --bundled-cutlass)
+    [[ $# == 3 ]]
+    verifier_args=()
     ;;
   --cutlass-dir)
     [[ $# == 4 && -s "$4/include/cutlass/cutlass.h" ]]
@@ -19,7 +24,7 @@ case "$3" in
     verifier_args=(--cutlass-dir "$cutlass_dir")
     ;;
   *)
-    echo "expected --fixture-only or --cutlass-dir" >&2
+    echo "invalid permutation wheel launch mode: $mode" >&2
     exit 2
     ;;
 esac
@@ -50,13 +55,31 @@ if not package_path.is_relative_to(Path(sys.prefix).resolve()):
     raise SystemExit(f"permutation verifier imported outside its wheel venv: {package_path}")
 PY
 
+if [[ "$mode" == --bundle-fixture || "$mode" == --bundled-cutlass ]]; then
+  cutlass_dir="$PWD/cutlass"
+  "$venv_python" - "$bundle/cutlass.tar.gz" "$cutlass_dir" <<'PY'
+from pathlib import Path
+import sys
+from multigpubeamsearch.sources import CUTLASS_SOURCE, _extract, _sha256
+
+archive, tree = map(Path, sys.argv[1:])
+if not archive.is_file() or _sha256(archive) != CUTLASS_SOURCE.sha256:
+    raise SystemExit("staged CUTLASS archive SHA-256 mismatch")
+_extract(archive, tree, CUTLASS_SOURCE)
+if not (tree / "include/cutlass/cutlass.h").is_file():
+    raise SystemExit("staged CUTLASS archive does not contain its public header")
+print(f"PERMUTATION_STAGED_CUTLASS revision={CUTLASS_SOURCE.revision}")
+PY
+  verifier_args+=(--cutlass-dir "$cutlass_dir")
+fi
+
 report="$PWD/test_results/permutation-1-and-2-gpu.json"
 "$venv_python" "$bundle/verify_permutation_cuda.py" \
   --cache-dir "$PWD/permutation-cache" --output "$report" --external-torchrun \
   --source-sha "$source_sha" --wheel-sha256 "$wheel_sha256" --acceptance-run-id "$run_id" \
   "${verifier_args[@]}"
 
-if [[ "$3" == --cutlass-dir ]]; then
+if [[ "$mode" == --cutlass-dir || "$mode" == --bundled-cutlass ]]; then
   exec "$venv_python" "$bundle/verify_permutation_report.py" --report "$report" \
     --source-sha "$source_sha" --wheel-sha256 "$wheel_sha256" --run-id "$run_id"
 fi

@@ -1,3 +1,8 @@
+## 2026-12-02 - Stage the tested permutation wheel and its pinned CUTLASS
+
+- Reuse the successful wheel artifact in a hosted staging job. Include the compressed CUTLASS source pinned by that wheel. The standalone launcher checks the archive and extracts it before invoking the same verifier.
+- Exercise the staged entry from a clean CPU directory and reject corrupted CUTLASS before unpacking. The bundle still requires the host CUDA development toolkit and runtime dependencies for physical acceptance.
+
 ## 2026-12-02 - Exercise the external permutation launcher from the installed wheel
 
 - Add a two-rank torchrun admission and retry to the standalone wheel check. Reuse the prepared two-GPU executable, weights, input files, and NCCL library. Require the native input-mismatch error under a deadline, then two completed ranks and an independently replayed solution in a fresh attempt.
