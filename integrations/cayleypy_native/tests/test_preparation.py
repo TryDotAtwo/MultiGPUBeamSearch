@@ -76,7 +76,8 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
 
 
 @pytest.mark.parametrize("pipeline_phase", [
-    None, "component_calibrated", "diagnostic_only", "downstream_failure", "fatal_admission",
+    None, "component_calibrated", "calibrated_batch_legacy", "calibrated_batch_error",
+    "diagnostic_only", "downstream_failure", "fatal_admission",
     "maximum", "maximum_cached", "maximum_cached_legacy", "maximum_working_failure",
     "bundle_legacy", "bundle_nccl_mismatch", "bundle_runner_mismatch", "bundle_results_link",
     "bundle_runner_collision",
@@ -108,6 +109,32 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     bundle_case = pipeline_phase if (pipeline_phase or "").startswith("bundle_") else None
     if bundle_case is not None:
         pipeline_phase = None
+    legacy_batch = pipeline_phase == "calibrated_batch_legacy"
+    failed_batch = pipeline_phase == "calibrated_batch_error"
+    if legacy_batch or failed_batch:
+        pipeline_phase = "component_calibrated"
+    batch_projections = []
+    native_batch = getattr(runtime_extension, "resolve_calibrated_batch", None)
+    if pipeline_phase is not None:
+        if not callable(native_batch):
+            if os.environ.get("REQUIRE_RUST_PUBLIC_INFERENCE_ADMISSION") == "1":
+                pytest.fail("installed wheel lacks measured Rust batch projection")
+            pytest.skip("installed Rust calibrated batch projection required")
+        if legacy_batch:
+            monkeypatch.delattr(runtime_extension, "resolve_calibrated_batch")
+        else:
+            def project_batch(*args):
+                batch_projections.append(args)
+                if failed_batch:
+                    model_name, output_dim, _, parent_batch, reserve = args
+                    return native_batch(model_name, output_dim, 0, parent_batch, reserve)
+                return native_batch(*args)
+
+            def unexpected_python_batch(*args):
+                pytest.fail("calibrated batch fell back to Python")
+
+            monkeypatch.setattr(runtime_extension, "resolve_calibrated_batch", project_batch)
+            monkeypatch.setattr(rust_control, "_calibrated_batch_python", unexpected_python_batch)
     native_bundle = getattr(runtime_extension, "prepare_runtime_bundle", None)
     if not callable(native_bundle):
         if os.environ.get("REQUIRE_RUST_RUNTIME_BUNDLE") == "1":
@@ -252,6 +279,8 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "    root = Path(os.environ['BEAM_NCCL_ID_FILE']).parent\n"
             "    assert sys.argv[1:] == ['0', '1', '1024', '2', str(rank)]\n"
             "    batch = int(os.environ['BEAM_ENSEMBLE_INFERENCE_MICRO'])\n"
+            "    assert int(os.environ['BEAM_B_MICRO']) == 3 * batch\n"
+            "    assert int(os.environ['BEAM_ENSEMBLE_RESERVE_BYTES']) == (512 << 20) + batch\n"
             "    print(json.dumps(dict(ready=True, rank=rank, component_protocol='persistent-exact-capacity-v1')), flush=True)\n"
             "    for line in sys.stdin:\n"
             "        request = json.loads(line)\n"
@@ -271,6 +300,9 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "if os.environ.get('BEAM_EXPECT_ADMITTED_OWNER') == '1':\n"
             "    assert all((Path.cwd() / 'inference-admission' / str(batch) / f'closed-{peer}').is_file() "
             "for batch in (1, 2) for peer in (0, 1))\n"
+            "    assert os.environ['BEAM_B_MICRO'] == '10'\n"
+            "    assert os.environ['BEAM_ENSEMBLE_INFERENCE_MICRO'] == '1'\n"
+            "    assert int(os.environ['BEAM_ENSEMBLE_RESERVE_BYTES']) == (512 << 20) + 1\n"
             "assert sys.argv[4:] == [os.environ['WORLD_SIZE'], os.environ['RANK']]\n"
             "if os.environ.get('MGBS_TEST_STRICT_TRACE') == '1':\n"
             "    trace = {key: value for key, value in os.environ.items() if key.startswith('MGBS_ACCEPTANCE_')}\n"
@@ -336,6 +368,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     search_options = prepared.options
     beam = 3
     measures = []
+    inference_run_dirs = []
     admissions = []
     reference_widths = []
     reference_failure_dirs = []
@@ -358,6 +391,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
 
         def measure(*args):
             width = args[5]
+            inference_run_dirs.append(args[6])
             if maximum:
                 parent_batch, reserve = (1, 20) if width == 1_048_576 else (2, 40)
             else:
@@ -385,6 +419,14 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
                 admissions.append(capacity)
                 return capacity
             # Run on a detached diagnostic environment and report a different width.
+            if actual_admission:
+                assert tuple(env[key] for key in (
+                    "BEAM_B_MICRO", "BEAM_ENSEMBLE_INFERENCE_MICRO", "BEAM_ENSEMBLE_RESERVE_BYTES",
+                )) == ("6", "2", "40")
+                initial = json.loads((args[5] / "runtime-config.json").read_text())["microbatch"]
+                assert tuple(initial[key] for key in (
+                    "configured_row_budget", "derived_parent_batch", "derived_candidates_per_slot",
+                )) == (6, 2, 6)
             env["BEAM_TEST_DIAGNOSTIC_MARKER"] = "1"
             diagnostic_runs.append(args[5])
             return dict(effective_beam=23, profile={"BEAM_TEST_DIAGNOSTIC_MARKER": "1"})
@@ -486,6 +528,19 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             assert (run_dir / "test_results").is_symlink()
             assert [path.name for path in external_results.iterdir()] == ["sentinel"]
         return
+    if failed_batch:
+        with pytest.raises(NativeBackendError, match="positive move and parent counts") as raised:
+            beam_search(graph, backend="native", native_options=search_options, **search)
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert batch_projections == [("mlp", 1, 3, 2, 40)]
+        assert not bundle_calls and not diagnostic_runs and not rust_admissions
+        assert len(inference_run_dirs) == 1
+        run_dir = inference_run_dirs[0]
+        assert not (run_dir / "runtime-config.json").exists()
+        assert not (run_dir / "inference-admission").exists()
+        assert not (run_dir / "launcher.log").exists()
+        return
+
     if fatal_admission:
         with pytest.raises(RuntimeError, match="native planner returned invalid admission receipt") as raised:
             beam_search(graph, backend="native", native_options=search_options, **search)
@@ -576,6 +631,21 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             assert microbatch["derived_parent_batch"] == expected_rows // contract.move_count
             assert microbatch["derived_candidates_per_slot"] == (9 if selected else 6)
             assert result.native_metadata["execution_parameters"]["BEAM_B_MICRO"] == expected_rows
+
+    if pipeline_phase == "component_calibrated":
+        if legacy_batch:
+            assert not batch_projections
+        else:
+            assert {
+                ("mlp", 1, 3, 2, 40),
+                ("mlp", 1, 3, 2, (512 << 20) + 2),
+                ("mlp", 1, 3, 1, (512 << 20) + 1),
+            } <= set(batch_projections)
+            _, env, microbatch = native_batch("ensemble", 0, 3, 9, 123)
+            assert env["BEAM_B_MICRO"] == "9"
+            assert microbatch["derived_candidates_per_slot"] == 27
+            with pytest.raises(RuntimeError, match="exceeds uint64"):
+                native_batch("mlp", 1, 3, 1 << 63, 123)
 
     if maximum:
         assert len(rust_refinements) == 2

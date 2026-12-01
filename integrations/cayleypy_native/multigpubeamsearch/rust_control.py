@@ -713,6 +713,37 @@ def resolve_cluster_plan(request):
     return plan
 
 
+def _calibrated_batch_python(model_backend, output_dim, move_count, parent_batch, reserve_bytes):
+    rows_per_parent = move_count if model_backend == "mlp" and output_dim == 1 else 1
+    row_budget = parent_batch * rows_per_parent
+    return rows_per_parent, {
+        "BEAM_B_MICRO": str(row_budget),
+        "BEAM_ENSEMBLE_INFERENCE_MICRO": str(parent_batch),
+        "BEAM_ENSEMBLE_RESERVE_BYTES": str(reserve_bytes),
+    }, {
+        "configured_row_budget": row_budget,
+        "derived_parent_batch": parent_batch,
+        "derived_candidates_per_slot": parent_batch * move_count,
+    }
+
+
+def calibrated_batch_application(contract, model, measurement):
+    """Translate a calibrated batch into rank environment and result metadata."""
+    output_dim = model.manifest["output_dim"] if model.backend == "mlp" else 0
+    args = (model.backend, output_dim, contract.move_count,
+            measurement["parent_batch"], measurement["reserve_bytes"])
+    try:
+        resolver = getattr(extension(), "resolve_calibrated_batch", None)
+    except (NativeUnavailable, ImportError):
+        resolver = None
+    if not callable(resolver):
+        return _calibrated_batch_python(*args)
+    try:
+        return resolver(*args)
+    except (RuntimeError, ValueError, OverflowError) as error:
+        raise NativeBackendError(f"Rust calibrated batch planning failed: {error}") from error
+
+
 def resolve_microbatch_plan(request):
     """Resolve the established inference-row plan in beam-runtime when available."""
     fields = {

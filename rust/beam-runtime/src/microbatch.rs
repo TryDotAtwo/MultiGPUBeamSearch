@@ -4,6 +4,7 @@
 //! expose its result to the Python runner adapter without changing search.
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const ALIGNMENT: u128 = 1024;
 const INITIAL_SORT_SLOTS: u128 = 4;
@@ -96,6 +97,64 @@ pub fn resolve(request: &Request) -> Result<Plan> {
         reference_shard_storage: as_u64(shard_storage)?,
         adjusted_for_small_beam: row_budget != u128::from(NATIVE_DEFAULT_ROW_BUDGET),
     })
+}
+
+/// Projection of a measured inference batch into the native runner contract.
+pub struct CalibratedBatch {
+    pub rows_per_parent: u32,
+    parent_batch: u64,
+    row_budget: u64,
+    candidates: u64,
+    reserve_bytes: u64,
+}
+
+impl CalibratedBatch {
+    pub fn new(
+        model_backend: &str,
+        output_dim: u32,
+        move_count: u32,
+        parent_batch: u64,
+        reserve_bytes: u64,
+    ) -> Result<Self> {
+        if move_count == 0 || parent_batch == 0 {
+            return Err(invalid(
+                "calibrated batch requires positive move and parent counts",
+            ));
+        }
+        let scalar_mlp = model_backend == "mlp" && output_dim == 1;
+        let candidates = as_u64(u128::from(parent_batch) * u128::from(move_count))?;
+        let rows_per_parent = if scalar_mlp { move_count } else { 1 };
+        let row_budget = if scalar_mlp { candidates } else { parent_batch };
+        Ok(Self {
+            rows_per_parent,
+            parent_batch,
+            row_budget,
+            candidates,
+            reserve_bytes,
+        })
+    }
+
+    pub fn environment(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("BEAM_B_MICRO".into(), self.row_budget.to_string()),
+            (
+                "BEAM_ENSEMBLE_INFERENCE_MICRO".into(),
+                self.parent_batch.to_string(),
+            ),
+            (
+                "BEAM_ENSEMBLE_RESERVE_BYTES".into(),
+                self.reserve_bytes.to_string(),
+            ),
+        ])
+    }
+
+    pub fn metadata(&self) -> BTreeMap<String, u64> {
+        BTreeMap::from([
+            ("configured_row_budget".into(), self.row_budget),
+            ("derived_parent_batch".into(), self.parent_batch),
+            ("derived_candidates_per_slot".into(), self.candidates),
+        ])
+    }
 }
 
 #[cfg(test)]

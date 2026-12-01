@@ -1,3 +1,8 @@
+## 2026-12-01 - Apply measured permutation inference batches in Rust
+
+- Derive runner environment and microbatch metadata from one checked Rust projection for each measured batch. Reuse the accepted candidate's environment after capacity admission and preserve the final pipeline row budget and global beam width.
+- Exercise the installed Python entry on two supervised ranks. Check the initial measurement, capacity rejection, accepted reserve, old-wheel compatibility, and propagation of errors from the Rust projection.
+
 ## 2026-12-01 - Bind strict permutation results to the loaded resident image
 
 - Verify the running Rust worker and native library against the prepared build before starting each strict resident rank. The worker loads the hashed library through the same Linux file descriptor.

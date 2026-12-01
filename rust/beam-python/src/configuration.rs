@@ -2,9 +2,12 @@ use pyo3::{
     exceptions::{PyOSError, PyRuntimeError, PyValueError},
     prelude::*,
 };
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 #[pyfunction]
@@ -413,6 +416,27 @@ fn prepare_runtime_bundle(
     Ok((bundle.runner, bundle.library_path))
 }
 
+type CalibratedBatchProjection = (u32, BTreeMap<String, String>, BTreeMap<String, u64>);
+
+#[pyfunction]
+fn resolve_calibrated_batch(
+    model_backend: &str,
+    output_dim: u32,
+    move_count: u32,
+    parent_batch: u64,
+    reserve_bytes: u64,
+) -> PyResult<CalibratedBatchProjection> {
+    let batch = beam_runtime::microbatch::CalibratedBatch::new(
+        model_backend,
+        output_dim,
+        move_count,
+        parent_batch,
+        reserve_bytes,
+    )
+    .map_err(crate::runtime_error)?;
+    Ok((batch.rows_per_parent, batch.environment(), batch.metadata()))
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("CLUSTER_RUNTIME_DEVICE_PLAN_VERSION", 1)?;
     module.add(
@@ -449,6 +473,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_search_inputs, module)?)?;
     #[cfg(target_os = "linux")]
     module.add_function(wrap_pyfunction!(prepare_runtime_bundle, module)?)?;
+    module.add_function(wrap_pyfunction!(resolve_calibrated_batch, module)?)?;
     module.add_function(wrap_pyfunction!(inference_coarse_batches, module)?)?;
     module.add_function(wrap_pyfunction!(inference_refinement_batches, module)?)?;
     module.add_function(wrap_pyfunction!(inference_probe_time_allowance, module)?)?;

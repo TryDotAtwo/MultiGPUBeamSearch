@@ -986,15 +986,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         calibration=tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env)
         # Native admission may reject this microbatch under the current beam
         # footprint. Never silently shrink the winner or the requested beam.
-        rows_per_parent=contract.move_count if model.backend=='mlp' and model.manifest['output_dim']==1 else 1
-        env["BEAM_B_MICRO"]=str(calibration["parent_batch"]*rows_per_parent)
-        env["BEAM_ENSEMBLE_INFERENCE_MICRO"]=str(calibration["parent_batch"])
-        env["BEAM_ENSEMBLE_RESERVE_BYTES"]=str(calibration["reserve_bytes"])
+        rows_per_parent, calibrated_env, calibrated_metadata = rust_control.calibrated_batch_application(
+            contract, model, calibration,
+        )
+        env.update(calibrated_env)
         runtime.profile.update({"autotuned":False,"inference_autotuned":True,"inference_calibration":calibration,
                                 "pipeline_autotuned":False})
-        microbatch_metadata.update({"configured_row_budget":int(env['BEAM_B_MICRO']),
-                                    "derived_parent_batch":calibration["parent_batch"],
-                                    'derived_candidates_per_slot':calibration['parent_batch']*contract.move_count})
+        microbatch_metadata.update(calibrated_metadata)
     search_budget = {"requested_max_steps": max_steps, "native_forward_depth_limit": forward_depth_limit,
                      "configured_touch_bfs_radius": options.touch_bfs_radius,
                      "effective_touch_bfs_radius": effective_touch_bfs_radius,
@@ -1025,9 +1023,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if not calibrate:raise NativeUnavailable('capacity discovery requires a supported inference calibrator')
         from .maximum_beam import discover_capacity,capacity_seed
         seed=capacity_seed(calibration)
-        capacity_env=dict(env,BEAM_B_MICRO=str(seed['parent_batch']*rows_per_parent),
-            BEAM_ENSEMBLE_INFERENCE_MICRO=str(seed['parent_batch']),
-            BEAM_ENSEMBLE_RESERVE_BYTES=str(seed['reserve_bytes']))
+        _, seed_env, _ = rust_control.calibrated_batch_application(contract, model, seed)
+        capacity_env = dict(env, **seed_env)
         capacity=discover_capacity(contract,runtime,devices,capacity_env,runner,run_dir,
             seconds=min(60.0,options.calibration_pipeline_seconds*.25))
         capacity.update(requested_execution_beam=width,
@@ -1061,9 +1058,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         from .maximum_beam import capacity_seed, discover_capacity
 
         inference = capacity_seed(calibration)
-        env.update(BEAM_B_MICRO=str(inference['parent_batch']*rows_per_parent),
-            BEAM_ENSEMBLE_INFERENCE_MICRO=str(inference['parent_batch']),
-            BEAM_ENSEMBLE_RESERVE_BYTES=str(inference['reserve_bytes']))
+        _, seed_env, _ = rust_control.calibrated_batch_application(contract, model, inference)
+        env.update(seed_env)
         capacity = discover_capacity(contract,runtime,devices,env,runner,run_dir,
             seconds=min(60.0,options.calibration_pipeline_seconds*.25),working=True)
         return capacity, inference
@@ -1076,9 +1072,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             return tune_inference(contract,model,runtime,options,devices,width,directory,env)
 
         def readmit_inference(chosen,index):
-            env.update(BEAM_B_MICRO=str(chosen['parent_batch']*rows_per_parent),
-                BEAM_ENSEMBLE_INFERENCE_MICRO=str(chosen['parent_batch']),
-                BEAM_ENSEMBLE_RESERVE_BYTES=str(chosen['reserve_bytes']))
+            _, candidate_env, _ = rust_control.calibrated_batch_application(contract, model, chosen)
+            env.update(candidate_env)
             directory=run_dir/f'maximum-capacity-{index}';directory.mkdir()
             return discover_capacity(contract,runtime,devices,env,runner,directory,
                 seconds=min(60.0,options.calibration_pipeline_seconds*.25),working=True)
@@ -1086,11 +1081,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         capacity,inference=refine_maximum(capacity,previous,
             tune=exact_inference,discover=readmit_inference)
         runtime.profile['inference_calibration']=inference
-        env.update(BEAM_ENSEMBLE_INFERENCE_MICRO=str(inference['parent_batch']),
-                   BEAM_ENSEMBLE_RESERVE_BYTES=str(inference['reserve_bytes']))
-        microbatch_metadata.update(configured_row_budget=inference['parent_batch']*rows_per_parent,
-            derived_parent_batch=inference['parent_batch'],
-            derived_candidates_per_slot=inference['parent_batch']*contract.move_count)
+        _, admitted_env, admitted_metadata = rust_control.calibrated_batch_application(
+            contract, model, inference,
+        )
+        # The capacity profile below supplies the row budget for this path.
+        admitted_env.pop("BEAM_B_MICRO")
+        env.update(admitted_env)
+        microbatch_metadata.update(admitted_metadata)
         width=capacity['effective_beam'];env.update(capacity['profile'])
         runtime.profile['maximum_beam']=capacity
         if options.report_calibration:
@@ -1184,9 +1181,11 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     planning_session.close()
                 solve_launch = _fixed_solve_launch(runner, forward_depth_limit, beam_width,
                     solve_pipeline(downstream, calibration))
-            microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
-                derived_parent_batch=calibration['parent_batch'],
-                derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
+            _, _, admitted_metadata = rust_control.calibrated_batch_application(
+                contract, model, calibration,
+            )
+            admitted_metadata["configured_row_budget"] = int(env["BEAM_B_MICRO"])
+            microbatch_metadata.update(admitted_metadata)
             record_pipeline(downstream, solve_launch["applied_pipeline"])
 
     if "pipeline_calibration" in phase_plan:
