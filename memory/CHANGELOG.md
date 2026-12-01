@@ -1,6 +1,6 @@
 ## 2026-12-01 - Supervise native CMake commands in Rust
 
-- Use the Rust process owner for lazy runner and native library builds from the installed wheel. Preserve the CMake arguments, working directory, command and combined output logs, timeout errors and process-group cleanup. Retain the Python launcher for environments with an older or unavailable extension.
+- Use the Rust process owner for lazy runner and native library builds from the installed wheel. Preserve the CMake arguments, working directory, command and combined output logs, timeout errors and bounded process-group cleanup. Keep a background reaper if the killed build leader is still blocked in the kernel. Retain the Python launcher for environments with an older or unavailable extension.
 
 ## 2026-12-01 - Bind prepared permutation ranks in the Rust runtime
 

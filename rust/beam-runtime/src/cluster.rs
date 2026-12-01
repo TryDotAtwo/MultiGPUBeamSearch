@@ -663,31 +663,48 @@ pub fn run_logged_command(
         ))
     };
     let mut child = LocalOwnedChild::launch_to_log(process, log_path).map_err(execute_error)?;
-    let status = child
+    let result = child
         .wait_before(deadline, cancel)
-        .map_err(execute_error)?
-        .ok_or_else(|| {
-            ClusterError::Runtime(format!(
-                "native process timed out after {timeout_seconds}s; log={}",
-                log_path.display()
-            ))
-        })?;
-    if !status.success() {
-        let code = status.code().unwrap_or_else(|| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                return -status.signal().unwrap_or(1);
+        .map_err(execute_error)
+        .and_then(|status| match status {
+            Some(status) if status.success() => Ok(()),
+            Some(status) => {
+                let code = status.code().unwrap_or_else(|| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        return -status.signal().unwrap_or(1);
+                    }
+                    #[cfg(not(unix))]
+                    -1
+                });
+                Err(ClusterError::Runtime(format!(
+                    "native process failed rc={code}; log={}", log_path.display()
+                )))
             }
-            #[cfg(not(unix))]
-            -1
+            None => Err(ClusterError::Runtime(format!(
+                "native process timed out after {timeout_seconds}s; log={}", log_path.display()
+            ))),
         });
-        return Err(ClusterError::Runtime(format!(
-            "native process failed rc={code}; log={}", log_path.display()
-        )));
+    match result {
+        Ok(()) => {
+            child.release_after_exit();
+            Ok(started.elapsed().as_secs_f64())
+        }
+        Err(error) => {
+            // Keep a reaper for the group if its leader does not exit after
+            // SIGKILL, for example while blocked in uninterruptible I/O.
+            let (done, finished) = std::sync::mpsc::sync_channel(1);
+            let reaper = thread::Builder::new().name("beam-build-reaper".into()).spawn(move || {
+                drop(child);
+                let _ = done.send(());
+            });
+            if reaper.is_ok() {
+                let _ = finished.recv_timeout(Duration::from_secs(7));
+            }
+            Err(error)
+        }
     }
-    child.release_after_exit();
-    Ok(started.elapsed().as_secs_f64())
 }
 
 /// Spawn and supervise every local rank in one coarse Rust runtime call.

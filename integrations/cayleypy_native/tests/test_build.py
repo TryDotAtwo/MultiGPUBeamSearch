@@ -324,12 +324,21 @@ def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monk
 
 
 def test_installed_rust_supervises_native_build(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import os
     import time
 
     from multigpubeamsearch import backend, build, rust_control
     from multigpubeamsearch.options import NativeOptions
 
-    assert callable(rust_control.extension().run_logged_command)
+    try:
+        native = rust_control.extension()
+    except NativeUnavailable:
+        native = None
+    if not callable(getattr(native, "run_logged_command", None)):
+        if os.environ.get("REQUIRE_RUST_BUILD_SUPERVISOR") == "1":
+            pytest.fail("the installed extension lacks the Rust build supervisor")
+        pytest.skip("requires the installed Rust build supervisor")
     monkeypatch.setattr(backend, "_run_process_python", lambda *a, **k: pytest.fail(
         "the installed Rust runtime must supervise CMake"
     ))
@@ -375,15 +384,18 @@ else:
     monkeypatch.setattr(build, "_nccl_identity", lambda *args, **kwargs: nccl)
     options = NativeOptions(
         cache_dir=tmp_path / "cache", source_dir=source, cutlass_dir=cutlass,
-        inference_backend="cutlass", autotune=False, build_timeout_seconds=0.8,
+        inference_backend="cutlass", autotune=False, build_timeout_seconds=10,
     )
 
-    def ensure():
-        return build.ensure_runner(contract(), SimpleNamespace(backend="mlp"), options, (86,), build_run)
+    def ensure(timeout=None):
+        build_options = options if timeout is None else replace(options, build_timeout_seconds=timeout)
+        return build.ensure_runner(
+            contract(), SimpleNamespace(backend="mlp"), build_options, (86,), build_run,
+        )
 
     monkeypatch.setenv("MGBS_TEST_BUILD_TIMEOUT", "1")
     with pytest.raises(NativeBackendError, match="native process timed out"):
-        ensure()
+        ensure(timeout=1.0)
     configure_log = build_run / "cmake-configure.log"
     assert "child started" in configure_log.read_text(encoding="utf-8")
     assert not (build_run / "cmake-build.log").exists()

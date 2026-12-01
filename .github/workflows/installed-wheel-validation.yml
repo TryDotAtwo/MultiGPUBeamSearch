@@ -255,6 +255,8 @@ jobs:
           fi
       - name: Verify native source and build process contracts
         id: vendor_source_fingerprint
+        env:
+          REQUIRE_RUST_BUILD_SUPERVISOR: "1"
         run: |
           set -o pipefail
           mkdir -p "$GITHUB_WORKSPACE/test_results/refactor_20261121/vast-source-archive"
