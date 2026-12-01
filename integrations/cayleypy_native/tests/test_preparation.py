@@ -75,13 +75,19 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
 
 
 
-def test_installed_public_prepared_runner_uses_rust_local_supervisor(configured, monkeypatch, tmp_path):
+@pytest.mark.parametrize("pipeline_phase", [None, "component_calibrated", "diagnostic_only"])
+def test_installed_public_prepared_runner_uses_rust_local_supervisor(
+    configured, monkeypatch, tmp_path, pipeline_phase,
+):
     import os
     import sys
     from dataclasses import replace
 
     from multigpubeamsearch import beam_search, disable_native, enable_native
-    from multigpubeamsearch import backend, dispatch, local_launcher, persistent, rust_control
+    from multigpubeamsearch import (
+        autotune, backend, dispatch, inference_admission, local_launcher, maximum_beam,
+        persistent, pipeline_autotune, rust_control,
+    )
 
     if os.name != "posix":
         pytest.skip("CPU fixture uses an executable shebang")
@@ -94,6 +100,16 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(configured,
             raise
         pytest.skip("Rust rank supervisor is not installed")
 
+    assert runtime_extension.FIXED_SOLVE_LAUNCH_VERSION == 1
+    native_launch = runtime_extension.resolve_fixed_solve_launch
+    rust_launches = []
+
+    def observe_rust_launch(request):
+        response = native_launch(request)
+        rust_launches.append((json.loads(request), json.loads(response)))
+        return response
+
+    monkeypatch.setattr(runtime_extension, "resolve_fixed_solve_launch", observe_rust_launch)
     graph, model, options, _ = configured
     original_runtime = preparation.prepare_runtime
 
@@ -104,6 +120,9 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(configured,
             "import os, sys\n"
             "assert sys.argv[4:] == [os.environ['WORLD_SIZE'], os.environ['RANK']]\n"
             "print('GLOBAL_BEAM_WIDTH_EFFECTIVE=' + sys.argv[3])\n"
+            "print('BEAM_B_MICRO=' + os.environ['BEAM_B_MICRO'])\n"
+            "print('NATIVE_FORWARD_DEPTH=' + sys.argv[2])\n"
+            "assert 'BEAM_TEST_DIAGNOSTIC_MARKER' not in os.environ\n"
             "if os.environ['RANK'] == '0':\n"
             "    print('puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m0')\n",
             encoding="utf-8",
@@ -139,9 +158,46 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(configured,
     contract = GraphContract.from_graph(graph, start)
     assert contract.start != contract.center
 
-    search = dict(predictor=prepared.model, start_state=start, beam_width=3, max_steps=1, return_path=True)
-    direct = beam_search(graph, backend="native", native_options=prepared.options, **search)
-    enable_native(prepared.options)
+    search_options = prepared.options
+    beam = 3
+    if pipeline_phase is not None:
+        beam = 11
+        search_options = replace(search_options, autotune=True, calibration_discover_capacity=True,
+                                 report_calibration=False)
+        metadata["calibration_binary_name"] = "stream1_native_mlp_benchmark"
+
+        def measure(*args):
+            assert args[5] == beam
+            return dict(parent_batch=1, reserve_bytes=20, estimate={"median": .0001})
+
+        def probe_capacity(*args, **kwargs):
+            # Run on a detached diagnostic environment and report a different width.
+            args[3]["BEAM_TEST_DIAGNOSTIC_MARKER"] = "1"
+            return dict(effective_beam=23, profile={"BEAM_TEST_DIAGNOSTIC_MARKER": "1"})
+
+        def admit(contract, model, runtime, options, devices, width, run_dir, env, runner, calibration,
+                  *, retain_session):
+            assert retain_session and width == beam
+            calibration.update(parent_batch=2, reserve_bytes=40)
+            env.update(BEAM_B_MICRO=str(2 * contract.move_count),
+                       BEAM_ENSEMBLE_INFERENCE_MICRO="2", BEAM_ENSEMBLE_RESERVE_BYTES="40")
+            return calibration, SimpleNamespace(close=lambda: None)
+
+        def pipeline(contract, model, runtime, options, devices, width, run_dir, env, runner,
+                     calibration, *, planning_session):
+            assert width == beam
+            assert env["BEAM_B_MICRO"] == "6"
+            return {"phase": pipeline_phase, "environment": {"BEAM_B_MICRO": "10"}}
+
+        monkeypatch.setattr(autotune, "tune_inference", measure)
+        monkeypatch.setattr(maximum_beam, "capacity_seed", lambda data: data)
+        monkeypatch.setattr(maximum_beam, "discover_capacity", probe_capacity)
+        monkeypatch.setattr(inference_admission, "admit_inference", admit)
+        monkeypatch.setattr(pipeline_autotune, "tune_downstream", pipeline)
+
+    search = dict(predictor=prepared.model, start_state=start, beam_width=beam, max_steps=1, return_path=True)
+    direct = beam_search(graph, backend="native", native_options=search_options, **search)
+    enable_native(search_options)
     try:
         hooked = graph.beam_search(backend="auto", **search)
     finally:
@@ -151,6 +207,24 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(configured,
         assert result.native_metadata["devices"] == [0, 1]
         assert result.native_metadata["worker_logs_complete"]
         assert len(result.native_metadata["worker_streams"]) == 4
+        assert result.native_metadata["effective_beam_width"] == beam
+        assert result.native_metadata["execution_parameters"]["NATIVE_FORWARD_DEPTH"] == 1
+        if pipeline_phase is not None:
+            selected = pipeline_phase == "component_calibrated"
+            expected_rows = 10 if selected else 6
+            microbatch = result.native_metadata["microbatch"]
+            assert result.native_metadata["profile"]["pipeline_autotuned"] is selected
+            assert result.native_metadata["profile"]["maximum_beam"]["execution_width_changed"] is False
+            assert microbatch["configured_row_budget"] == expected_rows
+            assert microbatch["derived_parent_batch"] == expected_rows // contract.move_count
+            assert microbatch["derived_candidates_per_slot"] == (9 if selected else 6)
+            assert result.native_metadata["execution_parameters"]["BEAM_B_MICRO"] == expected_rows
+
+    assert len(rust_launches) == 2
+    for request, launch in rust_launches:
+        assert request["beam_width"] == beam
+        assert launch["command"][1:] == ["0", "1", str(beam)]
+        assert (launch["applied_pipeline"] is not None) is (pipeline_phase == "component_calibrated")
 
 
 def test_same_size_snapshot_mutation_is_error_not_fallback(configured):

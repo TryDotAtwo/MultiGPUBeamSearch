@@ -1,3 +1,8 @@
+## 2026-12-01 - Prepare the fixed-width permutation solve in Rust
+
+- The installed Rust launch planner decides whether to apply the downstream calibration result, computes its microbatch metadata, and constructs the fixed-width command used by local and resident launches.
+- Exercise the public prepared runner on two CPU fixture ranks with a selected component profile and a diagnostic result. Check the observed row budget, exact beam width, and legal replay through both Python entry points.
+
 ## 2026-12-01 - Launch a scheduled rank from the bundled Rust CLI
 
 - Add `beam-runner cluster-rank` on Linux. It uses the same scheduler, path preparation, failure marker and rank process supervision as the PyO3 entry point.

@@ -1,5 +1,6 @@
 //! Versioned permutation runtime phase selection shared by Python and Rust launchers.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const EXECUTION_PLAN_SCHEMA_VERSION: u32 = 1;
@@ -121,6 +122,94 @@ pub fn resolve_execution_plan(
         schema_version: EXECUTION_PLAN_SCHEMA_VERSION,
         phases,
         calibration_beam_width,
+    })
+}
+
+pub const FIXED_SOLVE_LAUNCH_VERSION: u32 = 1;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedSolveLaunchRequest {
+    pub runner: String,
+    pub forward_depth: u64,
+    pub beam_width: u64,
+    pub pipeline: Option<FixedSolvePipeline>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedSolvePipeline {
+    pub phase: Option<String>,
+    pub environment: Option<BTreeMap<String, String>>,
+    pub current_row_budget: String,
+    pub rows_per_parent: u64,
+    pub move_count: u64,
+    pub inference_parent_batch: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FixedSolveLaunch {
+    pub command: Vec<String>,
+    pub applied_pipeline: Option<AppliedSolvePipeline>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppliedSolvePipeline {
+    pub environment: BTreeMap<String, String>,
+    pub microbatch: SolveMicrobatchPatch,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SolveMicrobatchPatch {
+    pub configured_row_budget: u64,
+    pub derived_parent_batch: u64,
+    pub derived_candidates_per_slot: u64,
+    pub inference_parent_batch: u64,
+}
+
+/// Turn the existing calibration output into the exact fixed-width search command.
+/// Diagnostic results cannot override the admitted inference profile.
+pub fn resolve_fixed_solve_launch(request: FixedSolveLaunchRequest) -> Result<FixedSolveLaunch, String> {
+    if request.runner.is_empty() || request.forward_depth == 0 || request.beam_width == 0 {
+        return Err("invalid fixed-width solve geometry".into());
+    }
+    let applied_pipeline = request.pipeline
+        .filter(|calibration| matches!(calibration.phase.as_deref(),
+            Some("pipeline_measured" | "component_calibrated")))
+        .map(apply_solve_pipeline)
+        .transpose()?;
+    Ok(FixedSolveLaunch {
+        command: vec![
+            request.runner,
+            "0".into(),
+            request.forward_depth.to_string(),
+            request.beam_width.to_string(),
+        ],
+        applied_pipeline,
+    })
+}
+
+fn apply_solve_pipeline(calibration: FixedSolvePipeline) -> Result<AppliedSolvePipeline, String> {
+    let environment = calibration.environment.ok_or("missing selected pipeline environment")?;
+    let configured_row_budget = environment
+        .get("BEAM_B_MICRO")
+        .unwrap_or(&calibration.current_row_budget)
+        .parse::<u64>()
+        .map_err(|_| "invalid selected pipeline row budget")?;
+    let derived_parent_batch = configured_row_budget
+        .checked_div(calibration.rows_per_parent)
+        .ok_or("invalid inference rows per parent")?;
+    let derived_candidates_per_slot = derived_parent_batch
+        .checked_mul(calibration.move_count)
+        .ok_or("selected pipeline candidate capacity overflow")?;
+    Ok(AppliedSolvePipeline {
+        environment,
+        microbatch: SolveMicrobatchPatch {
+            configured_row_budget,
+            derived_parent_batch,
+            derived_candidates_per_slot,
+            inference_parent_batch: calibration.inference_parent_batch,
+        },
     })
 }
 

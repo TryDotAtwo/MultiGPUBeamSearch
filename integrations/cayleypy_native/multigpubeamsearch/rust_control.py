@@ -981,6 +981,28 @@ def resolve_search_execution_plan(request):
     }
 
 
+def resolve_fixed_solve_launch(request):
+    """Return Rust's fixed-width solve command and selected profile patch."""
+    try:
+        native = extension()
+    except NativeUnavailable as error:
+        if 'incompatible' in str(error) or 'could not be loaded' in str(error):
+            raise NativeBackendError('Rust fixed-width solve runtime could not be loaded') from error
+        return None
+    except ImportError:
+        return None
+    resolver = getattr(native, "resolve_fixed_solve_launch", None)
+    version = getattr(native, "FIXED_SOLVE_LAUNCH_VERSION", None)
+    if version is None and not callable(resolver):
+        return None
+    if version != 1 or not callable(resolver):
+        raise NativeBackendError("Rust fixed-width solve launch ABI is incompatible")
+    try:
+        return json.loads(resolver(json.dumps(request, allow_nan=False)))
+    except (TypeError, ValueError, OverflowError, RuntimeError) as error:
+        raise NativeBackendError(f"Rust fixed-width solve launch failed: {error}") from error
+
+
 def validate_search_controls(params):
     """Delegate normalized public search-control checks to beam-core when available."""
     beam_mode = params["beam_mode"]

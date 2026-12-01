@@ -990,6 +990,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     if legacy_results.is_symlink() or not legacy_results.resolve().is_relative_to(run_dir):
         raise NativeBackendError("native result directory must remain inside the private run directory")
     runner = snapshot_runtime_runner(runtime, run_dir)
+    fixed_launch = None
     # A capacity probe is diagnostic for a fixed-width request. Keep its
     # environment and width separate from execution, including when the probe
     # stopped at its time budget and found only a safe lower bound.
@@ -1059,14 +1060,29 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
                 derived_parent_batch=calibration['parent_batch'],
                 derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
-        measured=downstream.get('phase')=='pipeline_measured'
-        selected=measured or downstream.get('phase')=='component_calibrated'
-        if selected:
-            env.update(downstream['environment'])
-            microbatch_metadata['configured_row_budget']=int(env['BEAM_B_MICRO'])
-            microbatch_metadata['derived_parent_batch']=int(env['BEAM_B_MICRO'])//rows_per_parent
-            microbatch_metadata['derived_candidates_per_slot']=microbatch_metadata['derived_parent_batch']*contract.move_count
-            microbatch_metadata['inference_parent_batch']=calibration['parent_batch']
+        if maximum_requested:
+            measured = downstream.get('phase') == 'pipeline_measured'
+            selected = measured or downstream.get('phase') == 'component_calibrated'
+            if selected:
+                env.update(downstream['environment'])
+                rows = int(env['BEAM_B_MICRO'])
+                parents = rows // rows_per_parent
+                microbatch_metadata.update(
+                    configured_row_budget=rows, derived_parent_batch=parents,
+                    derived_candidates_per_slot=parents * contract.move_count,
+                    inference_parent_batch=calibration['parent_batch'],
+                )
+        else:
+            fixed_launch = _fixed_solve_launch(runner, forward_depth_limit, beam_width, dict(
+                phase=downstream.get("phase"), environment=downstream.get("environment"),
+                current_row_budget=env["BEAM_B_MICRO"], rows_per_parent=rows_per_parent,
+                move_count=contract.move_count, inference_parent_batch=calibration['parent_batch'],
+            ))
+            applied = fixed_launch["applied_pipeline"]
+            selected = applied is not None
+            if applied is not None:
+                env.update(applied["environment"])
+                microbatch_metadata.update(applied["microbatch"])
         runtime.profile.update(autotuned=selected,pipeline_autotuned=selected,
             pipeline_calibration=downstream,calibration_total_wall_seconds=time.monotonic()-calibration_started)
         if "working_capacity_selection" in phase_plan:
@@ -1124,7 +1140,12 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             "MGBS_ACCEPTANCE_BINARY_SHA256": binary_sha256,
             "BEAM_SHARD_COUNT": "64",
         })
-    args = [str(runner), "0", str(forward_depth_limit), str(beam_width)]
+    if maximum_requested:
+        args = [str(runner), "0", str(forward_depth_limit), str(beam_width)]
+    else:
+        if fixed_launch is None:
+            fixed_launch = _fixed_solve_launch(runner, forward_depth_limit, beam_width)
+        args = fixed_launch["command"]
     # Apply search policy only after calibration: probes must not collect solutions.
     env.update(search_policy_environment(options))
     if calibrate:env['BEAM_RUNTIME_DEPTH_TIMING']='1'
@@ -1138,15 +1159,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         except FileExistsError as error:
             raise NativeBackendError("native worker log directory must be fresh") from error
         process_log = run_dir / "launcher.log"
-    else:
-        args += ["1", "0"]
     failure = None
     try:
         # Runtime preparation may compile for minutes. Rehash the exact model
         # bytes after that window and immediately before the worker sees them.
         verify_prepared_model(model, contract)
         if resident_session is not None:
-            elapsed=resident_session.launch(args[:4],contract=contract,run_dir=run_dir,env=env,
+            elapsed=resident_session.launch(args,contract=contract,run_dir=run_dir,env=env,
                 world=len(devices),timeout=options.timeout_seconds,runtime=runtime)
         else:
             from .local_launcher import run_local_ranks

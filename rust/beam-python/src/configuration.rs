@@ -93,6 +93,15 @@ fn resolve_search_execution_plan(request: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn resolve_fixed_solve_launch(request: &str) -> PyResult<String> {
+    let request: beam_runtime::search_plan::FixedSolveLaunchRequest =
+        serde_json::from_str(request).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let launch = beam_runtime::search_plan::resolve_fixed_solve_launch(request)
+        .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&launch).map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+#[pyfunction]
 fn validate_search_controls(request: &str) -> PyResult<(String, String)> {
     let controls: beam_core::search::PublicSearchControls =
         serde_json::from_str(request).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -299,6 +308,11 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_search_controls, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_search_phase_plan, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_search_execution_plan, module)?)?;
+    module.add(
+        "FIXED_SOLVE_LAUNCH_VERSION",
+        beam_runtime::search_plan::FIXED_SOLVE_LAUNCH_VERSION,
+    )?;
+    module.add_function(wrap_pyfunction!(resolve_fixed_solve_launch, module)?)?;
     module.add_function(wrap_pyfunction!(validate_pipeline_profile_receipt, module)?)?;
     module.add_function(wrap_pyfunction!(build_graph_contract, module)?)?;
     module.add_function(wrap_pyfunction!(write_search_inputs, module)?)?;
