@@ -259,6 +259,7 @@ def test_build_prerequisites_do_not_download_missing_source(tmp_path):
 
 @pytest.mark.parametrize("managed", ["legacy", "rust"])
 def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monkeypatch, managed):
+    from concurrent.futures import ThreadPoolExecutor
     import os
     from multigpubeamsearch import native_library, rust_control
     from multigpubeamsearch.options import NativeOptions
@@ -290,6 +291,8 @@ import sys
 assert sys.argv[1:] == ["--native-abi-info"]
 assert Path(os.environ["BEAM_NATIVE_LIBRARY"]).is_file()
 print("synthetic ABI diagnostic", file=sys.stderr)
+if os.getenv("MGBS_TEST_FAIL_ABI"):
+    sys.exit(2)
 print(json.dumps(dict(
     abi_version=1, state_len=88, storage_len=96, state_alignment=16, move_count=24,
     candidate_bytes=32, candidate_alignment=16 if os.getenv("MGBS_TEST_BAD_ABI") else 32,
@@ -370,6 +373,23 @@ else:
         ensure()
     monkeypatch.delenv("MGBS_TEST_BAD_ABI")
     assert ensure()[1] == traced and len(commands()) == 4
+
+    monkeypatch.setenv("MGBS_TEST_FAIL_ABI", "1")
+    with pytest.raises(NativeBackendError, match="synthetic ABI diagnostic"):
+        ensure()
+    monkeypatch.delenv("MGBS_TEST_FAIL_ABI")
+
+    if managed == "rust":
+        logs = tmp_path / "logs"
+        previous = set(logs.glob("native-library-abi-*"))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            concurrent = [pool.submit(ensure) for _ in range(2)]
+            assert [future.result(timeout=40) for future in concurrent] == [(library, traced)] * 2
+        captured = set(logs.glob("native-library-abi-*")) - previous
+        assert len(captured) == 2
+        for directory in captured:
+            assert json.loads((directory / "stdout.json").read_text()) == traced["layout"]
+    assert len(commands()) == 4
 
     library.write_bytes(b"tampered library")
     with pytest.raises(NativeBackendError, match="SHA256"):

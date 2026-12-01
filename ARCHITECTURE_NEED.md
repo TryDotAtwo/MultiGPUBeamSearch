@@ -1,6 +1,6 @@
 ## Rust-managed resident CUDA library builds — 2026-12-02
 
-The resident session adapter passes the verified runner and worker, library specification, and build settings to Rust. Rust owns the per-library cache and lock, CMake command sequence, ABI inspection and receipt. The inspection runs in a separate Rust worker, with JSON stdout and a diagnostic stderr log, and checks the library and worker digests across the inspection. The trace upgrade and compatibility path for older extensions remain supported.
+The resident session adapter passes the verified runner and worker, library specification, and build settings to Rust. Rust owns the per-library cache and lock, CMake command sequence, ABI inspection and receipt. The inspection runs in a separate Rust worker, with separate JSON stdout and a diagnostic stderr log for each inspection, and checks the library and worker digests across the inspection. The trace upgrade and compatibility path for older extensions remain supported.
 
 The installed CPU fixture checks both the Rust and compatibility paths, including cache reuse, trace upgrade, layout failure and modified library bytes. Compiling and inspecting the CUDA library on a hosted CPU runner qualifies the binary and ABI for the tested architecture. The physical search and NCCL checks are separate.
 

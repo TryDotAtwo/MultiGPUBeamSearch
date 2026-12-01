@@ -10,9 +10,9 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, BufReader},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[derive(Deserialize)]
@@ -47,6 +47,32 @@ fn message(error: impl Into<String>) -> Error {
     Error::Message(error.into())
 }
 
+fn inspection_directory(root: &Path) -> Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let directory = root.join(format!(
+            "native-library-abi-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn diagnostic_tail(path: &Path) -> io::Result<String> {
+    const LIMIT: u64 = 4000;
+    let mut file = File::open(path)?;
+    let begin = file.metadata()?.len().saturating_sub(LIMIT);
+    file.seek(SeekFrom::Start(begin))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn inspect(
     request: &Request,
     identity: &Identity,
@@ -69,17 +95,26 @@ fn inspect(
     ];
     let mut environment = request.inspection_environment.clone();
     environment.insert("BEAM_NATIVE_LIBRARY".into(), path_argument(library)?);
-    let stdout = request.run_dir.join("native-library-abi.json");
+    let directory = inspection_directory(&request.run_dir)?;
+    let stdout = directory.join("stdout.json");
+    let stderr = directory.join("stderr.log");
     cluster::run_command_output(
         &command,
         &request.run_dir,
         &environment,
         30.0,
-        &request.run_dir.join("native-library-abi.log"),
+        &stderr,
         Some(&stdout),
         cancel,
     )
-    .map_err(|error| message(format!("cannot inspect native ABI in worker: {error}")))?;
+    .map_err(|error| {
+        let tail = diagnostic_tail(&stderr).unwrap_or_default();
+        if tail.is_empty() {
+            message(format!("cannot inspect native ABI in worker: {error}"))
+        } else {
+            message(format!("cannot inspect native ABI in worker: {error}: {tail}"))
+        }
+    })?;
     let layout: PermutationLayout =
         serde_json::from_reader(BufReader::new(File::open(stdout)?))
             .map_err(|_| message("native ABI worker returned invalid JSON"))?;
