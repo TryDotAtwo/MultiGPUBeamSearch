@@ -1126,7 +1126,7 @@ fn run_rank(
     result
 }
 
-fn publish_rank_failure(path: &Path, rank: u32, error: impl std::fmt::Display) -> io::Result<()> {
+fn publish_rank_failure(path: &Path, rank: u64, error: impl std::fmt::Display) -> io::Result<()> {
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => writeln!(file, "rank {rank}: {error}"),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
