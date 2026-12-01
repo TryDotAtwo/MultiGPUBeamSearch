@@ -1,3 +1,8 @@
+## 2026-12-01 - Prepare externally scheduled rank launches in Rust
+
+- Resolve the executable and caller-relative shared and native input paths in the Rust launcher used by the Linux torchrun and Slurm Python entry point with `--engine rust`.
+- Keep the prepared-launch ABI available to older wheels. The installed-wheel CLI test exercises executable lookup, missing paths and symlinks, and shared failure reporting.
+
 ## 2026-12-01 - Run prepared permutation executables through Rust rank supervision
 
 - Keep prepared and explicitly supplied executables on the local rank supervisor when the public API would otherwise create an implicit resident session. Their verified executable format lacks the resident shared-library ABI.

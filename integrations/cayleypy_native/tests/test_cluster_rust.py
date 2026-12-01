@@ -33,6 +33,66 @@ def torch_env(rank, world=2, local_world=2):
     return env
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="caller path resolution is exposed on Linux")
+def test_rust_cli_resolves_paths_before_entering_rank_directory(tmp_path, monkeypatch):
+    assert runtime.CLUSTER_RANK_PATHS_VERSION == 1
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    blocked = caller / "blocked"
+    blocked.mkdir()
+    (blocked / "rank-probe").write_text("not executable\n")
+    executable = tmp_path / "probe"
+    executable.write_text(f"#!{sys.executable}\n" + """
+import json, os, pathlib
+keys = ('BEAM_PUZZLE_INFO_JSON', 'BEAM_TEST_CSV', 'BEAM_BLEND_DIR', 'BEAM_HISTORY_DIR')
+pathlib.Path('probe.json').write_text(json.dumps({key: os.environ[key] for key in keys}))
+""")
+    executable.chmod(0o755)
+    (caller / "rank-probe").symlink_to(executable)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (caller / "shared-link").symlink_to(shared, target_is_directory=True)
+    model_dir = tmp_path / "models"
+    (model_dir / "entry").mkdir(parents=True)
+    (caller / "model-link").symlink_to(model_dir / "entry", target_is_directory=True)
+    env = dict(torch_env(1), PATH="blocked::badbin", BEAM_BLEND_DIR="",
+               BEAM_PUZZLE_INFO_JSON="model-link/../data/puzzle.json",
+               BEAM_HISTORY_DIR="relative-history")
+    env.pop("BEAM_TEST_CSV", None)
+
+    # The same CLI entry point used by torchrun and Slurm, with legacy lookup disabled.
+    cli = """
+import runpy
+from types import SimpleNamespace
+from multigpubeamsearch import cluster
+def forbidden(*args, **kwargs):
+    raise AssertionError("legacy executable lookup")
+cluster.shutil = SimpleNamespace(which=forbidden)
+runpy.run_module("multigpubeamsearch.cluster_worker", run_name="__main__")
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", cli, "--shared-dir", "shared-link/missing/../runs",
+         "--engine", "rust", "--timeout", "10", "--", "rank-probe"],
+        cwd=caller, env=env, check=True, capture_output=True, text=True, timeout=20,
+    )
+    rank_root = shared / "runs" / "cluster-test" / "attempt-0"
+    directory = rank_root / "rank-1"
+    assert Path(process.stdout.strip()) == directory
+    assert json.loads((directory / "launch.json").read_text())["argv"][0] == str(executable)
+    assert json.loads((directory / "probe.json").read_text()) == {
+        "BEAM_PUZZLE_INFO_JSON": str(model_dir / "data" / "puzzle.json"),
+        "BEAM_TEST_CSV": str(caller / "data" / "test.csv"),
+        "BEAM_BLEND_DIR": "",
+        "BEAM_HISTORY_DIR": "relative-history",
+    }
+    # A missing executable still goes through the Rust supervisor and reports failure.
+    monkeypatch.chdir(caller)
+    with pytest.raises(FileNotFoundError, match="rank-probe"):
+        cluster.run_cluster_rank(["rank-probe"], shared_dir="shared-link/runs",
+                                 environ=dict(torch_env(0), PATH=""), timeout=10, engine="rust")
+    assert "rank 0: cannot find native executable: rank-probe" in (rank_root / "FAILED").read_text()
+
+
 @pytest.mark.parametrize("changes", [
     {}, {"LOCAL_WORLD_SIZE": "0"}, {"RANK": "2"}, {"LOCAL_RANK": "2"},
     {"WORLD_SIZE": "129"}, {"GROUP_RANK": "1"}, {"LOCAL_RANK": "1.0"},

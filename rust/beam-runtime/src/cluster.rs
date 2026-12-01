@@ -671,12 +671,103 @@ pub fn run_local_search_ranks(request: LocalRanksRequest, cancel: &AtomicBool) -
 
 pub struct Request {
     pub command: Vec<String>,
-    /// Executable lookup and Python pathlib resolution preserve existing Python semantics.
+    /// Verified executable supplied by the prepared-launch ABI.
     pub executable: Option<PathBuf>,
     pub shared_dir: PathBuf,
     pub run_id: Option<String>,
     pub timeout: f64,
     pub environment: BTreeMap<String, String>,
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_scheduler_path(base: &Path, path: &Path) -> io::Result<PathBuf> {
+    use std::path::Component;
+
+    let absolute = base.join(path);
+    if let Ok(canonical) = absolute.canonicalize() {
+        return Ok(canonical);
+    }
+
+    // Inputs and the shared root can be missing. Resolve symlinks and parent
+    // components without requiring the remaining path to exist.
+    fn resolve_into(result: &mut PathBuf, path: &Path, links_left: &mut u32) -> io::Result<()> {
+        for component in path.components() {
+            match component {
+                Component::ParentDir => {
+                    result.pop();
+                }
+                Component::Normal(name) => {
+                    result.push(name);
+                    if let Ok(target) = fs::read_link(&*result) {
+                        if *links_left == 0 {
+                            return Err(io::Error::other("too many scheduler input symlinks"));
+                        }
+                        *links_left -= 1;
+                        result.pop();
+                        resolve_into(result, &target, links_left)?;
+                    }
+                }
+                other => result.push(other.as_os_str()),
+            }
+        }
+        Ok(())
+    }
+
+    let mut result = PathBuf::new();
+    let mut links_left = 40;
+    resolve_into(&mut result, &absolute, &mut links_left)?;
+    Ok(result)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_caller_paths(request: &mut Request, caller_dir: &Path) -> Result<()> {
+    use rustix::fs::{access, Access};
+    use std::{env, ffi::OsString};
+
+    request.shared_dir = resolve_scheduler_path(caller_dir, &request.shared_dir)?;
+    for (key, default) in [
+        ("BEAM_PUZZLE_INFO_JSON", Some("data/puzzle_info.json")),
+        ("BEAM_TEST_CSV", Some("data/test.csv")),
+        ("BEAM_WEIGHT_DIR", Some("stream1_weights")),
+        ("BEAM_GENERATOR_PATH", None),
+        ("BEAM_BLEND_DIR", None),
+        ("BEAM_START_STATE_FILE", None),
+        ("BEAM_TARGET_STATE_FILE", None),
+    ] {
+        let input = request.environment.get(key).map(String::as_str).or(default);
+        if let Some(input) = input.filter(|input| !input.is_empty()) {
+            let resolved = resolve_scheduler_path(caller_dir, Path::new(input))?;
+            request
+                .environment
+                .insert(key.into(), resolved.to_string_lossy().into_owned());
+        }
+    }
+
+    let executable = |relative: &Path| {
+        let candidate = caller_dir.join(relative);
+        if access(&candidate, Access::EXEC_OK).is_ok() && !candidate.is_dir() {
+            candidate.canonicalize().ok()
+        } else {
+            None
+        }
+    };
+    let program = &request.command[0];
+    request.executable = if program.contains('/') {
+        executable(Path::new(program))
+    } else {
+        let path = request
+            .environment
+            .get("PATH")
+            .map(|path| OsString::from(path.as_str()))
+            .or_else(|| env::var_os("PATH"))
+            .unwrap_or_else(|| OsString::from("/bin:/usr/bin"));
+        if path.is_empty() {
+            None
+        } else {
+            env::split_paths(&path).find_map(|entry| executable(&entry.join(program)))
+        }
+    };
+    Ok(())
 }
 
 fn valid_run_id(id: &str) -> bool {
@@ -710,13 +801,28 @@ impl Drop for OwnedChild {
 }
 
 /// Own a single scheduler-assigned native child until it exits or is cancelled.
-pub fn run(mut request: Request, cancel: &AtomicBool) -> Result<PathBuf> {
+pub fn run(request: Request, cancel: &AtomicBool) -> Result<PathBuf> {
+    run_with_preparation(request, cancel, |_| Ok(()))
+}
+
+/// Resolve launch paths in the scheduler caller's directory before entering its rank directory.
+#[cfg(target_os = "linux")]
+pub fn run_from_cwd(request: Request, caller_dir: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
+    run_with_preparation(request, cancel, |request| prepare_caller_paths(request, caller_dir))
+}
+
+fn run_with_preparation(
+    mut request: Request,
+    cancel: &AtomicBool,
+    prepare: impl FnOnce(&mut Request) -> Result<()>,
+) -> Result<PathBuf> {
     let rank = scheduler_rank(&request.environment)?;
     if request.command.is_empty() || !request.timeout.is_finite() || request.timeout <= 0.0 {
         return Err(ClusterError::Invalid(
             "a native argument vector and a positive finite timeout are required".into(),
         ));
     }
+    prepare(&mut request)?;
     let run_id = request
         .run_id
         .or_else(|| {

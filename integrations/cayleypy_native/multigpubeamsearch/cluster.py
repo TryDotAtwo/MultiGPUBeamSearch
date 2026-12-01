@@ -274,7 +274,7 @@ def run_cluster_rank(command, *, shared_dir, run_id=None, timeout=3600, environ=
 
 
 def _run_cluster_rank_rust(command, *, shared_dir, run_id, timeout, environ):
-    """Adapt Python paths to the Rust-owned scheduler and child-process loop."""
+    """Pass scheduler inputs to the Rust-owned rank launcher."""
     from .errors import NativeUnavailable
     from .rust_control import extension
 
@@ -286,7 +286,12 @@ def _run_cluster_rank_rust(command, *, shared_dir, run_id, timeout, environ):
     runtime.validate_cluster_rank(env)
     if not command or isinstance(command, (str, bytes)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("a native argument vector and a positive finite timeout are required")
-    argv = list(map(os.fspath, command))
+    argv = [os.fsdecode(value) for value in map(os.fspath, command)]
+    run_from_cwd = getattr(runtime, "run_cluster_rank_from_cwd", None)
+    if getattr(runtime, "CLUSTER_RANK_PATHS_VERSION", None) == 1 and callable(run_from_cwd):
+        return Path(run_from_cwd(argv, Path(shared_dir), run_id, timeout, env))
+
+    # Older extensions expose only the prepared-launch ABI.
     executable = shutil.which(argv[0], path=env.get("PATH"))
     executable = None if executable is None else str(Path(executable).resolve())
     for name, default in (("BEAM_PUZZLE_INFO_JSON", "data/puzzle_info.json"),
@@ -296,5 +301,5 @@ def _run_cluster_rank_rust(command, *, shared_dir, run_id, timeout, environ):
         value = env.get(name, default)
         if value:
             env[name] = str(Path(value).resolve())
-    return Path(runtime.run_cluster_rank([os.fsdecode(value) for value in argv], executable,
+    return Path(runtime.run_cluster_rank(argv, executable,
                                          Path(shared_dir).resolve(), run_id, timeout, env))

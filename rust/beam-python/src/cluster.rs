@@ -121,12 +121,7 @@ fn run_local_search_ranks(
         environment,
     };
     crate::interrupt::run(py, &cancel, || {
-        beam_runtime::cluster::run_local_search_ranks(request, &cancel).map_err(|error| match error
-        {
-            beam_runtime::cluster::ClusterError::Invalid(message) => PyValueError::new_err(message),
-            beam_runtime::cluster::ClusterError::Io(error) => PyErr::from(error),
-            other => PyRuntimeError::new_err(other.to_string()),
-        })
+        beam_runtime::cluster::run_local_search_ranks(request, &cancel).map_err(cluster_error)
     })
 }
 
@@ -150,15 +145,49 @@ fn run_cluster_rank(
         environment,
     };
     crate::interrupt::run(py, &cancel, || {
-        beam_runtime::cluster::run(request, &cancel).map_err(|error| match error {
-            beam_runtime::cluster::ClusterError::Invalid(message) => PyValueError::new_err(message),
-            beam_runtime::cluster::ClusterError::Io(error) => PyErr::from(error),
-            other => PyRuntimeError::new_err(other.to_string()),
-        })
+        beam_runtime::cluster::run(request, &cancel).map_err(cluster_error)
     })
 }
 
+#[cfg(target_os = "linux")]
+#[pyfunction]
+fn run_cluster_rank_from_cwd(
+    py: Python<'_>,
+    command: Vec<String>,
+    shared_dir: PathBuf,
+    run_id: Option<String>,
+    timeout: f64,
+    environment: BTreeMap<String, String>,
+) -> PyResult<PathBuf> {
+    let caller_dir = std::env::current_dir().map_err(PyErr::from)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let request = beam_runtime::cluster::Request {
+        command,
+        executable: None,
+        shared_dir,
+        run_id,
+        timeout,
+        environment,
+    };
+    crate::interrupt::run(py, &cancel, || {
+        beam_runtime::cluster::run_from_cwd(request, &caller_dir, &cancel).map_err(cluster_error)
+    })
+}
+
+fn cluster_error(error: beam_runtime::cluster::ClusterError) -> PyErr {
+    match error {
+        beam_runtime::cluster::ClusterError::Invalid(message) => PyValueError::new_err(message),
+        beam_runtime::cluster::ClusterError::Io(error) => PyErr::from(error),
+        other => PyRuntimeError::new_err(other.to_string()),
+    }
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(target_os = "linux")]
+    {
+        module.add("CLUSTER_RANK_PATHS_VERSION", 1)?;
+        module.add_function(wrap_pyfunction!(run_cluster_rank_from_cwd, module)?)?;
+    }
     module.add("CLUSTER_SEARCH_ENVIRONMENT_VERSION", 1)?;
     module.add("CLUSTER_MODEL_SEARCH_ENVIRONMENT_VERSION", 1)?;
     module.add("CLUSTER_SEARCH_POLICY_ENVIRONMENT_VERSION", 1)?;
