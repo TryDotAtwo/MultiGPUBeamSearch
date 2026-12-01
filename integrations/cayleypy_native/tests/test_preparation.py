@@ -139,7 +139,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         monkeypatch.setattr(runtime_extension, 'admit_public_inference', observe_admission)
         monkeypatch.setattr(inference_admission, '_admit_python', unexpected_admission_fallback)
     if fatal_admission:
-        monkeypatch.setenv('BEAM_FIXTURE_INVALID_ADMISSION', '1')
+        monkeypatch.setenv('MGBS_TEST_INVALID_ADMISSION', '1')
     legacy_maximum = pipeline_phase == 'maximum_cached_legacy'
     failed_reference = pipeline_phase == 'maximum_working_failure'
     cached = pipeline_phase in ('maximum_cached', 'maximum_cached_legacy')
@@ -214,7 +214,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "        request = json.loads(line)\n"
             "        assert request['beam'] == 11\n"
             "        if batch == 2 and rank == 1:\n"
-            "            if os.environ.get('BEAM_FIXTURE_INVALID_ADMISSION') == '1':\n"
+            "            if os.environ.get('MGBS_TEST_INVALID_ADMISSION') == '1':\n"
             "                row = dict(admitted=False)\n"
             "            else:\n"
             "                row = dict(capacity_rejected=True, reason='required=12 available=11')\n"
