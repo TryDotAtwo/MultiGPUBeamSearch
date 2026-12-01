@@ -1,3 +1,7 @@
+## 2026-12-01 - Run a prepared permutation job from the Rust CLI
+
+- Add `beam-runner search --job PREPARED.json` for one local rank group. Reuse the typed session, graph binding, native replay and teardown. Apply the admitted width, selected CUDA devices and fresh NCCL rendezvous. Cover the installed binary with two CPU fixture ranks and verify shutdown on SIGTERM.
+
 ## 2026-12-01 - Bind the resident solve command to its Rust job
 
 - Derive resident worker arguments, touch-BFS limits, and collection policy from the effective width and typed session options before starting any rank. Check that a fixed-width job uses the requested beam. Older wheels and raw launch callers can use the established command API.

@@ -14,6 +14,7 @@ version = "0.1.0"
 dependencies = [
  "beam-native-sys",
  "beam-runtime",
+ "serde_json",
  "signal-hook",
 ]
 

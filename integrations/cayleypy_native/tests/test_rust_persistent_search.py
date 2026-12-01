@@ -1551,10 +1551,15 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
         },
     ))
 
-    def misleading_command(*args):
-        return {"command": [str(runner), "9", "9", "99"], "applied_pipeline": None}
+    prepare_fixed = rust_control.prepare_fixed_solve_after_snapshot
+    misleading_commands = []
 
-    monkeypatch.setattr(backend, "_fixed_solve_launch", misleading_command)
+    def misleading_command(*args, **kwargs):
+        launch, reports = prepare_fixed(*args, **kwargs)
+        misleading_commands.append(launch["command"])
+        return dict(launch, command=[str(runner), "9", "9", "99"]), reports
+
+    monkeypatch.setattr(rust_control, "prepare_fixed_solve_after_snapshot", misleading_command)
     monkeypatch.setattr(backend, "search_policy_environment", lambda *args: {
         "BEAM_SOLVE_BUCKET_MODE": "0", "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": "41",
     })
@@ -1582,3 +1587,122 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             if ranks is None:
                 ranks = session["worker_pids"]
             assert session["worker_pids"] == ranks
+    assert misleading_commands
+
+
+
+def test_installed_prepared_search_cli(tmp_path):
+    import signal
+    import subprocess
+    import time
+
+    from multigpubeamsearch import rust_control
+    from multigpubeamsearch.build import file_sha256
+
+    fixture = os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY")
+    if not fixture:
+        pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
+    library = Path(fixture).resolve()
+    worker = rust_control.worker_executable()
+    center = list(range(96))
+    start = [1, 0, *center[2:]]
+    graph = rust_control.build_graph_contract(center, start, [start], ["swap"])
+    digests = {"worker_sha256": file_sha256(worker), "library_sha256": file_sha256(library)}
+    job_path = tmp_path / "prepared-job.json"
+    job = {
+        "version": 1,
+        "identity": {
+            "graph": {"center": center, "generators": [start]},
+            "graph_hash": graph["graph_hash"],
+            "model_artifact_hash": "b" * 64,
+            "model_backend": "mlp",
+            "runtime_build": {
+                "binary_sha256": digests["worker_sha256"],
+                "rust_worker_sha256": digests["worker_sha256"],
+                "native_library_sha256": digests["library_sha256"],
+            },
+            "devices": [0, 1],
+            "beam_width": 64,
+            "max_steps": 5,
+            "options": {
+                "touch_bfs_radius": 2,
+                "touch_bfs_max_entries": 20,
+                "solution_mode": "collect",
+                "collect_extra_depths": 2,
+                "max_collected_solutions": 4,
+            },
+        },
+        "native_library": str(library),
+        "requested_beam": 64,
+        "environment": {
+            "MGBS_TEST_PREPARED_RESIDENT": "1",
+            "MGBS_ACCEPTANCE_RANK_TRACE": "1",
+            "BEAM_SOLVE_BUCKET_MODE": "0",
+            "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": "41",
+        },
+        "run_dir": str(tmp_path / "success"),
+        "start_state": start,
+        "timeout_ms": 8_000,
+    }
+    command = [str(worker), "search", "--job", str(job_path)]
+
+    def invoke(request):
+        job_path.write_text(json.dumps(request), encoding="utf-8")
+        return subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=20)
+
+    completed = invoke(job)
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+    outcome_path = Path(job["run_dir"]) / "native-outcome.json"
+    durable = outcome_path.read_text(encoding="utf-8")
+    assert result == json.loads(durable)
+    assert result["path"] == [0]
+    replayed = start
+    for move in result["path"]:
+        replayed = [replayed[i] for i in job["identity"]["graph"]["generators"][move]]
+    assert replayed == center
+    assert result["effective_beam_width"] == 64
+    meta = result["metadata"]
+    assert meta["devices"] == [0, 1] and meta["replay_valid"] is True
+    assert meta["graph_hash"] == graph["graph_hash"]
+    session = meta["persistent_session"]
+    assert session["request_count"] == 1 and session["reused"] is False
+    pids = session["worker_pids"]
+    assert len(pids) == len(set(pids)) == 2
+    assert meta["resident_rank_images"] == [
+        {"sequence": 0, "rank": rank, "image": {"pid": pid, "digests": digests}}
+        for rank, pid in enumerate(pids)
+    ]
+    assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
+    assert invoke(job).returncode != 0
+    assert outcome_path.read_text(encoding="utf-8") == durable
+
+    invalid_dir = tmp_path / "invalid-width"
+    rejected = invoke(dict(job, requested_beam=63, run_dir=str(invalid_dir)))
+    assert rejected.returncode != 0
+    assert "final beam width differs" in rejected.stderr
+    assert not invalid_dir.exists()
+
+    cancel_dir = tmp_path / "cancelled"
+    waiting = dict(job["environment"], MGBS_TEST_PREPARED_RESIDENT="cancel")
+    job_path.write_text(json.dumps(dict(job, environment=waiting, run_dir=str(cancel_dir),
+                                       timeout_ms=20_000)), encoding="utf-8")
+    process = subprocess.Popen(command, cwd=tmp_path, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 8
+        while not all((cancel_dir / f"resident-waiting-{rank}").exists() for rank in range(2)):
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+        children = Path(f"/proc/{process.pid}/task/{process.pid}/children")
+        active = children.read_text().split()
+        assert len(set(active)) == 2
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 128 + signal.SIGTERM, stderr
+        assert not stdout and not (cancel_dir / "native-outcome.json").exists()
+        assert all(not Path(f"/proc/{pid}").exists() for pid in active)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.communicate(timeout=10)

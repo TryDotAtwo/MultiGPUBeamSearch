@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #[cfg(target_os = "linux")]
 mod cluster_rank;
+#[cfg(target_os = "linux")]
+mod prepared_search;
 
 use std::{env, path::PathBuf};
 
@@ -9,6 +11,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     if args.get(1).map(String::as_str) == Some("cluster-rank") {
         return cluster_rank::run(&args[2..]);
+    }
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("search") {
+        return prepared_search::run(&args[2..]);
     }
     if args.get(1).map(String::as_str) == Some("--resident-protocol-info") {
         if env::var("BEAM_REQUIRE_LOADED_GRAPH_BINDING").as_deref() == Ok("1") {

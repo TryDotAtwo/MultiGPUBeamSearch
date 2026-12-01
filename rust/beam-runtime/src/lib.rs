@@ -26,6 +26,8 @@ pub mod mlp_snapshot;
 pub mod pipeline;
 pub mod pipeline_cache;
 pub mod planning;
+#[cfg(target_os = "linux")]
+pub mod prepared_job;
 pub mod probes;
 pub mod profile_cache;
 mod resident;

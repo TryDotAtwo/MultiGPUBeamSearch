@@ -127,7 +127,7 @@ int run_production_runner(int argc, char** argv) {
         }
         return 7;
     }
-    const bool prepared_fixture = std::getenv("MGBS_TEST_PREPARED_RESIDENT") != nullptr;
+    const char* prepared_fixture = std::getenv("MGBS_TEST_PREPARED_RESIDENT");
     if (argc == 4 && (std::string(argv[1]) == "resident-image-fixture" || prepared_fixture)) {
         if (prepared_fixture) {
             if (std::string(argv[1]) != "0" || std::string(argv[2]) != "3" ||
@@ -155,6 +155,12 @@ int run_production_runner(int argc, char** argv) {
         std::cerr << "RESIDENT_IMAGE_FIXTURE_PREPARED\n";
         beam::native::Job job;
         while (control->next(job)) {
+            if (prepared_fixture && std::string(prepared_fixture) == "cancel") {
+                std::ofstream(std::filesystem::path(job.directory) / ("resident-waiting-" + rank)).put('\n');
+                while (!control->cancelled())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                control->throw_if_cancelled();
+            }
             std::ofstream log(std::filesystem::path(job.directory) / ("resident-rank-" + rank + ".log"));
             log << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << argv[3] << "\n";
             if (rank == "0")

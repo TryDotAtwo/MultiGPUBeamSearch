@@ -663,6 +663,14 @@ beam-runner cluster-rank --shared-dir DIR [--run-id ID] [--timeout SECONDS] -- N
 отменяют работу ранга через общий супервизор, который записывает `FAILED`
 и освобождает дочерний процесс.
 
+### Rust CLI для подготовленного перестановочного задания
+
+`beam-runner search --job PREPARED.json` запускает локальную группу рангов
+через тот же Rust `SearchSession`, который обслуживает Python API. Rust
+выводит команду поиска из эффективной ширины и идентичности задания, задаёт
+видимость GPU и создаёт отдельный rendezvous NCCL. Результат и replay используют
+штатный контракт сессии. Формат задания описан в [руководстве CLI](integrations/cayleypy_native/PREPARED_SEARCH.md).
+
 ### Slurm rank mapping, 2026-11-22
 
 Перед созданием rank-owned каталогов Python и Rust проверяют, что
