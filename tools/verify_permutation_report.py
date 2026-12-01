@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 import re
 
-from permutation_acceptance import permutation_report_sha256, validate_resident_rank_images
+from permutation_acceptance import (
+    permutation_report_sha256,
+    validate_resident_rank_images,
+    validate_torchrun_devices,
+)
 
 
 SHA64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -39,7 +43,7 @@ def _validate_hash128_rows(rows, name):
     return tuple(normalized)
 
 
-def validate_permutation_report(report, source_sha, wheel_sha, run_id):
+def validate_permutation_report(report, source_sha, wheel_sha, run_id, *, require_external_torchrun=False):
     """Validate the exact public permutation smoke and saturated B=3 pair."""
     require(isinstance(report, dict), "permutation acceptance report is not an object")
     digest = report.get("report_sha256")
@@ -324,7 +328,7 @@ def validate_permutation_report(report, source_sha, wheel_sha, run_id):
                 "session_reused": calls[1]["session_reused"] is True,
             }
         )
-    return {
+    verdict = {
         "report_sha256": digest,
         "smoke_world_sizes": [1, 2],
         "saturated_world_sizes": [1, 2],
@@ -334,6 +338,36 @@ def validate_permutation_report(report, source_sha, wheel_sha, run_id):
         "independent_replay": True,
         "cases": case_summaries,
     }
+    external = report.get("external_torchrun")
+    if external is not None or require_external_torchrun:
+        require(isinstance(external, dict), "permutation report is missing external torchrun evidence")
+        require(
+            external.get("source_sha") == source_sha and external.get("wheel_sha256") == wheel_sha
+            and external.get("acceptance_run_id") == run_id,
+            "external torchrun evidence belongs to another source, wheel or acceptance run",
+        )
+        runner = external.get("binary_sha256")
+        require(isinstance(runner, str) and SHA64.fullmatch(runner)
+                and runner == smoke_runs[1].get("binary_sha256"),
+                "external torchrun runner differs from the prepared two-GPU runner")
+        path = external.get("recovered_path")
+        require(
+            _is_int(external.get("world_size")) and external["world_size"] == 2
+            and external.get("rejected_stage") == "cluster_admission"
+            and _is_int(external.get("different_start_rank")) and external["different_start_rank"] == 1
+            and external.get("recovered_ranks") == [0, 1]
+            and all(_is_int(rank) for rank in external["recovered_ranks"])
+            and _is_int(external.get("effective_beam_width")) and external["effective_beam_width"] == 64
+            and external.get("replay_valid") is True
+            and isinstance(path, list) and len(path) == smoke_distance
+            and all(_is_int(move) and 0 <= move < report["move_count"] for move in path),
+            "external torchrun admission failure or replayed recovery evidence is invalid",
+        )
+        uuids = validate_torchrun_devices(external.get("rank_devices"), attempt=run_id + ".common-start")
+        saturated_uuids = [uuid.lower().removeprefix("gpu-") for uuid in case_summaries[1]["rank_uuids"]]
+        require(uuids == saturated_uuids, "external torchrun used a different physical GPU pair")
+        verdict["external_torchrun"] = external
+    return verdict
 
 
 def main(argv=None):
@@ -342,6 +376,7 @@ def main(argv=None):
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--wheel-sha256", required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--require-external-torchrun", action="store_true")
     args = parser.parse_args(argv)
     try:
         require(re.fullmatch(r"[0-9a-f]{40}", args.source_sha),
@@ -352,7 +387,8 @@ def main(argv=None):
                 "run ID must be a portable nonempty label")
         report = json.loads(args.report.read_text(encoding="utf-8"))
         verdict = validate_permutation_report(
-            report, args.source_sha, args.wheel_sha256, args.run_id
+            report, args.source_sha, args.wheel_sha256, args.run_id,
+            require_external_torchrun=args.require_external_torchrun,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))

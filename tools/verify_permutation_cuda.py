@@ -450,7 +450,15 @@ def main():
     if args.external_torchrun:
         from permutation_torchrun import physical_torchrun
 
-        external = physical_torchrun(cache_dir / "external-torchrun", prepared, contract, exact)
+        two["binary_sha256"] = prepared["build"]["binary_sha256"]
+        external = physical_torchrun(
+            cache_dir / "external-torchrun", prepared, contract, exact,
+            identity={
+                "source_sha": args.source_sha,
+                "wheel_sha256": args.wheel_sha256,
+                "acceptance_run_id": args.acceptance_run_id,
+            },
+        )
     saturated_reports = [
         run_saturated_layout(saturated_graph, saturated_contract, saturated_model, source_dir, cache_dir, cutlass_dir, (0,), saturated,
                              source_sha=args.source_sha, wheel_sha256=args.wheel_sha256,

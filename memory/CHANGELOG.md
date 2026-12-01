@@ -1,3 +1,9 @@
+## 2026-12-02 - Bind external torchrun acceptance to observed CUDA ranks
+
+- Record active CUDA device UUIDs and native PIDs after the cluster admission vote, only when the external acceptance launcher requests the observation. Reuse the ordinary two-device smoke runner without enabling depth or frontier diagnostics.
+- Require the standalone physical report to carry the paired admission failure and replayed recovery from the same run, wheel and prepared binary. The recovered ranks must observe the same GPU pair as the saturated public search.
+- Keep the matching launcher and verifier from the wheel producer when staging. The combined CNOT campaign can continue using permutation reports without the optional torchrun case.
+
 ## 2026-12-02 - Cancel a public Rust permutation session during preparation
 
 - Accept cancellation from public native dispatch through result assembly. A request during preparation is kept until the preparation returns, then prevents worker launch and closes the session.

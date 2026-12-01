@@ -9,7 +9,7 @@ on:
         options: [all, permutation, permutation-sm86-compile, permutation-stage]
         default: all
       wheel_run_id:
-        description: Successful permutation wheel run ID for compilation or staging
+        description: Successful permutation wheel run ID (staging uses its bundled launcher)
         type: string
       wheel_source_sha:
         description: Exact source SHA of that wheel
@@ -658,7 +658,6 @@ jobs:
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/mgbs-permutation-wheel"
-          install -m 0644 tools/run_permutation_wheel.sh "$bundle/run_permutation_wheel.sh"
           cd "$RUNNER_TEMP"
           unset PYTHONPATH PYTHONHOME
           python -m pip install numpy cayleypy==0.1.0

@@ -35,6 +35,39 @@ def permutation_report_sha256(report: dict) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def read_torchrun_device(log_lines, *, rank):
+    """Read the observation emitted by the admitted native rank."""
+    prefix = "acceptance_cluster_device "
+    found = [line[len(prefix):] for line in log_lines if line.startswith(prefix)]
+    if len(found) != 1:
+        raise ValueError(f"torchrun rank {rank} has no unique CUDA device observation")
+    row = json.loads(found[0])
+    if not isinstance(row, dict) or type(row.get("rank")) is not int or row["rank"] != rank:
+        raise ValueError(f"torchrun rank {rank} has an invalid CUDA device observation")
+    return row
+
+
+def validate_torchrun_devices(rows, *, attempt):
+    """Validate ordered physical observations for one two-rank attempt."""
+    if not isinstance(rows, list) or len(rows) != 2:
+        raise ValueError("torchrun has no two-rank CUDA device evidence")
+    pids, uuids = [], []
+    for rank, row in enumerate(rows):
+        expected = {"schema": 1, "rank": rank, "world_size": 2, "cuda_ordinal": rank}
+        if (not isinstance(row, dict) or row.get("attempt") != attempt
+                or any(type(row.get(key)) is not int or row[key] != value
+                       for key, value in expected.items())):
+            raise ValueError("torchrun CUDA device observation belongs to another rank or attempt")
+        pid, uuid = row.get("pid"), row.get("gpu_uuid")
+        if type(pid) is not int or pid <= 0 or not isinstance(uuid, str) or not _HEX_UUID.fullmatch(uuid):
+            raise ValueError("torchrun CUDA device observation has no valid PID or GPU UUID")
+        pids.append(pid)
+        uuids.append(uuid.lower().removeprefix("gpu-"))
+    if len(set(pids)) != 2 or len(set(uuids)) != 2:
+        raise ValueError("torchrun did not observe two distinct native processes and physical GPUs")
+    return uuids
+
+
 def validate_resident_rank_images(rows, *, sequence, rank_pids, label):
     """Bind the strictly verified resident images to one submitted search."""
     if not isinstance(rows, list) or len(rows) != len(rank_pids) or not rows:

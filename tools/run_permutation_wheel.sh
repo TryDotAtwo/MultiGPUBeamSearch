@@ -81,5 +81,6 @@ report="$PWD/test_results/permutation-1-and-2-gpu.json"
 
 if [[ "$mode" == --cutlass-dir || "$mode" == --bundled-cutlass ]]; then
   exec "$venv_python" "$bundle/verify_permutation_report.py" --report "$report" \
-    --source-sha "$source_sha" --wheel-sha256 "$wheel_sha256" --run-id "$run_id"
+    --source-sha "$source_sha" --wheel-sha256 "$wheel_sha256" --run-id "$run_id" \
+    --require-external-torchrun
 fi

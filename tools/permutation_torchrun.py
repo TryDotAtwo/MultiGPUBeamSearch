@@ -7,7 +7,9 @@ import subprocess
 import sys
 
 from multigpubeamsearch.backend import child_environment, runtime_search_environment
+from multigpubeamsearch.build import file_sha256
 from multigpubeamsearch.rust_control import parse_search_terminal
+from permutation_acceptance import read_torchrun_device, validate_torchrun_devices
 
 
 _WORLD = 2
@@ -58,7 +60,7 @@ def _launch(root, name, runner, environment, exact_distance, alternate_start):
     return result.returncode, attempt / "FAILED", status_dir, logs
 
 
-def verify_torchrun(root, runner, environment, contract, exact_distance):
+def verify_torchrun(root, runner, environment, contract, exact_distance, *, device_attempt=None):
     """Reject rank 1's different start, then finish the same search in a new world."""
     root = root.resolve()
     root.mkdir()
@@ -77,11 +79,14 @@ def verify_torchrun(root, runner, environment, contract, exact_distance):
             or any(line.startswith((_ADMITTED, "puzzle_solved=")) for line in rejected_lines)):
         raise AssertionError(f"the mismatch did not fail at cluster admission; logs: {root}")
 
+    healthy_env = dict(environment)
+    if device_attempt is not None:
+        healthy_env["MGBS_ACCEPTANCE_CLUSTER_ATTEMPT"] = device_attempt
     recovered, failed, status, logs = _launch(
-        root, "common-start", runner, environment, exact_distance, None)
+        root, "common-start", runner, healthy_env, exact_distance, None)
     if recovered != 0 or failed.exists():
         raise AssertionError(f"healthy torchrun recovery failed; logs: {root}")
-    terminals = []
+    terminals, rank_devices = [], []
     for rank, (path, lines) in enumerate(logs):
         communicator = (
             f"communicator_rank={rank} world_size={_WORLD} "
@@ -95,6 +100,8 @@ def verify_torchrun(root, runner, environment, contract, exact_distance):
                 outcome.get("status")) != (rank, 0, 0, "solved"):
             raise AssertionError(f"healthy rank {rank} has no solved completion: {outcome}")
         terminals.extend(path for line in lines if line.startswith("puzzle_solved="))
+        if device_attempt is not None:
+            rank_devices.append(read_torchrun_device(lines, rank=rank))
     if len(terminals) != 1:
         raise AssertionError(f"expected exactly one terminal from the recovered search; logs: {root}")
 
@@ -102,9 +109,14 @@ def verify_torchrun(root, runner, environment, contract, exact_distance):
     if terminal is None:
         raise AssertionError("the installed wheel lacks the Rust terminal parser")
     path, beam, _ = terminal
-    if beam != _BEAM or path is None or len(path) != exact_distance or not contract.replay(path):
-        raise AssertionError("recovered torchrun search did not replay an exact solution")
-    return {
+    if beam != _BEAM or path is None or len(path) != exact_distance:
+        raise AssertionError("recovered torchrun search did not produce an exact solution")
+    state = tuple(contract.start)
+    for move in path:
+        state = tuple(state[source] for source in contract.generators[move])
+    if state != tuple(contract.center):
+        raise AssertionError("recovered torchrun search failed independent replay")
+    proof = {
         "world_size": _WORLD,
         "rejected_stage": "cluster_admission",
         "different_start_rank": 1,
@@ -113,9 +125,13 @@ def verify_torchrun(root, runner, environment, contract, exact_distance):
         "recovered_path": list(path),
         "replay_valid": True,
     }
+    if device_attempt is not None:
+        validate_torchrun_devices(rank_devices, attempt=device_attempt)
+        proof["rank_devices"] = rank_devices
+    return proof
 
 
-def physical_torchrun(root, prepared, contract, exact_distance):
+def physical_torchrun(root, prepared, contract, exact_distance, *, identity=None):
     """Reuse the first two-device public launch's verified files."""
     source = Path(prepared["run_dir"])
     env = child_environment((0, 1), root)
@@ -132,7 +148,19 @@ def physical_torchrun(root, prepared, contract, exact_distance):
         os.pathsep + inherited if inherited else "")
     if prepared["build"]["inference_backend"] == "libtorch":
         env["BEAM_STREAM1_EXECUTOR"] = "libtorch_eager"
-    return verify_torchrun(root, [str(source / "production_runner")], env, contract, exact_distance)
+    runner = source / "production_runner"
+    env.pop("MGBS_ACCEPTANCE_CLUSTER_ATTEMPT", None)
+    if identity is None:
+        return verify_torchrun(root, [str(runner)], env, contract, exact_distance)
+
+    digest = file_sha256(runner)
+    if digest != prepared["build"]["binary_sha256"]:
+        raise AssertionError("external torchrun runner does not match the prepared build")
+    proof = verify_torchrun(
+        root, [str(runner)], env, contract, exact_distance,
+        device_attempt=identity["acceptance_run_id"] + ".common-start",
+    )
+    return dict(proof, **identity, binary_sha256=digest)
 
 
 # A hosted CPU runner exercises the same installed scheduler, paths and log

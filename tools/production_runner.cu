@@ -245,6 +245,17 @@ std::uint32_t env_or_default_u32(const char* name, std::uint32_t default_value) 
     return env_present(name) ? env_u32(name, default_value) : default_value;
 }
 
+std::string cuda_uuid(int device) {
+    cudaDeviceProp properties{};
+    BEAM_CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+    std::ostringstream text;
+    text << std::hex << std::setfill('0');
+    for (const auto byte : properties.uuid.bytes) {
+        text << std::setw(2) << static_cast<unsigned int>(static_cast<unsigned char>(byte));
+    }
+    return text.str();
+}
+
 bool env_bool(const char* name, bool default_value) {
     const char* value = std::getenv(name);
     if (value == nullptr || value[0] == '\0') {
@@ -3779,6 +3790,16 @@ int run_production_runner(int argc, char** argv) {
         beam::input::require_cluster_admission(gather_cluster_fields(protocol, world_size, nccl_runtime.comm));
         std::cout << "cluster_plan_admitted=1 planning_free_bytes=" << planning_free
                   << " global_beam=" << plan.derived.global_beam_width_effective << '\n';
+#if defined(__linux__)
+        if (const char* attempt = std::getenv("MGBS_ACCEPTANCE_CLUSTER_ATTEMPT")) {
+            int active_device = -1;
+            BEAM_CUDA_CHECK(cudaGetDevice(&active_device));
+            std::cout << "acceptance_cluster_device " << nlohmann::json({
+                {"schema", 1}, {"attempt", attempt}, {"rank", rank}, {"world_size", world_size},
+                {"cuda_ordinal", active_device}, {"pid", ::getpid()}, {"gpu_uuid", cuda_uuid(active_device)},
+            }).dump() << '\n';
+        }
+#endif
     }
 #if BEAM_ENABLE_DEBUG_LOGS
     std::cout << "puzzle_id=" << cli_puzzle_id << "\n";
@@ -5117,14 +5138,7 @@ int run_production_runner(int argc, char** argv) {
             acceptance_binary_sha256 = required_trace_value("MGBS_ACCEPTANCE_BINARY_SHA256");
             int active_cuda_device = -1;
             BEAM_CUDA_CHECK(cudaGetDevice(&active_cuda_device));
-            cudaDeviceProp active_cuda_properties{};
-            BEAM_CUDA_CHECK(cudaGetDeviceProperties(&active_cuda_properties, active_cuda_device));
-            std::ostringstream uuid_text;
-            uuid_text << std::hex << std::setfill('0');
-            for (const auto byte : active_cuda_properties.uuid.bytes) {
-                uuid_text << std::setw(2) << static_cast<unsigned int>(static_cast<unsigned char>(byte));
-            }
-            acceptance_gpu_uuid = uuid_text.str();
+            acceptance_gpu_uuid = cuda_uuid(active_cuda_device);
         }
         const auto frontier_dump_dir = env_path("BEAM_DEBUG_FRONTIER_DUMP_DIR", "");
         const bool acceptance_snapshot = acceptance_trace_enabled && depth == 1U;

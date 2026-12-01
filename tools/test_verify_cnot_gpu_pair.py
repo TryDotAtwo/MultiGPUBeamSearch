@@ -1,6 +1,7 @@
 """Hosted CPU tests for the final CNOT 1/2-GPU acceptance verifier."""
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import hashlib
 from pathlib import Path
@@ -16,7 +17,7 @@ sys.path.insert(0, str(TOOLS))
 import cnot_acceptance_events as protocol
 import test_cnot_acceptance_events as event_fixture
 import verify_cnot_gpu_pair
-from permutation_acceptance import permutation_report_sha256
+from permutation_acceptance import permutation_report_sha256, read_torchrun_device
 
 
 SOURCE_SHA = "a" * 40
@@ -636,6 +637,53 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
             verdict = json.loads(accepted.stdout)
             self.assertEqual(verdict["report_sha256"], report["report_sha256"])
             self.assertEqual(verdict["saturated_world_sizes"], [1, 2])
+            self.assertNotIn("external_torchrun", verdict)
+
+            strict = [*command, "--require-external-torchrun"]
+            missing = subprocess.run(strict, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("missing external torchrun evidence", missing.stderr)
+
+            binary = "d" * 64
+            report["runs"][1]["binary_sha256"] = binary
+            report["external_torchrun"] = {
+                "source_sha": SOURCE_SHA, "wheel_sha256": WHEEL_SHA, "acceptance_run_id": RUN_ID,
+                "binary_sha256": binary, "world_size": 2, "rejected_stage": "cluster_admission",
+                "different_start_rank": 1, "recovered_ranks": [0, 1], "effective_beam_width": 64,
+                "recovered_path": report["runs"][1]["searches"][0]["path"], "replay_valid": True,
+                "rank_devices": [
+                    read_torchrun_device(["acceptance_cluster_device " + json.dumps({
+                        "schema": 1, "attempt": RUN_ID + ".common-start", "rank": rank,
+                        "world_size": 2, "cuda_ordinal": rank, "pid": 6210 + rank,
+                        "gpu_uuid": f"{rank + 1:032x}",
+                    })], rank=rank)
+                    for rank in (0, 1)
+                ],
+            }
+            _write_permutation_report(root, report)
+            accepted = subprocess.run(strict, cwd=root, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(accepted.stdout)["external_torchrun"], report["external_torchrun"])
+
+            for target, field, value, error in (
+                (None, "acceptance_run_id", "foreign", "belongs to another source"),
+                (None, "binary_sha256", "e" * 64, "differs from the prepared two-GPU runner"),
+                (None, "replay_valid", False, "replayed recovery evidence is invalid"),
+                (None, "rank_devices", None, "no two-rank CUDA device evidence"),
+                (1, "attempt", "foreign.common-start", "belongs to another rank or attempt"),
+                (1, "gpu_uuid", f"{1:032x}", "two distinct native processes and physical GPUs"),
+                (1, "gpu_uuid", f"{3:032x}", "used a different physical GPU pair"),
+                (1, "pid", 6210, "two distinct native processes and physical GPUs"),
+            ):
+                with self.subTest(target=target, field=field, value=value):
+                    changed = deepcopy(report)
+                    external = changed["external_torchrun"]
+                    row = external if target is None else external["rank_devices"][target]
+                    row[field] = value
+                    _write_permutation_report(root, changed)
+                    rejected = subprocess.run(strict, cwd=root, capture_output=True, text=True)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn(error, rejected.stderr)
+            _write_permutation_report(root, report)
 
             for argument, foreign in (
                 ("--source-sha", "f" * 40),
