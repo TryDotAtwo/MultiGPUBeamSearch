@@ -6,7 +6,7 @@ pub const EXPECTED_IMAGE_ENV: &str = "BEAM_EXPECTED_RESIDENT_IMAGE";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct ImageDigests {
+pub(crate) struct ImageDigests {
     pub worker_sha256: String,
     pub library_sha256: String,
 }
@@ -55,11 +55,15 @@ impl VerifiedLibrary {
         &self.digests
     }
 
-    pub fn open(path: &std::path::Path, expected: ImageDigests) -> Result<Self> {
+    pub fn open(path: &std::path::Path, expected: &std::ffi::OsStr) -> Result<Self> {
         use crate::artifacts::sha256_file;
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         use std::path::Path;
 
+        let encoded = expected
+            .to_str()
+            .ok_or_else(|| Error::Message("strict resident image digests are not UTF-8".into()))?;
+        let expected: ImageDigests = serde_json::from_str(encoded)?;
         if sha256_file(Path::new("/proc/self/exe"))? != expected.worker_sha256 {
             return Err(Error::Message(
                 "strict resident Rust worker digest mismatch".into(),

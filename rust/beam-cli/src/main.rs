@@ -28,14 +28,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let session = env::var_os("BEAM_SESSION_DIR").map(PathBuf::from);
     #[cfg(target_os = "linux")]
     if let Some(root) = session.as_ref() {
-        use beam_runtime::resident_image::{ImageDigests, VerifiedLibrary, EXPECTED_IMAGE_ENV};
+        use beam_runtime::resident_image::{VerifiedLibrary, EXPECTED_IMAGE_ENV};
 
         if let Some(expected) = env::var_os(EXPECTED_IMAGE_ENV) {
-            let encoded = expected
-                .to_str()
-                .ok_or("strict resident image digests are not UTF-8")?;
-            let expected: ImageDigests = serde_json::from_str(encoded)?;
-            let verified = VerifiedLibrary::open(&library, expected)?;
+            let verified = VerifiedLibrary::open(&library, &expected)?;
             beam_runtime::run_attested_native_worker(&verified, &args, root)?;
             return Ok(0);
         }
