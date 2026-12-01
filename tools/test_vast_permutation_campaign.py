@@ -40,7 +40,8 @@ class CampaignTest(unittest.TestCase):
             self.fail(f"unexpected provider call {method} {path}")
 
         quote = {"id": 12, "dph_total": 0.13, "inet_down_cost": 0.01, "inet_up_cost": 0.01,
-                 "budget_estimate_dollars": 0.24}
+                 "budget_estimate_dollars": 0.24, "disk_space": 100,
+                 "duration": 7200, "cuda_max_good": 13.2}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source.tar.gz"

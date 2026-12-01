@@ -285,6 +285,10 @@ def run(options, label):
     quote = next((row for row in offers() if positive_id(row["id"]) == offer_id), None)
     if quote is None or Decimal(str(quote["dph_total"])) > max_rate:
         raise RuntimeError("selected offer no longer satisfies the exact fresh quote")
+    if float(quote.get("disk_space") or 0) < DISK_GB or float(quote.get("duration") or 0) < MAX_LEASE_SECONDS:
+        raise RuntimeError("selected host no longer has the reserved disk or lease window")
+    if float(quote.get("cuda_max_good") or 0) < 12.8:
+        raise RuntimeError("selected host does not advertise a driver for the CUDA 12.8 runner")
     worst_cost = (max_rate + DOWNLOAD_GB * Decimal(str(quote["inet_down_cost"]))
                   + UPLOAD_GB * Decimal(str(quote["inet_up_cost"])))
     if worst_cost > Decimal(10) or quote["budget_estimate_dollars"] > 10:
@@ -350,6 +354,10 @@ def run(options, label):
                 raise
             run_error.add_note("Could not confirm lease destruction. See cleanup.json.")
         finally:
+            finished = int(time.time())
+            receipt["completed_epoch"] = finished
+            receipt["elapsed_seconds"] = finished - attempt_start
+            receipt["actual_cost_status"] = "pending_provider_invoice" if instance_id else "no_known_instance"
             write_report(directory, "campaign.json", receipt)
 
 

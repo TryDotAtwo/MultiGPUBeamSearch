@@ -156,12 +156,9 @@ def parse_rank(log, rank, device, exchange_capacity, birth_placement):
     require((str(rank), "2", str(rank), device["pci_bus_id"]) in {
         (r, world, ordinal, int(bus, 16)) for r, world, ordinal, bus in NCCL_DEVICE.findall(log)
     }, f"NCCL did not observe expected GPU PCI address for rank {rank}")
-    require(f"FINAL_MATERIALIZE_EXCHANGE_CANDIDATES={exchange_capacity}\n" in log and
-            "FINAL_MATERIALIZE_CHUNK_CANDIDATES=1\n" in log,
-            "runner did not use requested exchange bounds")
     require("puzzle_solved=0" in log and "puzzle_solved=1" not in log,
             "fixture must finish both depths without solving")
-    placements, summaries, scores, exchanges = [], [], [], []
+    placements, summaries, scores, exchanges, bounds = [], [], [], [], []
     current = {"history": [], "request": [], "source_work": [], "state_send": [], "state_recv": []}
     for line in log.splitlines():
         if line.startswith("final_birth_placement "):
@@ -175,7 +172,9 @@ def parse_rank(log, rank, device, exchange_capacity, birth_placement):
         elif line.startswith("final_exchange_trace "):
             fields = dict(KV.findall(line))
             label = fields.get("label")
-            if fields.get("phase") == "recv_ready":
+            if label == "selected_summary":
+                bounds.append((int(fields["chunk_capacity"]), int(fields["exchange_capacity"])))
+            elif fields.get("phase") == "recv_ready":
                 destination = {"history_chunk": "history", "request_chunk": "request",
                                "response_chunk": "state_recv"}.get(label)
                 if destination:
@@ -184,6 +183,8 @@ def parse_rank(log, rank, device, exchange_capacity, birth_placement):
                 current["source_work"].append(int(fields["offset2"]))
             elif label == "response_chunk_send_snapshot":
                 current["state_send"].append(int(fields["count0"]) + int(fields["count1"]))
+    require(bounds == [(1, exchange_capacity)] * DEPTHS,
+            "runner did not use requested exchange bounds")
     require(len(summaries) == len(scores) == DEPTHS, f"missing native snapshots or score stats on rank {rank}")
     require(len(placements) == (DEPTHS if birth_placement and rank == 0 else 0),
             "runner placement dispatch does not match the selected mode")
