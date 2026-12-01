@@ -1,6 +1,6 @@
 use beam_core::search::PermutationGraph;
 use beam_runtime::search_session::{
-    PreparationIdentity, RequestedBeam, ResolvedInferencePlanIdentity, SessionIdentity,
+    LaunchSpec, PreparationIdentity, RequestedBeam, ResolvedInferencePlanIdentity, SessionIdentity,
 };
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
@@ -148,7 +148,10 @@ impl SearchSession {
         }
         let timeout = Duration::try_from_secs_f64(timeout).map_err(error)?;
         let identity = serde_json::from_str(identity).map_err(error)?;
-        let launch = serde_json::from_str(launch).map_err(error)?;
+        let launch = serde_json::from_str::<LaunchSpec>(launch)
+            .map_err(error)?
+            .into_launch(&identity)
+            .map_err(error)?;
         let metadata = serde_json::from_str(metadata).map_err(error)?;
         crate::interrupt::run(py, &self.cancel, || {
             let mut inner = self.inner.try_lock().map_err(|_| {
@@ -233,6 +236,7 @@ fn parse_terminal(
 }
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("SEARCH_TERMINAL_RESULT_VERSION", 1)?;
+    module.add("RESIDENT_PREPARED_LAUNCH_VERSION", 1)?;
     module.add("PREPARATION_IDENTITY_AUTO_MAX_VERSION", 1)?;
     module.add("PREPARATION_IDENTITY_SCHEMA_VERSION", 3)?;
     module.add_function(wrap_pyfunction!(build_preparation_identity, module)?)?;

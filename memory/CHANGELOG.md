@@ -1,3 +1,7 @@
+## 2026-12-01 - Bind the resident solve command to its Rust job
+
+- Derive resident worker arguments, touch-BFS limits, and collection policy from the effective width and typed session options before starting any rank. Check that a fixed-width job uses the requested beam. Older wheels and raw launch callers can use the established command API.
+
 ## 2026-12-01 - Apply measured permutation inference batches in Rust
 
 - Derive runner environment and microbatch metadata from one checked Rust projection for each measured batch. Reuse the accepted candidate's environment after capacity admission and preserve the final pipeline row budget and global beam width.

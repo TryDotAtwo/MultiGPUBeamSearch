@@ -1415,7 +1415,7 @@ while not (session / "stop").exists():
     assert isinstance(native_workers[2]._owner, extension.SearchSession)
 
 
-@pytest.mark.parametrize("stale", [None, "worker_sha256", "library_sha256"])
+@pytest.mark.parametrize("stale", [None, "worker_sha256", "library_sha256", "width"])
 def test_installed_real_resident_worker_binds_loaded_images(tmp_path, monkeypatch, stale):
     from multigpubeamsearch import native_library, rust_control
     from multigpubeamsearch.build import file_sha256
@@ -1428,7 +1428,7 @@ def test_installed_real_resident_worker_binds_loaded_images(tmp_path, monkeypatc
     worker = rust_control.worker_executable()
     true_digests = {"worker_sha256": file_sha256(worker), "library_sha256": file_sha256(library)}
     expected = dict(true_digests)
-    if stale is not None:
+    if stale in true_digests:
         expected[stale] = "0" * 64
     monkeypatch.setattr(native_library, "ensure_native_library", lambda *args: (
         library, {
@@ -1452,10 +1452,19 @@ def test_installed_real_resident_worker_binds_loaded_images(tmp_path, monkeypatc
         contract=contract, model=model, options=NativeOptions(cache_dir=tmp_path),
         max_steps=1, devices=(0, 1), runtime=runtime, run_dir=tmp_path,
         env=dict(os.environ, MGBS_ACCEPTANCE_RANK_TRACE="1"), world=2,
+        solve_width=64 if stale == "width" else None,
+        requested_beam=63 if stale == "width" else None,
     )
     try:
         first = tmp_path / "first"
         first.mkdir()
+        if stale == "width":
+            with pytest.raises(NativeBackendError, match="final beam width differs"):
+                session.submit(start, first, timeout=8.0)
+            assert session.pids == []
+            assert not (first / "resident-protocol.log").exists()
+            assert not (first / "resident-session").exists()
+            return
         if stale is not None:
             with pytest.raises(NativeBackendError, match="resident worker exited"):
                 session.submit(start, first, timeout=8.0)
@@ -1491,3 +1500,85 @@ def test_installed_real_resident_worker_binds_loaded_images(tmp_path, monkeypatc
             assert session._last_reused is (sequence == 1)
     finally:
         session.close()
+
+
+def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeypatch):
+    from multigpubeamsearch import (
+        backend, beam_search, bootstrap, dispatch, models, native_library, rust_control,
+    )
+    from multigpubeamsearch.build import file_sha256, shape_contract
+
+    library_path = os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY")
+    if not library_path:
+        pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
+    assert rust_control.extension().RESIDENT_PREPARED_LAUNCH_VERSION == 1
+    library = Path(library_path)
+    worker = rust_control.worker_executable()
+    center = list(range(96))
+    start = [1, 0, *center[2:]]
+    graph = SimpleNamespace(definition=SimpleNamespace(
+        is_permutation_group=lambda: True, state_size=96, central_state=center,
+        generators_permutations=[start], generator_names=["swap"],
+    ))
+    contract = GraphContract.from_graph(graph, start)
+    model = SimpleNamespace(
+        artifact_hash="b" * 64, artifact_sizes=(17,), backend="mlp",
+        weights_dir=tmp_path / "weights",
+        manifest={"output_dim": 1, "heuristic": "resident-abi-cpu-fixture"},
+    )
+    runner = tmp_path / "standalone"
+    runner.write_text("#!/bin/sh\nexit 99\n")
+    nccl = tmp_path / "libnccl.so"
+    nccl.write_bytes(b"unused NCCL fixture")
+    runtime = backend.PreparedRuntime(
+        runner, {
+            "shape": shape_contract(contract), "backend": "mlp", "inference_backend": "libtorch",
+            "binary_sha256": file_sha256(runner),
+            "nccl": {"library": str(nccl), "library_sha256": file_sha256(nccl)},
+        }, (86,),
+    )
+    monkeypatch.setenv("MGBS_TEST_PREPARED_RESIDENT", "1")
+    monkeypatch.setattr(bootstrap, "prepare_sources", lambda current: current)
+    monkeypatch.setattr(dispatch, "runtime_devices", lambda *args: (0, 1))
+    monkeypatch.setattr(dispatch, "prepare_model", lambda *args: model)
+    monkeypatch.setattr(dispatch, "prepare_runtime", lambda *args, **kwargs: runtime)
+    monkeypatch.setattr(models, "verify_prepared_model", lambda *args: None)
+    monkeypatch.setattr(backend, "verify_prepared_model", lambda *args: None)
+    monkeypatch.setattr(native_library, "ensure_native_library", lambda *args: (
+        library, {
+            "library_sha256": file_sha256(library),
+            "specification": {"worker_sha256": file_sha256(worker)},
+        },
+    ))
+
+    def misleading_command(*args):
+        return {"command": [str(runner), "9", "9", "99"], "applied_pipeline": None}
+
+    monkeypatch.setattr(backend, "_fixed_solve_launch", misleading_command)
+    monkeypatch.setattr(backend, "search_policy_environment", lambda *args: {
+        "BEAM_SOLVE_BUCKET_MODE": "0", "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": "41",
+    })
+    options = NativeOptions(
+        cache_dir=tmp_path / "cache", autotune=False, timeout_seconds=8,
+        touch_bfs_radius=2, touch_bfs_max_entries=20, solution_mode="collect",
+        collect_extra_depths=2, max_collected_solutions=4,
+    )
+    ranks = None
+    with NativeSession(engine="rust"):
+        for index in range(2):
+            result = beam_search(
+                graph, backend="native", native_options=options, start_state=start,
+                predictor=model, beam_width=64, max_steps=5, return_path=True,
+            )
+            assert result.path_found and result.path == [0]
+            assert result.native_metadata["effective_beam_width"] == 64
+            assert result.native_metadata["native_forward_depth_limit"] == 3
+            assert result.native_metadata["effective_touch_bfs_radius"] == 2
+            assert contract.replay(result.path)
+            session = result.native_metadata["persistent_session"]
+            assert session["reused"] is (index == 1)
+            assert session["request_count"] == index + 1
+            assert len(set(session["worker_pids"])) == 2
+            if ranks is None:
+                ranks = session["worker_pids"]
+            assert session["worker_pids"] == ranks

@@ -3,7 +3,10 @@ use crate::{
     calibration::Environment, probes::ProbeSession, resident_image::ImageDigests, Error,
     ResidentWorkers, Result,
 };
-use beam_core::search::{permutation_graph_hash, PermutationGraph, TerminalParser, TerminalResult};
+use beam_core::search::{
+    native_depth_budget, permutation_graph_hash, touch_bfs_worst_case_entries, PermutationGraph,
+    TerminalParser, TerminalResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -225,6 +228,99 @@ pub struct Launch {
     pub environment: Environment,
     pub cwd: PathBuf,
 }
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum LaunchSpec {
+    Prepared(PreparedLaunch),
+    Compatibility(Launch),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedLaunch {
+    pub worker: String,
+    pub native_library: String,
+    pub requested_beam: RequestedBeam,
+    pub environment: Environment,
+    pub cwd: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct PreparedSolveOptions {
+    touch_bfs_radius: u32,
+    touch_bfs_max_entries: u64,
+    solution_mode: String,
+    collect_extra_depths: u32,
+    max_collected_solutions: u64,
+}
+
+impl LaunchSpec {
+    pub fn into_launch(self, identity: &SessionIdentity) -> Result<Launch> {
+        match self {
+            Self::Prepared(launch) => launch.into_launch(identity),
+            Self::Compatibility(launch) => Ok(launch),
+        }
+    }
+}
+
+impl PreparedLaunch {
+    fn into_launch(self, identity: &SessionIdentity) -> Result<Launch> {
+        if matches!(self.requested_beam, RequestedBeam::Exact(width) if width != identity.beam_width) {
+            return Err(Error::Message(
+                "resident final beam width differs from the requested width".into(),
+            ));
+        }
+        if self.native_library.is_empty() {
+            return Err(Error::Message("missing resident native library".into()));
+        }
+        let policy: PreparedSolveOptions = serde_json::from_value(identity.options.clone())?;
+        let (forward_depth, touch_radius) =
+            native_depth_budget(u64::from(identity.max_steps), policy.touch_bfs_radius);
+        touch_bfs_worst_case_entries(
+            u32::try_from(identity.graph.generators.len())
+                .map_err(|_| Error::Message("resident move count exceeds uint32".into()))?,
+            touch_radius,
+            policy.touch_bfs_max_entries,
+        )?;
+        let command = crate::search_plan::resolve_fixed_solve_launch(
+            crate::search_plan::FixedSolveLaunchRequest {
+                runner: self.worker.clone(),
+                forward_depth,
+                beam_width: identity.beam_width,
+                pipeline: None,
+            },
+        )
+        .map_err(Error::Message)?
+        .command;
+        let mut environment = self.environment;
+        environment.insert("BEAM_NATIVE_LIBRARY".into(), self.native_library);
+        environment.insert(
+            "BEAM_SOLVED_NEIGHBORHOOD_RADIUS".into(),
+            touch_radius.to_string(),
+        );
+        environment.insert(
+            "BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES".into(),
+            policy.touch_bfs_max_entries.to_string(),
+        );
+        environment.extend(
+            crate::cluster::search_policy_environment(
+                &crate::cluster::SearchPolicyEnvironmentRequest {
+                    solution_mode: policy.solution_mode,
+                    collect_extra_depths: policy.collect_extra_depths,
+                    max_collected_solutions: policy.max_collected_solutions,
+                },
+            )
+            .map_err(|error| Error::Message(error.to_string()))?,
+        );
+        Ok(Launch {
+            command,
+            protocol_command: vec![self.worker, "--resident-protocol-info".into()],
+            environment,
+            cwd: self.cwd,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Outcome {
     pub path: Option<Vec<u32>>,

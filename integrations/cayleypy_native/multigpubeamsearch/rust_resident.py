@@ -24,7 +24,8 @@ class RustResidentWorkers:
     """Submit whole searches; CUDA and the rank group live outside Python."""
 
     def __init__(self, command, *, contract, model, options, max_steps, devices,
-                 runtime, run_dir, env, world, session_identity=None):
+                 runtime, run_dir, env, world, session_identity=None,
+                 solve_width=None, requested_beam=None):
         self._owner = None
         self.sequence = 0
         self._terminal = None
@@ -35,10 +36,12 @@ class RustResidentWorkers:
         self._launch = None
         self.configure(command, contract=contract, model=model, options=options,
             max_steps=max_steps, devices=devices, runtime=runtime, run_dir=run_dir,
-            env=env, world=world, session_identity=session_identity)
+            env=env, world=world, session_identity=session_identity,
+            solve_width=solve_width, requested_beam=requested_beam)
 
     def configure(self, command, *, contract, model, options, max_steps, devices,
-                  runtime, run_dir, env, world, session_identity=None):
+                  runtime, run_dir, env, world, session_identity=None,
+                  solve_width=None, requested_beam=None):
         if runtime is None or len(command) != 4 or world != len(devices):
             raise NativeBackendError("Rust resident launch has incomplete prepared inputs")
         from .native_library import ensure_native_library
@@ -53,6 +56,9 @@ class RustResidentWorkers:
         worker = worker_executable()
         build = dict(runtime.build_metadata, native_library_sha256=receipt['library_sha256'],
                      rust_worker_sha256=receipt['specification']['worker_sha256'], abi_version=1)
+        rust_launch = (solve_width is not None
+                       and getattr(module, "RESIDENT_PREPARED_LAUNCH_VERSION", None) == 1)
+        effective_width = solve_width if rust_launch else int(command[3])
         identity_options = options_descriptor(options)
         if session_identity is not None:
             identity_options = dict(identity_options)
@@ -66,7 +72,7 @@ class RustResidentWorkers:
             model_artifact_hash=model.artifact_hash,
             model_backend=model.backend,
             devices=devices,
-            beam_width=int(command[3]),
+            beam_width=effective_width,
             max_steps=max_steps,
             runtime_build=build,
             options=identity_options,
@@ -76,13 +82,18 @@ class RustResidentWorkers:
         if identity_json is None:
             identity = dict(graph=dict(center=contract.center, generators=contract.generators),
                 graph_hash=contract.graph_hash, model_artifact_hash=model.artifact_hash,
-                model_backend=model.backend, devices=list(devices), beam_width=int(command[3]),
+                model_backend=model.backend, devices=list(devices), beam_width=effective_width,
                 max_steps=max_steps, runtime_build=build, options=identity_options,
                 cuda_visible_devices=cuda_visible_devices, cuda_device_order=cuda_device_order)
             identity_json = json.dumps(identity)
-        launch = dict(command=[str(worker), *map(str, command[1:])],
-            protocol_command=[str(worker), '--resident-protocol-info'],
-            environment=dict(env, BEAM_NATIVE_LIBRARY=str(library)), cwd=str(Path(run_dir).resolve()))
+        cwd = str(Path(run_dir).resolve())
+        if rust_launch:
+            launch = dict(worker=str(worker), native_library=str(library),
+                          requested_beam=requested_beam, environment=env, cwd=cwd)
+        else:
+            launch = dict(command=[str(worker), *map(str, command[1:])],
+                          protocol_command=[str(worker), '--resident-protocol-info'],
+                          environment=dict(env, BEAM_NATIVE_LIBRARY=str(library)), cwd=cwd)
         owner = self._owner if self._owner is not None else module.SearchSession()
         self._owner = owner
         self._identity = identity_json

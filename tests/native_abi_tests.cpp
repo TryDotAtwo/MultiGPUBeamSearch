@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 
 struct DepthProbe {
     std::uint32_t calls = 0;
@@ -126,7 +127,25 @@ int run_production_runner(int argc, char** argv) {
         }
         return 7;
     }
-    if (argc == 4 && std::string(argv[1]) == "resident-image-fixture") {
+    const bool prepared_fixture = std::getenv("MGBS_TEST_PREPARED_RESIDENT") != nullptr;
+    if (argc == 4 && (std::string(argv[1]) == "resident-image-fixture" || prepared_fixture)) {
+        if (prepared_fixture) {
+            if (std::string(argv[1]) != "0" || std::string(argv[2]) != "3" ||
+                std::string(argv[3]) != "64")
+                throw std::runtime_error("incorrect prepared solve command");
+            for (const auto& [key, expected] : {
+                     std::pair{"BEAM_SOLVED_NEIGHBORHOOD_RADIUS", "2"},
+                     std::pair{"BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES", "20"},
+                     std::pair{"BEAM_SOLVE_BUCKET_MODE", "1"},
+                     std::pair{"BEAM_SOLVE_BUCKET_EXTRA_DEPTHS", "2"},
+                     std::pair{"BEAM_SOLVE_BUCKET_MAX_SOLUTIONS", "4"},
+                     std::pair{"BEAM_SOLVE_BUCKET_RESULT_TSV", "collected-solutions.tsv"},
+                 }) {
+                const char* value = std::getenv(key);
+                if (!value || std::string(value) != expected)
+                    throw std::runtime_error(std::string("incorrect prepared solve control: ") + key);
+            }
+        }
         if (control->expected_graph_hash.size() != 64)
             throw std::runtime_error("resident image fixture lacks graph binding");
         const char* rank_env = std::getenv("RANK");

@@ -1242,7 +1242,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         verify_prepared_model(model, contract)
         if resident_session is not None:
             elapsed=resident_session.launch(args,contract=contract,run_dir=run_dir,env=env,
-                world=len(devices),timeout=options.timeout_seconds,runtime=runtime)
+                world=len(devices),timeout=options.timeout_seconds,runtime=runtime,
+                solve_width=beam_width)
         else:
             from .local_launcher import run_local_ranks
             elapsed = run_local_ranks(args, world_size=len(devices), cwd=run_dir, env=env,
