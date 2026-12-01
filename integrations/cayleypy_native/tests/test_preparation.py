@@ -78,6 +78,8 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
 @pytest.mark.parametrize("pipeline_phase", [
     None, "component_calibrated", "diagnostic_only", "downstream_failure", "fatal_admission",
     "maximum", "maximum_cached", "maximum_cached_legacy", "maximum_working_failure",
+    "bundle_legacy", "bundle_nccl_mismatch", "bundle_runner_mismatch", "bundle_results_link",
+    "bundle_runner_collision",
 ])
 def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     configured, monkeypatch, tmp_path, pipeline_phase,
@@ -102,6 +104,32 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         if os.environ.get("REQUIRE_RUST_PREPARATION_IDENTITY") == "1":
             raise
         pytest.skip("Rust rank supervisor is not installed")
+
+    bundle_case = pipeline_phase if (pipeline_phase or "").startswith("bundle_") else None
+    if bundle_case is not None:
+        pipeline_phase = None
+    native_bundle = getattr(runtime_extension, "prepare_runtime_bundle", None)
+    if not callable(native_bundle):
+        if os.environ.get("REQUIRE_RUST_RUNTIME_BUNDLE") == "1":
+            pytest.fail("installed wheel lacks Rust runtime artifact preparation")
+        pytest.skip("installed Rust runtime artifact preparation required")
+    bundle_calls = []
+
+    def prepare_bundle(*args):
+        bundle_calls.append(Path(args[0]))
+        return native_bundle(*args)
+
+    def unexpected_bundle_fallback(*args):
+        pytest.fail("installed Rust runtime bundle fell back to Python")
+
+    if bundle_case == "bundle_legacy":
+        monkeypatch.delattr(runtime_extension, "prepare_runtime_bundle")
+    else:
+        monkeypatch.setattr(runtime_extension, "prepare_runtime_bundle", prepare_bundle)
+        monkeypatch.setattr(backend, "snapshot_runtime_runner", unexpected_bundle_fallback)
+        monkeypatch.setattr(backend, "snapshot_runtime_nccl", unexpected_bundle_fallback)
+    inherited_loader = str(tmp_path / "inherited-libraries")
+    monkeypatch.setenv("LD_LIBRARY_PATH", inherited_loader)
 
     assert runtime_extension.FIXED_SOLVE_LAUNCH_VERSION == 1
     native_launch = runtime_extension.resolve_fixed_solve_launch
@@ -213,6 +241,12 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "import json, os, sys\n"
             "from pathlib import Path\n"
             "rank = int(os.environ['RANK'])\n"
+            "private_runner = Path(sys.argv[0])\n"
+            "assert private_runner.name == 'production_runner' and private_runner.stat().st_mode & 0o777 == 0o700\n"
+            "private_nccl = private_runner.parent / 'runtime-libs' / 'libnccl.so.2'\n"
+            "assert private_nccl.read_bytes() == b'fixture only: the Python executable uses no NCCL'\n"
+            "assert private_nccl.stat().st_mode & 0o777 == 0o500\n"
+            f"assert os.environ['LD_LIBRARY_PATH'] == str(private_nccl.parent) + ':' + {inherited_loader!r}\n"
             "if os.environ.get('BEAM_CALIBRATION_PLAN_SESSION') == '1':\n"
             "    assert not any(key.startswith('MGBS_ACCEPTANCE_') for key in os.environ)\n"
             "    root = Path(os.environ['BEAM_NCCL_ID_FILE']).parent\n"
@@ -257,9 +291,18 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     prepared = prepare_native(graph, model, native_options=replace(options, autotune=False, timeout_seconds=10))
     runner = prepared.options.runner_path
     metadata = json.loads(runner.with_name("native-build.json").read_text(encoding="utf-8"))
+    nccl_source = tmp_path / "fixture-nccl-bytes"
+    nccl_source.write_bytes(b"fixture only: the Python executable uses no NCCL")
     nccl = tmp_path / "fixture-nccl"
-    nccl.write_bytes(b"fixture only: the Python executable uses no NCCL")
+    nccl.symlink_to(nccl_source)
     metadata["nccl"] = {"library": str(nccl), "library_sha256": hashlib.sha256(nccl.read_bytes()).hexdigest()}
+    if bundle_case == "bundle_nccl_mismatch":
+        nccl_source.write_bytes(b"NCCL changed after validation")
+    elif bundle_case == "bundle_runner_mismatch":
+        metadata["binary_sha256"] = "e" * 64
+    external_results = tmp_path / "external-results"
+    external_results.mkdir()
+    (external_results / "sentinel").write_bytes(b"untouched")
     if strict_trace:
         for key, value in trace_scope.items():
             monkeypatch.setenv(key, value)
@@ -269,6 +312,10 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     def verify_prepared_runtime(contract, model, options, run_dir, devices, **kwargs):
         assert options.runner_path == runner
         assert hashlib.sha256(runner.read_bytes()).hexdigest() == prepared.runner_sha256
+        if bundle_case == "bundle_results_link":
+            (run_dir / "test_results").symlink_to(external_results, target_is_directory=True)
+        elif bundle_case == "bundle_runner_collision":
+            (run_dir / "production_runner").write_bytes(b"existing runner")
         return backend.PreparedRuntime(runner, metadata, (75,))
 
     def forbidden(*args, **kwargs):
@@ -410,6 +457,35 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
 
     search = dict(predictor=prepared.model, start_state=start, beam_width=beam, max_steps=1, return_path=True)
     measurement_failure = ValueError("downstream fixture measurement failed")
+    bundle_failure = {
+        "bundle_nccl_mismatch": "native NCCL library changed",
+        "bundle_runner_mismatch": "native runner changed",
+        "bundle_results_link": "native result directory must remain inside",
+        "bundle_runner_collision": "private native runner snapshot already exists",
+    }.get(bundle_case)
+    if bundle_failure is not None:
+        with pytest.raises(NativeBackendError, match=bundle_failure) as raised:
+            beam_search(graph, backend="native", native_options=search_options, **search)
+        run_dir, = bundle_calls
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert json.loads((run_dir / "adapter-error.json").read_text()) == {
+            "type": "NativeBackendError", "error": str(raised.value),
+        }
+        assert (run_dir / "runtime-config.json").is_file()
+        assert not (run_dir / "worker-logs").exists()
+        assert not (run_dir / "launcher.log").exists()
+        assert not (run_dir / "runtime-libs").exists()
+        assert not (run_dir / ".production_runner.tmp").exists()
+        assert not rust_preparations
+        snapshot = run_dir / "production_runner"
+        if bundle_case == "bundle_runner_collision":
+            assert snapshot.read_bytes() == b"existing runner"
+        else:
+            assert not snapshot.exists()
+        if bundle_case == "bundle_results_link":
+            assert (run_dir / "test_results").is_symlink()
+            assert [path.name for path in external_results.iterdir()] == ["sentinel"]
+        return
     if fatal_admission:
         with pytest.raises(RuntimeError, match="native planner returned invalid admission receipt") as raised:
             beam_search(graph, backend="native", native_options=search_options, **search)
@@ -458,7 +534,10 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     finally:
         disable_native()
     effective_beam = (24 if cached else 12) if maximum else beam
+    assert len(bundle_calls) == (0 if bundle_case == "bundle_legacy" else 2)
     for result in (direct, hooked):
+        run_directory = Path(result.native_metadata["log_path"]).parent
+        assert (run_directory / "production_runner").read_bytes() == runner.read_bytes()
         assert result.path_found and contract.replay(result.path)
         assert result.native_metadata["devices"] == [0, 1]
         assert result.native_metadata["worker_logs_complete"]

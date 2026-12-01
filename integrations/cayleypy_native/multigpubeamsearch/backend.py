@@ -1003,18 +1003,20 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     (run_dir / "runtime-config.json").write_text(json.dumps(
         {"mode": "auto", "profile": runtime.profile, "microbatch": microbatch_metadata, "search_budget": search_budget}, indent=2
     ) + "\n", encoding="utf-8")
-    nccl_library = snapshot_runtime_nccl(runtime, run_dir)
-    # LD_LIBRARY_PATH takes precedence over CMake's build RUNPATH. The runner
-    # therefore loads only the verified private NCCL snapshot under its SONAME.
     inherited_ld = env.get("LD_LIBRARY_PATH", "")
-    nccl_dir = str(nccl_library.parent)
-    env["LD_LIBRARY_PATH"] = nccl_dir + (os.pathsep + inherited_ld if inherited_ld else "")
-    # Legacy production_runner writes its solution/no-solution logs here.
-    legacy_results = run_dir / "test_results"
-    legacy_results.mkdir(exist_ok=True)
-    if legacy_results.is_symlink() or not legacy_results.resolve().is_relative_to(run_dir):
-        raise NativeBackendError("native result directory must remain inside the private run directory")
-    runner = snapshot_runtime_runner(runtime, run_dir)
+    bundle = rust_control.prepare_runtime_bundle(runtime, run_dir, inherited_ld)
+    if bundle is None:
+        nccl_library = snapshot_runtime_nccl(runtime, run_dir)
+        # LD_LIBRARY_PATH takes precedence over CMake's build RUNPATH.
+        nccl_dir = str(nccl_library.parent)
+        env["LD_LIBRARY_PATH"] = nccl_dir + (os.pathsep + inherited_ld if inherited_ld else "")
+        legacy_results = run_dir / "test_results"
+        legacy_results.mkdir(exist_ok=True)
+        if legacy_results.is_symlink() or not legacy_results.resolve().is_relative_to(run_dir):
+            raise NativeBackendError("native result directory must remain inside the private run directory")
+        runner = snapshot_runtime_runner(runtime, run_dir)
+    else:
+        runner, env["LD_LIBRARY_PATH"] = bundle
     solve_launch = None
     # A capacity probe is diagnostic for a fixed-width request. Keep its
     # environment and width separate from execution, including when the probe

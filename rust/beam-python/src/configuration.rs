@@ -388,6 +388,31 @@ impl InferenceCalibration {
         self.cancel.store(true, Ordering::Release);
     }
 }
+#[cfg(target_os = "linux")]
+#[pyfunction]
+fn prepare_runtime_bundle(
+    py: Python<'_>,
+    run_dir: std::path::PathBuf,
+    runner: std::path::PathBuf,
+    runner_sha256: String,
+    nccl: std::path::PathBuf,
+    nccl_sha256: String,
+    inherited_library_path: String,
+) -> PyResult<(std::path::PathBuf, String)> {
+    let request = beam_runtime::runtime_bundle::BundleRequest {
+        run_dir,
+        runner,
+        runner_sha256,
+        nccl,
+        nccl_sha256,
+        inherited_library_path,
+    };
+    let bundle = py
+        .allow_threads(move || beam_runtime::runtime_bundle::prepare(request))
+        .map_err(crate::runtime_error)?;
+    Ok((bundle.runner, bundle.library_path))
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("CLUSTER_RUNTIME_DEVICE_PLAN_VERSION", 1)?;
     module.add(
@@ -422,6 +447,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_pipeline_profile_receipt, module)?)?;
     module.add_function(wrap_pyfunction!(build_graph_contract, module)?)?;
     module.add_function(wrap_pyfunction!(write_search_inputs, module)?)?;
+    #[cfg(target_os = "linux")]
+    module.add_function(wrap_pyfunction!(prepare_runtime_bundle, module)?)?;
     module.add_function(wrap_pyfunction!(inference_coarse_batches, module)?)?;
     module.add_function(wrap_pyfunction!(inference_refinement_batches, module)?)?;
     module.add_function(wrap_pyfunction!(inference_probe_time_allowance, module)?)?;

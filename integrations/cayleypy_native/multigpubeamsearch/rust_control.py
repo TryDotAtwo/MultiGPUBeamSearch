@@ -1006,6 +1006,33 @@ def resolve_fixed_solve_launch(request):
     return launch
 
 
+def prepare_runtime_bundle(runtime, run_dir, inherited_library_path):
+    from .persistent import current_session
+
+    session = current_session()
+    if session is not None and session._engine == "python":
+        return None
+    try:
+        prepare = getattr(extension(), "prepare_runtime_bundle", None)
+    except (NativeUnavailable, ImportError):
+        return None
+    if not callable(prepare):
+        return None
+
+    metadata = runtime.build_metadata
+    nccl = metadata.get("nccl")
+    if not isinstance(nccl, dict) or not isinstance(nccl.get("library"), str):
+        raise NativeBackendError("native build metadata has no valid NCCL provenance")
+    runner_digest = metadata.get("binary_sha256")
+    nccl_digest = nccl.get("library_sha256")
+    try:
+        return prepare(run_dir, runtime.runner, runner_digest if isinstance(runner_digest, str) else "",
+                       nccl["library"], nccl_digest if isinstance(nccl_digest, str) else "",
+                       inherited_library_path)
+    except RuntimeError as error:
+        raise NativeBackendError(str(error)) from error
+
+
 def prepare_fixed_solve_after_snapshot(request, *, discovery, admit, tune):
     from .calibration_session import _rust_probe_runtime
 

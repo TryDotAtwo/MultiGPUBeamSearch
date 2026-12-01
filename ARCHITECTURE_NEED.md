@@ -3967,3 +3967,7 @@ The installed-wheel permutation session fixture now exercises cancellation while
 #### Public permutation Stream 1 calibration
 
 The installed Rust runtime controls the order and start deadlines of complete rank cohorts, capacity-only retries, shared-profile validation and refinement. One absolute deadline covers pool startup and every cohort. The Python adapter supplies graph and model inputs, collects rank receipts and telemetry, and writes the existing profile format. Native probe processes still run through the existing Rust owners for both persistent and one-shot protocols. Explicit Python mode and wheels without the public sweep retain compatible scheduling.
+
+#### Private permutation runtime artifacts
+
+The installed Linux runtime prepares the run-private `production_runner` and `runtime-libs/libnccl.so.2` after writing the public runtime configuration. Rust verifies the bytes in staging and publishes each file without replacing an existing path. It rejects linked result directories and prepends the private NCCL directory to the inherited loader path. Failed preparation stops before planner or solve rank launch. The resident Rust worker still loads its separate ABI library.

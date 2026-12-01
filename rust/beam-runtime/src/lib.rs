@@ -29,6 +29,8 @@ pub mod planning;
 pub mod probes;
 pub mod profile_cache;
 mod resident;
+#[cfg(target_os = "linux")]
+pub mod runtime_bundle;
 pub mod search_inputs;
 pub mod search_plan;
 pub mod search_session;

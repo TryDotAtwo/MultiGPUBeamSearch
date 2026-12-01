@@ -1,3 +1,8 @@
+## 2026-12-01 - Prepare private permutation runtime artifacts in Rust
+
+- Verify and publish the run-private production runner and NCCL library in Rust. Keep the loader path, file modes, and result directory checks at the boundary before any planner or solve rank launches. Older wheels retain the established host adapter.
+- Check the installed public path against stale runner and NCCL digests, a linked result directory, and a preexisting runner. Verify that failed preparation leaves diagnostics and preserves existing paths.
+
 ## 2026-12-01 - Preserve strict tracing in the resident CUDA library
 
 - Bind the resident shared-library configure flag and cache receipt to the verified runner's acceptance trace mode. Rebuild an exact legacy trace-enabled runner library that was previously configured without instrumentation.
