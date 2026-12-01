@@ -80,7 +80,7 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
     "diagnostic_only", "downstream_failure", "fatal_admission",
     "maximum", "maximum_cached", "maximum_cached_legacy", "maximum_working_failure",
     "bundle_legacy", "bundle_nccl_mismatch", "bundle_runner_mismatch", "bundle_results_link",
-    "bundle_runner_collision",
+    "bundle_runner_collision", "terminal_legacy",
 ])
 def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     configured, monkeypatch, tmp_path, pipeline_phase,
@@ -109,6 +109,31 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     bundle_case = pipeline_phase if (pipeline_phase or "").startswith("bundle_") else None
     if bundle_case is not None:
         pipeline_phase = None
+    legacy_terminal = pipeline_phase == "terminal_legacy"
+    if legacy_terminal:
+        pipeline_phase = None
+    rust_parser = getattr(runtime_extension, "parse_terminal", None)
+    assert callable(rust_parser)
+    rust_terminal_calls = []
+    python_terminal_calls = []
+    python_parser = backend.parse_terminal
+
+    def observe_rust_terminal(path, graph, start, max_steps):
+        rust_terminal_calls.append((Path(path), start, max_steps))
+        return rust_parser(path, graph, start, max_steps)
+
+    def observe_python_terminal(path, contract, *, max_steps):
+        if not legacy_terminal:
+            pytest.fail("direct prepared search used the Python terminal parser")
+        python_terminal_calls.append(Path(path))
+        return python_parser(path, contract, max_steps=max_steps)
+
+    if legacy_terminal:
+        monkeypatch.delattr(runtime_extension, "parse_terminal")
+    else:
+        monkeypatch.setattr(runtime_extension, "parse_terminal", observe_rust_terminal)
+    monkeypatch.setattr(backend, "parse_terminal", observe_python_terminal)
+
     legacy_batch = pipeline_phase == "calibrated_batch_legacy"
     failed_batch = pipeline_phase == "calibrated_batch_error"
     if legacy_batch or failed_batch:
@@ -313,7 +338,9 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "print('NATIVE_FORWARD_DEPTH=' + sys.argv[2])\n"
             "assert 'BEAM_TEST_DIAGNOSTIC_MARKER' not in os.environ\n"
             "if os.environ['RANK'] == '0':\n"
-            "    print('puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m0')\n",
+            "    print('puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m0')\n"
+            "elif os.environ.get('MGBS_TEST_CONTRADICTORY_TERMINAL') == '1':\n"
+            "    print('puzzle_solved=0 puzzle_id=0 seconds=0.2 solution_length=-1 solution=')\n",
             encoding="utf-8",
         )
         runtime.build_metadata["binary_sha256"] = hashlib.sha256(runtime.runner.read_bytes()).hexdigest()
@@ -590,12 +617,19 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         disable_native()
     effective_beam = (24 if cached else 12) if maximum else beam
     assert len(bundle_calls) == (0 if bundle_case == "bundle_legacy" else 2)
+    result_logs = [Path(result.native_metadata["log_path"]) for result in (direct, hooked)]
+    if legacy_terminal:
+        assert python_terminal_calls == result_logs and not rust_terminal_calls
+    else:
+        assert rust_terminal_calls == [(log, list(contract.start), 1) for log in result_logs]
     for result in (direct, hooked):
         run_directory = Path(result.native_metadata["log_path"]).parent
         assert (run_directory / "production_runner").read_bytes() == runner.read_bytes()
         assert result.path_found and contract.replay(result.path)
         assert result.native_metadata["devices"] == [0, 1]
         assert result.native_metadata["worker_logs_complete"]
+        assert result.native_metadata["terminal_records"] == 1
+        assert result.native_metadata["native_seconds"] == 0.1
         assert len(result.native_metadata["worker_streams"]) == 4
         assert result.native_metadata["effective_beam_width"] == effective_beam
         assert result.native_metadata["execution_parameters"]["NATIVE_FORWARD_DEPTH"] == 1
@@ -631,6 +665,17 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             assert microbatch["derived_parent_batch"] == expected_rows // contract.move_count
             assert microbatch["derived_candidates_per_slot"] == (9 if selected else 6)
             assert result.native_metadata["execution_parameters"]["BEAM_B_MICRO"] == expected_rows
+
+    if pipeline_phase is None and bundle_case is None and not legacy_terminal:
+        monkeypatch.setenv("MGBS_TEST_CONTRADICTORY_TERMINAL", "1")
+        with pytest.raises(NativeBackendError, match="contradictory terminal paths"):
+            beam_search(graph, backend="native", native_options=search_options, **search)
+        assert len(rust_terminal_calls) == 3
+        bad_log, bad_start, bad_limit = rust_terminal_calls[-1]
+        assert bad_log not in result_logs and bad_start == list(contract.start) and bad_limit == 1
+        assert "puzzle_solved=0" in bad_log.read_text(encoding="utf-8")
+        assert not (bad_log.parent / "native-outcome.json").exists()
+        assert not (bad_log.parent / "adapter-result.json").exists()
 
     if pipeline_phase == "component_calibrated":
         if legacy_batch:

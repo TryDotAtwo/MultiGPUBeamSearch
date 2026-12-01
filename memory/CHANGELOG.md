@@ -1,3 +1,8 @@
+## 2026-12-02 - Decode direct permutation results in Rust
+
+- Use the existing Rust terminal parser after direct local rank supervision, including the prepared executable path. Keep the existing result fields and graph replay at the Python API boundary. Older wheels without the parser use the Python compatibility parser. A Rust rejection surfaces as a search error.
+- Extend the installed two-rank prepared runner fixture to check both public entry points, reject contradictory rank outcomes, and exercise the older-wheel parser fallback.
+
 ## 2026-12-02 - Compile the default RTX 3060 path with CUDA Torch
 
 - Reuse the installed wheel sm86 job with the actual runtime builder and default autotuning. Supply only RTX 3060 device properties on the hosted CPU runner, compile the selected CUTLASS runner and its Torch calibration helper with CUDA 12.8, and inspect the real Rust-loaded CUDA ABI.

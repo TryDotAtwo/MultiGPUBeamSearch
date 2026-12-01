@@ -647,6 +647,26 @@ def run_local_search_ranks(command, *, world_size, cwd, timeout, log_path, worke
     return elapsed
 
 
+def parse_search_terminal(log_path, contract, *, max_steps):
+    """Return the Rust-decoded direct search outcome when the API is available."""
+    try:
+        native = extension()
+    except (NativeUnavailable, ImportError):
+        return None
+    parse = getattr(native, "parse_terminal", None)
+    if not callable(parse):
+        return None
+
+    graph = json.dumps(dict(center=contract.center, generators=contract.generators))
+    try:
+        result = json.loads(parse(os.fspath(log_path), graph, list(contract.start), max_steps))
+        path = result["path"]
+        return (None if path is None else tuple(path),
+                result["effective_beam_width"], result["metadata"])
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, OverflowError) as error:
+        raise NativeBackendError(f"invalid native terminal result: {error}; log={log_path}") from error
+
+
 def resolve_cluster_plan(request):
     """Resolve the public multi-node rank layout in beam-runtime when available."""
     fields = {"gpus_per_node", "beam_width", "shard_count", "batch_alignment"}
