@@ -153,6 +153,19 @@ int run_production_runner(int argc, char** argv) {
             throw std::runtime_error("resident image fixture lacks a rank");
         const std::string rank = rank_env;
         std::cerr << "RESIDENT_IMAGE_FIXTURE_PREPARED\n";
+        if (const char* setting = std::getenv("MGBS_TEST_MLP_RECEIPT")) {
+            const char* artifact = std::getenv("BEAM_MLP_ARTIFACT_HASH");
+            if (!artifact)
+                throw std::runtime_error("prepared fixture lacks expected MLP artifact");
+            const std::string mode = setting;
+            if (rank != "1" || mode != "missing") {
+                const std::string digest = rank == "1" && mode == "wrong"
+                    ? std::string(64, 'c') : artifact;
+                std::cout << "BEAM_MLP_ARTIFACT_VERIFIED=" << digest << std::endl;
+                if (rank == "1" && mode == "duplicate")
+                    std::cout << "BEAM_MLP_ARTIFACT_VERIFIED=" << digest << std::endl;
+            }
+        }
         beam::native::Job job;
         while (control->next(job)) {
             if (prepared_fixture && std::string(prepared_fixture) == "cancel") {

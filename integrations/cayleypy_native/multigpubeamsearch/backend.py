@@ -1260,12 +1260,16 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     raise
                 if hasattr(failure, "add_note"):
                     failure.add_note(f"native worker log collection also failed: {log_error}")
-    if mlp_host_binding:
-        _verify_mlp_host_binding(run_dir, model.artifact_hash, len(devices))
     if resident_session is None:
         path, effective, terminal_metadata = parse_terminal(log, contract, max_steps=max_steps)
     else:
         path, effective, terminal_metadata = resident_session.terminal_result(log, contract, max_steps=max_steps)
+    if mlp_host_binding and "mlp_host_binding" not in terminal_metadata:
+        # Older Rust wheels and Python resident workers still expose startup logs only.
+        _verify_mlp_host_binding(run_dir, model.artifact_hash, len(devices))
+        terminal_metadata["mlp_host_binding"] = {
+            "artifact_hash": model.artifact_hash, "ranks": len(devices),
+        }
     if calibrate and effective is not None:
         from .runtime_report import observed_depths
         reports=observed_depths(log.read_text(errors='replace'),len(devices),effective,
@@ -1282,8 +1286,6 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 "graph_hash": contract.graph_hash, "devices": list(devices), "requested_beam_width": beam_width,
                 "microbatch": microbatch_metadata, **search_budget,
                 "replay_valid": path is not None, "log_path": str(log), **log_metadata, **terminal_metadata}
-    if mlp_host_binding:
-        metadata['mlp_host_binding'] = {'artifact_hash': model.artifact_hash, 'ranks': len(devices)}
     execution_parameters = {}
     for file in [log, *run_dir.glob('resident-session/bootstrap-*.log')]:
         for name, value in re.findall(r'^([A-Z][A-Z0-9_]+)=(\d+)$', file.read_text(errors='replace'), re.M):

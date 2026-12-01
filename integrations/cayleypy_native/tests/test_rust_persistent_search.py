@@ -1502,9 +1502,11 @@ def test_installed_real_resident_worker_binds_loaded_images(tmp_path, monkeypatc
         session.close()
 
 
-def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeypatch):
+@pytest.mark.parametrize("receipt", [None, "valid", "missing", "wrong", "duplicate"])
+def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeypatch, receipt):
     from multigpubeamsearch import (
-        backend, beam_search, bootstrap, dispatch, models, native_library, rust_control,
+        backend, beam_search, bootstrap, dispatch, model_snapshot, models,
+        native_library, persistent, rust_control,
     )
     from multigpubeamsearch.build import file_sha256, shape_contract
 
@@ -1532,12 +1534,21 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
     nccl.write_bytes(b"unused NCCL fixture")
     runtime = backend.PreparedRuntime(
         runner, {
-            "shape": shape_contract(contract), "backend": "mlp", "inference_backend": "libtorch",
+            "shape": shape_contract(contract), "backend": "mlp",
+            "inference_backend": "cutlass" if receipt is not None else "libtorch",
             "binary_sha256": file_sha256(runner),
             "nccl": {"library": str(nccl), "library_sha256": file_sha256(nccl)},
         }, (86,),
     )
     monkeypatch.setenv("MGBS_TEST_PREPARED_RESIDENT", "1")
+    if receipt is not None:
+        # Exercise the configured binding protocol without a real CUTLASS model.
+        monkeypatch.setattr(model_snapshot, "requires_mlp_host_binding", lambda *args: True)
+        monkeypatch.setattr(persistent, "requires_mlp_host_binding", model_snapshot.requires_mlp_host_binding)
+        monkeypatch.setenv("MGBS_TEST_MLP_RECEIPT", receipt)
+        monkeypatch.setattr(backend, "_verify_mlp_host_binding", lambda *args: pytest.fail(
+            "the installed Rust session must own MLP host binding verification"
+        ))
     monkeypatch.setattr(bootstrap, "prepare_sources", lambda current: current)
     monkeypatch.setattr(dispatch, "runtime_devices", lambda *args: (0, 1))
     monkeypatch.setattr(dispatch, "prepare_model", lambda *args: model)
@@ -1568,18 +1579,33 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
         touch_bfs_radius=2, touch_bfs_max_entries=20, solution_mode="collect",
         collect_extra_depths=2, max_collected_solutions=4,
     )
+    def solve():
+        return beam_search(
+            graph, backend="native", native_options=options, start_state=start,
+            predictor=model, beam_width=64, max_steps=5, return_path=True,
+        )
+
     ranks = None
     with NativeSession(engine="rust"):
+        if receipt in ("missing", "wrong", "duplicate"):
+            problem = "missing" if receipt == "missing" else "invalid"
+            with pytest.raises(NativeBackendError, match=f"receipt {problem} for rank 1"):
+                solve()
+            assert not list(tmp_path.rglob("native-outcome.json"))
+            assert not list(tmp_path.rglob("adapter-result.json"))
+            monkeypatch.setenv("MGBS_TEST_MLP_RECEIPT", "valid")
         for index in range(2):
-            result = beam_search(
-                graph, backend="native", native_options=options, start_state=start,
-                predictor=model, beam_width=64, max_steps=5, return_path=True,
-            )
+            result = solve()
             assert result.path_found and result.path == [0]
             assert result.native_metadata["effective_beam_width"] == 64
             assert result.native_metadata["native_forward_depth_limit"] == 3
             assert result.native_metadata["effective_touch_bfs_radius"] == 2
             assert contract.replay(result.path)
+            if receipt is not None:
+                expected = {"artifact_hash": model.artifact_hash, "ranks": 2}
+                assert result.native_metadata["mlp_host_binding"] == expected
+                persisted = Path(result.native_metadata["run_dir"]) / "native-outcome.json"
+                assert json.loads(persisted.read_text())["metadata"]["mlp_host_binding"] == expected
             session = result.native_metadata["persistent_session"]
             assert session["reused"] is (index == 1)
             assert session["request_count"] == index + 1

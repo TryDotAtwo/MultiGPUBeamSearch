@@ -6,7 +6,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -132,6 +132,37 @@ impl ResidentWorkers {
     }
     pub(crate) fn rank_images(&self) -> &[Receipt] {
         &self.rank_images
+    }
+    pub(crate) fn verify_mlp_host_binding(&self, artifact: &str) -> Result<()> {
+        let prefix = b"BEAM_MLP_ARTIFACT_VERIFIED=";
+        for rank in 0..self.children.len() {
+            let path = self.directory.join(format!("bootstrap-{rank}.log"));
+            let unavailable = |error| {
+                Error::Message(format!(
+                    "MLP host binding receipt unavailable for rank {rank}: {error}"
+                ))
+            };
+            let source = BufReader::new(File::open(path).map_err(unavailable)?);
+            let mut verified = false;
+            for line in source.split(b'\n') {
+                let line = line.map_err(unavailable)?;
+                let Some(digest) = line.strip_prefix(prefix) else {
+                    continue;
+                };
+                if verified || digest.strip_suffix(b"\r").unwrap_or(digest) != artifact.as_bytes() {
+                    return Err(Error::Message(format!(
+                        "MLP host binding receipt invalid for rank {rank}"
+                    )));
+                }
+                verified = true;
+            }
+            if !verified {
+                return Err(Error::Message(format!(
+                    "MLP host binding receipt missing for rank {rank}"
+                )));
+            }
+        }
+        Ok(())
     }
     pub fn is_closed(&self) -> bool {
         self.closed

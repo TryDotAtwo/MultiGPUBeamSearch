@@ -1,3 +1,7 @@
+## 2026-12-01 - Verify loaded MLP weights before publishing resident results
+
+- Let the Rust session check the existing native host-binding receipt from each rank before the first outcome is written. Keep the verification with the live worker group. Preserve the Python log check for legacy runtimes and the existing opt-in scope. The installed two-rank fixture covers missing, wrong, and duplicate receipts and a successful retry in the same public session.
+
 ## 2026-12-01 - Run a prepared permutation job from the Rust CLI
 
 - Add `beam-runner search --job PREPARED.json` for one local rank group. Reuse the typed session, graph binding, native replay and teardown. Apply the admitted width, selected CUDA devices and fresh NCCL rendezvous. Cover the installed binary with two CPU fixture ranks and verify shutdown on SIGTERM.

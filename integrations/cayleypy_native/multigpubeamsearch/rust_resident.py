@@ -189,6 +189,8 @@ class RustResidentWorkers:
                         or any(type(move) is not int or not 0 <= move <= 0xffffffff for move in path)))):
                 raise ValueError('invalid terminal result or request sequence')
             terminal = {name: metadata[name] for name in TERMINAL_FIELDS if name in metadata}
+            if "mlp_host_binding" in metadata:
+                terminal["mlp_host_binding"] = metadata["mlp_host_binding"]
             self._terminal = (Path(directory).resolve(),
                               (None if path is None else tuple(path), width, terminal))
             self._outcome = (Path(directory).resolve(), result)

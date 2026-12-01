@@ -361,6 +361,7 @@ pub struct SearchSession {
     preparation_identity: Option<PreparationIdentity>,
     metadata: Option<Value>,
     last_outcome_path: Option<PathBuf>,
+    mlp_host_bound: bool,
     cancellation: Arc<AtomicBool>,
     closed: bool,
     owner: u32,
@@ -378,6 +379,7 @@ impl SearchSession {
             preparation_identity: None,
             metadata: None,
             last_outcome_path: None,
+            mlp_host_bound: false,
             cancellation: Arc::new(AtomicBool::new(false)),
             closed: false,
             owner: std::process::id(),
@@ -458,6 +460,7 @@ impl SearchSession {
         self.preparation_identity = None;
         self.metadata.take();
         self.last_outcome_path = None;
+        self.mlp_host_bound = false;
         if let Some(mut workers) = self.workers.take() {
             workers.close()?;
         }
@@ -519,11 +522,29 @@ impl SearchSession {
             .is_some_and(|value| value == "1"))
             .then(|| ImageDigests::from_build(&identity.runtime_build))
             .transpose()?;
+        let bind_mlp_host = match (
+            launch.environment.get("BEAM_MLP_GRAPH_HASH"),
+            launch.environment.get("BEAM_MLP_ARTIFACT_HASH"),
+        ) {
+            (None, None) => false,
+            (Some(graph), Some(artifact))
+                if identity.model_backend == "mlp"
+                    && graph == &identity.graph_hash
+                    && artifact == &identity.model_artifact_hash =>
+            {
+                true
+            }
+            _ => {
+                return Err(Error::Message(
+                    "MLP host binding does not match the prepared session identity".into(),
+                ))
+            }
+        };
         if self.identity.as_ref() != Some(identity)
-            || self
-                .workers
-                .as_ref()
-                .is_some_and(|workers| workers.expected_image() != expected_image.as_ref())
+            || self.workers.as_ref().is_some_and(|workers| {
+                workers.expected_image() != expected_image.as_ref()
+                    || self.mlp_host_bound != bind_mlp_host
+            })
         {
             self.release()?;
         }
@@ -594,6 +615,10 @@ impl SearchSession {
             .as_mut()
             .ok_or_else(|| Error::Message("missing native workers".into()))?;
         workers.submit(start, run_dir, remaining()?)?;
+        if bind_mlp_host && !self.mlp_host_bound {
+            workers.verify_mlp_host_binding(&identity.model_artifact_hash)?;
+            self.mlp_host_bound = true;
+        }
         let terminal = parse_terminal(
             &run_dir.join("native.log"),
             &identity.graph,
@@ -653,6 +678,7 @@ impl SearchSession {
             "observed_stream3_batch_candidates",
             "observed_stream3_batch_candidates_by_rank_values",
             "resident_rank_images",
+            "mlp_host_binding",
         ] {
             fields.remove(key);
         }
@@ -670,6 +696,12 @@ impl SearchSession {
         fields.insert("log_path".into(), json!(run_dir.join("native.log")));
         if !workers.rank_images().is_empty() {
             fields.insert("resident_rank_images".into(), json!(workers.rank_images()));
+        }
+        if self.mlp_host_bound {
+            fields.insert(
+                "mlp_host_binding".into(),
+                json!({"artifact_hash": identity.model_artifact_hash, "ranks": identity.devices.len()}),
+            );
         }
         fields.insert("persistent_session".into(),json!({"reused":reused,"worker_pids":workers.pids(),"request_count":workers.sequence()}));
         if reused {
