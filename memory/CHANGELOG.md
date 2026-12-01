@@ -1,3 +1,8 @@
+## 2026-12-01 - Move public Stream 1 sweep control to Rust
+
+- Drive the installed permutation calibration's coarse probes, capacity-only fallback, deadline, shared-profile stop and refinement scheduling from the Rust runtime. Keep the existing per-rank measurement and telemetry formats and Python compatibility for older wheels.
+- Exercise both installed probe transports and a non-power-of-two refinement winner. Verify the full deadline and rank cleanup when the baseline reports either capacity or numerical failure.
+
 ## 2026-12-01 - Own measured inference admission retry in Rust
 
 - Use the same capacity-only retry loop for public retained inference and the Rust-native calibration path. Keep the public measured order, reserves, receipt format and admitted rank cohort.

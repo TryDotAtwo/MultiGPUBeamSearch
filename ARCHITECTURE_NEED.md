@@ -3963,3 +3963,7 @@ The installed-wheel CPU fixture now covers the opt-in compatibility method used 
 #### Installed permutation session cancellation and recovery
 
 The installed-wheel permutation session fixture now exercises cancellation while the resident Rust owner has an active request. Each rank reports entry into the held request; the test invokes the public cancellation method, checks the common cancellation error, confirms the resident group is closed and each rank process exits, then starts a fresh Rust session and independently replays its result. The fixture runs with one and two synthetic CPU ranks. The installed-wheel test step and full job passed on source SHA `b9dbc5fd67f7163451d423184cd5228ce116bd99` in [run 45165007141](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/45165007141). This does not exercise CUDA kernels or NCCL; physical permutation 1/2-GPU validation remains pending.
+
+#### Public permutation Stream 1 calibration
+
+The installed Rust runtime controls the order and start deadlines of complete rank cohorts, capacity-only retries, shared-profile validation and refinement. One absolute deadline covers pool startup and every cohort. The Python adapter supplies graph and model inputs, collects rank receipts and telemetry, and writes the existing profile format. Native probe processes still run through the existing Rust owners for both persistent and one-shot protocols. Explicit Python mode and wheels without the public sweep retain compatible scheduling.

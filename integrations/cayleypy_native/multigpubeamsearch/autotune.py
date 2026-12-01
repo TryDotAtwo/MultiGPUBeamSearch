@@ -164,6 +164,50 @@ def capacity_cache_reusable(data, signature):
     return _python_capacity_cache_decision(previous, current) if native is None else native
 
 
+def _python_inference_sweep(candidates, baseline, shared_batch, capacity_bootstrap,
+                            deadlines, clock, allowance, measure, refine):
+    """Scheduling for wheels without the public Rust sweep."""
+    deadline, coarse_deadline = deadlines
+    coarse = list(candidates)
+    refined = []
+    refinement_queued = capacity_bootstrap
+    capacity_limited = shared_used = has_samples = False
+    for index, batch in enumerate(candidates):
+        if clock() >= deadline or (index > 0 and deadline - clock() < allowance()):
+            break
+        if has_samples and 0 < index < len(coarse) and clock() >= coarse_deadline:
+            if not refinement_queued:
+                refined = refine(baseline, candidates)
+                candidates.extend(refined)
+                refinement_queued = True
+            continue
+
+        shared_first = index == 0 and batch == shared_batch
+        complete, has_samples, stable, capacity_failures = measure(
+            batch, deadline, shared_first or capacity_bootstrap,
+        )
+        capacity_limited |= any(capacity_failures)
+        if complete:
+            if stable and (shared_first or capacity_bootstrap):
+                shared_used = shared_first
+                break
+            if capacity_bootstrap:
+                continue
+        elif batch == baseline and not shared_first:
+            if not capacity_failures or not all(capacity_failures):
+                return None
+            smaller = {value for value in candidates[index + 1:] if value < batch}
+            candidates[index + 1:] = sorted(smaller, reverse=True)
+            coarse = list(candidates)
+
+        if index + 1 == len(coarse) and not refinement_queued and clock() < deadline:
+            refined = refine(baseline, candidates)
+            candidates.extend(refined)
+            refinement_queued = True
+
+    return coarse, refined, shared_used, capacity_limited
+
+
 def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,capacity_bootstrap=False):
     """Use the actual ensemble executable, all selected GPUs, and graph states.
 
@@ -190,7 +234,6 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                 return dict(data,cache_hit=True)
         except (OSError,ValueError):pass
     initial_free_memory=free_memory_snapshot(signature)
-    capacity_limited=False
     directory=Path(run_dir)/'calibration';directory.mkdir(exist_ok=False)
     probe_dir=directory/'inputs';probe_dir.mkdir()
     if model.backend=='ensemble':
@@ -212,20 +255,18 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     else:
         shared = None
         shared_batch = None
-    shared_used = False
-    coarse_candidates=list(candidates)
-    refined=[]
     parents=min((beam_width+len(devices)-1)//len(devices),max(8192,workspace_capacity))
     started=time.monotonic()
     deadline=started+(min(30.,options.calibration_seconds) if capacity_bootstrap else options.calibration_seconds)
     coarse_deadline=started+.7*options.calibration_seconds
-    refinement_queued=capacity_bootstrap
     samples=[];records=[];rejected={};reserves={};telemetry_records={}
     probe_environment=dict(environment)
     # A prior admitted batch must not size the next calibration's lane arena.
     # The helper's explicit capacity argument owns that arena instead.
     probe_environment.pop('BEAM_ENSEMBLE_INFERENCE_MICRO',None)
-    from .calibration_session import cuda_capacity_rejection, oneshot_probe_runner, open_ensemble_probe_pool
+    from .calibration_session import (
+        _rust_probe_runtime, cuda_capacity_rejection, oneshot_probe_runner, open_ensemble_probe_pool,
+    )
     pool = None
     if runtime.build_metadata.get('calibration_protocol') == 'json-session-v1':
         pool = open_ensemble_probe_pool(
@@ -234,91 +275,78 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         )
     else:
         run_oneshot = oneshot_probe_runner()
-    try:
-        for index,batch in enumerate(candidates):
-            if time.monotonic()>=deadline:break
-            if index>0 and deadline-time.monotonic()<probe_time_allowance(records):break
-            if samples and index<len(coarse_candidates) and index>0 and time.monotonic()>=coarse_deadline:
-                if not refinement_queued:
-                    coarse_winner,_=select_inference(samples,baseline=str(baseline))
-                    refined=refinement_batches(int(coarse_winner.profile),cap,set(candidates))
-                    candidates.extend(refined)
-                    refinement_queued=True
-                continue
-            # A phase boundary limits starts, never an in-flight healthy rank.
-            candidate_deadline=deadline
-            rows=[];capacity_failures=[]
-            telemetry=CalibrationTelemetry()
-            telemetry.__enter__()
+    def measure(batch, candidate_deadline, check_stability):
+        rows=[];capacity_failures=[]
+        telemetry=CalibrationTelemetry()
+        telemetry.__enter__()
+        try:
+            if pool is not None:
+                rows,failures=pool.measure(batch,parents,candidate_deadline)
+                if failures:rejected[str(batch)]='; '.join(failures)
+                capacity_failures=[('CUDA capacity rejected' in failure) for failure in failures]
+            else:
+                exits = run_oneshot(helper, probe_dir, batch, parents, len(devices),
+                                   probe_environment, directory, candidate_deadline)
+                for rank, code in enumerate(exits):
+                    text = (directory / f"batch-{batch}-rank-{rank}.log").read_text(errors="replace")
+                    parsed = []
+                    for line in text.splitlines():
+                        try:
+                            row = json.loads(line)
+                            if 'seconds' in row:parsed.append(row)
+                        except ValueError:pass
+                    if (code or len(parsed)!=1 or not parsed[0].get('correctness_passed')
+                            or parsed[0].get('numeric_error') or len(parsed[0]['seconds'])<5):
+                        capacity_failures.append(bool(code) and cuda_capacity_rejection(text))
+                        rejected[str(batch)]=f'rank {rank} failed admission or timed out';continue
+                    rows.append(parsed[0])
+        finally:
+            telemetry.__exit__()
+            telemetry_records[str(batch)]=telemetry.receipt()
+        (directory/f'batch-{batch}-receipt.json').write_text(json.dumps({
+            'signature':signature,'batch':batch,'rank_measurements':rows,
+            'gpu_telemetry':telemetry_records[str(batch)],
+            'failure':rejected.get(str(batch))},indent=2))
+        records.extend(rows)
+        complete = len(rows) == len(devices)
+        if complete:
+            telemetry_verified=verified_telemetry(telemetry_records[str(batch)],signature)
+            if not telemetry_verified:
+                rejected[str(batch)]='GPU telemetry missing, incomplete or throttled'
+            for repeat in range(min(len(row['seconds']) for row in rows)):
+                samples.append(Measurement(str(batch),parents*len(devices),
+                    tuple(row['seconds'][repeat] for row in rows),True,True,
+                    throttled=not telemetry_verified))
+            reserves[str(batch)]=max(row['torch_reserved_peak_bytes'] for row in rows)+(512<<20)
+        stable = False
+        if complete and check_stability:
             try:
-                if pool is not None:
-                    rows,failures=pool.measure(batch,parents,candidate_deadline)
-                    if failures:rejected[str(batch)]='; '.join(failures)
-                    capacity_failures=[('CUDA capacity rejected' in failure) for failure in failures]
-                else:
-                    exits = run_oneshot(helper, probe_dir, batch, parents, len(devices),
-                                       probe_environment, directory, candidate_deadline)
-                    for rank, code in enumerate(exits):
-                        text = (directory / f"batch-{batch}-rank-{rank}.log").read_text(errors="replace")
-                        parsed = []
-                        for line in text.splitlines():
-                            try:
-                                row = json.loads(line)
-                                if 'seconds' in row:parsed.append(row)
-                            except ValueError:pass
-                        if (code or len(parsed)!=1 or not parsed[0].get('correctness_passed')
-                                or parsed[0].get('numeric_error') or len(parsed[0]['seconds'])<5):
-                            capacity_failures.append(bool(code) and cuda_capacity_rejection(text))
-                            rejected[str(batch)]=f'rank {rank} failed admission or timed out';continue
-                        rows.append(parsed[0])
-            finally:
-                telemetry.__exit__()
-                telemetry_records[str(batch)]=telemetry.receipt()
-            (directory/f'batch-{batch}-receipt.json').write_text(json.dumps({
-                'signature':signature,'batch':batch,'rank_measurements':rows,
-                'gpu_telemetry':telemetry_records[str(batch)],
-                'failure':rejected.get(str(batch))},indent=2))
-            records.extend(rows)
-            if any(capacity_failures):capacity_limited=True
-            if len(rows)==len(devices):
-                telemetry_verified=verified_telemetry(telemetry_records[str(batch)],signature)
-                if not telemetry_verified:
-                    rejected[str(batch)]='GPU telemetry missing, incomplete or throttled'
-                for repeat in range(min(len(row['seconds']) for row in rows)):
-                    samples.append(Measurement(str(batch),parents*len(devices),
-                        tuple(row['seconds'][repeat] for row in rows),True,True,
-                        throttled=not telemetry_verified))
-                reserves[str(batch)]=max(row['torch_reserved_peak_bytes'] for row in rows)+(512<<20)
-                if shared is not None and index == 0 and batch == shared_batch:
-                    try:
-                        estimate(str(batch), samples)
-                    except ValueError:
-                        pass  # Unstable/throttled remote proposal: ordinary tuning follows.
-                    else:
-                        shared_used = True
-                        break
-                if capacity_bootstrap:
-                    try:estimate(str(batch),samples)
-                    except ValueError:continue
-                    # Verified capacity seed only. The final width receives a
-                    # separate unrestricted performance calibration and key.
-                    break
-            elif batch==baseline and not (shared is not None and index == 0):
-                if not capacity_failures or not all(capacity_failures):
-                    raise NativeBackendError('baseline inference calibration failed; see '+str(directory))
-                capacity_limited=True
-                # A proven CUDA allocation failure is a monotone capacity bound.
-                # Preserve the requested frontier; probe smaller inference rows.
-                smaller=sorted({value for value in candidates[index+1:] if value<batch},reverse=True)
-                candidates[index+1:]=smaller
-                coarse_candidates=list(candidates)
-            if index+1==len(coarse_candidates) and not refinement_queued and time.monotonic()<deadline:
-                coarse_winner,_=select_inference(samples,baseline=str(baseline))
-                refined=refinement_batches(int(coarse_winner.profile),cap,set(candidates))
-                candidates.extend(refined)
-                refinement_queued=True
+                estimate(str(batch), samples)
+            except ValueError:
+                pass
+            else:
+                stable = True
+        return complete, bool(samples), stable, capacity_failures
+
+    def refine(reference, visited):
+        coarse_winner, _ = select_inference(samples, baseline=str(reference))
+        return refinement_batches(int(coarse_winner.profile), cap, set(visited))
+
+    try:
+        sweep = getattr(_rust_probe_runtime(), "sweep_public_inference", None)
+        if not callable(sweep):
+            sweep = _python_inference_sweep
+        outcome = sweep(
+            candidates, baseline, shared_batch, capacity_bootstrap,
+            (deadline, coarse_deadline), time.monotonic,
+            lambda: probe_time_allowance(records), measure, refine,
+        )
+        if outcome is None:
+            raise NativeBackendError('baseline inference calibration failed; see '+str(directory))
+        coarse_candidates, refined, shared_used, capacity_limited = outcome
     finally:
-        if pool is not None:pool.close()
+        if pool is not None:
+            pool.close()
     winner,stat_rejected=select_inference(samples,baseline=str(baseline))
     verify_prepared_model(model,contract)
     data={'shared_profile':shared if shared_used else None,

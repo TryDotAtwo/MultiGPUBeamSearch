@@ -146,8 +146,57 @@ fn run_inference_oneshot(
     })
 }
 
+#[pyfunction]
+#[pyo3(signature = (candidates, baseline, shared_batch, capacity_bootstrap, deadlines, clock, allowance, measure, refine))]
+fn sweep_public_inference(
+    candidates: Vec<u64>,
+    baseline: u64,
+    shared_batch: Option<u64>,
+    capacity_bootstrap: bool,
+    deadlines: (f64, f64),
+    clock: &Bound<'_, PyAny>,
+    allowance: &Bound<'_, PyAny>,
+    measure: &Bound<'_, PyAny>,
+    refine: &Bound<'_, PyAny>,
+) -> PyResult<Option<(Vec<u64>, Vec<u64>, bool, bool)>> {
+    use beam_runtime::inference_tuning::{PublicProbeOutcome, PublicSweep};
+
+    let sweep = PublicSweep {
+        candidates,
+        baseline,
+        shared_batch,
+        capacity_bootstrap,
+        deadline: deadlines.0,
+        coarse_deadline: deadlines.1,
+    };
+    let outcome = sweep.run(
+        || clock.call0()?.extract(),
+        || allowance.call0()?.extract(),
+        |batch, deadline, check_stability| {
+            let (complete, has_samples, stable, capacity_failures) =
+                measure.call1((batch, deadline, check_stability))?.extract()?;
+            Ok::<_, PyErr>(PublicProbeOutcome {
+                complete,
+                has_samples,
+                stable,
+                capacity_failures,
+            })
+        },
+        |baseline, candidates| refine.call1((baseline, candidates.to_vec()))?.extract(),
+    )?;
+    Ok(outcome.map(|result| {
+        (
+            result.coarse,
+            result.refined,
+            result.shared_used,
+            result.capacity_limited,
+        )
+    }))
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<InferencePool>()?;
+    module.add_function(wrap_pyfunction!(sweep_public_inference, module)?)?;
     module.add_function(wrap_pyfunction!(run_inference_oneshot, module)?)?;
     Ok(())
 }

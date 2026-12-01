@@ -18,7 +18,14 @@ from multigpubeamsearch.options import NativeOptions
 
 @pytest.mark.parametrize('capacity_failure',[True,False])
 def test_initial_batch_capacity_failure_falls_back_even_after_coarse_budget(tmp_path,monkeypatch,capacity_failure):
-    clock=[0.];calls=[]
+    if os.environ.get("REQUIRE_RUST_INFERENCE_POOL") == "1":
+        assert callable(rust_control.extension().sweep_public_inference)
+
+        def forbidden_sweep(*args):
+            pytest.fail("the installed Rust Stream 1 sweep was bypassed")
+
+        monkeypatch.setattr(autotune, "_python_inference_sweep", forbidden_sweep)
+    clock=[0.];calls=[];closed=[]
     monkeypatch.setattr(autotune,'coarse_batches',lambda cap:[8192,16384,4096,2048])
     monkeypatch.setattr(autotune.time,'monotonic',lambda:clock[0])
     monkeypatch.setattr(autotune,'verify_prepared_model',lambda *args:None)
@@ -34,8 +41,9 @@ def test_initial_batch_capacity_failure_falls_back_even_after_coarse_budget(tmp_
         starts=2
         def __init__(self,*args):
             assert 'BEAM_ENSEMBLE_INFERENCE_MICRO' not in args[5]
-        def close(self):pass
+        def close(self):closed.append(True)
         def measure(self,batch,parents,deadline):
+            assert deadline == 90.0
             calls.append(batch)
             if len(calls)==1:
                 clock[0]=65.
@@ -62,6 +70,7 @@ def test_initial_batch_capacity_failure_falls_back_even_after_coarse_budget(tmp_
         assert calls==[8192,4096] and result['parent_batch']==4096
         assert result['records'][0]['parents']==65536
         assert '8192' in result['rejected']
+    assert closed == [True]
     assert environment['BEAM_ENSEMBLE_INFERENCE_MICRO']=='64'
 
 
@@ -136,9 +145,9 @@ def test_installed_public_stream1_probe_lifecycle(tmp_path, monkeypatch, session
         provider = getattr(getattr(extension, "InferencePool", None), "for_public_session", None)
     else:
         provider = getattr(extension, "run_inference_oneshot", None)
-    if not callable(provider):
+    if not callable(provider) or not callable(getattr(extension, "sweep_public_inference", None)):
         if os.environ.get("REQUIRE_RUST_INFERENCE_POOL") == "1":
-            pytest.fail("installed Rust Stream 1 process owner is missing")
+            pytest.fail("installed Rust Stream 1 sweep or process owner is missing")
         pytest.skip("compiled Rust Stream 1 process owner is unavailable")
 
     helper = tmp_path / "helper"
@@ -211,6 +220,7 @@ else:
     def requests(inputs, rank):
         return [tuple(map(int, row.split())) for row in (inputs / f"requests-{rank}").read_text().splitlines()]
 
+    monkeypatch.setattr(autotune, "_python_inference_sweep", forbidden)
     monkeypatch.setattr(calibration_session, "EnsembleProbePool", forbidden)
     monkeypatch.setattr(calibration_session, "_run_python_oneshot_batch", forbidden)
     monkeypatch.setattr(autotune, "CalibrationTelemetry", Telemetry)
