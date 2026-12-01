@@ -47,19 +47,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         if args.len() != 2 {
             return Err("--native-abi-info takes no arguments".into());
         }
-        let layout = native.layout()?;
-        println!(
-            "{{\"abi_version\":{},\"state_len\":{},\"storage_len\":{},\"state_alignment\":{},\"move_count\":{},\"candidate_bytes\":{},\"candidate_alignment\":{},\"hash_bytes\":{},\"hash_alignment\":{}}}",
-            beam_native_sys::ABI_VERSION,
-            layout.state_len,
-            layout.storage_len,
-            layout.state_alignment,
-            layout.move_count,
-            layout.candidate_bytes,
-            layout.candidate_alignment,
-            layout.hash_bytes,
-            layout.hash_alignment
-        );
+        let layout = beam_runtime::native_layout::PermutationLayout::from(native.layout()?);
+        layout.domain()?;
+        println!("{}", serde_json::to_string(&layout)?);
         return Ok(0);
     }
     if let Some(root) = session {

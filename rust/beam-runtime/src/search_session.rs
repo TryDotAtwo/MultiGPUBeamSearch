@@ -1,7 +1,10 @@
 //! Compatible resource lifetime and independently validated search outcomes.
 use crate::{
-    calibration::Environment, probes::ProbeSession, resident_image::ImageDigests, Error,
-    ResidentWorkers, Result,
+    calibration::Environment,
+    native_layout::{Geometry, EXPECTED_GEOMETRY_ENV},
+    probes::ProbeSession,
+    resident_image::ImageDigests,
+    Error, ResidentWorkers, Result,
 };
 use beam_core::search::{
     permutation_graph_hash, permutation_route, search_budget, PermutationGraph, PermutationRoute,
@@ -609,6 +612,13 @@ impl SearchSession {
                 identity.graph_hash.clone(),
             );
             environment.insert("BEAM_REQUIRE_LOADED_GRAPH_BINDING".into(), "1".into());
+            environment.insert(
+                EXPECTED_GEOMETRY_ENV.into(),
+                serde_json::to_string(&Geometry {
+                    state_len: identity.graph.center.len() as u32,
+                    move_count: identity.graph.generators.len() as u32,
+                })?,
+            );
             let mut probe = ProbeSession::launch(
                 &launch.protocol_command,
                 &launch.cwd,

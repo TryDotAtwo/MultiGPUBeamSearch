@@ -182,14 +182,21 @@ impl NativeLibrary {
         }
     }
     pub fn layout(&self) -> Result<Layout> {
+        let size = std::mem::size_of::<Layout>() as u32;
         let mut layout = Layout {
             abi_version: ABI_VERSION,
-            struct_size: std::mem::size_of::<Layout>() as u32,
+            struct_size: size,
             ..Layout::default()
         };
         let result = unsafe { (self.0.layout)(&mut layout) };
         if result != OK {
             return Err(Error(format!("native layout query failed: {result}")));
+        }
+        if layout.abi_version != ABI_VERSION || layout.struct_size != size {
+            return Err(Error(format!(
+                "native ABI layout header mismatch: required version={ABI_VERSION} size={size} available version={} size={}",
+                layout.abi_version, layout.struct_size
+            )));
         }
         Ok(layout)
     }

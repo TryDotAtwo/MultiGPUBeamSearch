@@ -1,3 +1,7 @@
+## 2026-12-01 - Enforce the permutation CUDA ABI in Rust
+
+- Share the permutation layout contract between the isolated worker's ABI report, Python build preparation and resident ranks. Check the returned C ABI header, state storage, generator count, and candidate and hash layout. Each Rust rank checks its loaded library against the admitted graph before creating a GPU context. Keep the ABI report and Python compatibility path for older extensions.
+
 ## 2026-12-01 - Supervise native CMake commands in Rust
 
 - Use the Rust process owner for lazy runner and native library builds from the installed wheel. Preserve the CMake arguments, working directory, command and combined output logs, timeout errors and bounded process-group cleanup. Keep a background reaper if the killed build leader is still blocked in the kernel. Retain the Python launcher for environments with an older or unavailable extension.

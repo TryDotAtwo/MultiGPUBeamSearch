@@ -82,7 +82,9 @@ extern "C" int32_t depth_error(void*, char* out, uint64_t capacity, uint64_t* re
 // Exercise the real ABI/control transport with a deterministic CPU engine.
 // The production library supplies this symbol from its CUDA runner instead.
 void beam_engine_layout(beam_layout_v1& layout) {
-    layout = {1, sizeof(layout), 96, 112, 16, 24, 32, 32, 16, 16};
+    layout = {1, sizeof(layout), 96, 112, 16, 1, 32, 32, 16, 16};
+    if (std::getenv("MGBS_TEST_BAD_LAYOUT_HEADER"))
+        layout.struct_size = 0;
 }
 int run_production_runner(int argc, char** argv) {
     if(argc == 2 && std::string(argv[1]) == "fail-prepare")

@@ -23,6 +23,7 @@ pub mod inference_tuning;
 pub mod maximum_beam;
 pub mod microbatch;
 pub mod mlp_snapshot;
+pub mod native_layout;
 pub mod pipeline;
 pub mod pipeline_cache;
 pub mod planning;

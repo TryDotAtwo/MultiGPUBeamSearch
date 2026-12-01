@@ -234,7 +234,23 @@ fn parse_terminal(
         serde_json::to_string(&result).map_err(error)
     })
 }
+#[pyfunction]
+fn check_native_layout(
+    report: &str,
+    state_len: u32,
+    storage_len: u32,
+    move_count: u32,
+    alignment: u32,
+) -> PyResult<()> {
+    let layout: beam_runtime::native_layout::PermutationLayout =
+        serde_json::from_str(report).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    layout
+        .check_build(state_len, storage_len, move_count, alignment)
+        .map_err(error)
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(check_native_layout, module)?)?;
     module.add("SEARCH_TERMINAL_RESULT_VERSION", 1)?;
     module.add("RESIDENT_PREPARED_LAUNCH_VERSION", 1)?;
     module.add("PREPARATION_IDENTITY_AUTO_MAX_VERSION", 1)?;

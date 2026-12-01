@@ -18,7 +18,7 @@ from .build import (
     toolchain_identity, validate_runner,
 )
 from .errors import NativeBackendError, NativeUnavailable
-from .rust_control import worker_executable
+from .rust_control import extension, worker_executable
 
 
 def _check_inputs(options, metadata, programs, worker):
@@ -57,6 +57,17 @@ def _inspect(worker, library, shape, run_dir):
         observed = json.loads(result.stdout)
     except (TypeError, ValueError) as error:
         raise NativeBackendError('native ABI worker returned invalid JSON') from error
+    try:
+        check_layout = getattr(extension(), 'check_native_layout', None)
+    except NativeUnavailable:
+        check_layout = None
+    if callable(check_layout):
+        try:
+            check_layout(result.stdout, shape['state_len'], shape['storage_len'],
+                         shape['move_count'], shape['alignment'])
+        except (RuntimeError, ValueError) as error:
+            raise NativeBackendError(str(error)) from error
+        return observed
     expected = dict(abi_version=1, state_len=shape['state_len'], storage_len=shape['storage_len'],
                     state_alignment=shape['alignment'], move_count=shape['move_count'],
                     candidate_bytes=32, candidate_alignment=32, hash_bytes=16, hash_alignment=16)

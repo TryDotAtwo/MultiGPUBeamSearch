@@ -1658,12 +1658,12 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
 
 
 
-def test_installed_prepared_search_cli(tmp_path):
+def test_installed_prepared_search_cli(tmp_path, monkeypatch):
     import signal
     import subprocess
     import time
 
-    from multigpubeamsearch import rust_control
+    from multigpubeamsearch import native_library, rust_control
     from multigpubeamsearch.build import file_sha256
 
     fixture = os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY")
@@ -1671,6 +1671,25 @@ def test_installed_prepared_search_cli(tmp_path):
         pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
     library = Path(fixture).resolve()
     worker = rust_control.worker_executable()
+    native = rust_control.extension()
+    check_layout = native.check_native_layout
+    checked_moves = []
+
+    def observed_check(report, state_len, storage_len, move_count, alignment):
+        checked_moves.append(move_count)
+        return check_layout(report, state_len, storage_len, move_count, alignment)
+
+    monkeypatch.setattr(native, "check_native_layout", observed_check)
+    shape = {"state_len": 96, "storage_len": 112, "move_count": 1, "alignment": 16}
+    assert native_library._inspect(worker, library, shape, tmp_path)["move_count"] == 1
+    with pytest.raises(NativeBackendError, match=r"required=.*move_count: 2.*available=.*move_count: 1"):
+        native_library._inspect(worker, library, dict(shape, move_count=2), tmp_path)
+    assert checked_moves == [1, 2]
+
+    monkeypatch.setenv("MGBS_TEST_BAD_LAYOUT_HEADER", "1")
+    with pytest.raises(NativeBackendError, match="native ABI layout header mismatch"):
+        native_library._inspect(worker, library, shape, tmp_path)
+    monkeypatch.delenv("MGBS_TEST_BAD_LAYOUT_HEADER")
     center = list(range(96))
     start = [1, 0, *center[2:]]
     graph = rust_control.build_graph_contract(center, start, [start], ["swap"])
@@ -1756,6 +1775,28 @@ def test_installed_prepared_search_cli(tmp_path):
     assert rejected.returncode != 0
     assert "final beam width differs" in rejected.stderr
     assert not invalid_dir.exists()
+
+    other_moves = [start, [0, 1, 3, 2, *center[4:]]]
+    other_graph = rust_control.build_graph_contract(center, start, other_moves, ["swap", "swap_right"])
+    other_identity = dict(
+        job["identity"], graph={"center": center, "generators": other_moves},
+        graph_hash=other_graph["graph_hash"],
+    )
+    other_environment = dict(job["environment"], BEAM_EXPECTED_NATIVE_GEOMETRY=json.dumps(
+        {"state_len": 96, "move_count": 1},
+    ))
+    mismatch_dir = tmp_path / "wrong-native-shape"
+    rejected = invoke(dict(job, identity=other_identity, environment=other_environment,
+                           run_dir=str(mismatch_dir)))
+    assert rejected.returncode != 0 and rejected.stdout == ""
+    bootstrap = "\n".join(
+        log.read_text(encoding="utf-8")
+        for log in (mismatch_dir / "resident-session").glob("bootstrap-*.log")
+    )
+    assert "native ABI layout mismatch" in bootstrap
+    assert "required=PermutationLayout" in bootstrap and "move_count: 2" in bootstrap
+    assert "RESIDENT_IMAGE_FIXTURE_PREPARED" not in bootstrap
+    assert not (mismatch_dir / "native-outcome.json").exists()
 
     wide_graph = rust_control.build_graph_contract(
         center, start, [start] * 33, [f"g{index}" for index in range(33)],
