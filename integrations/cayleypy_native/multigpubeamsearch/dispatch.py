@@ -187,7 +187,9 @@ def _search(original, graph, kwargs, options, mode):
     mode = _mode(mode)
     session = current_session()
     if session is None:
-        if mode in ("native", "auto") and _rust_resident_available():
+        # A pinned executable has no resident C ABI. The direct path still uses
+        # Rust rank supervision when the installed wheel supports it.
+        if mode in ("native", "auto") and options.runner_path is None and _rust_resident_available():
             from .persistent import NativeSession
 
             with NativeSession(engine="rust") as rust_session:

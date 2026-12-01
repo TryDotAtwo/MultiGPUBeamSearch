@@ -1,3 +1,8 @@
+## 2026-12-01 - Run prepared permutation executables through Rust rank supervision
+
+- Keep prepared and explicitly supplied executables on the local rank supervisor when the public API would otherwise create an implicit resident session. Their verified executable format lacks the resident shared-library ABI.
+- Exercise `prepare_native` followed by package and CayleyPy method searches from the installed wheel. The hosted regression starts two CPU fixture ranks through the compiled Rust supervisor and checks log collection and legal replay.
+
 ## 2026-12-01 - Stage an installed-wheel CUDA permutation candidate
 
 - Publish the tested Linux wheel with the standalone permutation verifier and its exact source revision. The launcher binds the wheel SHA-256, installs it into a fresh venv and uses its bundled native sources.

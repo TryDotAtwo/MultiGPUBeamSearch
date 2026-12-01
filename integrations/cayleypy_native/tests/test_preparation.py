@@ -74,6 +74,85 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
     assert observed.artifact_hash == prepared.model.expected_artifact_hash
 
 
+
+def test_installed_public_prepared_runner_uses_rust_local_supervisor(configured, monkeypatch, tmp_path):
+    import os
+    import sys
+    from dataclasses import replace
+
+    from multigpubeamsearch import beam_search, disable_native, enable_native
+    from multigpubeamsearch import backend, dispatch, local_launcher, persistent, rust_control
+
+    if os.name != "posix":
+        pytest.skip("CPU fixture uses an executable shebang")
+    try:
+        runtime_extension = rust_control.extension()
+        assert callable(getattr(runtime_extension, "run_local_search_ranks", None))
+        assert persistent._rust_resident_available()
+    except NativeUnavailable:
+        if os.environ.get("REQUIRE_RUST_PREPARATION_IDENTITY") == "1":
+            raise
+        pytest.skip("Rust rank supervisor is not installed")
+
+    graph, model, options, _ = configured
+    original_runtime = preparation.prepare_runtime
+
+    def build_prepared_fixture(*args):
+        runtime = original_runtime(*args)
+        runtime.runner.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "assert sys.argv[4:] == [os.environ['WORLD_SIZE'], os.environ['RANK']]\n"
+            "print('GLOBAL_BEAM_WIDTH_EFFECTIVE=' + sys.argv[3])\n"
+            "if os.environ['RANK'] == '0':\n"
+            "    print('puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m0')\n",
+            encoding="utf-8",
+        )
+        runtime.build_metadata["binary_sha256"] = hashlib.sha256(runtime.runner.read_bytes()).hexdigest()
+        return runtime
+
+    monkeypatch.setattr(preparation, "prepare_runtime", build_prepared_fixture)
+    prepared = prepare_native(graph, model, native_options=replace(options, autotune=False, timeout_seconds=10))
+    runner = prepared.options.runner_path
+    metadata = json.loads(runner.with_name("native-build.json").read_text(encoding="utf-8"))
+    nccl = tmp_path / "fixture-nccl"
+    nccl.write_bytes(b"fixture only: the Python executable uses no NCCL")
+    metadata["nccl"] = {"library": str(nccl), "library_sha256": hashlib.sha256(nccl.read_bytes()).hexdigest()}
+
+    def verify_prepared_runtime(contract, model, options, run_dir, devices, **kwargs):
+        assert options.runner_path == runner
+        assert hashlib.sha256(runner.read_bytes()).hexdigest() == prepared.runner_sha256
+        return backend.PreparedRuntime(runner, metadata, (75,))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("prepared executable used an implicit resident session or Python rank supervisor")
+
+    monkeypatch.setattr(dispatch, "runtime_devices", lambda *args: (0, 1))
+    monkeypatch.setattr(dispatch, "prepare_runtime", verify_prepared_runtime)
+    monkeypatch.setattr(persistent, "NativeSession", forbidden)
+    monkeypatch.setattr(local_launcher, "subprocess", SimpleNamespace(Popen=forbidden))
+
+    definition = GraphContract.from_graph(graph, graph.definition.central_state)
+    start = list(definition.center)
+    for index, source in enumerate(definition.generators[0]):
+        start[source] = definition.center[index]
+    contract = GraphContract.from_graph(graph, start)
+    assert contract.start != contract.center
+
+    search = dict(predictor=prepared.model, start_state=start, beam_width=3, max_steps=1, return_path=True)
+    direct = beam_search(graph, backend="native", native_options=prepared.options, **search)
+    enable_native(prepared.options)
+    try:
+        hooked = graph.beam_search(backend="auto", **search)
+    finally:
+        disable_native()
+    for result in (direct, hooked):
+        assert result.path_found and contract.replay(result.path)
+        assert result.native_metadata["devices"] == [0, 1]
+        assert result.native_metadata["worker_logs_complete"]
+        assert len(result.native_metadata["worker_streams"]) == 4
+
+
 def test_same_size_snapshot_mutation_is_error_not_fallback(configured):
     graph, model, options, _ = configured
     prepared = prepare_native(graph, model, native_options=options)
