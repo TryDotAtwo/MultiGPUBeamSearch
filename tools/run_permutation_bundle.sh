@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Guest entry for the staged permutation wheel. Keep results outside the work directory.
+set -euo pipefail
+
+if [[ $# != 4 && ! ( $# == 5 && "$5" == --bundle-fixture ) ]]; then
+  echo "usage: $0 RUN_DIR RESULTS_DIR ACCEPTANCE_RUN_ID WHEEL_SOURCE_SHA [--bundle-fixture]" >&2
+  exit 2
+fi
+run_dir="$1"
+results="$2/installed-permutation"
+run_id="$3"
+expected_source="$4"
+mode="${5:---bundled-cutlass}"
+bundle="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+mkdir -- "$results"
+
+run_bundle() {
+  if [[ ! "$expected_source" =~ ^[0-9a-f]{40}$ || ! -f "$bundle/source.sha" ||
+        "$(cat -- "$bundle/source.sha")" != "$expected_source" ]]; then
+    echo "staged wheel source differs from the requested source" >&2
+    return 1
+  fi
+  bash "$bundle/run_permutation_wheel.sh" "$run_dir" "$run_id" "$mode"
+}
+
+collect_results() {
+  local path relative target
+  local report=test_results/permutation-1-and-2-gpu.json
+  if [[ -f "$run_dir/$report" ]]; then
+    cp -- "$run_dir/$report" "$results/" || return
+  fi
+  for path in \
+    "$run_dir"/permutation-cache/runs/*/{cmake-configure.log,cmake-build.log,native.log,adapter-error.json} \
+    "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-torchrun.log \
+    "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-status/rank-*.json \
+    "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/runs/*/attempt-0/{FAILED,rank-*/launch.json,rank-*/native.log}; do
+    [[ -f "$path" ]] || continue
+    relative="${path#"$run_dir"/permutation-cache/}"
+    target="$results/diagnostics/$relative"
+    mkdir -p -- "$(dirname -- "$target")" || return
+    if [[ "$path" == *.log ]]; then
+      tail -c 262144 -- "$path" > "$target" || return
+    else
+      cp -- "$path" "$target" || return
+    fi
+  done
+}
+
+status=0
+run_bundle > "$results/launcher.log" 2>&1 || status=$?
+printf '%s\n' "$status" > "$results/launcher.exit"
+if ! collect_results; then
+  echo "could not collect permutation bundle diagnostics" >&2
+  if [[ "$status" == 0 ]]; then
+    exit 1
+  fi
+fi
+exit "$status"

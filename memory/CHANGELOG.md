@@ -1,3 +1,8 @@
+## 2026-12-02 - Run the staged permutation wheel from an unpacked guest payload
+
+- Add a guest entry that checks the requested wheel source and runs the launcher from that producer bundle. Keep its exit code, delivered acceptance report, and selected build and rank diagnostics under the transport result directory. Collector failures preserve a failed launch's exit code.
+- Exercise the archived and unpacked payload on hosted Linux using the installed two-rank CPU fixture. Verify diagnostics on success, on physical mode's two-GPU precondition failure, and on corrupted CUTLASS.
+
 ## 2026-12-02 - Bind external torchrun acceptance to observed CUDA ranks
 
 - Record active CUDA device UUIDs and native PIDs after the cluster admission vote, only when the external acceptance launcher requests the observation. Reuse the ordinary two-device smoke runner without enabling depth or frontier diagnostics.

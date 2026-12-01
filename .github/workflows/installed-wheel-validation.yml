@@ -669,26 +669,60 @@ jobs:
 
           _download(CUTLASS_SOURCE, Path(sys.argv[1]))
           PY
-      - name: Rehearse the received bundle and reject corrupted CUTLASS
+      - name: Rehearse the staged guest payload
         if: inputs.suite == 'permutation-stage'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
+          umask 077
           bundle="$RUNNER_TEMP/mgbs-permutation-wheel"
+          cp "$GITHUB_WORKSPACE/tools/run_permutation_bundle.sh" "$bundle/"
+          tar -C "$bundle" -czf permutation-payload.tar.gz .
+          guest="$RUNNER_TEMP/permutation-guest"
+          mkdir -p "$guest"/{source,test_results/{fixture,physical-without-gpu,corrupt}}
+          tar -C "$guest/source" -xzf permutation-payload.tar.gz
+          cd "$guest"
+          unset PYTHONPATH PYTHONHOME
           run_id="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          bash "$bundle/run_permutation_wheel.sh" "$RUNNER_TEMP/clean-staged-run" "$run_id" --bundle-fixture
 
-          broken="$RUNNER_TEMP/corrupted-staged-bundle"
-          mkdir "$broken"
-          cp "$bundle"/{run_permutation_wheel.sh,source.sha,wheel.sha256,multigpubeamsearch-*.whl} "$broken/"
-          printf '%s\n' "corrupted CUTLASS" > "$broken/cutlass.tar.gz"
-          log="$RUNNER_TEMP/corrupted-staged-bundle.log"
-          if bash "$broken/run_permutation_wheel.sh" "$RUNNER_TEMP/clean-rejected-run" "$run_id" --bundle-fixture > "$log" 2>&1; then
-            echo "corrupted CUTLASS was accepted" >&2
-            exit 1
-          fi
-          grep -Fx 'staged CUTLASS archive SHA-256 mismatch' "$log"
-          test ! -e "$RUNNER_TEMP/clean-rejected-run/cutlass"
+          bash source/run_permutation_bundle.sh "$PWD/fixture-work" "$PWD/test_results/fixture" \
+            "$run_id" "$WHEEL_SOURCE_SHA" --bundle-fixture
+          fixture="$PWD/test_results/fixture/installed-permutation"
+          grep -Fx '0' "$fixture/launcher.exit"
+          grep -F 'PERMUTATION_TORCHRUN_CPU_FIXTURE ' "$fixture/launcher.log"
+          diagnostics="$fixture/diagnostics/torchrun-fixture"
+          test -f "$diagnostics/runs/mismatched-start/attempt-0/FAILED"
+          for rank in 0 1; do
+            test -s "$diagnostics/runs/common-start/attempt-0/rank-$rank/native.log"
+            test -s "$diagnostics/common-start-status/rank-$rank.json"
+          done
+          test ! -e "$fixture/permutation-1-and-2-gpu.json"
+
+          status=0
+          CUDA_VISIBLE_DEVICES='' bash source/run_permutation_bundle.sh "$PWD/physical-work" \
+            "$PWD/test_results/physical-without-gpu" "$run_id" "$WHEEL_SOURCE_SHA" || status=$?
+          test "$status" -eq 2
+          physical="$PWD/test_results/physical-without-gpu/installed-permutation"
+          grep -Fx "$status" "$physical/launcher.exit"
+          grep -F 'the acceptance fixture requires the existing two-GPU CUDA instance' "$physical/launcher.log"
+
+          printf '%s\n' "corrupted CUTLASS" > source/cutlass.tar.gz
+          status=0
+          bash source/run_permutation_bundle.sh "$PWD/rejected-work" "$PWD/test_results/corrupt" \
+            "$run_id" "$WHEEL_SOURCE_SHA" --bundle-fixture || status=$?
+          test "$status" -eq 1
+          corrupt="$PWD/test_results/corrupt/installed-permutation"
+          grep -Fx "$status" "$corrupt/launcher.exit"
+          grep -Fx 'staged CUTLASS archive SHA-256 mismatch' "$corrupt/launcher.log"
+          test ! -e "$PWD/rejected-work/cutlass"
+      - name: Upload the guest launch and rank diagnostics
+        if: always() && inputs.suite == 'permutation-stage'
+        uses: actions/upload-artifact@v4
+        with:
+          name: permutation-guest-diagnostics-${{ github.run_id }}
+          path: ${{ runner.temp }}/permutation-guest/test_results/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Upload the staged permutation acceptance inputs
         if: inputs.suite == 'permutation-stage'
         uses: actions/upload-artifact@v4
