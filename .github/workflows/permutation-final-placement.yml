@@ -2,6 +2,11 @@ name: Permutation final placement
 
 on:
   workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [compile, quote]
+        default: compile
   push:
     branches:
       - main
@@ -24,7 +29,21 @@ permissions:
   contents: read
 
 jobs:
+  quote:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'quote'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read live Vast offers
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/vast_permutation_offer.py | tee "$GITHUB_STEP_SUMMARY"
+
   final-placement:
+    if: github.event_name == 'push' || inputs.operation == 'compile'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
