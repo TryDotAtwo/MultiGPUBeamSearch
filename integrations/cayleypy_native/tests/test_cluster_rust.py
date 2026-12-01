@@ -269,14 +269,43 @@ def test_native_rank_cli_requires_shared_dir_value(tmp_path):
 @pytest.mark.skipif(os.name != "posix", reason="POSIX SIGTERM semantics")
 @pytest.mark.parametrize("engine", [
     *RANK_CLI_ENGINES,
-    pytest.param("native-group", marks=pytest.mark.skipif(
+    *(pytest.param(f"{engine}-group", marks=pytest.mark.skipif(
         not hasattr(os, "pidfd_open"), reason="Linux pidfd needed to order process exits",
-    )),
+    )) for engine in ("native", "rust")),
 ])
 def test_worker_sigterm_publishes_failure_and_reaps_child(tmp_path, engine):
-    signal_group = engine == "native-group"
-    if signal_group:
-        engine = "native"
+    signal_group = engine.endswith("-group")
+    engine = engine.removesuffix("-group")
+    command = rank_cli_args(engine)
+    if signal_group and engine == "rust":
+        # Wait inside the installed CLI's Python signal handler until the scoped
+        # Rust thread has returned the successful native child result.
+        command = [sys.executable, "-c", """
+import os, signal, time
+from multigpubeamsearch.cluster_worker import main
+from multigpubeamsearch.rust_control import extension
+
+extension()
+original_signal = signal.signal
+threads = set(os.listdir('/proc/self/task'))
+
+def intercept(signum, handler):
+    if signum != signal.SIGTERM:
+        return original_signal(signum, handler)
+
+    def delayed(*args):
+        deadline = time.monotonic() + 5
+        while set(os.listdir('/proc/self/task')) - threads:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Rust rank request did not complete during the signal')
+            time.sleep(.01)
+        handler(*args)
+
+    return original_signal(signum, delayed)
+
+signal.signal = intercept
+raise SystemExit(main())
+""", "--engine", engine]
     ready = tmp_path / "ready"
     terminated = tmp_path / "terminated"
     probe = """
@@ -291,7 +320,7 @@ staging.write_text(str(os.getpid()))
 staging.replace(ready)
 while True: time.sleep(.02)
 """
-    worker = subprocess.Popen([*rank_cli_args(engine),
+    worker = subprocess.Popen([*command,
         "--shared-dir", str(tmp_path), "--", sys.executable,
         "-c", probe, str(ready), str(terminated)], env=torch_env(0, 1, 1),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=signal_group)
@@ -322,7 +351,7 @@ while True: time.sleep(.02)
         assert terminated.read_text() == "terminated"
         failure = tmp_path / "cluster-test/attempt-0/FAILED"
         assert failure.is_file()
-        if engine == "native":
+        if engine == "native" or signal_group:
             assert "native rank cancelled" in failure.read_text()
     finally:
         if worker.poll() is None:

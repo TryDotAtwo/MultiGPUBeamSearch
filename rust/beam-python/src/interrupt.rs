@@ -13,6 +13,20 @@ pub fn run<T: Send, F: FnOnce() -> PyResult<T> + Send>(
     cancel: &Arc<AtomicBool>,
     work: F,
 ) -> PyResult<T> {
+    run_with_interrupted_success(py, cancel, work, |_| Ok(()))
+}
+
+pub(crate) fn run_with_interrupted_success<T, F, C>(
+    py: Python<'_>,
+    cancel: &Arc<AtomicBool>,
+    work: F,
+    interrupted_success: C,
+) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce() -> PyResult<T> + Send,
+    C: FnOnce(T) -> std::io::Result<()> + Send,
+{
     std::thread::scope(|scope| {
         let (send, receive) = mpsc::sync_channel(1);
         let receive = Mutex::new(receive);
@@ -43,6 +57,12 @@ pub fn run<T: Send, F: FnOnce() -> PyResult<T> + Send>(
         };
         let joined = py.allow_threads(|| worker.join());
         if let Some(error) = signal {
+            if let Ok(value) = result {
+                // The Python signal handler can run while Rust completes successfully.
+                if let Err(publish_error) = py.allow_threads(move || interrupted_success(value)) {
+                    eprintln!("cannot publish interrupted rank completion: {publish_error}");
+                }
+            }
             return Err(error);
         }
         if joined.is_err() {

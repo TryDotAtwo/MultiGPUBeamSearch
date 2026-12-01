@@ -1,3 +1,7 @@
+## 2026-12-02 - Report external rank cancellation after a successful child exit
+
+- Publish the shared failure marker if the Python signal handler interrupts an external Rust rank even when its child has already exited successfully. Preserve the signal return status and the first failure reported by any rank. Extend the installed CLI signal test to order the child and Rust thread exits before the Python cancellation.
+
 ## 2026-12-01 - Compile the installed permutation wheel for sm86 on hosted Linux
 
 - Add a manual hosted compilation check that reuses a successful installed wheel artifact. Build the saturated fixture's CUTLASS production runner and CUDA shared library with trace support from the wheel's sources. Inspect the library layout using the installed Rust worker. This check covers compilation and ABI loading without physical GPUs or CUDA Torch calibration.

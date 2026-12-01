@@ -1121,15 +1121,30 @@ fn run_rank(
         }
     })();
     if let Err(error) = &result {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&failed)
-        {
-            Ok(mut file) => writeln!(file, "rank {}: {error}", rank.global_rank)?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
+        publish_rank_failure(&failed, rank.global_rank, error)?;
     }
     result
+}
+
+fn publish_rank_failure(path: &Path, rank: u32, error: impl std::fmt::Display) -> io::Result<()> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => writeln!(file, "rank {rank}: {error}"),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Signal cancellation to peers when the caller interrupted an otherwise
+/// successful run. The rank directory comes from `run` or `run_from_cwd`.
+pub fn publish_cancelled_completion(directory: PathBuf) -> io::Result<()> {
+    let rank = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("rank-"))
+        .and_then(|rank| rank.parse().ok())
+        .ok_or_else(|| io::Error::other("invalid completed rank directory"))?;
+    let attempt = directory
+        .parent()
+        .ok_or_else(|| io::Error::other("completed rank directory has no attempt parent"))?;
+    publish_rank_failure(&attempt.join("FAILED"), rank, "native rank cancelled")
 }

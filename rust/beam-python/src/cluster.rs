@@ -162,9 +162,12 @@ fn run_cluster_rank(
         timeout,
         environment,
     };
-    crate::interrupt::run(py, &cancel, || {
-        beam_runtime::cluster::run(request, &cancel).map_err(cluster_error)
-    })
+    crate::interrupt::run_with_interrupted_success(
+        py,
+        &cancel,
+        || beam_runtime::cluster::run(request, &cancel).map_err(cluster_error),
+        beam_runtime::cluster::publish_cancelled_completion,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -187,9 +190,12 @@ fn run_cluster_rank_from_cwd(
         timeout,
         environment,
     };
-    crate::interrupt::run(py, &cancel, || {
-        beam_runtime::cluster::run_from_cwd(request, &caller_dir, &cancel).map_err(cluster_error)
-    })
+    crate::interrupt::run_with_interrupted_success(
+        py,
+        &cancel,
+        || beam_runtime::cluster::run_from_cwd(request, &caller_dir, &cancel).map_err(cluster_error),
+        beam_runtime::cluster::publish_cancelled_completion,
+    )
 }
 
 fn cluster_error(error: beam_runtime::cluster::ClusterError) -> PyErr {
