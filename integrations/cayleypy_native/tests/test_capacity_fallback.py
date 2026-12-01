@@ -238,3 +238,18 @@ for line in sys.stdin:
     finally:
         pool.close()
     assert all(not Path(f"/proc/{pid}").exists() for rank in range(2) for _, pid in requests(directory, rank))
+
+    from multigpubeamsearch import NativeSession
+
+    legacy_pool = object()
+    monkeypatch.setattr(calibration_session, "EnsembleProbePool", lambda *args: legacy_pool)
+    monkeypatch.setattr(rust_control, "extension", forbidden)
+    probe = (helper, directory, 32, 32, 2, environment, directory, time.monotonic() + 5)
+    with NativeSession(engine="python"):
+        assert calibration_session.open_ensemble_probe_pool(*probe) is legacy_pool
+
+    def unavailable_extension():
+        raise NativeUnavailable("Rust inference extension is incompatible")
+
+    monkeypatch.setattr(rust_control, "extension", unavailable_extension)
+    assert calibration_session.open_ensemble_probe_pool(*probe) is legacy_pool

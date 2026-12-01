@@ -156,17 +156,17 @@ class _RustEnsembleProbePool:
 
 def open_ensemble_probe_pool(helper, inputs, capacity, parents, world, environment, directory, deadline):
     """Use the installed Rust owner for the public session wire protocol."""
-    from .errors import NativeBackendError, NativeUnavailable
+    from .errors import NativeUnavailable
+    from .persistent import current_session
     from .rust_control import extension
 
-    try:
-        native = extension()
-    except NativeUnavailable as error:
-        if "incompatible" in str(error) or "could not be loaded" in str(error):
-            raise NativeBackendError("Rust inference probe runtime could not be loaded") from error
-        native = None
-    except ImportError:
-        native = None
+    session = current_session()
+    native = None
+    if session is None or session._engine != "python":
+        try:
+            native = extension()
+        except (NativeUnavailable, ImportError):
+            pass
     factory = getattr(getattr(native, "InferencePool", None), "for_public_session", None)
     if not callable(factory):
         return EnsembleProbePool(helper, inputs, capacity, parents, world, environment, directory, deadline)

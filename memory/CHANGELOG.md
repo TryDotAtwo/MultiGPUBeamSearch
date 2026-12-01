@@ -1,6 +1,6 @@
 ## 2026-12-01 - Supervise public Stream 1 session probes in Rust
 
-- Use the Rust rank pool for public ensemble calibration with `json-session-v1`. Keep the helper arguments, model inputs, calibration policy and cache schema. Older wheels keep the Python session provider.
+- Use the Rust rank pool for public ensemble calibration with `json-session-v1`. Keep the helper arguments, model inputs, calibration policy and cache schema. Older wheels and explicit Python-owned sessions keep the Python session provider.
 - Keep completed rank measurements when a peer times out, distinguish allocation failures from failed numerical checks and restart only the failed rank. The installed fixture exercises CUDA OOM diagnostics and per-rank deadlines with CPU workers.
 
 ## 2026-12-01 - Use the Rust solve launch plan for maximum-width searches
