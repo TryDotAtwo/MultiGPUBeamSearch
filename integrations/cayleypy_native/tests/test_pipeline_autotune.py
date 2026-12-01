@@ -86,7 +86,81 @@ def test_installed_full_frontier_uses_rust_profile_shortlist(tmp_path, monkeypat
     check_full_frontier(tmp_path, monkeypatch, 1024, None, pareto_ties=True)
 
 
-def check_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False):
+def test_installed_full_frontier_uses_rust_calibration_statistics(tmp_path, monkeypatch):
+    from dataclasses import asdict, replace
+    from multigpubeamsearch import calibration_session, calibration_stats as stats
+
+    native = calibration_session._rust_probe_runtime()
+    if not all(callable(getattr(native, operation, None))
+               for operation in ('estimate_public_profile', 'select_public_profile')):
+        if os.environ.get('REQUIRE_RUST_PUBLIC_CALIBRATION_STATS'):
+            pytest.fail('installed wheel lacks Rust calibration statistics')
+        pytest.skip('installed Rust calibration statistics required')
+
+    beam = 1024
+    def measurements(profile, timings, throttled=False):
+        return [stats.Measurement(profile, beam, (0.25, seconds), True, True, throttled)
+                for seconds in timings]
+
+    # Near the 97.5% boundary, resampling the same timings in a different
+    # input order can change the interval. Keep a seed-sensitive cohort.
+    timings = [0.97 if i in (1, 4, 8, 13) else 0.96 for i in range(15)]
+    for offset in range(len(timings)):
+        faster = measurements('z_first', timings[offset:] + timings[:offset])
+        expected_estimate = stats._estimate_python('z_first', faster)
+        other_seed = stats._estimate_python('z_first', faster, seed=1)
+        if expected_estimate.high != other_seed.high:
+            break
+    else:
+        pytest.fail('bootstrap fixture does not distinguish seed 0')
+
+    baseline = measurements('baseline', [1.0] * 15)
+    throttled = measurements('second_tradeoff', [0.75] * 15, throttled=True)
+    samples = baseline + faster + throttled
+    expected, rejected = stats._select_python(samples, baseline='baseline')
+    component = stats._select_python(samples, baseline='baseline', min_improvement=0.05)
+    assert expected == expected_estimate
+    assert component[0].profile == 'baseline'
+    assert list(component[1]) == ['second_tradeoff', 'z_first']
+    broken = [replace(row, throttled=True) for row in baseline]
+    with pytest.raises(ValueError) as python_failure:
+        stats._select_python(broken + faster + throttled, baseline='baseline')
+
+    def reject_fallback(*args, **kwargs):
+        pytest.fail('standard calibration statistics fell back to Python')
+
+    def run(name, base_rows):
+        directory = tmp_path / name
+        directory.mkdir()
+        probe, measured = setup_full_frontier(directory, monkeypatch, beam, None,
+            statistics_rows={'base': base_rows, 'z_first': faster, 'second_tradeoff': throttled})
+        result = probe()
+        assert measured == ['base', 'z_first', 'second_tradeoff']
+        return result
+
+    with monkeypatch.context() as fallback:
+        fallback.setattr(calibration_session, '_rust_probe_runtime', lambda: None)
+        legacy = run('compatibility', baseline)
+
+    monkeypatch.setattr(stats, '_select_python', reject_fallback)
+    monkeypatch.setattr(stats, '_estimate_python', reject_fallback)
+    result = run('rust', baseline)
+    for key in ('estimate', 'environment', 'full_comparison_rejections',
+                'full_comparison_measurements', 'full_tested', 'adaptive_search'):
+        assert result[key] == legacy[key], key
+    assert result['estimate'] == asdict(expected)
+    assert result['full_comparison_rejections'] == rejected
+    assert stats.estimate('z_first', samples) == expected_estimate
+    selected, rejection_order = stats.select(samples, baseline='baseline', min_improvement=0.05)
+    assert selected == component[0]
+    assert list(rejection_order.items()) == list(component[1].items())
+    with pytest.raises(ValueError) as native_failure:
+        run('rust-baseline-error', broken)
+    assert str(native_failure.value) == str(python_failure.value)
+
+
+def setup_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False,
+                        statistics_rows=None):
     from multigpubeamsearch.calibration_stats import Measurement
     from multigpubeamsearch import component_autotune,beam_geometry,adaptive_profiles
     plan=dict(frontier_state_capacity=beam//2,GLOBAL_BEAM_WIDTH_EFFECTIVE=beam,
@@ -100,6 +174,8 @@ def check_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False):
         def admit(self,env):return [plan]*2
         def measure(self,env,plans):
             measured.append(env.get('marker'))
+            if statistics_rows is not None:
+                return statistics_rows[env['marker']]
             if (failure=='candidate' and env.get('marker')=='candidate') or (
                     failure=='baseline' and env.get('marker')=='base'):
                 raise ValueError('native calibration timed out')
@@ -109,7 +185,7 @@ def check_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False):
         base=dict(baseline,marker='base');candidate=dict(baseline,marker='candidate')
         tested = [dict(name='baseline', plans=plans, environment=base,
                        estimate={'downstream_service_work_seconds': 2.0})]
-        if pareto_ties:
+        if pareto_ties or statistics_rows is not None:
             def trial(name, work, memory):
                 rank_plans = [dict(plan, estimated_required_device_bytes=1),
                               dict(plan, estimated_required_device_bytes=memory)]
@@ -117,9 +193,11 @@ def check_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False):
                             estimate={'downstream_service_work_seconds': work})
 
             first = trial('z_first', 0.1, 90)
-            tested.extend([first, dict(first), trial('a_equal', 0.1, 90),
-                           trial('second_tradeoff', 0.2, 70), trial('cheap_memory', 0.3, 40),
-                           trial('dominated', 0.2, 100), dict(name='rejected', rejected='capacity')])
+            tested.extend([first, dict(first)])
+            if pareto_ties:
+                tested.append(trial('a_equal', 0.1, 90))
+            tested.extend([trial('dominated', 0.15, 100), trial('second_tradeoff', 0.2, 70),
+                           trial('cheap_memory', 0.3, 40), dict(name='rejected', rejected='capacity')])
         tested.append(dict(name='candidate', plans=plans, environment=candidate,
                            estimate={'downstream_service_work_seconds': 1.0}))
         return dict(selection='candidate', environment=candidate, tested=tested)
@@ -135,6 +213,11 @@ def check_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False):
         SimpleNamespace(calibration_pipeline_seconds=600,calibration_full_frontier=True,
             calibration_frontier_max_states=None,calibration_max_batch=256),[0,1],beam,tmp_path,{},'runner',
         {'parent_batch':256,'phase':'inference_verified','estimate':{'low':1e-8,'median':1e-8}})
+    return run, measured
+
+
+def check_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False):
+    run, measured = setup_full_frontier(tmp_path, monkeypatch, beam, failure, pareto_ties=pareto_ties)
     if failure=='baseline':
         with pytest.raises(ValueError,match='timed out'):run()
         return

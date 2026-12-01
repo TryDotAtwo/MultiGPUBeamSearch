@@ -1,3 +1,8 @@
+## 2026-12-01 - Select measured public calibration profiles in Rust
+
+- Use the same seed, bootstrap order, timing cohorts, rejection reasons and 2% full-step or 5% component threshold at the installed Rust boundary. Keep custom statistics options and older wheels on the existing Python path.
+- Compare the public full-frontier result to the Python reference, including the slowest rank, a throttled candidate, a failing baseline and a cohort whose interval depends on the seed.
+
 ## 2026-12-01 - Select full-frontier calibration challengers in Rust
 
 - Use the installed Rust runtime to order the coarse and refinement shortlist by downstream service work and worst-rank memory. Keep equal-metric trials in input order, preserve the baseline and leave the full-step timing decision in the existing path.

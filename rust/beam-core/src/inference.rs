@@ -190,7 +190,8 @@ fn compatible_median(values: &mut [f64]) -> f64 {
     }
 }
 
-fn compatible_estimate(
+/// Estimate with the public Python calibration defaults, including Random(0).
+pub fn estimate_calibration_compatible(
     profile: &str,
     samples: &[Measurement],
 ) -> std::result::Result<Estimate, String> {
@@ -264,10 +265,15 @@ fn compatible_estimate(
     })
 }
 
-fn compatible_select(
+/// Select against a mandatory baseline and preserve Python's rejection order.
+pub fn select_calibration_compatible(
     samples: &[Measurement],
     baseline: &str,
-) -> std::result::Result<(Estimate, BTreeMap<String, String>), String> {
+    min_improvement: f64,
+) -> std::result::Result<(Estimate, Vec<(String, String)>), String> {
+    if !(0.0..1.0).contains(&min_improvement) {
+        return Err("invalid improvement threshold".into());
+    }
     let cohorts: BTreeSet<_> = samples
         .iter()
         .map(|sample| (sample.parents, sample.seconds_by_rank.len()))
@@ -276,8 +282,8 @@ fn compatible_select(
         return Err("all candidates must share workload and rank cohort".into());
     }
 
-    let mut chosen = compatible_estimate(baseline, samples)?;
-    let mut rejected = BTreeMap::new();
+    let mut chosen = estimate_calibration_compatible(baseline, samples)?;
+    let mut rejected = Vec::new();
     let mut valid = Vec::new();
     for profile in samples
         .iter()
@@ -287,10 +293,10 @@ fn compatible_select(
         if profile == baseline {
             continue;
         }
-        match compatible_estimate(profile, samples) {
+        match estimate_calibration_compatible(profile, samples) {
             Ok(estimate) => valid.push(estimate),
             Err(error) => {
-                rejected.insert(profile.to_string(), error);
+                rejected.push((profile.to_string(), error));
             }
         }
     }
@@ -300,14 +306,14 @@ fn compatible_select(
             .then_with(|| left.profile.cmp(&right.profile))
     });
     for candidate in valid {
-        if candidate.high < chosen.low * (1.0 - 0.02) {
+        if candidate.high < chosen.low * (1.0 - min_improvement) {
             chosen = candidate;
             break;
         }
-        rejected.insert(
+        rejected.push((
             candidate.profile,
             "no statistically separated material gain".into(),
-        );
+        ));
     }
     Ok((chosen, rejected))
 }
@@ -317,7 +323,7 @@ pub fn select_inference_compatible(
     baseline: &str,
 ) -> std::result::Result<(Estimate, BTreeMap<String, String>), String> {
     let mut rejected = BTreeMap::new();
-    let baseline = match compatible_estimate(baseline, samples) {
+    let baseline = match estimate_calibration_compatible(baseline, samples) {
         Ok(_) => baseline.to_string(),
         Err(error) => {
             rejected.insert(baseline.to_string(), error);
@@ -330,7 +336,7 @@ pub fn select_inference_compatible(
                 if profile == baseline {
                     continue;
                 }
-                match compatible_estimate(profile, samples) {
+                match estimate_calibration_compatible(profile, samples) {
                     Ok(estimate) => valid.push(estimate),
                     Err(error) => {
                         rejected.insert(profile.to_string(), error);
@@ -349,7 +355,7 @@ pub fn select_inference_compatible(
                 .clone()
         }
     };
-    let (winner, other_rejected) = compatible_select(samples, &baseline)?;
+    let (winner, other_rejected) = select_calibration_compatible(samples, &baseline, 0.02)?;
     rejected.extend(other_rejected);
     Ok((winner, rejected))
 }

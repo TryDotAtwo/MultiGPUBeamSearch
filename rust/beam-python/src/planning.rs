@@ -1,3 +1,7 @@
+use beam_core::{
+    calibration::{Estimate, Measurement},
+    inference::{estimate_calibration_compatible, select_calibration_compatible},
+};
 use beam_runtime::frontier_job::{self, InferenceFootprint, MaximumMeasurement, MaximumRefinementError};
 use pyo3::{
     exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
@@ -297,6 +301,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.py().get_type::<CapacityRejected>(),
     )?;
     module.add_function(wrap_pyfunction!(shortlist_profiles, module)?)?;
+    module.add_function(wrap_pyfunction!(estimate_public_profile, module)?)?;
+    module.add_function(wrap_pyfunction!(select_public_profile, module)?)?;
     module.add_function(wrap_pyfunction!(select_profile, module)?)?;
     module.add_function(wrap_pyfunction!(rank_frontier_counts, module)?)?;
     module.add_function(wrap_pyfunction!(validate_rank_plans_json, module)?)?;
@@ -313,6 +319,57 @@ fn shortlist_profiles(
 ) -> PyResult<Vec<usize>> {
     beam_core::planning::shortlist_profiles(&metrics, baseline, challengers)
         .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+type InputMeasurement = (String, u64, Vec<f64>, bool, bool, bool);
+type ProfileEstimate = (String, f64, f64, f64, f64, usize);
+type ProfileRejections = Vec<(String, String)>;
+
+fn profile_measurements(rows: Vec<InputMeasurement>) -> Vec<Measurement> {
+    rows.into_iter()
+        .map(|(profile, parents, seconds_by_rank, correctness_passed, memory_admitted, throttled)| {
+            Measurement {
+                profile,
+                parents,
+                seconds_by_rank,
+                correctness_passed,
+                memory_admitted,
+                throttled,
+            }
+        })
+        .collect()
+}
+
+fn profile_estimate(row: Estimate) -> ProfileEstimate {
+    (row.profile, row.median, row.low, row.high, row.relative_mad, row.repeats)
+}
+
+#[pyfunction]
+fn estimate_public_profile(
+    py: Python<'_>,
+    samples: Vec<InputMeasurement>,
+    profile: &str,
+) -> PyResult<ProfileEstimate> {
+    py.allow_threads(|| {
+        estimate_calibration_compatible(profile, &profile_measurements(samples))
+            .map(profile_estimate)
+            .map_err(PyValueError::new_err)
+    })
+}
+
+#[pyfunction]
+fn select_public_profile(
+    py: Python<'_>,
+    samples: Vec<InputMeasurement>,
+    baseline: &str,
+    min_improvement: f64,
+) -> PyResult<(ProfileEstimate, ProfileRejections)> {
+    py.allow_threads(|| {
+        let (estimate, rejected) =
+            select_calibration_compatible(&profile_measurements(samples), baseline, min_improvement)
+                .map_err(PyValueError::new_err)?;
+        Ok((profile_estimate(estimate), rejected))
+    })
 }
 
 #[pyfunction]
