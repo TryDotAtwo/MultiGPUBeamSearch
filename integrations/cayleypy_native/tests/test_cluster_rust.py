@@ -93,6 +93,37 @@ runpy.run_module("multigpubeamsearch.cluster_worker", run_name="__main__")
     assert "rank 0: cannot find native executable: rank-probe" in (rank_root / "FAILED").read_text()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="caller path resolution is exposed on Linux")
+@pytest.mark.parametrize(("target", "error_type", "message"), [
+    ("broken-link", OSError, "too many scheduler input symlinks"),
+    (os.fsdecode(b"non-utf8-\xff"), ValueError, "resolved BEAM_PUZZLE_INFO_JSON path is not valid UTF-8"),
+])
+def test_rust_rank_input_preparation_failure_stops_peer(tmp_path, target, error_type, message):
+    broken = tmp_path / "broken-link"
+    broken.symlink_to(target)
+    ready = tmp_path / "child-ready"
+    probe = f"import pathlib,time; pathlib.Path({str(ready)!r}).touch(); time.sleep(60)"
+    def run(rank, script, puzzle):
+        return cluster.run_cluster_rank(
+            [sys.executable, "-c", script], shared_dir=tmp_path, timeout=15,
+            environ=dict(torch_env(rank), BEAM_PUZZLE_INFO_JSON=puzzle), engine="rust",
+        )
+    with ThreadPoolExecutor(2) as pool:
+        peer = pool.submit(run, 0, probe, "")
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert ready.exists(), "the healthy rank did not start"
+        failure = pool.submit(run, 1, "raise AssertionError('unexpected child launch')", str(broken))
+        with pytest.raises(error_type, match=message):
+            failure.result(timeout=5)
+        with pytest.raises(RuntimeError, match="a peer failed"):
+            peer.result(timeout=5)
+    assert f"rank 1: {message}" in (
+        tmp_path / "cluster-test" / "attempt-0" / "FAILED"
+    ).read_text()
+
+
 @pytest.mark.parametrize("changes", [
     {}, {"LOCAL_WORLD_SIZE": "0"}, {"RANK": "2"}, {"LOCAL_RANK": "2"},
     {"WORLD_SIZE": "129"}, {"GROUP_RANK": "1"}, {"LOCAL_RANK": "1.0"},

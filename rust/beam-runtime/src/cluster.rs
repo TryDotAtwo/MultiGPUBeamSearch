@@ -724,7 +724,6 @@ fn prepare_caller_paths(request: &mut Request, caller_dir: &Path) -> Result<()> 
     use rustix::fs::{access, Access};
     use std::{env, ffi::OsString};
 
-    request.shared_dir = resolve_scheduler_path(caller_dir, &request.shared_dir)?;
     for (key, default) in [
         ("BEAM_PUZZLE_INFO_JSON", Some("data/puzzle_info.json")),
         ("BEAM_TEST_CSV", Some("data/test.csv")),
@@ -737,9 +736,10 @@ fn prepare_caller_paths(request: &mut Request, caller_dir: &Path) -> Result<()> 
         let input = request.environment.get(key).map(String::as_str).or(default);
         if let Some(input) = input.filter(|input| !input.is_empty()) {
             let resolved = resolve_scheduler_path(caller_dir, Path::new(input))?;
-            request
-                .environment
-                .insert(key.into(), resolved.to_string_lossy().into_owned());
+            let resolved = resolved.to_str().ok_or_else(|| {
+                ClusterError::Invalid(format!("resolved {key} path is not valid UTF-8"))
+            })?;
+            request.environment.insert(key.into(), resolved.into());
         }
     }
 
@@ -802,19 +802,19 @@ impl Drop for OwnedChild {
 
 /// Own a single scheduler-assigned native child until it exits or is cancelled.
 pub fn run(request: Request, cancel: &AtomicBool) -> Result<PathBuf> {
-    run_with_preparation(request, cancel, |_| Ok(()))
+    run_rank(request, cancel, None)
 }
 
 /// Resolve launch paths in the scheduler caller's directory before entering its rank directory.
 #[cfg(target_os = "linux")]
 pub fn run_from_cwd(request: Request, caller_dir: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
-    run_with_preparation(request, cancel, |request| prepare_caller_paths(request, caller_dir))
+    run_rank(request, cancel, Some(caller_dir))
 }
 
-fn run_with_preparation(
+fn run_rank(
     mut request: Request,
     cancel: &AtomicBool,
-    prepare: impl FnOnce(&mut Request) -> Result<()>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] caller_dir: Option<&Path>,
 ) -> Result<PathBuf> {
     let rank = scheduler_rank(&request.environment)?;
     if request.command.is_empty() || !request.timeout.is_finite() || request.timeout <= 0.0 {
@@ -822,7 +822,10 @@ fn run_with_preparation(
             "a native argument vector and a positive finite timeout are required".into(),
         ));
     }
-    prepare(&mut request)?;
+    #[cfg(target_os = "linux")]
+    if let Some(caller_dir) = caller_dir {
+        request.shared_dir = resolve_scheduler_path(caller_dir, &request.shared_dir)?;
+    }
     let run_id = request
         .run_id
         .or_else(|| {
@@ -871,6 +874,10 @@ fn run_with_preparation(
                 "a peer failed; see {}",
                 failed.display()
             )));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(caller_dir) = caller_dir {
+            prepare_caller_paths(&mut request, caller_dir)?;
         }
         for (name, value) in [
             ("RANK", rank.global_rank.to_string()),
