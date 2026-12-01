@@ -1,3 +1,8 @@
+## 2026-12-02 - Exercise the external permutation launcher from the installed wheel
+
+- Add a two-rank torchrun admission and retry to the standalone wheel check. Reuse the prepared two-GPU executable, weights, input files, and NCCL library. Require the native input-mismatch error under a deadline, then two completed ranks and an independently replayed solution in a fresh attempt.
+- Rehearse the installed Rust rank supervisor on hosted CPU with a deterministic child fixture and the same launcher and result checks. The physical mode uses the actual native executable and NCCL.
+
 ## 2026-12-02 - Check the inputs loaded by permutation cluster ranks
 
 - Bind the existing NCCL startup vote to the loaded center, ordered generators, move names, and one-shot start and target. Keep all previous geometry checks and the 22-word packet. The version field distinguishes the previous packet layout before the first search collective.

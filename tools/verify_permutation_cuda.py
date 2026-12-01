@@ -17,6 +17,7 @@ from multigpubeamsearch import NativeModel, NativeOptions, NativeSession, beam_s
 from multigpubeamsearch.bootstrap import prepare_sources
 from multigpubeamsearch.contracts import GraphContract
 from multigpubeamsearch.models import prepare_model
+from multigpubeamsearch.rust_control import write_search_inputs
 from multigpubeamsearch.results import resolve_move_path
 from multigpubeamsearch.build import shape_contract
 from permutation_acceptance import (
@@ -125,6 +126,8 @@ def run_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, devic
                 raise AssertionError(
                     f"expected exact distance {exact_distance}, received {len(path)}"
                 )
+            if call_index == 0:
+                prepared = result.native_metadata
             metadata_devices = tuple(result.native_metadata.get("devices", ()))
             if metadata_devices != tuple(devices):
                 raise AssertionError(
@@ -164,7 +167,7 @@ def run_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, devic
             "worker_pids": list(worker_pids),
             "worker_pids_reused": True,
             "searches": results,
-        }
+        }, prepared
 
 
 def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, devices, fixture, *, source_sha, wheel_sha256, run_id):
@@ -326,6 +329,8 @@ def main():
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--cutlass-dir", type=Path,
                         help="verified, pinned CUTLASS source prepared before the GPU smoke")
+    parser.add_argument("--external-torchrun", action="store_true",
+                        help="also check the installed external rank supervisor")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source-sha")
     parser.add_argument("--wheel-sha256")
@@ -377,6 +382,16 @@ def main():
             prepared = prepare_model(artifact, geometry, NativeOptions(), run_dir)
             print(f"PERMUTATION_FIXTURE_PREPARED state_len={geometry.state_len} "
                   f"artifact_sha256={prepared.artifact_hash}")
+            if args.external_torchrun and geometry.state_len == contract.state_len:
+                from permutation_torchrun import physical_torchrun, stage_cpu_torchrun
+
+                if not write_search_inputs(contract, run_dir):
+                    raise AssertionError("the installed Rust input writer is required")
+                solution = next(path for path in itertools.product(range(contract.move_count), repeat=exact)
+                                if contract.replay(path))
+                launch = stage_cpu_torchrun(run_dir, solution)
+                proof = physical_torchrun(args.cache_dir / "torchrun-fixture", launch, contract, exact)
+                print("PERMUTATION_TORCHRUN_CPU_FIXTURE " + json.dumps(proof, sort_keys=True))
         return
 
     if args.compile_sm86:
@@ -428,10 +443,14 @@ def main():
     source_dir = selected_sources.source_dir.resolve()
     cache_dir = args.cache_dir.resolve()
 
-    reports = [
-        run_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, (0,), exact, scramble),
-        run_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, (0, 1), exact, scramble),
-    ]
+    one, _ = run_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, (0,), exact, scramble)
+    two, prepared = run_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, (0, 1), exact, scramble)
+    reports = [one, two]
+    external = None
+    if args.external_torchrun:
+        from permutation_torchrun import physical_torchrun
+
+        external = physical_torchrun(cache_dir / "external-torchrun", prepared, contract, exact)
     saturated_reports = [
         run_saturated_layout(saturated_graph, saturated_contract, saturated_model, source_dir, cache_dir, cutlass_dir, (0,), saturated,
                              source_sha=args.source_sha, wheel_sha256=args.wheel_sha256,
@@ -459,6 +478,8 @@ def main():
         "runs": reports,
         "saturated_b3": saturated_reports,
     }
+    if external is not None:
+        report["external_torchrun"] = external
     report["report_sha256"] = permutation_report_sha256(report)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -53,6 +53,7 @@ on:
       - tools/production_runner.cu
       - tests/native_abi_tests.cpp
       - tools/verify_permutation_cuda.py
+      - tools/permutation_torchrun.py
       - tools/verify_permutation_report.py
       - tools/run_permutation_wheel.sh
       - tools/vast_cnot_gpu_acceptance.sh
@@ -361,7 +362,7 @@ jobs:
             bundle="$RUNNER_TEMP/mgbs-permutation-wheel-bundle"
             mkdir "$bundle"
             cp "$RUNNER_TEMP/mgbs-wheel-dist"/multigpubeamsearch-*.whl "$bundle/"
-            cp "$GITHUB_WORKSPACE"/tools/{run_permutation_wheel.sh,verify_permutation_cuda.py,verify_permutation_report.py,permutation_acceptance.py} "$bundle/"
+            cp "$GITHUB_WORKSPACE"/tools/{run_permutation_wheel.sh,verify_permutation_cuda.py,verify_permutation_report.py,permutation_acceptance.py,permutation_torchrun.py} "$bundle/"
             printf '%s\n' "$GITHUB_SHA" > "$bundle/source.sha"
             sha256sum "$bundle"/multigpubeamsearch-*.whl | cut -d' ' -f1 > "$bundle/wheel.sha256"
             bash "$bundle/run_permutation_wheel.sh" "$RUNNER_TEMP/mgbs-permutation-fixtures" \
@@ -588,7 +589,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rust-session-plan-reuse-${{ github.run_id }}
-          path: ${{ github.workspace }}/test_results/refactor_20261122/rust-session/installed-plan-reuse.log
+          path: |
+            ${{ github.workspace }}/test_results/refactor_20261122/rust-session/installed-plan-reuse.log
+            ${{ runner.temp }}/mgbs-permutation-fixtures/permutation-cache/torchrun-fixture/*-torchrun.log
+            ${{ runner.temp }}/mgbs-permutation-fixtures/permutation-cache/torchrun-fixture/runs/*/attempt-0/FAILED
+            ${{ runner.temp }}/mgbs-permutation-fixtures/permutation-cache/torchrun-fixture/runs/*/attempt-0/rank-*/native.log
           if-no-files-found: ignore
           retention-days: 14
       - name: Upload synthetic panel endpoint diagnostics

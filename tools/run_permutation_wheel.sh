@@ -52,7 +52,7 @@ PY
 
 report="$PWD/test_results/permutation-1-and-2-gpu.json"
 "$venv_python" "$bundle/verify_permutation_cuda.py" \
-  --cache-dir "$PWD/permutation-cache" --output "$report" \
+  --cache-dir "$PWD/permutation-cache" --output "$report" --external-torchrun \
   --source-sha "$source_sha" --wheel-sha256 "$wheel_sha256" --acceptance-run-id "$run_id" \
   "${verifier_args[@]}"
 
