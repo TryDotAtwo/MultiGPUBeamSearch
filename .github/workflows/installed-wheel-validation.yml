@@ -679,7 +679,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/tools/run_permutation_bundle.sh" "$bundle/"
           tar -C "$bundle" -czf permutation-payload.tar.gz .
           guest="$RUNNER_TEMP/permutation-guest"
-          mkdir -p "$guest"/{source,test_results/{fixture,physical-without-gpu,corrupt}}
+          mkdir -p "$guest"/{source,test_results/{fixture,already-used,physical-without-gpu,corrupt}}
           tar -C "$guest/source" -xzf permutation-payload.tar.gz
           cd "$guest"
           unset PYTHONPATH PYTHONHOME
@@ -698,6 +698,17 @@ jobs:
           done
           test ! -e "$fixture/permutation-1-and-2-gpu.json"
 
+          mkdir -p fixture-work/run/test_results
+          printf '%s\n' '{"status":"from a previous attempt"}' > fixture-work/run/test_results/permutation-1-and-2-gpu.json
+          status=0
+          bash source/run_permutation_bundle.sh "$PWD/fixture-work" "$PWD/test_results/already-used" \
+            "$run_id" "$WHEEL_SOURCE_SHA" --bundle-fixture || status=$?
+          test "$status" -eq 1
+          used="$PWD/test_results/already-used/installed-permutation"
+          grep -Fx "$status" "$used/launcher.exit"
+          test ! -e "$used/permutation-1-and-2-gpu.json"
+          test ! -e "$used/diagnostics"
+
           status=0
           CUDA_VISIBLE_DEVICES='' bash source/run_permutation_bundle.sh "$PWD/physical-work" \
             "$PWD/test_results/physical-without-gpu" "$run_id" "$WHEEL_SOURCE_SHA" || status=$?
@@ -714,7 +725,7 @@ jobs:
           corrupt="$PWD/test_results/corrupt/installed-permutation"
           grep -Fx "$status" "$corrupt/launcher.exit"
           grep -Fx 'staged CUTLASS archive SHA-256 mismatch' "$corrupt/launcher.log"
-          test ! -e "$PWD/rejected-work/cutlass"
+          test ! -e "$PWD/rejected-work/run/cutlass"
       - name: Upload the guest launch and rank diagnostics
         if: always() && inputs.suite == 'permutation-stage'
         uses: actions/upload-artifact@v4

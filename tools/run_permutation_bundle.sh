@@ -3,10 +3,11 @@
 set -euo pipefail
 
 if [[ $# != 4 && ! ( $# == 5 && "$5" == --bundle-fixture ) ]]; then
-  echo "usage: $0 RUN_DIR RESULTS_DIR ACCEPTANCE_RUN_ID WHEEL_SOURCE_SHA [--bundle-fixture]" >&2
+  echo "usage: $0 WORK_ROOT RESULTS_DIR ACCEPTANCE_RUN_ID WHEEL_SOURCE_SHA [--bundle-fixture]" >&2
   exit 2
 fi
-run_dir="$1"
+work_root="$1"
+run_dir="$work_root/run"
 results="$2/installed-permutation"
 run_id="$3"
 expected_source="$4"
@@ -20,6 +21,8 @@ run_bundle() {
     echo "staged wheel source differs from the requested source" >&2
     return 1
   fi
+  mkdir -m 700 -- "$work_root" || return
+  owns_work=true
   bash "$bundle/run_permutation_wheel.sh" "$run_dir" "$run_id" "$mode"
 }
 
@@ -30,7 +33,8 @@ collect_results() {
     cp -- "$run_dir/$report" "$results/" || return
   fi
   for path in \
-    "$run_dir"/permutation-cache/runs/*/{cmake-configure.log,cmake-build.log,native.log,adapter-error.json} \
+    "$run_dir"/permutation-cache/runs/*/{cmake-configure.log,cmake-build.log,native.log,resident-protocol.log,adapter-error.json} \
+    "$run_dir"/permutation-cache/runs/*/resident-session/bootstrap-*.log \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-torchrun.log \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-status/rank-*.json \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/runs/*/attempt-0/{FAILED,rank-*/launch.json,rank-*/native.log}; do
@@ -47,9 +51,10 @@ collect_results() {
 }
 
 status=0
+owns_work=false
 run_bundle > "$results/launcher.log" 2>&1 || status=$?
 printf '%s\n' "$status" > "$results/launcher.exit"
-if ! collect_results; then
+if "$owns_work" && ! collect_results; then
   echo "could not collect permutation bundle diagnostics" >&2
   if [[ "$status" == 0 ]]; then
     exit 1
