@@ -530,30 +530,50 @@ pub struct LocalRanksRequest {
     pub environment: BTreeMap<String, String>,
 }
 
-struct LocalOwnedChild(Child);
+pub(crate) struct LocalOwnedChild {
+    pub(crate) child: Child,
+    cleanup_group: bool,
+}
+
+impl LocalOwnedChild {
+    pub(crate) fn new(child: Child) -> Self {
+        Self {
+            child,
+            cleanup_group: true,
+        }
+    }
+
+    /// Release ownership after try_wait has already reaped a normal exit.
+    pub(crate) fn release_after_exit(mut self) {
+        self.cleanup_group = false;
+    }
+}
 
 impl Drop for LocalOwnedChild {
     fn drop(&mut self) {
-        let pid = self.0.id();
+        if !self.cleanup_group {
+            return;
+        }
+        let pid = self.child.id();
         #[cfg(unix)]
         {
             let _ = beam_native_sys::terminate_process_group(pid);
             let began = Instant::now();
             while began.elapsed() < Duration::from_secs(2) {
-                match self.0.try_wait() {
+                match self.child.try_wait() {
                     Ok(Some(_)) | Err(_) => break,
                     Ok(None) => thread::sleep(Duration::from_millis(10)),
                 }
             }
             let _ = beam_native_sys::kill_process_group(pid);
-            let _ = self.0.wait();
+            let _ = self.child.wait();
         }
         #[cfg(not(unix))]
         {
-            if matches!(self.0.try_wait(), Ok(None)) {
-                let _ = self.0.kill();
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
             }
-            let _ = self.0.wait();
+            let _ = self.child.wait();
         }
     }
 }
@@ -626,7 +646,7 @@ pub fn run_local_search_ranks(request: LocalRanksRequest, cancel: &AtomicBool) -
             use std::os::unix::process::CommandExt;
             child_command.process_group(0);
         }
-        children.push(LocalOwnedChild(child_command.spawn()?));
+        children.push(LocalOwnedChild::new(child_command.spawn()?));
     }
 
     loop {
@@ -634,7 +654,7 @@ pub fn run_local_search_ranks(request: LocalRanksRequest, cancel: &AtomicBool) -
         let mut failed = false;
         let mut all_succeeded = true;
         for child in &mut children {
-            match child.0.try_wait()? {
+            match child.child.try_wait()? {
                 Some(status) => {
                     let code = status.code().unwrap_or(-1);
                     codes.push(Some(code));

@@ -184,7 +184,9 @@ jobs:
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_rust_persistent_search.py" \
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_preparation.py" \
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_capacity_fallback.py" \
-            -k "test_installed_public_inference_pool_preserves_healthy_rank or installed_public_prepared_runner_uses_rust_local_supervisor or compiled_rust_preparation_identity_uses_structured_options or rust_session_reuses_and_releases_rank_owner or installed_public_session_uses_real_rust_owner_for_reuse_invalidation_and_cancellation or installed_public_beam_search_and_cayleypy_method_select_compiled_rust_owner" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_inference_refinement.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_shared_profiles.py" \
+            -k "test_installed_public_stream1_probe_lifecycle or test_real_tuning_control_selects_refined_batch_with_all_rank_evidence or test_shared_inference_is_measured_once_then_local_cache_wins or installed_public_prepared_runner_uses_rust_local_supervisor or compiled_rust_preparation_identity_uses_structured_options or rust_session_reuses_and_releases_rank_owner or installed_public_session_uses_real_rust_owner_for_reuse_invalidation_and_cancellation or installed_public_beam_search_and_cayleypy_method_select_compiled_rust_owner" \
             > "$log" 2>&1; then
             cat "$log"
           else

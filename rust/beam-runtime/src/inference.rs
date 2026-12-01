@@ -1,10 +1,13 @@
 //! Rank-local inference probes. Scoring and numerical oracles stay in C++/CUDA.
-use crate::{calibration::Environment, probes::ProbeSession, Error, Result};
+use crate::{
+    calibration::Environment, cluster::LocalOwnedChild, probes::ProbeSession, Error, Result,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -43,6 +46,86 @@ pub struct Batch {
     pub rows: Vec<Value>,
     pub failures: Vec<RankFailure>,
 }
+pub struct OneshotBatch {
+    pub helper: PathBuf,
+    pub inputs: PathBuf,
+    pub batch: u64,
+    pub parents: u64,
+    pub world: u32,
+    pub environment: Environment,
+    pub directory: PathBuf,
+}
+
+/// Run one public one-shot measurement cohort. Exit codes retain rank order
+/// and a timeout in one rank does not discard other ranks' finished logs.
+pub fn run_oneshot_batch(
+    request: OneshotBatch,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<i32>> {
+    if request.batch == 0
+        || request.parents < request.batch
+        || !(1..=65535).contains(&request.world)
+        || timeout.is_zero()
+    {
+        return Err(Error::Message("invalid one-shot inference request".into()));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| Error::Message("inference deadline overflow".into()))?;
+    let check_cancel = || {
+        if cancel.load(Ordering::Acquire) {
+            Err(Error::Message("one-shot inference cancelled".into()))
+        } else {
+            Ok(())
+        }
+    };
+    let mut ranks = Vec::with_capacity(request.world as usize);
+    for rank in 0..request.world {
+        check_cancel()?;
+        let log = fs::File::create(
+            request.directory.join(format!("batch-{}-rank-{rank}.log", request.batch)),
+        )?;
+        let mut command = Command::new(&request.helper);
+        command
+            .arg(&request.inputs)
+            .arg(request.batch.to_string())
+            .arg(request.parents.to_string())
+            .arg(rank.to_string())
+            .env_clear()
+            .envs(&request.environment)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        ranks.push(LocalOwnedChild::new(command.spawn()?));
+    }
+
+    let mut exits = Vec::with_capacity(ranks.len());
+    for mut rank in ranks {
+        let until = deadline.max(Instant::now() + Duration::from_millis(100));
+        loop {
+            check_cancel()?;
+            if let Some(status) = rank.child.try_wait()? {
+                exits.push(status.code().unwrap_or(-1));
+                rank.release_after_exit();
+                break;
+            }
+            if Instant::now() >= until {
+                exits.push(-1);
+                // The owned group is stopped and reaped before reading its log.
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Ok(exits)
+}
+
 struct RankProcess {
     session: ProbeSession,
     log: PathBuf,

@@ -1,3 +1,8 @@
+## 2026-12-01 - Supervise public one-shot Stream 1 probes in Rust
+
+- Run and reap each one-shot calibration cohort under Rust, including native CUDA Graph and LibTorch MLP helpers. Preserve each rank's exit status and combined log, partial measurements and the existing calibration and cache policy.
+- Exercise both probe protocols on the installed wheel, including one-shot JSON followed by a nonzero exit, a delayed rank, SIGINT cleanup, and the explicit Python compatibility route.
+
 ## 2026-12-01 - Supervise public Stream 1 session probes in Rust
 
 - Use the Rust rank pool for public ensemble calibration with `json-session-v1`. Keep the helper arguments, model inputs, calibration policy and cache schema. Older wheels and explicit Python-owned sessions keep the Python session provider.

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
-from multigpubeamsearch import autotune as module
+from multigpubeamsearch import NativeSession, autotune as module
 
 
 def test_noisy_baseline_uses_stable_complete_candidate():
@@ -79,7 +79,8 @@ def test_real_tuning_control_selects_refined_batch_with_all_rank_evidence(tmp_pa
         def wait(self,timeout):return 0
         def poll(self):return 0
     monkeypatch.setattr(module.subprocess,'Popen',Process)
-    result=module.tune_inference(graph,model,runtime,options,[0,1],8192,tmp_path,{})
+    with NativeSession(engine="python"):
+        result=module.tune_inference(graph,model,runtime,options,[0,1],8192,tmp_path,{})
     assert result['parent_batch']==384
     assert 384 not in result['coarse_candidates'] and 384 in result['refinement_candidates']
     assert {rank for batch,rank in measured if batch==384}=={0,1}

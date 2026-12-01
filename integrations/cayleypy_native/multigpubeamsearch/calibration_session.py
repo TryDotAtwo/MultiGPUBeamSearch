@@ -154,20 +154,23 @@ class _RustEnsembleProbePool:
         self._pool.close()
 
 
-def open_ensemble_probe_pool(helper, inputs, capacity, parents, world, environment, directory, deadline):
-    """Use the installed Rust owner for the public session wire protocol."""
+def _rust_probe_runtime():
     from .errors import NativeUnavailable
     from .persistent import current_session
     from .rust_control import extension
 
     session = current_session()
-    native = None
-    if session is None or session._engine != "python":
-        try:
-            native = extension()
-        except (NativeUnavailable, ImportError):
-            pass
-    factory = getattr(getattr(native, "InferencePool", None), "for_public_session", None)
+    if session is not None and session._engine == "python":
+        return None
+    try:
+        return extension()
+    except (NativeUnavailable, ImportError):
+        return None
+
+
+def open_ensemble_probe_pool(helper, inputs, capacity, parents, world, environment, directory, deadline):
+    """Use the installed Rust owner for the public session wire protocol."""
+    factory = getattr(getattr(_rust_probe_runtime(), "InferencePool", None), "for_public_session", None)
     if not callable(factory):
         return EnsembleProbePool(helper, inputs, capacity, parents, world, environment, directory, deadline)
 
@@ -175,3 +178,50 @@ def open_ensemble_probe_pool(helper, inputs, capacity, parents, world, environme
                   world=world, environment=environment, cwd=os.getcwd(), directory=str(directory),
                   protocol="json-session-v1")
     return _RustEnsembleProbePool(factory(json.dumps(config), max(.001, deadline - time.monotonic())))
+
+
+def _run_python_oneshot_batch(helper, inputs, batch, parents, world, environment, directory, deadline):
+    from .backend import _stop_process_tree
+
+    processes = []
+    exits = []
+    try:
+        for rank in range(world):
+            log = (directory / f"batch-{batch}-rank-{rank}.log").open("wb")
+            command = [str(helper), str(inputs), str(batch), str(parents), str(rank)]
+            try:
+                process = subprocess.Popen(
+                    command, env=environment, stdout=log, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL, start_new_session=True,
+                )
+            except BaseException:
+                log.close()
+                raise
+            processes.append((process, log))
+        for process, log in processes:
+            try:
+                code = process.wait(timeout=max(.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                _stop_process_tree(process)
+                code = -1
+            log.close()
+            exits.append(code)
+        return exits
+    finally:
+        for process, log in processes:
+            if process.poll() is None:
+                _stop_process_tree(process)
+            log.close()
+
+
+def oneshot_probe_runner():
+    """Resolve one-shot process ownership for the whole tuning phase."""
+    native = getattr(_rust_probe_runtime(), "run_inference_oneshot", None) if os.name == "posix" else None
+    if not callable(native):
+        return _run_python_oneshot_batch
+
+    def measure(helper, inputs, batch, parents, world, environment, directory, deadline):
+        return native(helper, inputs, batch, parents, world, environment, directory,
+                      max(.001, deadline - time.monotonic()))
+
+    return measure

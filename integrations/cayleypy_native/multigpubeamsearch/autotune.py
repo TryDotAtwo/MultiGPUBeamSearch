@@ -171,7 +171,6 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     planner still admits every downstream configuration against current free
     memory; a calibration record never bypasses that admission.
     """
-    from .backend import _stop_process_tree
     helper=runtime.runner.parent/runtime.build_metadata.get('calibration_binary_name','stream1_ensemble_benchmark')
     if not helper.is_file() or file_sha256(helper)!=runtime.build_metadata.get('calibration_binary_sha256'):
         raise NativeBackendError('verified Stream1 calibration executable is required for autotuning')
@@ -226,13 +225,15 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     # A prior admitted batch must not size the next calibration's lane arena.
     # The helper's explicit capacity argument owns that arena instead.
     probe_environment.pop('BEAM_ENSEMBLE_INFERENCE_MICRO',None)
+    from .calibration_session import cuda_capacity_rejection, oneshot_probe_runner, open_ensemble_probe_pool
     pool = None
     if runtime.build_metadata.get('calibration_protocol') == 'json-session-v1':
-        from .calibration_session import open_ensemble_probe_pool
         pool = open_ensemble_probe_pool(
             helper, probe_dir, workspace_capacity, parents, len(devices),
             probe_environment, directory, deadline,
         )
+    else:
+        run_oneshot = oneshot_probe_runner()
     try:
         for index,batch in enumerate(candidates):
             if time.monotonic()>=deadline:break
@@ -246,7 +247,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                 continue
             # A phase boundary limits starts, never an in-flight healthy rank.
             candidate_deadline=deadline
-            processes=[];rows=[];capacity_failures=[]
+            rows=[];capacity_failures=[]
             telemetry=CalibrationTelemetry()
             telemetry.__enter__()
             try:
@@ -255,37 +256,22 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                     if failures:rejected[str(batch)]='; '.join(failures)
                     capacity_failures=[('CUDA capacity rejected' in failure) for failure in failures]
                 else:
-                    for rank in range(len(devices)):
-                        path=directory/f'batch-{batch}-rank-{rank}.log'
-                        log=path.open('wb')
-                        command=[str(helper),str(probe_dir),str(batch),str(parents),str(rank)]
-                        try:
-                            process=subprocess.Popen(command,env=probe_environment,stdout=log,stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL,start_new_session=True)
-                        except Exception:
-                            log.close()
-                            raise
-                        processes.append((rank,process,log,path))
-                    for rank,process,log,path in processes:
-                        try:code=process.wait(timeout=max(.1,candidate_deadline-time.monotonic()))
-                        except subprocess.TimeoutExpired:_stop_process_tree(process);code=-1
-                        log.close()
-                        parsed=[]
-                        for line in path.read_text(errors='replace').splitlines():
+                    exits = run_oneshot(helper, probe_dir, batch, parents, len(devices),
+                                       probe_environment, directory, candidate_deadline)
+                    for rank, code in enumerate(exits):
+                        text = (directory / f"batch-{batch}-rank-{rank}.log").read_text(errors="replace")
+                        parsed = []
+                        for line in text.splitlines():
                             try:
-                                row=json.loads(line)
+                                row = json.loads(line)
                                 if 'seconds' in row:parsed.append(row)
                             except ValueError:pass
                         if (code or len(parsed)!=1 or not parsed[0].get('correctness_passed')
                                 or parsed[0].get('numeric_error') or len(parsed[0]['seconds'])<5):
-                            from .calibration_session import cuda_capacity_rejection
-                            capacity_failures.append(bool(code) and cuda_capacity_rejection(path.read_text(errors='replace')))
+                            capacity_failures.append(bool(code) and cuda_capacity_rejection(text))
                             rejected[str(batch)]=f'rank {rank} failed admission or timed out';continue
                         rows.append(parsed[0])
             finally:
-                for _,process,log,_ in processes:
-                    if process.poll() is None:_stop_process_tree(process)
-                    log.close()
                 telemetry.__exit__()
                 telemetry_records[str(batch)]=telemetry.receipt()
             (directory/f'batch-{batch}-receipt.json').write_text(json.dumps({

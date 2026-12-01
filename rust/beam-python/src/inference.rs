@@ -3,6 +3,8 @@ use pyo3::{
     prelude::*,
 };
 use std::{
+    collections::BTreeMap,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -111,7 +113,41 @@ impl InferencePool {
         Ok(self.inner.lock().map_err(error)?.capacity())
     }
 }
+#[pyfunction]
+fn run_inference_oneshot(
+    py: Python<'_>,
+    helper: PathBuf,
+    inputs: PathBuf,
+    batch: u64,
+    parents: u64,
+    world: u32,
+    environment: BTreeMap<String, String>,
+    directory: PathBuf,
+    timeout: f64,
+) -> PyResult<Vec<i32>> {
+    use beam_runtime::inference::{run_oneshot_batch, OneshotBatch};
+
+    let timeout = duration(timeout)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let request = OneshotBatch {
+        helper,
+        inputs,
+        batch,
+        parents,
+        world,
+        environment,
+        directory,
+    };
+    crate::interrupt::run(py, &cancel, || {
+        run_oneshot_batch(request, timeout, &cancel).map_err(|failure| match failure {
+            beam_runtime::Error::Io(error) => PyErr::from(error),
+            other => error(other),
+        })
+    })
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<InferencePool>()?;
+    module.add_function(wrap_pyfunction!(run_inference_oneshot, module)?)?;
     Ok(())
 }
