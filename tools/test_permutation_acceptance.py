@@ -189,10 +189,13 @@ class PermutationAcceptanceTests(unittest.TestCase):
             "MGBS_ACCEPTANCE_CASE_ID", "MGBS_ACCEPTANCE_SOURCE_SHA",
             "MGBS_ACCEPTANCE_WHEEL_SHA256", "MGBS_ACCEPTANCE_BUILD_KEY",
             "MGBS_ACCEPTANCE_BINARY_SHA256", "cudaGetDevice(&active_cuda_device)",
-            "cudaGetDeviceProperties(&active_cuda_properties", "active_cuda_properties.uuid.bytes", "frontier_snapshot=", "std::cout.flush()",
+            "cudaGetDeviceProperties(&properties, device)", "properties.uuid.bytes",
+            "cuda_uuid(active_cuda_device)", "frontier_snapshot=", "std::cout.flush()",
+            "MGBS_ACCEPTANCE_CLUSTER_ATTEMPT", "acceptance_cluster_device",
+            "cudaGetDevice(&active_device)", "cuda_uuid(active_device)",
         ):
             with self.subTest(token=token):
-                self.assertIn(token, source)
+                self.assertTrue(token in source, f"missing acceptance producer token: {token}")
 
     def test_frontier_snapshot_checks_shape_and_zero_padding(self):
         raw = bytes((1, 0, 2, 3)) + bytes(12) + bytes((3, 2, 1, 0)) + bytes(12)
