@@ -101,3 +101,66 @@ fn timeout_and_cancellation_are_terminal() {
         .is_err());
     assert!(group.is_closed());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_rank_closes_its_live_descendant() {
+    use std::{io::Read, os::unix::net::UnixListener};
+
+    let root = Temporary::new();
+    let socket = root.0.join("descendant.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let script = r#"
+import os, pathlib, subprocess, sys, time
+session = pathlib.Path(os.environ['BEAM_SESSION_DIR'])
+if os.environ['RANK'] == '1':
+    while not (session / 'request-0.json').exists():
+        time.sleep(.005)
+    descendant = subprocess.Popen([sys.executable, '-c', '''
+import os, socket, sys
+assert os.getpgrp() == int(sys.argv[2])
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+    stream.settimeout(15)
+    stream.connect(sys.argv[1])
+    print('ready', flush=True)
+    stream.recv(1)
+''', sys.argv[1], str(os.getpid())], stdout=subprocess.PIPE)
+    sys.exit(19 if descendant.stdout.readline() == b'ready\n' else 20)
+while not (session / 'stop').exists():
+    time.sleep(.005)
+"#;
+    let env = std::env::vars().collect();
+    let command = [
+        "python3".into(),
+        "-c".into(),
+        script.into(),
+        socket.into_os_string().into_string().unwrap(),
+    ];
+    let mut group =
+        ResidentWorkers::launch(&command, 2, &root.0.join("session"), &root.0, &env).unwrap();
+    let error = group
+        .submit(&[1], &root.0, Duration::from_secs(5))
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("resident worker exited") && message.contains("Some(19)"),
+        "{message}"
+    );
+    assert!(group.is_closed());
+    let codes = group.exit_codes().unwrap();
+    assert!(codes.iter().all(Option::is_some));
+    assert_eq!(codes[1], Some(19));
+
+    // The descendant has connected before its leader exits. It sends no bytes
+    // and waits for the supervisor to close its end of the socket.
+    let (mut stream, _) = listener.accept().expect("descendant connected before exit");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut byte = [0];
+    match stream.read(&mut byte) {
+        Ok(0) => {}
+        result => panic!("failed rank left its descendant socket open: {result:?}"),
+    }
+}

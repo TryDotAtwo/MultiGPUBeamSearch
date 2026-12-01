@@ -17,6 +17,23 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+fn observe_exit(child: &mut Child) -> std::io::Result<Option<i32>> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+
+        // The unreaped leader keeps its PID reserved until close signals its group.
+        let pid = Pid::from_child(child);
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let status = rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), options))?;
+        Ok(status.map(|status| status.exit_status().unwrap_or(-1)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(child.try_wait()?.map(|status| status.code().unwrap_or(-1)))
+    }
+}
+
 /// Owns only processes it launched. No shell, global process search, serialized
 /// device pointers, or access to another session's process group.
 pub struct ResidentWorkers {
@@ -175,9 +192,16 @@ impl ResidentWorkers {
     }
     pub fn exit_codes(&mut self) -> Result<Vec<Option<i32>>> {
         self.check_owner()?;
+        let closed = self.closed;
         self.children
             .iter_mut()
-            .map(|p| Ok(p.try_wait()?.map(|s| s.code().unwrap_or(-1))))
+            .map(|child| {
+                if closed {
+                    Ok(child.try_wait()?.map(|status| status.code().unwrap_or(-1)))
+                } else {
+                    Ok(observe_exit(child)?)
+                }
+            })
             .collect()
     }
     pub fn submit(&mut self, start: &[u8], run_dir: &Path, timeout: Duration) -> Result<Duration> {
@@ -307,7 +331,7 @@ impl ResidentWorkers {
         loop {
             let mut running = false;
             for child in &mut self.children {
-                match child.try_wait() {
+                match observe_exit(child) {
                     Ok(None) => running = true,
                     Ok(Some(_)) => {}
                     Err(e) => errors.push(e.to_string()),
@@ -319,16 +343,25 @@ impl ResidentWorkers {
             thread::sleep(Duration::from_millis(10));
         }
         for child in &mut self.children {
-            match child.try_wait() {
-                Ok(Some(_)) => continue,
-                Ok(None) => {}
-                Err(e) => errors.push(e.to_string()),
+            let status = match observe_exit(child) {
+                Ok(status) => status,
+                Err(e) => {
+                    errors.push(e.to_string());
+                    continue;
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            if status.is_some() {
+                continue;
             }
+            // On Linux even an exited leader can have live workers in its group.
             if let Err(e) = beam_native_sys::kill_process_group(child.id()) {
                 errors.push(e.to_string());
             }
             // Also supports platforms without Unix process groups.
-            let _ = child.kill();
+            if status.is_none() {
+                let _ = child.kill();
+            }
             if let Err(e) = child.wait() {
                 errors.push(e.to_string());
             }

@@ -22,8 +22,10 @@ on:
       - src/native_input.hpp
       - rust/beam-native-sys/src/**
       - rust/beam-native-sys/tests/depth_control.rs
+      - rust/beam-runtime/Cargo.toml
       - rust/beam-runtime/src/**
       - rust/beam-runtime/tests/depth_control.rs
+      - rust/beam-runtime/tests/resident.rs
       - tools/production_runner.cu
 
 permissions:
@@ -52,9 +54,11 @@ jobs:
               rust/beam-runtime/src/lib.rs \
               rust/beam-runtime/src/depth_control.rs \
               rust/beam-runtime/src/worker.rs \
+              rust/beam-runtime/src/resident.rs \
+              rust/beam-runtime/tests/resident.rs \
               rust/beam-runtime/tests/depth_control.rs \
               rust/beam-cli/src/main.rs
-            cargo test --locked -p beam-runtime --test depth_control
+            cargo test --locked -p beam-runtime --test depth_control --test resident
             cargo test --locked -p beam-native-sys --test depth_control
             cargo check --locked -p beam-python
             cargo check --locked -p beam-cli

@@ -1,3 +1,8 @@
+## 2026-12-02 - Reap resident permutation rank groups after a rank exits
+
+- On Linux the Rust session observes rank exit without reaping its leader. Shutdown keeps ownership of the group ID until it has signalled any remaining descendants, then reaps the leader.
+- The hosted resident test covers a failed rank with a live child and verifies that the session terminates that child as well as the peer ranks.
+
 ## 2026-12-02 - Stage the tested permutation wheel and its pinned CUTLASS
 
 - Reuse the successful wheel artifact in a hosted staging job. Include the compressed CUTLASS source pinned by that wheel. The standalone launcher checks the archive and extracts it before invoking the same verifier.
