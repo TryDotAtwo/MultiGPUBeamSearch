@@ -1,3 +1,8 @@
+## 2026-12-01 - Select full-frontier calibration challengers in Rust
+
+- Use the installed Rust runtime to order the coarse and refinement shortlist by downstream service work and worst-rank memory. Keep equal-metric trials in input order, preserve the baseline and leave the full-step timing decision in the existing path.
+- Verify the real full-frontier calibration entry with tied proxy metrics, a repeated trial and a faster full-step baseline.
+
 ## 2026-12-01 - Run public downstream calibration cohorts in Rust
 
 - Supervise the ranks used for full-frontier timing, text admission, and standalone component measurements. Share direct log and process ownership with Stream 1, while preserving the downstream candidate deadline and rank-ordered failure behavior.

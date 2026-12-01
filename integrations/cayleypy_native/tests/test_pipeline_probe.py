@@ -173,7 +173,10 @@ assert not sys.stdin.read()
 assert Path("test_results").is_dir()
 assert Path(env["BEAM_NCCL_ID_FILE"]) == Path.cwd() / "nccl-id.bin"
 identity = {"pid": os.getpid(), "id": env["BEAM_NCCL_RUN_ID"]}
-Path(f"rank-{rank}.json").write_text(json.dumps(identity))
+identity_file = Path(f"rank-{rank}.json")
+temporary = identity_file.with_suffix(".tmp")
+temporary.write_text(json.dumps(identity))
+temporary.replace(identity_file)
 limit = time.monotonic() + 3
 while not Path(f"rank-{1-rank}.json").exists():
     assert time.monotonic() < limit

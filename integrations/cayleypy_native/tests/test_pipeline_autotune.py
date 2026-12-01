@@ -1,3 +1,4 @@
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -65,16 +66,40 @@ def test_exact_measurement_preserves_requested_beam_and_inference(tmp_path, monk
 @pytest.mark.parametrize('beam',[1024,2_097_152])
 @pytest.mark.parametrize('failure',[None,'candidate','baseline'])
 def test_full_frontier_rejects_slow_component_proxy_winner(tmp_path,monkeypatch,beam,failure):
+    check_full_frontier(tmp_path,monkeypatch,beam,failure)
+
+
+def test_installed_full_frontier_uses_rust_profile_shortlist(tmp_path, monkeypatch):
+    from multigpubeamsearch import adaptive_profiles
+    from multigpubeamsearch.calibration_session import _rust_probe_runtime
+
+    selector = getattr(_rust_probe_runtime(), 'shortlist_profiles', None)
+    if not callable(selector):
+        if os.environ.get('REQUIRE_RUST_PROFILE_SHORTLIST'):
+            pytest.fail('installed wheel lacks Rust profile shortlist')
+        pytest.skip('installed Rust profile selector required')
+
+    def unexpected_fallback(*args):
+        pytest.fail('public calibration used the Python shortlist')
+
+    monkeypatch.setattr(adaptive_profiles, '_python_shortlist', unexpected_fallback)
+    check_full_frontier(tmp_path, monkeypatch, 1024, None, pareto_ties=True)
+
+
+def check_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False):
     from multigpubeamsearch.calibration_stats import Measurement
     from multigpubeamsearch import component_autotune,beam_geometry,adaptive_profiles
     plan=dict(frontier_state_capacity=beam//2,GLOBAL_BEAM_WIDTH_EFFECTIVE=beam,
         SHARD_COUNT=4,STREAM3_RING_SLOTS=2,STREAM4_ACTIVE_SORT_SLOTS=1,
         STREAM4_BATCH_CANDIDATES=1024,STREAM4_BATCH_ALIGNMENT=1024,gpu_budget_bytes=10**9,
         estimated_required_device_bytes=100)
+    measured = []
+
     class Probe:
         def __init__(self,*args,**kwargs):pass
         def admit(self,env):return [plan]*2
         def measure(self,env,plans):
+            measured.append(env.get('marker'))
             if (failure=='candidate' and env.get('marker')=='candidate') or (
                     failure=='baseline' and env.get('marker')=='base'):
                 raise ValueError('native calibration timed out')
@@ -82,9 +107,22 @@ def test_full_frontier_rejects_slow_component_proxy_winner(tmp_path,monkeypatch,
             return [Measurement('unused',beam,(seconds,seconds),True,True)]*5
     def components(probe,session,plans,baseline,candidates,**kwargs):
         base=dict(baseline,marker='base');candidate=dict(baseline,marker='candidate')
-        return dict(selection='candidate',environment=candidate,
-            tested=[dict(name='baseline',plans=plans,environment=base,estimate={'downstream_service_work_seconds':2}),
-                    dict(name='candidate',plans=plans,environment=candidate,estimate={'downstream_service_work_seconds':1})])
+        tested = [dict(name='baseline', plans=plans, environment=base,
+                       estimate={'downstream_service_work_seconds': 2.0})]
+        if pareto_ties:
+            def trial(name, work, memory):
+                rank_plans = [dict(plan, estimated_required_device_bytes=1),
+                              dict(plan, estimated_required_device_bytes=memory)]
+                return dict(name=name, plans=rank_plans, environment=dict(baseline, marker=name),
+                            estimate={'downstream_service_work_seconds': work})
+
+            first = trial('z_first', 0.1, 90)
+            tested.extend([first, dict(first), trial('a_equal', 0.1, 90),
+                           trial('second_tradeoff', 0.2, 70), trial('cheap_memory', 0.3, 40),
+                           trial('dominated', 0.2, 100), dict(name='rejected', rejected='capacity')])
+        tested.append(dict(name='candidate', plans=plans, environment=candidate,
+                           estimate={'downstream_service_work_seconds': 1.0}))
+        return dict(selection='candidate', environment=candidate, tested=tested)
     monkeypatch.setattr(module,'NativePipelineProbe',Probe)
     monkeypatch.setattr(module,'verify_prepared_model',lambda *a:None)
     monkeypatch.setattr(module,'write_frontiers',lambda *a,**kw:{'legal':True})
@@ -104,7 +142,14 @@ def test_full_frontier_rejects_slow_component_proxy_winner(tmp_path,monkeypatch,
     assert result['selection']=='baseline'
     assert result['environment']['marker']=='base'
     assert result['estimate']['profile']=='baseline'
-    assert len(result['full_comparison_measurements'])==(5 if failure else 10)
+    if pareto_ties:
+        expected = ['baseline', 'z_first', 'a_equal']
+        assert result['adaptive_search']['coarse_full_candidates'] == expected
+        assert result['full_tested'] == expected
+        assert measured == ['base', 'z_first', 'a_equal']
+        assert len(result['full_comparison_measurements']) == 15
+    else:
+        assert len(result['full_comparison_measurements'])==(5 if failure else 10)
     if not failure:
         assert result['adaptive_search']['rounds']==[]
         assert result['adaptive_search']['stop_reason']=='no_statistically_separated_gain'

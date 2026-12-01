@@ -296,11 +296,23 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "CapacityRejected",
         module.py().get_type::<CapacityRejected>(),
     )?;
+    module.add_function(wrap_pyfunction!(shortlist_profiles, module)?)?;
     module.add_function(wrap_pyfunction!(select_profile, module)?)?;
     module.add_function(wrap_pyfunction!(rank_frontier_counts, module)?)?;
     module.add_function(wrap_pyfunction!(validate_rank_plans_json, module)?)?;
     module.add_function(wrap_pyfunction!(promote_optimization, module)?)?;
     Ok(())
+}
+
+#[pyfunction]
+#[pyo3(signature = (metrics, baseline, challengers))]
+fn shortlist_profiles(
+    metrics: Vec<(f64, u64)>,
+    baseline: Option<usize>,
+    challengers: usize,
+) -> PyResult<Vec<usize>> {
+    beam_core::planning::shortlist_profiles(&metrics, baseline, challengers)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 #[pyfunction]
