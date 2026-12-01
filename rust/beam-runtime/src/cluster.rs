@@ -828,6 +828,7 @@ fn run_rank(
     }
     let run_id = request
         .run_id
+        .take()
         .or_else(|| {
             request
                 .environment

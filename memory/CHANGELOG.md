@@ -1,3 +1,8 @@
+## 2026-12-01 - Launch a scheduled rank from the bundled Rust CLI
+
+- Add `beam-runner cluster-rank` on Linux. It uses the same scheduler, path preparation, failure marker and rank process supervision as the PyO3 entry point.
+- Exercise the installed binary with torchrun and Slurm environment fixtures, both local-rank flag spellings and SIGTERM cleanup.
+
 ## 2026-12-01 - Prepare externally scheduled rank launches in Rust
 
 - Resolve the executable and caller-relative shared and native input paths in the Rust launcher used by the Linux torchrun and Slurm Python entry point with `--engine rust`.

@@ -11,7 +11,7 @@ import time
 import pytest
 from multigpubeamsearch import cluster
 from multigpubeamsearch.errors import NativeUnavailable
-from multigpubeamsearch.rust_control import extension
+from multigpubeamsearch.rust_control import extension, worker_executable
 
 
 try:
@@ -33,8 +33,21 @@ def torch_env(rank, world=2, local_world=2):
     return env
 
 
+RANK_CLI_ENGINES = [
+    "python", "rust",
+    pytest.param("native", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux rank CLI")),
+]
+
+
+def rank_cli_args(engine):
+    if engine == "native":
+        return [worker_executable(), "cluster-rank"]
+    return [sys.executable, "-m", "multigpubeamsearch.cluster_worker", "--engine", engine]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="caller path resolution is exposed on Linux")
-def test_rust_cli_resolves_paths_before_entering_rank_directory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("entry", ["rust", "native"])
+def test_rust_cli_resolves_paths_before_entering_rank_directory(tmp_path, monkeypatch, entry):
     assert runtime.CLUSTER_RANK_PATHS_VERSION == 1
     caller = tmp_path / "caller"
     caller.mkdir()
@@ -70,9 +83,10 @@ def forbidden(*args, **kwargs):
 cluster.shutil = SimpleNamespace(which=forbidden)
 runpy.run_module("multigpubeamsearch.cluster_worker", run_name="__main__")
 """
+    env["BEAM_NATIVE_LIBRARY"] = str(tmp_path / "missing.so")
+    launcher = rank_cli_args(entry) if entry == "native" else [sys.executable, "-c", cli, "--engine", entry]
     process = subprocess.run(
-        [sys.executable, "-c", cli, "--shared-dir", "shared-link/missing/../runs",
-         "--engine", "rust", "--timeout", "10", "--", "rank-probe"],
+        [*launcher, "--shared-dir", "shared-link/missing/../runs", "--timeout", "10", "--", "rank-probe"],
         cwd=caller, env=env, check=True, capture_output=True, text=True, timeout=20,
     )
     rank_root = shared / "runs" / "cluster-test" / "attempt-0"
@@ -209,7 +223,7 @@ def test_timeout_records_failure(tmp_path, engine):
     assert "timed out" in (tmp_path / "cluster-test/attempt-0/FAILED").read_text()
 
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
+@pytest.mark.parametrize("engine", RANK_CLI_ENGINES)
 def test_slurm_step_rank_cli(tmp_path, engine):
     env = dict(os.environ, SLURM_PROCID="12", SLURM_LOCALID="4", SLURM_NODEID="1",
                SLURM_STEP_NUM_TASKS="14", SLURM_STEP_TASKS_PER_NODE="8,6",
@@ -217,23 +231,22 @@ def test_slurm_step_rank_cli(tmp_path, engine):
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID", "TORCHELASTIC_RESTART_COUNT"):
         env.pop(name, None)
     probe = "import json,os;print(json.dumps([os.environ[k] for k in ('RANK','GROUP_RANK','LOCAL_RANK','LOCAL_WORLD_SIZE','CUDA_VISIBLE_DEVICES')]))"
-    worker = subprocess.run([sys.executable, "-m", "multigpubeamsearch.cluster_worker",
-        "--shared-dir", str(tmp_path), "--engine", engine, "--", sys.executable, "-c", probe],
+    worker = subprocess.run([*rank_cli_args(engine),
+        "--shared-dir", str(tmp_path), "--", sys.executable, "-c", probe],
         env=env, capture_output=True, text=True, timeout=20)
     assert worker.returncode == 0, worker.stderr
     log = tmp_path / "slurm-99-2/attempt-0/rank-12/native.log"
     assert json.loads(log.read_text()) == ["12", "1", "4", "6", "GPU-four"]
 
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
+@pytest.mark.parametrize("engine", RANK_CLI_ENGINES)
 @pytest.mark.parametrize("local_rank_flag", ["--local-rank", "--local_rank"])
 def test_torchrun_local_rank_flag_aliases_preserve_scheduler_assignment(tmp_path, engine, local_rank_flag):
     env = torch_env(1)
     probe = "import json,os;print(json.dumps([os.environ['RANK'],os.environ['LOCAL_RANK'],os.environ['WORLD_SIZE']]))"
     worker = subprocess.run(
-        [sys.executable, "-m", "multigpubeamsearch.cluster_worker",
-         "--shared-dir", str(tmp_path), local_rank_flag, "1",
-         "--engine", engine, "--", sys.executable, "-c", probe],
+        [*rank_cli_args(engine), "--shared-dir", str(tmp_path), f"{local_rank_flag}=1",
+         "--", sys.executable, "-c", probe],
         env=env, capture_output=True, text=True, timeout=20,
     )
     assert worker.returncode == 0, worker.stderr
@@ -242,7 +255,7 @@ def test_torchrun_local_rank_flag_aliases_preserve_scheduler_assignment(tmp_path
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX SIGTERM semantics")
-@pytest.mark.parametrize("engine", ["python", "rust"])
+@pytest.mark.parametrize("engine", RANK_CLI_ENGINES)
 def test_worker_sigterm_publishes_failure_and_reaps_child(tmp_path, engine):
     ready = tmp_path / "ready"
     terminated = tmp_path / "terminated"
@@ -255,8 +268,8 @@ signal.signal(signal.SIGTERM, stop)
 pathlib.Path(sys.argv[1]).write_text('ready')
 while True: time.sleep(.02)
 """
-    worker = subprocess.Popen([sys.executable, "-m", "multigpubeamsearch.cluster_worker",
-        "--shared-dir", str(tmp_path), "--engine", engine, "--", sys.executable,
+    worker = subprocess.Popen([*rank_cli_args(engine),
+        "--shared-dir", str(tmp_path), "--", sys.executable,
         "-c", probe, str(ready), str(terminated)], env=torch_env(0, 1, 1),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:

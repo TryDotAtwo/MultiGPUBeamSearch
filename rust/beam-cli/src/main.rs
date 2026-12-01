@@ -1,7 +1,15 @@
 #![forbid(unsafe_code)]
+#[cfg(target_os = "linux")]
+mod cluster_rank;
+
 use std::{env, path::PathBuf};
+
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("cluster-rank") {
+        return cluster_rank::run(&args[2..]);
+    }
     if args.get(1).map(String::as_str) == Some("--resident-protocol-info") {
         if env::var("BEAM_REQUIRE_LOADED_GRAPH_BINDING").as_deref() == Ok("1") {
             println!("{{\"protocol\":\"resident-search-v1\",\"loaded_graph_binding\":1}}");
