@@ -12,7 +12,7 @@ from cayleypy.algo.beam_search_result import BeamSearchResult
 import cayleypy_native.dispatch as dispatch
 from cayleypy_native.errors import NativeBackendError, NativeFallbackWarning, NativeUnavailable
 from cayleypy_native.options import NativeOptions, NativeOutcome
-from cayleypy_native.persistent import NativeSession
+from cayleypy_native import NativeSession
 
 
 @pytest.fixture(autouse=True)
