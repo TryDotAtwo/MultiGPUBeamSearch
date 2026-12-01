@@ -270,7 +270,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             def reference(contract, model, runtime, options, devices, runner, env, profile, width, run_dir):
                 reference_widths.append(width)
                 report = full_step(width, {12: 2.0, 6: 1.6}[width], "working-reference")
-                assert report["environment"] == profile["environment"]
+                assert env["BEAM_B_MICRO"] == profile["environment"]["BEAM_B_MICRO"] == "10"
                 return report
 
             monkeypatch.setattr(working_capacity, "measure_reference", reference)
@@ -312,7 +312,17 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
 
     if maximum:
         assert len(rust_refinements) == 2
-        assert not rust_launches
+        assert [request["beam_width"] for request, _ in rust_launches] == (
+            [24, 24] if cached else [24, 12, 24, 12]
+        )
+        for request, launch in rust_launches:
+            assert launch["command"][1:] == ["0", "1", str(request["beam_width"])]
+            if request["beam_width"] == 24:
+                assert launch["applied_pipeline"]["environment"] == {"BEAM_B_MICRO": "10"}
+                assert launch["applied_pipeline"]["microbatch"]["derived_parent_batch"] == 3
+            else:
+                assert request["pipeline"] is None
+                assert launch["applied_pipeline"] is None
         assert [row["signature"]["requested_beam_width"] for row in measures] == [1_048_576, 32, 24] * 2
         assert len(rust_working) == 2
         for chosen, report, efficiency in rust_working:

@@ -1015,7 +1015,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     if legacy_results.is_symlink() or not legacy_results.resolve().is_relative_to(run_dir):
         raise NativeBackendError("native result directory must remain inside the private run directory")
     runner = snapshot_runtime_runner(runtime, run_dir)
-    fixed_launch = None
+    solve_launch = None
     # A capacity probe is diagnostic for a fixed-width request. Keep its
     # environment and width separate from execution, including when the probe
     # stopped at its time budget and found only a safe lower bound.
@@ -1085,29 +1085,16 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
                 derived_parent_batch=calibration['parent_batch'],
                 derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
-        if maximum_requested:
-            measured = downstream.get('phase') == 'pipeline_measured'
-            selected = measured or downstream.get('phase') == 'component_calibrated'
-            if selected:
-                env.update(downstream['environment'])
-                rows = int(env['BEAM_B_MICRO'])
-                parents = rows // rows_per_parent
-                microbatch_metadata.update(
-                    configured_row_budget=rows, derived_parent_batch=parents,
-                    derived_candidates_per_slot=parents * contract.move_count,
-                    inference_parent_batch=calibration['parent_batch'],
-                )
-        else:
-            fixed_launch = _fixed_solve_launch(runner, forward_depth_limit, beam_width, dict(
-                phase=downstream.get("phase"), environment=downstream.get("environment"),
-                current_row_budget=env["BEAM_B_MICRO"], rows_per_parent=rows_per_parent,
-                move_count=contract.move_count, inference_parent_batch=calibration['parent_batch'],
-            ))
-            applied = fixed_launch["applied_pipeline"]
-            selected = applied is not None
-            if applied is not None:
-                env.update(applied["environment"])
-                microbatch_metadata.update(applied["microbatch"])
+        solve_launch = _fixed_solve_launch(runner, forward_depth_limit, beam_width, dict(
+            phase=downstream.get("phase"), environment=downstream.get("environment"),
+            current_row_budget=env["BEAM_B_MICRO"], rows_per_parent=rows_per_parent,
+            move_count=contract.move_count, inference_parent_batch=calibration['parent_batch'],
+        ))
+        applied = solve_launch["applied_pipeline"]
+        selected = applied is not None
+        if applied is not None:
+            env.update(applied["environment"])
+            microbatch_metadata.update(applied["microbatch"])
         runtime.profile.update(autotuned=selected,pipeline_autotuned=selected,
             pipeline_calibration=downstream,calibration_total_wall_seconds=time.monotonic()-calibration_started)
         if "working_capacity_selection" in phase_plan:
@@ -1121,12 +1108,17 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 capacity['full_step_boundary_beam']=beam_width
                 capacity['effective_beam']=selected_width
                 capacity['working_capacity']=working
+                if selected_width != beam_width:
+                    # Keep the measured profile. Replan the command at its working width.
+                    solve_launch = None
                 beam_width=selected_width
                 env.update(downstream['environment'])
                 runtime.profile['pipeline_calibration']=downstream
                 runtime.profile['calibration_total_wall_seconds']=time.monotonic()-calibration_started
             except ValueError as error:
-                verified=measured and downstream.get('pipeline_verified') is True and downstream.get('measurement_scope')=='full_requested_frontier'
+                verified = (downstream.get('phase') == 'pipeline_measured'
+                    and downstream.get('pipeline_verified') is True
+                    and downstream.get('measurement_scope') == 'full_requested_frontier')
                 capacity.update(full_step_verified=verified,
                     capacity_scope='full-step verified; efficiency unconfirmed' if verified else 'native memory admission only',
                     working_capacity_failure=str(error))
@@ -1165,12 +1157,9 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             "MGBS_ACCEPTANCE_BINARY_SHA256": binary_sha256,
             "BEAM_SHARD_COUNT": "64",
         })
-    if maximum_requested:
-        args = [str(runner), "0", str(forward_depth_limit), str(beam_width)]
-    else:
-        if fixed_launch is None:
-            fixed_launch = _fixed_solve_launch(runner, forward_depth_limit, beam_width)
-        args = fixed_launch["command"]
+    if solve_launch is None:
+        solve_launch = _fixed_solve_launch(runner, forward_depth_limit, beam_width)
+    args = solve_launch["command"]
     # Apply search policy only after calibration: probes must not collect solutions.
     env.update(search_policy_environment(options))
     if calibrate:env['BEAM_RUNTIME_DEPTH_TIMING']='1'

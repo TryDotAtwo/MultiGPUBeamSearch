@@ -1,3 +1,8 @@
+## 2026-12-01 - Use the Rust solve launch plan for maximum-width searches
+
+- Apply the Rust pipeline profile patch before comparing working widths. Both numeric and maximum requests use the same launch planner. When the working comparison selects a smaller width, keep the profile and generate the command for the selected width.
+- In the installed public search fixture, check the profile used during measurements and the final Rust command for cached and newly measured widths.
+
 ## 2026-12-01 - Select the measured maximum working width in Rust
 
 - Share one bounded working-width decision loop between the public permutation API and native calibration. It checks compatible cached evidence first and measures at half the current width when needed, using the existing 80% throughput threshold.
