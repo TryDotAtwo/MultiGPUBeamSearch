@@ -336,7 +336,7 @@ fn admit_public_inference(
     let choice = try_measured_admission(candidates, |candidate| {
         match admit.call1((candidate.bind(py),)) {
             Ok(plans) => Ok(AdmissionOutcome::Accepted(plans.unbind())),
-            Err(error) if error.matches(py, capacity_rejected) => {
+            Err(error) if error.is_instance(py, capacity_rejected.as_any()) => {
                 let reason = error.value(py).str()?.to_str()?.to_owned();
                 Ok(AdmissionOutcome::CapacityRejected(reason))
             }
