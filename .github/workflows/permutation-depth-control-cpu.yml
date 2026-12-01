@@ -17,6 +17,9 @@ on:
       - native/engine_control.hpp
       - native/depth_control_bridge.hpp
       - tests/native_abi_tests.cpp
+      - tests/native_loaded_graph_hash_tests.cpp
+      - src/native_input.cpp
+      - src/native_input.hpp
       - rust/beam-native-sys/src/**
       - rust/beam-native-sys/tests/depth_control.rs
       - rust/beam-runtime/src/**
@@ -65,6 +68,15 @@ jobs:
             -o "${RUNNER_TEMP}/native_abi_tests"
           "${RUNNER_TEMP}/native_abi_tests" \
             2>&1 | tee test_results/refactor_20261118/permutation-depth-control/native-abi.log
+      - name: Check cluster admission of loaded permutation inputs
+        run: |
+          set -euo pipefail
+          c++ -std=c++20 -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 \
+            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=18 \
+            src/native_input.cpp tests/native_loaded_graph_hash_tests.cpp \
+            -o "$RUNNER_TEMP/native_loaded_graph_hash_tests"
+          "$RUNNER_TEMP/native_loaded_graph_hash_tests" \
+            2>&1 | tee test_results/refactor_20261118/permutation-depth-control/cluster-admission.log
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4

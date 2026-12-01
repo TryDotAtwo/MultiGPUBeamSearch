@@ -9,7 +9,11 @@ Install the package from the same revision on every node. Use a native
 architectures on the participating nodes. Provide the same generators, center,
 input states, and model to every rank. A small directory on a filesystem
 mounted at the **same path on all nodes** carries the NCCL bootstrap ID and
-worker logs. The actual candidate exchange uses NCCL.
+worker logs. The actual candidate exchange uses NCCL. The startup exchange
+checks search and exchange geometry, the loaded center, ordered generators and
+move names. For a one-shot search it also checks the resolved start and target.
+Repair and resident requests select their actual endpoints later in their
+respective protocols.
 
 ## Two nodes with eight GPUs each
 

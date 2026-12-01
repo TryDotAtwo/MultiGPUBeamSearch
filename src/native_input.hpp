@@ -1,5 +1,6 @@
 #pragma once
 #include "types.hpp"
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <map>
@@ -21,6 +22,14 @@ bool lowercase_sha256(const std::string& value);
 // are excluded. The input vectors remain owned by the native runner.
 std::string loaded_permutation_graph_sha256(const State128& center,
                                            const std::vector<std::uint8_t>& generators);
+
+// Keep the width of the existing NCCL startup exchange.
+using ClusterAdmissionFields = std::array<std::uint64_t, 22>;
+ClusterAdmissionFields cluster_admission_fields(
+    const ClusterAdmissionFields& geometry, const std::string& graph_sha256,
+    const std::vector<std::string>& move_names, const State128& initial,
+    const State128& target, bool bind_endpoints);
+void require_cluster_admission(const std::vector<ClusterAdmissionFields>& rows);
 
 // Binds loaded bytes to a manifest; does not authenticate the manifest itself.
 class TensorBinding {

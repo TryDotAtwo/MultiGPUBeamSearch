@@ -3520,10 +3520,12 @@ int run_production_runner(int argc, char** argv) {
     const State128 host_central = load_central_state(puzzle_info_path);
     const auto* control = beam::native::current_control();
     const bool bound_session = control && !control->expected_graph_hash.empty();
-    if (bound_session &&
-        beam::input::loaded_permutation_graph_sha256(host_central, host_generators) !=
-            control->expected_graph_hash)
-        throw std::runtime_error("native loaded graph hash mismatch");
+    std::string loaded_graph_sha256;
+    if (bound_session) {
+        loaded_graph_sha256 = beam::input::loaded_permutation_graph_sha256(host_central, host_generators);
+        if (loaded_graph_sha256 != control->expected_graph_hash)
+            throw std::runtime_error("native loaded graph hash mismatch");
+    }
     const bool repair_resident_mode = env_present("BEAM_REPAIR_SOLUTIONS_CSV");
     if (bound_session && repair_resident_mode)
         throw std::runtime_error("bound session cannot use repair mode");
@@ -3759,7 +3761,7 @@ int run_production_runner(int argc, char** argv) {
     // This is a result contract, including release CLI/torchrun launches.
     std::cout << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << plan.derived.global_beam_width_effective << "\n";
     if (cluster_search) {
-        const std::array<std::uint64_t, 22> protocol{
+        const beam::input::ClusterAdmissionFields geometry{
             cli_puzzle_id, cli_depth_limit, beam, plan.derived.global_beam_width_effective,
             config.shard_count, config.stream4_batch_alignment, config.b_micro, config.ring_count,
             config.stream3_batch_candidates, config.stream4_batch_candidates,
@@ -3768,8 +3770,13 @@ int run_production_runner(int argc, char** argv) {
             plan.final_materialize_chunk_capacity, plan.final_materialize_exchange_capacity,
             static_cast<std::uint64_t>(solve_bucket_mode), static_cast<std::uint64_t>(repair_resident_mode),
             solve_bucket_extra_depths, solve_bucket_stop_depth, solve_bucket_max_solutions};
-        for (const auto& row : gather_cluster_fields(protocol, world_size, nccl_runtime.comm))
-            if (row != protocol) throw std::runtime_error("cluster ranks disagree on search or exchange geometry");
+        if (loaded_graph_sha256.empty())
+            loaded_graph_sha256 = beam::input::loaded_permutation_graph_sha256(host_central, host_generators);
+        // Repair tasks and resident requests supply their actual endpoints later.
+        const bool bind_endpoints = !repair_resident_mode && env_path("BEAM_SESSION_DIR", "").empty();
+        const auto protocol = beam::input::cluster_admission_fields(
+            geometry, loaded_graph_sha256, host_move_names, host_initial, host_target, bind_endpoints);
+        beam::input::require_cluster_admission(gather_cluster_fields(protocol, world_size, nccl_runtime.comm));
         std::cout << "cluster_plan_admitted=1 planning_free_bytes=" << planning_free
                   << " global_beam=" << plan.derived.global_beam_width_effective << '\n';
     }

@@ -1,3 +1,8 @@
+## 2026-12-02 - Check the inputs loaded by permutation cluster ranks
+
+- Bind the existing NCCL startup vote to the loaded center, ordered generators, move names, and one-shot start and target. Keep all previous geometry checks and the 22-word packet. The version field distinguishes the previous packet layout before the first search collective.
+- Exercise the production packet and comparison on hosted CPU with reordered moves, differing endpoints, different labels, padding, and the previous packet layout. Repair and resident startup bind the graph and move names, with actual endpoints selected later in their own protocols.
+
 ## 2026-12-02 - Decode direct permutation results in Rust
 
 - Use the existing Rust terminal parser after direct local rank supervision, including the prepared executable path. Keep the existing result fields and graph replay at the Python API boundary. Older wheels without the parser use the Python compatibility parser. A Rust rejection surfaces as a search error.
