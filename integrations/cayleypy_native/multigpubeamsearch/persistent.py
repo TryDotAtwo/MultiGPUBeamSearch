@@ -343,6 +343,15 @@ class NativeSession:
             visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES')
             cuda_device_order=os.environ.get('CUDA_DEVICE_ORDER')
             runtime_build=runtime.build_metadata if runtime is not None else None
+            if self._engine == 'rust':
+                from .build import acceptance_rank_trace_identity
+
+                acceptance_identity = acceptance_rank_trace_identity()
+                if acceptance_identity is not None:
+                    runtime_build = {
+                        'build': runtime_build,
+                        'acceptance': acceptance_identity,
+                    }
             runtime_profile = None if runtime is None else getattr(runtime, 'profile', None)
             resolved_inference_plan = None
             if type(runtime_profile) is dict:

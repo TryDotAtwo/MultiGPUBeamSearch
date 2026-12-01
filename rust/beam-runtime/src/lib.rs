@@ -29,6 +29,7 @@ pub mod planning;
 pub mod probes;
 pub mod profile_cache;
 mod resident;
+pub mod resident_image;
 #[cfg(target_os = "linux")]
 pub mod runtime_bundle;
 pub mod search_inputs;
@@ -39,6 +40,8 @@ pub mod telemetry;
 mod worker;
 pub mod working_capacity;
 pub use resident::ResidentWorkers;
+#[cfg(target_os = "linux")]
+pub use worker::run_attested_native_worker;
 pub use worker::run_native_worker;
 
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +72,8 @@ pub(crate) struct Request {
 pub(crate) struct Receipt {
     pub sequence: u64,
     pub rank: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<resident_image::LoadedImage>,
 }
 pub(crate) fn atomic_json(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
     use std::io::Write;

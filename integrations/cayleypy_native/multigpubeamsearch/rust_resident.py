@@ -16,6 +16,7 @@ TERMINAL_FIELDS = (
     'observed_parent_batch', 'observed_parent_batch_by_rank_values',
     'observed_inference_rows', 'observed_inference_rows_by_rank_values',
     'observed_stream3_batch_candidates', 'observed_stream3_batch_candidates_by_rank_values',
+    'resident_rank_images',
 )
 
 

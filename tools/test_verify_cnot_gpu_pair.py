@@ -162,6 +162,15 @@ def _build_permutation_report():
                 "beam_width": 3,
                 "cross_source_duplicates": 1,
                 "rank_evidence": [dict(row) for row in ranks],
+                "resident_rank_images": [
+                    {
+                        "rank": rank, "sequence": call - 1,
+                        "image": {"pid": pid, "digests": {
+                            "worker_sha256": "b" * 64, "library_sha256": "c" * 64,
+                        }},
+                    }
+                    for rank, pid in enumerate(pids)
+                ],
                 "ordered_survivor_hashes": list(winners),
             }
             for call in (1, 2)
@@ -623,6 +632,11 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
             "missing_rank",
             "duplicate_pid",
             "duplicate_uuid",
+            "missing_resident_image",
+            "resident_image_wrong_pid",
+            "resident_image_stale_sequence",
+            "resident_library_differs_by_rank",
+            "resident_library_changes_on_reuse",
             "rank_did_no_work",
             "history_count_uses_eligible",
             "session_not_reused",
@@ -661,6 +675,18 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
                     case["calls"][0]["rank_evidence"][1]["pid"] = case["calls"][0]["rank_evidence"][0]["pid"]
                 elif mutation == "duplicate_uuid":
                     case["calls"][0]["rank_evidence"][1]["gpu_uuid"] = case["calls"][0]["rank_evidence"][0]["gpu_uuid"]
+                elif mutation == "missing_resident_image":
+                    case["calls"][0]["resident_rank_images"].pop()
+                elif mutation == "resident_image_wrong_pid":
+                    case["calls"][0]["resident_rank_images"][0]["image"]["pid"] += 1
+                elif mutation == "resident_image_stale_sequence":
+                    case["calls"][1]["resident_rank_images"] = case["calls"][0]["resident_rank_images"]
+                elif mutation == "resident_library_differs_by_rank":
+                    images = case["calls"][0]["resident_rank_images"]
+                    images[1]["image"]["digests"]["library_sha256"] = "d" * 64
+                elif mutation == "resident_library_changes_on_reuse":
+                    for row in case["calls"][1]["resident_rank_images"]:
+                        row["image"]["digests"]["library_sha256"] = "d" * 64
                 elif mutation == "rank_did_no_work":
                     rank["generated"] = 0
                 elif mutation == "history_count_uses_eligible":

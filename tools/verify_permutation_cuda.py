@@ -24,6 +24,7 @@ from permutation_acceptance import (
     decode_frontier_snapshot,
     hash_state,
     validate_depth_flow_trace,
+    validate_resident_rank_images,
     permutation_report_sha256,
 )
 
@@ -190,6 +191,7 @@ def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_
             reports = []
             worker_pids = None
             rank_identities = None
+            resident_digests = None
             for call_id in (1, 2):
                 result = beam_search(
                     graph, backend="native", native_options=options, predictor=model,
@@ -261,13 +263,21 @@ def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_
                 current_rank_identities = tuple((int(row["pid"]), str(row["gpu_uuid"])) for row in rows)
                 if trace_pids != pids:
                     raise AssertionError("rank trace PIDs do not match the Rust session worker processes")
+                rank_images = metadata.get("resident_rank_images")
+                image_digests = validate_resident_rank_images(
+                    rank_images, sequence=call_id - 1, rank_pids=trace_pids,
+                    label=f"{case_id} call={call_id}",
+                )
                 if worker_pids is None:
                     worker_pids = pids
                     rank_identities = current_rank_identities
+                    resident_digests = image_digests
                 elif worker_pids != pids:
                     raise AssertionError("Rust rank workers changed between repeated session calls")
                 elif current_rank_identities != rank_identities:
                     raise AssertionError("repeated Rust session calls changed rank-to-device identity")
+                elif image_digests != resident_digests:
+                    raise AssertionError("reused Rust workers changed their loaded image digests")
                 reused = getattr(workers, "_last_reused", None) if workers is not None else None
                 if call_id == 2 and reused is not True:
                     raise AssertionError("second saturated search did not reuse the existing Rust workers")
@@ -277,6 +287,7 @@ def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_
                     "binary_sha256": binary_sha256, "log_path": str(log_path),
                     "eligible_distinct": expected.eligible_distinct, "beam_width": 3,
                     "cross_source_duplicates": expected.cross_source_duplicate_count,
+                    "resident_rank_images": rank_images,
                     "rank_evidence": [
                         {key: row[key] for key in ("rank", "pid", "gpu_uuid", "frontier_size", "generated", "final_global_less", "final_global_equal", "final_total_available", "final_global_keep", "final_candidate_count", "final_request_count", "next_frontier_size", "frontier_snapshot")}
                         for row in rows

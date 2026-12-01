@@ -1,4 +1,8 @@
-use crate::{atomic_json, Error, Receipt, Request, Result};
+use crate::{
+    atomic_json,
+    resident_image::{ImageDigests, LoadedImage},
+    Error, Receipt, Request, Result,
+};
 use beam_core::{Domain, Rank, SearchConfig};
 use beam_native_sys::NativeLibrary;
 use std::{env, fs, path::Path, thread, time::Duration};
@@ -12,6 +16,24 @@ fn number(name: &str, default: u32) -> Result<u32> {
 /// Coarse bridge used by a single isolated rank process. All mailbox polling
 /// and process supervision live in Rust; native C++ owns the GPU search loop.
 pub fn run_native_worker(library: &NativeLibrary, args: &[String], root: &Path) -> Result<()> {
+    run_worker(library, args, root, None)
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_attested_native_worker(
+    library: &crate::resident_image::VerifiedLibrary,
+    args: &[String],
+    root: &Path,
+) -> Result<()> {
+    run_worker(&library.library, args, root, Some(library.digests()))
+}
+
+fn run_worker(
+    library: &NativeLibrary,
+    args: &[String],
+    root: &Path,
+    digests: Option<&ImageDigests>,
+) -> Result<()> {
     if args.len() != 4 && args.len() != 6 {
         return Err(Error::Message(
             "worker requires puzzle/depth/beam [world/rank]".into(),
@@ -121,7 +143,14 @@ pub fn run_native_worker(library: &NativeLibrary, args: &[String], root: &Path) 
         }
         atomic_json(
             &root.join(format!("done-{sequence}-{rank}.json")),
-            &Receipt { sequence, rank },
+            &Receipt {
+                sequence,
+                rank,
+                image: digests.cloned().map(|digests| LoadedImage {
+                    pid: std::process::id(),
+                    digests,
+                }),
+            },
         )?;
     }
     Err(Error::Message("request sequence overflow".into()))

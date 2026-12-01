@@ -9,7 +9,7 @@ import re
 import sys
 
 from cnot_acceptance_events import report_sha256
-from permutation_acceptance import permutation_report_sha256
+from permutation_acceptance import permutation_report_sha256, validate_resident_rank_images
 from vast_instance_contract import validate_instance_id
 
 
@@ -162,6 +162,8 @@ def validate_permutation_report(report, source_sha, wheel_sha, run_id):
     normalized_winners = None
     common_fixture = None
     common_eligible = None
+    common_worker_sha = None
+    library_by_build = {}
     case_summaries = []
     for expected_world, case in enumerate(saturated, start=1):
         name = f"permutation-saturated-b3-world-{expected_world}"
@@ -320,12 +322,24 @@ def validate_permutation_report(report, source_sha, wheel_sha, run_id):
                 rank_requests == 3 and rank_kept == 3,
                 f"{call_name}: per-rank counts do not match the exact global cutoff",
             )
+            image_digests = validate_resident_rank_images(
+                call.get("resident_rank_images"), sequence=expected_call - 1,
+                rank_pids=rank_pids, label=call_name,
+            )
+            worker_sha, library_sha = image_digests
+            if common_worker_sha is None:
+                common_worker_sha = worker_sha
+            require(worker_sha == common_worker_sha,
+                    f"{call_name}: Rust worker digest differs across the paired wheel")
+            require(library_by_build.setdefault(build_key, library_sha) == library_sha,
+                    f"{call_name}: one native build identifies different resident libraries")
+            call_identity = (build_key, binary_sha, image_digests)
             if prior_call_identity is None:
-                prior_call_identity = (build_key, binary_sha)
+                prior_call_identity = call_identity
                 prior_rank_identity = tuple(rank_identity)
             else:
                 require(
-                    prior_call_identity == (build_key, binary_sha)
+                    prior_call_identity == call_identity
                     and prior_rank_identity == tuple(rank_identity),
                     f"{call_name}: repeated session changed its binary or rank identities",
                 )

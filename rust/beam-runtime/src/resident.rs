@@ -1,4 +1,8 @@
-use crate::{atomic_json, Error, Receipt, Request, Result};
+use crate::{
+    atomic_json,
+    resident_image::{ImageDigests, EXPECTED_IMAGE_ENV},
+    Error, Receipt, Request, Result,
+};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -23,6 +27,8 @@ pub struct ResidentWorkers {
     owner_pid: u32,
     cancel: Arc<AtomicBool>,
     parent_cancel: Option<Arc<AtomicBool>>,
+    expected_image: Option<ImageDigests>,
+    rank_images: Vec<Receipt>,
 }
 impl ResidentWorkers {
     pub fn launch(
@@ -31,6 +37,17 @@ impl ResidentWorkers {
         directory: &Path,
         cwd: &Path,
         env: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        Self::launch_for_search(command, world, directory, cwd, env, None)
+    }
+
+    pub(crate) fn launch_for_search(
+        command: &[String],
+        world: u32,
+        directory: &Path,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        expected_image: Option<ImageDigests>,
     ) -> Result<Self> {
         if command.is_empty() || world == 0 || world > 65535 {
             return Err(Error::Message("invalid resident command/world".into()));
@@ -44,6 +61,10 @@ impl ResidentWorkers {
         if let Some(parent) = directory.parent() {
             fs::create_dir_all(parent)?;
         }
+        let image_env = expected_image
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         fs::create_dir(&directory)?;
         let mut group = Self {
             directory,
@@ -53,6 +74,8 @@ impl ResidentWorkers {
             owner_pid: std::process::id(),
             cancel: Arc::new(AtomicBool::new(false)),
             parent_cancel: None,
+            expected_image,
+            rank_images: Vec::new(),
         };
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -67,6 +90,7 @@ impl ResidentWorkers {
                 .current_dir(&cwd)
                 .env_clear()
                 .envs(env)
+                .env_remove(EXPECTED_IMAGE_ENV)
                 .env("BEAM_SESSION_DIR", &group.directory)
                 .env("WORLD_SIZE", world.to_string())
                 .env("RANK", rank.to_string())
@@ -76,6 +100,9 @@ impl ResidentWorkers {
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
                 .stderr(log);
+            if let Some(expected) = image_env.as_ref() {
+                child.env(EXPECTED_IMAGE_ENV, expected);
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
@@ -99,6 +126,12 @@ impl ResidentWorkers {
     }
     pub fn sequence(&self) -> u64 {
         self.sequence
+    }
+    pub(crate) fn expected_image(&self) -> Option<&ImageDigests> {
+        self.expected_image.as_ref()
+    }
+    pub(crate) fn rank_images(&self) -> &[Receipt] {
+        &self.rank_images
     }
     pub fn is_closed(&self) -> bool {
         self.closed
@@ -153,7 +186,7 @@ impl ResidentWorkers {
             return Err(Error::Message("resident request too large".into()));
         }
         atomic_json(&path, &request)?;
-        loop {
+        let rank_images = loop {
             if self.cancel.load(Ordering::Acquire)
                 || self
                     .parent_cancel
@@ -170,7 +203,9 @@ impl ResidentWorkers {
                 )));
             }
             let mut complete = true;
-            for rank in 0..self.children.len() as u32 {
+            let mut rank_images = Vec::new();
+            for (rank, child) in self.children.iter().enumerate() {
+                let rank = rank as u32;
                 let path = self
                     .directory
                     .join(format!("done-{}-{rank}.json", self.sequence));
@@ -182,17 +217,25 @@ impl ResidentWorkers {
                     return Err(Error::Message("invalid resident completion receipt".into()));
                 }
                 let actual: Receipt = serde_json::from_slice(&fs::read(path)?)?;
-                if actual
-                    != (Receipt {
-                        sequence: self.sequence,
-                        rank,
-                    })
-                {
+                if actual.sequence != self.sequence || actual.rank != rank {
                     return Err(Error::Message("invalid resident completion receipt".into()));
+                }
+                match (self.expected_image.as_ref(), actual.image.as_ref()) {
+                    (None, None) => {}
+                    (Some(expected), Some(image))
+                        if image.pid == child.id() && &image.digests == expected =>
+                    {
+                        rank_images.push(actual);
+                    }
+                    _ => {
+                        return Err(Error::Message(format!(
+                            "invalid resident rank {rank} image identity"
+                        )));
+                    }
                 }
             }
             if complete {
-                break;
+                break rank_images;
             }
             if began.elapsed() >= timeout {
                 return Err(Error::Message(format!(
@@ -201,7 +244,7 @@ impl ResidentWorkers {
                 )));
             }
             thread::sleep(Duration::from_millis(10));
-        }
+        };
         let mut output = File::create(directory.join("native.log"))?;
         for rank in 0..self.children.len() {
             writeln!(output, "[rank {rank}]")?;
@@ -215,6 +258,7 @@ impl ResidentWorkers {
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::Message("request sequence overflow".into()))?;
+        self.rank_images = rank_images;
         Ok(began.elapsed())
     }
     pub fn close(&mut self) -> Result<()> {

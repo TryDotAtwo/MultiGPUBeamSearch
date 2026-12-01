@@ -5,7 +5,10 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -122,6 +125,27 @@ int run_production_runner(int argc, char** argv) {
             history.close();
         }
         return 7;
+    }
+    if (argc == 4 && std::string(argv[1]) == "resident-image-fixture") {
+        if (control->expected_graph_hash.size() != 64)
+            throw std::runtime_error("resident image fixture lacks graph binding");
+        const char* rank_env = std::getenv("RANK");
+        if (!rank_env)
+            throw std::runtime_error("resident image fixture lacks a rank");
+        const std::string rank = rank_env;
+        std::cerr << "RESIDENT_IMAGE_FIXTURE_PREPARED\n";
+        beam::native::Job job;
+        while (control->next(job)) {
+            std::ofstream log(std::filesystem::path(job.directory) / ("resident-rank-" + rank + ".log"));
+            log << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << argv[3] << "\n";
+            if (rank == "0")
+                log << "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m0\n";
+            log.close();
+            if (!log)
+                throw std::runtime_error("resident image fixture could not write the terminal log");
+            control->complete(job.sequence);
+        }
+        return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "expect-graph")
         assert(control->expected_graph_hash == std::string(64, 'a'));

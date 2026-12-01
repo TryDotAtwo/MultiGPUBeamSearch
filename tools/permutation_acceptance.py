@@ -35,6 +35,33 @@ def permutation_report_sha256(report: dict) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def validate_resident_rank_images(rows, *, sequence, rank_pids, label):
+    """Bind the strictly verified resident images to one submitted search."""
+    if not isinstance(rows, list) or len(rows) != len(rank_pids) or not rows:
+        raise ValueError(f"{label}: missing resident rank image evidence")
+    common = None
+    for rank, (row, expected_pid) in enumerate(zip(rows, rank_pids, strict=True)):
+        if (not isinstance(row, dict)
+                or type(row.get("sequence")) is not int or row["sequence"] != sequence
+                or type(row.get("rank")) is not int or row["rank"] != rank):
+            raise ValueError(f"{label}: invalid resident image rank or sequence")
+        image = row.get("image")
+        if (not isinstance(image, dict)
+                or type(image.get("pid")) is not int or image["pid"] <= 0
+                or image["pid"] != expected_pid):
+            raise ValueError(f"{label}: resident image PID differs from its rank worker")
+        digests = image.get("digests")
+        if not isinstance(digests, dict):
+            raise ValueError(f"{label}: resident image digests are missing")
+        pair = digests.get("worker_sha256"), digests.get("library_sha256")
+        if any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+               for value in pair):
+            raise ValueError(f"{label}: invalid resident worker or library SHA-256")
+        if common is not None and pair != common:
+            raise ValueError(f"{label}: resident image digests differ between ranks")
+        common = pair
+    return common
+
 
 class MT19937_64:
     """Small, independent implementation of the C++ std::mt19937_64 engine."""

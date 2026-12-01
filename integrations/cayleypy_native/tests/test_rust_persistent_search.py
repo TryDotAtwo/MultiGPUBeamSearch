@@ -1413,3 +1413,81 @@ while not (session / "stop").exists():
     assert len(launched_owners) == 3
     assert len(native_workers) == 3
     assert isinstance(native_workers[2]._owner, extension.SearchSession)
+
+
+@pytest.mark.parametrize("stale", [None, "worker_sha256", "library_sha256"])
+def test_installed_real_resident_worker_binds_loaded_images(tmp_path, monkeypatch, stale):
+    from multigpubeamsearch import native_library, rust_control
+    from multigpubeamsearch.build import file_sha256
+    from multigpubeamsearch.rust_resident import RustResidentWorkers
+
+    fixture = os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY")
+    if not fixture:
+        pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
+    library = Path(fixture)
+    worker = rust_control.worker_executable()
+    true_digests = {"worker_sha256": file_sha256(worker), "library_sha256": file_sha256(library)}
+    expected = dict(true_digests)
+    if stale is not None:
+        expected[stale] = "0" * 64
+    monkeypatch.setattr(native_library, "ensure_native_library", lambda *args: (
+        library, {
+            "library_sha256": expected["library_sha256"],
+            "specification": {"worker_sha256": expected["worker_sha256"]},
+        },
+    ))
+    center = list(range(96))
+    start = [1, 0, *center[2:]]
+    graph = rust_control.build_graph_contract(center, start, [start], ["swap"])
+    contract = SimpleNamespace(center=graph["center"], generators=graph["generators"],
+                               graph_hash=graph["graph_hash"])
+    runtime = SimpleNamespace(
+        runner=tmp_path / "unused-standalone-runner",
+        architectures=(86,),
+        build_metadata={"binary_sha256": "a" * 64},
+    )
+    model = SimpleNamespace(backend="mlp", artifact_hash="b" * 64)
+    session = RustResidentWorkers(
+        ["unused-standalone-runner", "resident-image-fixture", "1", "64"],
+        contract=contract, model=model, options=NativeOptions(cache_dir=tmp_path),
+        max_steps=1, devices=(0, 1), runtime=runtime, run_dir=tmp_path,
+        env=dict(os.environ, MGBS_ACCEPTANCE_RANK_TRACE="1"), world=2,
+    )
+    try:
+        first = tmp_path / "first"
+        first.mkdir()
+        if stale is not None:
+            with pytest.raises(NativeBackendError, match="resident worker exited"):
+                session.submit(start, first, timeout=8.0)
+            assert session.pids == []
+            key = "Rust worker" if stale == "worker_sha256" else "CUDA library"
+            logs = first / "resident-session"
+            assert not list(logs.glob("done-*.json"))
+            for rank in range(2):
+                log = (logs / f"bootstrap-{rank}.log").read_text()
+                assert f"strict resident {key} digest mismatch" in log
+                assert "RESIDENT_IMAGE_FIXTURE_PREPARED" not in log
+            return
+
+        pids = None
+        for sequence, run_dir in enumerate((first, tmp_path / "second")):
+            run_dir.mkdir(exist_ok=True)
+            session.submit(start, run_dir, timeout=8.0)
+            path, width, terminal = session.take_terminal(run_dir)
+            assert path == (0,) and width == 64
+            if pids is None:
+                pids = list(session.pids)
+                assert len(set(pids)) == 2
+            assert session.pids == pids
+            expected_rows = [
+                {"sequence": sequence, "rank": rank,
+                 "image": {"pid": pid, "digests": true_digests}}
+                for rank, pid in enumerate(pids)
+            ]
+            assert terminal["resident_rank_images"] == expected_rows
+            assert json.loads((run_dir / "native-outcome.json").read_text())[
+                "metadata"
+            ]["resident_rank_images"] == expected_rows
+            assert session._last_reused is (sequence == 1)
+    finally:
+        session.close()

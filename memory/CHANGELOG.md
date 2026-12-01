@@ -1,3 +1,8 @@
+## 2026-12-01 - Bind strict permutation results to the loaded resident image
+
+- Verify the running Rust worker and native library against the prepared build before starting each strict resident rank. The worker loads the hashed library through the same Linux file descriptor.
+- Record verified digests in the existing completion receipt. Match them to the actual supervised PID and request sequence at every rank, including a reused session.
+
 ## 2026-12-01 - Prepare private permutation runtime artifacts in Rust
 
 - Verify and publish the run-private production runner and NCCL library in Rust. Keep the loader path, file modes, and result directory checks at the boundary before any planner or solve rank launches. Older wheels retain the established host adapter.

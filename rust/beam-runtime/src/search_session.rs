@@ -1,5 +1,8 @@
 //! Compatible resource lifetime and independently validated search outcomes.
-use crate::{calibration::Environment, probes::ProbeSession, Error, ResidentWorkers, Result};
+use crate::{
+    calibration::Environment, probes::ProbeSession, resident_image::ImageDigests, Error,
+    ResidentWorkers, Result,
+};
 use beam_core::search::{permutation_graph_hash, PermutationGraph, TerminalParser, TerminalResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -414,7 +417,18 @@ impl SearchSession {
         if !metadata.is_object() || timeout.is_zero() {
             return Err(Error::Message("invalid session metadata/timeout".into()));
         }
-        if self.identity.as_ref() != Some(identity) {
+        let expected_image = (launch
+            .environment
+            .get("MGBS_ACCEPTANCE_RANK_TRACE")
+            .is_some_and(|value| value == "1"))
+            .then(|| ImageDigests::from_build(&identity.runtime_build))
+            .transpose()?;
+        if self.identity.as_ref() != Some(identity)
+            || self
+                .workers
+                .as_ref()
+                .is_some_and(|workers| workers.expected_image() != expected_image.as_ref())
+        {
             self.release()?;
         }
         if start == identity.graph.center || identity.max_steps == 0 {
@@ -467,12 +481,13 @@ impl SearchSession {
             }
             probe.finish(remaining()?.min(Duration::from_secs(15)))?;
             remaining()?;
-            let mut workers = ResidentWorkers::launch(
+            let mut workers = ResidentWorkers::launch_for_search(
                 &launch.command,
                 identity.devices.len() as u32,
                 &run_dir.join("resident-session"),
                 &launch.cwd,
                 &environment,
+                expected_image,
             )?;
             workers.bind_parent_cancellation(self.cancellation.clone());
             self.workers = Some(workers);
@@ -541,6 +556,7 @@ impl SearchSession {
             "observed_inference_rows_by_rank_values",
             "observed_stream3_batch_candidates",
             "observed_stream3_batch_candidates_by_rank_values",
+            "resident_rank_images",
         ] {
             fields.remove(key);
         }
@@ -556,6 +572,9 @@ impl SearchSession {
         fields.insert("requested_beam_width".into(), json!(identity.beam_width));
         fields.insert("replay_valid".into(), json!(terminal.path.is_some()));
         fields.insert("log_path".into(), json!(run_dir.join("native.log")));
+        if !workers.rank_images().is_empty() {
+            fields.insert("resident_rank_images".into(), json!(workers.rank_images()));
+        }
         fields.insert("persistent_session".into(),json!({"reused":reused,"worker_pids":workers.pids(),"request_count":workers.sequence()}));
         if reused {
             let profile = fields.entry("profile").or_insert_with(|| json!({}));
