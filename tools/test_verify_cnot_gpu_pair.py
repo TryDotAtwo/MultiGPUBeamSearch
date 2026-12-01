@@ -129,7 +129,6 @@ def _build_permutation_report():
         pids = [5200 + world * 10 + rank for rank in range(world)]
         uuids = [f"{rank + 1:032x}" for rank in range(world)]
         next_counts = [3] if world == 1 else [2, 1]
-        candidate_counts = [12] if world == 1 else [7, 5]
         request_counts = [3] if world == 1 else [2, 1]
         ranks = [
             {
@@ -142,7 +141,7 @@ def _build_permutation_report():
                 "final_global_equal": 12,
                 "final_total_available": 12,
                 "final_global_keep": 3,
-                "final_candidate_count": candidate_counts[rank],
+                "final_candidate_count": next_counts[rank],
                 "final_request_count": request_counts[rank],
                 "next_frontier_size": next_counts[rank],
                 "frontier_snapshot": f"frontier-rank-{rank}.bin",
@@ -625,6 +624,7 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
             "duplicate_pid",
             "duplicate_uuid",
             "rank_did_no_work",
+            "history_count_uses_eligible",
             "session_not_reused",
             "winner_mismatch",
             "smoke_not_reused",
@@ -663,6 +663,9 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
                     case["calls"][0]["rank_evidence"][1]["gpu_uuid"] = case["calls"][0]["rank_evidence"][0]["gpu_uuid"]
                 elif mutation == "rank_did_no_work":
                     rank["generated"] = 0
+                elif mutation == "history_count_uses_eligible":
+                    for evidence in case["calls"][0]["rank_evidence"]:
+                        evidence["final_candidate_count"] = evidence["final_total_available"]
                 elif mutation == "session_not_reused":
                     case["calls"][1]["session_reused"] = False
                 elif mutation == "winner_mismatch":

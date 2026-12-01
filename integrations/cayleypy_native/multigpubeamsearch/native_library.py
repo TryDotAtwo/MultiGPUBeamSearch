@@ -12,8 +12,11 @@ import subprocess
 import sys
 
 from .backend import child_environment, run_process
-from .build import (_validate_index_sort, configure_command, discover_nccl, file_sha256, prerequisites, source_digest,
-                    toolchain_identity, validate_runner)
+from .build import (
+    _validate_acceptance_rank_trace, _validate_index_sort, acceptance_rank_trace_identity,
+    configure_command, discover_nccl, file_sha256, prerequisites, source_digest,
+    toolchain_identity, validate_runner,
+)
 from .errors import NativeBackendError, NativeUnavailable
 from .rust_control import worker_executable
 
@@ -76,6 +79,8 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
     run_dir.mkdir(parents=True, exist_ok=True)
     metadata = validate_runner(runner, contract, model.backend, tuple(architectures))
     _validate_index_sort(metadata, options.experimental_index_sort)
+    trace = acceptance_rank_trace_identity() is not None
+    _validate_acceptance_rank_trace(metadata, trace)
     resolved_backend = metadata.get('inference_backend')
     if (metadata != runner_metadata or resolved_backend not in ('cutlass', 'libtorch')
             or options.inference_backend not in ('auto', resolved_backend)):
@@ -102,12 +107,11 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
                          torch=metadata.get('torch'))
     if options.experimental_index_sort:
         specification['experimental_index_sort'] = True
+    untraced_specification = dict(specification)
+    if trace:
+        specification['acceptance_rank_trace'] = True
 
-    def validated():
-        try:
-            receipt = json.loads(sidecar.read_text(encoding='utf-8'))
-        except (OSError, ValueError) as error:
-            raise NativeBackendError(f'native library metadata is missing or invalid: {error}') from error
+    def validated(receipt):
         if not isinstance(receipt, dict) or receipt.get('schema_version') != 1 or receipt.get('specification') != specification:
             raise NativeBackendError('native library metadata does not match the requested build')
         if not library.is_file() or receipt.get('library_sha256') != file_sha256(library):
@@ -118,16 +122,32 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
             raise NativeBackendError('native library or worker changed during ABI inspection')
         return library, receipt
 
-    if sidecar.exists():
-        return validated()
+    def cached():
+        try:
+            receipt = json.loads(sidecar.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as error:
+            raise NativeBackendError(f'native library metadata is missing or invalid: {error}') from error
+        # Earlier versions configured even trace-enabled runner builds with
+        # tracing OFF for the library. Rebuild exactly that old specification.
+        if (trace and isinstance(receipt, dict) and receipt.get('schema_version') == 1
+                and receipt.get('specification') == untraced_specification):
+            return None
+        return validated(receipt)
+
+    result = cached()
+    if result is not None:
+        return result
     lock = build_dir / '.native-library.lock'
     try:
         lock.mkdir()
     except FileExistsError as error:
         raise NativeBackendError(f'native library build is already active or has a retained lock: {lock}') from error
     try:
-        if sidecar.exists():
-            return validated()
+        result = cached()
+        if result is not None:
+            return result
         env = child_environment((), run_dir)
         env['CXX'], env['CUDACXX'] = programs['cxx'], programs['nvcc']
         env['TORCH_CUDA_ARCH_LIST'] = ';'.join(f'{sm // 10}.{sm % 10}' for sm in metadata['cuda_architectures'])
@@ -135,7 +155,8 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
                                       contract, model.backend, tuple(metadata['cuda_architectures']), programs,
                                       nccl=metadata['nccl'], inference_backend=resolved_backend,
                                       calibration=bool(metadata.get('calibration_binary_name')),
-                                      experimental_index_sort=options.experimental_index_sort),
+                                      experimental_index_sort=options.experimental_index_sort,
+                                      acceptance_rank_trace=trace),
                     cwd=run_dir, env=env, timeout=options.build_timeout_seconds,
                     log_path=run_dir / 'native-library-configure.log')
         run_process([programs['cmake'], '--build', str(build_dir), '--target', target,
@@ -151,6 +172,6 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
         temporary = build_dir / 'native-library-build.json.tmp'
         temporary.write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
         temporary.replace(sidecar)
-        return validated()
+        return validated(receipt)
     finally:
         lock.rmdir()

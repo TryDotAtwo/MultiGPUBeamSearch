@@ -23,23 +23,25 @@ from permutation_acceptance import (
 )
 
 
-def _trace(rank: int, *, pid: int, gpu_uuid: str, run_id="run-42", case_id="permutation-saturated-b3", call_id=2):
+def _trace(rank: int, *, pid: int, gpu_uuid: str, run_id="run-42",
+           case_id="permutation-saturated-b3", call_id=2, world_size=2):
+    retained = 3 if world_size == 1 else (2 if rank == 0 else 1)
     fields = {
         "source_sha": "a" * 40,
         "wheel_sha256": "b" * 64,
         "build_key": "c" * 64,
         "binary_sha256": "d" * 64,
         "run_id": run_id, "case_id": case_id, "call_id": call_id,
-        "rank": rank, "world_size": 2, "depth": 1, "pid": pid,
+        "rank": rank, "world_size": world_size, "depth": 1, "pid": pid,
         "gpu_uuid": gpu_uuid, "shard_count": 64,
         "frontier_size": 2 if rank == 0 else 1,
         "generated": 32 if rank == 0 else 16,
         "stream3_unique": 11 if rank == 0 else 7,
         "final_global_less": 0, "final_global_equal": 19,
         "final_total_available": 19, "final_global_keep": 3,
-        "final_candidate_count": 11 if rank == 0 else 8,
-        "final_request_count": 2 if rank == 0 else 1,
-        "next_frontier_size": 2 if rank == 0 else 1,
+        "final_candidate_count": retained,
+        "final_request_count": retained,
+        "next_frontier_size": retained,
         "frontier_snapshot": f"/tmp/acceptance_frontier_call_2_rank_{rank}.bin",
     }
     return "depth_flow_trace " + " ".join(f"{key}={value}" for key, value in fields.items())
@@ -148,6 +150,16 @@ class PermutationAcceptanceTests(unittest.TestCase):
         self.assertEqual(tuple(row["rank"] for row in rows), (0, 1))
         self.assertEqual(tuple(row["gpu_uuid"] for row in rows), ("0" * 32, "1" * 32))
 
+    def test_single_rank_trace_distinguishes_eligible_and_retained(self):
+        log = _trace(0, pid=1001, gpu_uuid="0" * 32, world_size=1)
+        arguments = dict(run_id="run-42", case_id="permutation-saturated-b3",
+                         call_id=2, world_size=1, depth=1, beam_width=3)
+        row, = validate_depth_flow_trace(log, **arguments)
+        self.assertEqual(row["final_total_available"], 19)
+        self.assertEqual(row["final_candidate_count"], 3)
+        with self.assertRaisesRegex(ValueError, "saturated"):
+            validate_depth_flow_trace(log.replace("final_global_equal=19", "final_global_equal=0"), **arguments)
+
     def test_trace_rejects_missing_rank_duplicate_identity_and_wrong_run(self):
         rows = (
             _trace(0, pid=1001, gpu_uuid="0" * 32),
@@ -160,7 +172,7 @@ class PermutationAcceptanceTests(unittest.TestCase):
             "\n".join((rows[0], rows[1].replace("run_id=run-42", "run_id=foreign"))),
             "\n".join((rows[0], rows[1].replace("final_global_keep=3", "final_global_keep=2"))),
             "\n".join((rows[0], rows[1].replace("final_global_equal=19", "final_global_equal=3"))),
-            "\n".join((rows[0], rows[1].replace("final_candidate_count=8", "final_candidate_count=2"))),
+            "\n".join((rows[0], rows[1].replace("final_candidate_count=1", "final_candidate_count=17"))),
         )
         for log in cases:
             with self.subTest(log=log):
@@ -177,7 +189,7 @@ class PermutationAcceptanceTests(unittest.TestCase):
             "MGBS_ACCEPTANCE_CASE_ID", "MGBS_ACCEPTANCE_SOURCE_SHA",
             "MGBS_ACCEPTANCE_WHEEL_SHA256", "MGBS_ACCEPTANCE_BUILD_KEY",
             "MGBS_ACCEPTANCE_BINARY_SHA256", "cudaGetDevice(&active_cuda_device)",
-            "cudaDeviceGetUuid(&active_cuda_uuid", "frontier_snapshot=", "std::cout.flush()",
+            "cudaGetDeviceProperties(&active_cuda_properties", "active_cuda_properties.uuid.bytes", "frontier_snapshot=", "std::cout.flush()",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, source)

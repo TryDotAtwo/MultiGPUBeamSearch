@@ -5110,11 +5110,11 @@ int run_production_runner(int argc, char** argv) {
             acceptance_binary_sha256 = required_trace_value("MGBS_ACCEPTANCE_BINARY_SHA256");
             int active_cuda_device = -1;
             BEAM_CUDA_CHECK(cudaGetDevice(&active_cuda_device));
-            cudaUUID_t active_cuda_uuid{};
-            BEAM_CUDA_CHECK(cudaDeviceGetUuid(&active_cuda_uuid, active_cuda_device));
+            cudaDeviceProp active_cuda_properties{};
+            BEAM_CUDA_CHECK(cudaGetDeviceProperties(&active_cuda_properties, active_cuda_device));
             std::ostringstream uuid_text;
             uuid_text << std::hex << std::setfill('0');
-            for (const auto byte : active_cuda_uuid.bytes) {
+            for (const auto byte : active_cuda_properties.uuid.bytes) {
                 uuid_text << std::setw(2) << static_cast<unsigned int>(static_cast<unsigned char>(byte));
             }
             acceptance_gpu_uuid = uuid_text.str();

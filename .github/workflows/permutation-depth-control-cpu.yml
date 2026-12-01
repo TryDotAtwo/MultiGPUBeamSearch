@@ -2,6 +2,11 @@ name: Permutation depth control CPU validation
 
 on:
   workflow_dispatch:
+    inputs:
+      compile_trace:
+        description: Compile the opt-in permutation trace on hosted Linux without a GPU
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -66,5 +71,62 @@ jobs:
         with:
           name: permutation-depth-control-cpu-validation
           path: test_results/refactor_20261118/permutation-depth-control
+          if-no-files-found: ignore
+          retention-days: 7
+
+  trace-cuda:
+    if: github.event_name == 'workflow_dispatch' && inputs.compile_trace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CUDA_HOME: /usr/local/cuda-12.8
+      RESULT_DIR: test_results/permutation-depth-control
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install CUDA compiler and headers
+        shell: bash
+        run: |
+          keyring="$RUNNER_TEMP/cuda-keyring.deb"
+          curl --fail --silent --show-error --location --retry 3 --output "$keyring" \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$keyring"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8
+      - name: Check out NCCL header sources
+        uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/nccl
+          ref: 593de54e52679b51428571c13271e2ea9f91b1b1 # v2.27.7-1
+          path: .nccl
+          persist-credentials: false
+      - name: Compile the instrumented dispatcher and resident library source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RESULT_DIR"
+          log="$RESULT_DIR/cuda-trace-compile.log"
+          nccl_build="$RUNNER_TEMP/nccl-headers"
+          make -C .nccl/src BUILDDIR="$nccl_build" "$nccl_build/include/nccl.h" 2>&1 | tee "$log"
+          nvcc="$CUDA_HOME/bin/nvcc"
+          "$nvcc" --version | tee -a "$log"
+          flags=(
+            -std=c++17 -arch=sm_86 --expt-relaxed-constexpr
+            -DBEAM_ENABLE_DEBUG=1 -DBEAM_DEBUG_DEPTH_FLOW_TRACE=1
+            -I src -I cuda -I native -I "$nccl_build/include" -I "$CUDA_HOME/include/cccl"
+            -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128
+            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=7
+          )
+          "$nvcc" "${flags[@]}" -c cuda/dispatcher.cu -o "$RUNNER_TEMP/dispatcher.o" 2>&1 | tee -a "$log"
+          "$nvcc" "${flags[@]}" -DBEAM_NATIVE_SHARED=1 -c tools/production_runner.cu \
+            -o "$RUNNER_TEMP/native_runner.o" 2>&1 | tee -a "$log"
+      - name: Upload compiler log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: permutation-depth-trace-compile
+          path: test_results/permutation-depth-control/cuda-trace-compile.log
           if-no-files-found: ignore
           retention-days: 7

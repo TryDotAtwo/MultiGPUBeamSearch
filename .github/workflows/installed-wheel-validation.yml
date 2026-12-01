@@ -244,7 +244,7 @@ jobs:
             fi
             exit "$status"
           fi
-      - name: Verify vendored source headers invalidate the installed native fingerprint
+      - name: Verify installed native build provenance
         id: vendor_source_fingerprint
         run: |
           set -o pipefail
@@ -252,7 +252,8 @@ jobs:
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"
           env -u PYTHONPATH python -m pytest -vv \
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_build.py" \
-            -k 'vendored_headers or native_source_bundle' > "${RUNNER_TEMP}/mgbs-private-fingerprint-test.log" 2>&1
+            -k 'vendored_headers or native_source_bundle or native_resident_library_rebuilds_legacy_acceptance_trace' \
+            2>&1 | tee "${RUNNER_TEMP}/mgbs-private-fingerprint-test.log"
       - name: Check Rust serde output against the shared CNOT event fixture
         if: inputs.suite != 'permutation'
         id: event_serde
@@ -331,6 +332,11 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"
           env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_permutation_acceptance.py" -v
+          if [[ "$SUITE" == permutation ]]; then
+            env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_verify_cnot_gpu_pair.py" \
+              VerifyCnotGpuPairTests.test_receipt_binds_saturated_permutation_report_and_parity \
+              VerifyCnotGpuPairTests.test_rejects_foreign_or_incomplete_saturated_permutation_evidence
+          fi
           if [[ "$SUITE" == permutation ]]; then
             bundle="$RUNNER_TEMP/mgbs-permutation-wheel-bundle"
             mkdir "$bundle"

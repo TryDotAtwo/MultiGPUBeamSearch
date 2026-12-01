@@ -256,3 +256,68 @@ def test_build_prerequisites_do_not_download_missing_source(tmp_path):
     with pytest.raises(NativeUnavailable, match="source_dir"):
         prerequisites(NativeOptions(source_dir=tmp_path, cache_dir=tmp_path / "cache"))
     assert list(tmp_path.iterdir()) == []
+
+def test_native_resident_library_rebuilds_legacy_acceptance_trace(tmp_path, monkeypatch):
+    from multigpubeamsearch import native_library
+    from multigpubeamsearch.options import NativeOptions
+
+    directory = tmp_path / "cmake"
+    directory.mkdir()
+    (directory / "CMakeCache.txt").touch()
+    runner = directory / "production_runner"
+    runner.write_bytes(b"runner")
+    worker = tmp_path / "worker"
+    worker.write_bytes(b"worker")
+    library = directory / "libbeam_native.so"
+    graph = contract()
+    model = SimpleNamespace(backend="mlp")
+    options = NativeOptions(source_dir=tmp_path, cutlass_dir=tmp_path, cache_dir=tmp_path)
+    metadata = dict(
+        build_key="a" * 64, binary_sha256=file_sha256(runner), inference_backend="cutlass",
+        shape=shape_contract(graph), cuda_architectures=[86], source_digest="source",
+        cutlass_digest="cutlass", toolchain={"identity": "test"},
+        nccl={"include_dir": "nccl-header", "library": "nccl-library"},
+    )
+    programs = dict(cmake="cmake", cxx="c++", nvcc="nvcc")
+    monkeypatch.setattr(native_library, "validate_runner", lambda *args: metadata)
+    monkeypatch.setattr(native_library, "prerequisites", lambda *args: programs)
+    monkeypatch.setattr(native_library, "worker_executable", lambda: worker)
+    monkeypatch.setattr(native_library, "_check_inputs", lambda *args: None)
+    monkeypatch.setattr(native_library, "_inspect", lambda *args: {"abi_version": 1})
+
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if "--build" in command:
+            assert command[command.index("--target") + 1] == "beam_native"
+            library.write_bytes(str(commands[-2]).encode())
+
+    monkeypatch.setattr(native_library, "run_process", run)
+
+    def ensure():
+        return native_library.ensure_native_library(
+            graph, model, options, (86,), tmp_path / "logs", runner, metadata,
+        )
+
+    cached_path, earlier = ensure()
+    assert cached_path == library
+    assert "-DBEAM_DEBUG_DEPTH_FLOW_TRACE=OFF" in commands[0]
+    assert "acceptance_rank_trace" not in earlier["specification"]
+    assert ensure()[1] == earlier
+    assert len(commands) == 2
+
+    monkeypatch.setenv("MGBS_ACCEPTANCE_RANK_TRACE", "1")
+    monkeypatch.setenv("MGBS_ACCEPTANCE_RUN_ID", "installed-build")
+    monkeypatch.setenv("MGBS_ACCEPTANCE_CASE_ID", "strict-resident")
+    monkeypatch.setenv("MGBS_ACCEPTANCE_SOURCE_SHA", "b" * 40)
+    monkeypatch.setenv("MGBS_ACCEPTANCE_WHEEL_SHA256", "c" * 64)
+    with pytest.raises(NativeBackendError, match="rank.trace"):
+        ensure()
+    metadata["acceptance_rank_trace"] = True
+    _, traced = ensure()
+    assert "-DBEAM_DEBUG_DEPTH_FLOW_TRACE=ON" in commands[2]
+    assert traced["specification"]["acceptance_rank_trace"] is True
+    assert traced["library_sha256"] != earlier["library_sha256"]
+    assert ensure()[1] == traced and len(commands) == 4
+

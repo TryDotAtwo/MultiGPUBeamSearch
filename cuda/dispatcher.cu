@@ -5227,6 +5227,37 @@ FinalizeDepthState finalize_depth_single_gpu(
         return result;
     }
 
+#if BEAM_DEBUG_DEPTH_FLOW_TRACE
+    const char* acceptance_trace = std::getenv("MGBS_ACCEPTANCE_RANK_TRACE");
+    if (acceptance_trace != nullptr && std::strcmp(acceptance_trace, "1") == 0) {
+        // Count the same pre-cut score ranges as the multi-rank branch. The
+        // regular filter overwrites this scratch before committing any history.
+        const auto count_phase = [&](std::uint32_t phase) {
+            auto* counter = memory.final.final_candidate_count;
+            final_count_score_phase_cuda(
+                memory.streams.survivor_shard,
+                memory.streams.clean_count,
+                memory.final.final_keep_flags,
+                memory.final.final_block_counts,
+                memory.final.final_block_offsets,
+                counter,
+                final_threshold,
+                phase,
+                plan.storage_shard_count,
+                plan.config.shard_capacity_candidates,
+                plan.config.stream4_batch_candidates,
+                streams.stream3);
+            check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize single-rank trace count");
+            std::uint32_t count = 0;
+            check_cuda(cudaMemcpy(&count, counter, sizeof(count), cudaMemcpyDeviceToHost),
+                "cudaMemcpy single-rank trace count");
+            return count;
+        };
+        result.final_global_less = count_phase(0U);
+        result.final_global_equal = count_phase(1U);
+        result.final_total_available = result.final_global_less + result.final_global_equal;
+    }
+#endif
 #if BEAM_DEBUG_STREAM_TIMING
     record_timing_start(streams.stream3, "cudaEventRecord final filter timing start");
 #endif

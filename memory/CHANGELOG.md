@@ -1,3 +1,8 @@
+## 2026-12-01 - Preserve strict tracing in the resident CUDA library
+
+- Bind the resident shared-library configure flag and cache receipt to the verified runner's acceptance trace mode. Rebuild an exact legacy trace-enabled runner library that was previously configured without instrumentation.
+- Read the active GPU UUID through CUDA Runtime device properties. In strict single-rank traces, measure pre-cut eligible counts separately from the records retained for history, matching the two-rank proof.
+
 ## 2026-12-01 - Correct strict permutation runner admission
 
 - Use the module-level regex implementation when validating build and runner digests before launch. The installed prepared-runner regression binds the same acceptance identity to both solve ranks and verifies that the planner receives none of the acceptance trace environment.

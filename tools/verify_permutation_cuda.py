@@ -231,10 +231,6 @@ def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_
                     raise AssertionError("the global winner count differs from the requested B=3")
                 if [int(row["next_frontier_size"]) for row in rows] != [len(frontier) for frontier in expected.frontier_by_rank]:
                     raise AssertionError("rank-local winner counts differ from the CPU partition")
-                if sum(int(row["final_candidate_count"]) for row in rows) != expected.eligible_distinct:
-                    raise AssertionError("rank candidate counts differ from the independent CPU dedup oracle")
-                if sum(int(row["final_request_count"]) for row in rows) != 3:
-                    raise AssertionError("rank final requests do not sum to the exact B=3 global cutoff")
                 if [int(row["frontier_size"]) for row in rows] != list(expected.input_counts):
                     raise AssertionError("rank input counts differ from the CPU frontier partition")
                 if [int(row["generated"]) for row in rows] != [count * contract.move_count for count in expected.input_counts]:

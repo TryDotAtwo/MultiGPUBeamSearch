@@ -267,7 +267,7 @@ def validate_permutation_report(report, source_sha, wheel_sha, run_id):
             require(isinstance(rank_rows, list) and len(rank_rows) == expected_world,
                     f"{call_name}: per-rank trace evidence is incomplete")
             rank_pids, rank_uuids, rank_identity = [], [], []
-            rank_candidates = rank_requests = rank_kept = 0
+            rank_requests = rank_kept = 0
             for expected_rank, row in enumerate(rank_rows):
                 require(isinstance(row, dict), f"{call_name}: rank record is malformed")
                 require(
@@ -304,7 +304,10 @@ def validate_permutation_report(report, source_sha, wheel_sha, run_id):
                     and bool(row["frontier_snapshot"]),
                     f"{call_name}: rank {expected_rank} has no frontier snapshot evidence",
                 )
-                rank_candidates += row["final_candidate_count"]
+                require(
+                    row["final_candidate_count"] == row["next_frontier_size"],
+                    f"{call_name}: rank {expected_rank} history count differs from retained frontier",
+                )
                 rank_requests += row["final_request_count"]
                 rank_kept += row["next_frontier_size"]
             require(
@@ -314,7 +317,7 @@ def validate_permutation_report(report, source_sha, wheel_sha, run_id):
                 f"{call_name}: rank records do not prove distinct processes and GPUs",
             )
             require(
-                rank_candidates == eligible and rank_requests == 3 and rank_kept == 3,
+                rank_requests == 3 and rank_kept == 3,
                 f"{call_name}: per-rank counts do not match the exact global cutoff",
             )
             if prior_call_identity is None:

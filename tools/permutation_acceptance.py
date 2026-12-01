@@ -538,10 +538,10 @@ def validate_depth_flow_trace(
     equal = int(rows[0]["final_global_equal"])
     available = int(rows[0]["final_total_available"])
     keep = int(rows[0]["final_global_keep"])
-    if less != 0 or equal <= beam_width or available <= beam_width or keep != beam_width:
+    if less != 0 or equal <= beam_width or available != less + equal or keep != beam_width:
         raise ValueError("depth is not an exact, saturated equal-score global cutoff")
-    if sum(int(row["final_candidate_count"]) for row in rows) != available:
-        raise ValueError("rank candidate counts do not sum to the global deduplicated input")
+    if any(row["final_candidate_count"] != row["next_frontier_size"] for row in rows):
+        raise ValueError("rank history count differs from retained frontier")
     if sum(int(row["final_request_count"]) for row in rows) != keep:
         raise ValueError("rank final requests do not sum to the exact global beam width")
     if sum(int(row["next_frontier_size"]) for row in rows) != beam_width:
