@@ -14,6 +14,7 @@ from pathlib import Path
 import cayleypy as cp
 import torch
 from multigpubeamsearch import NativeModel, NativeOptions, NativeSession, beam_search
+from multigpubeamsearch.bootstrap import prepare_sources
 from multigpubeamsearch.contracts import GraphContract
 from multigpubeamsearch.models import prepare_model
 from multigpubeamsearch.results import resolve_move_path
@@ -310,7 +311,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture-only", action="store_true",
                         help="check both models through the installed wheel on CPU")
-    parser.add_argument("--source-dir", type=Path)
+    parser.add_argument("--source-dir", type=Path,
+                        help="optional checkout override; defaults to verified native sources in the wheel")
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--cutlass-dir", type=Path,
                         help="verified, pinned CUTLASS source prepared before the GPU smoke")
@@ -320,7 +322,7 @@ def main():
     parser.add_argument("--acceptance-run-id")
     args = parser.parse_args()
     if not args.fixture_only:
-        for name in ("source_dir", "cutlass_dir", "output", "source_sha", "wheel_sha256", "acceptance_run_id"):
+        for name in ("cutlass_dir", "output", "source_sha", "wheel_sha256", "acceptance_run_id"):
             if getattr(args, name) is None:
                 parser.error(f"--{name.replace('_', '-')} is required unless --fixture-only is set")
         if re.fullmatch(r"[0-9a-f]{40}", args.source_sha) is None:
@@ -367,19 +369,20 @@ def main():
                   f"artifact_sha256={prepared.artifact_hash}")
         return
 
+    cutlass_dir = args.cutlass_dir.resolve()
+    selected_sources = prepare_sources(NativeOptions(source_dir=args.source_dir, cutlass_dir=cutlass_dir))
+    source_dir = selected_sources.source_dir.resolve()
+    cache_dir = args.cache_dir.resolve()
+
     reports = [
-        run_layout(graph, contract, model, args.source_dir.resolve(), args.cache_dir.resolve(),
-                   args.cutlass_dir.resolve(), (0,), exact, scramble),
-        run_layout(graph, contract, model, args.source_dir.resolve(), args.cache_dir.resolve(),
-                   args.cutlass_dir.resolve(), (0, 1), exact, scramble),
+        run_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, (0,), exact, scramble),
+        run_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, (0, 1), exact, scramble),
     ]
     saturated_reports = [
-        run_saturated_layout(saturated_graph, saturated_contract, saturated_model, args.source_dir.resolve(),
-                             args.cache_dir.resolve(), args.cutlass_dir.resolve(), (0,), saturated,
+        run_saturated_layout(saturated_graph, saturated_contract, saturated_model, source_dir, cache_dir, cutlass_dir, (0,), saturated,
                              source_sha=args.source_sha, wheel_sha256=args.wheel_sha256,
                              run_id=args.acceptance_run_id),
-        run_saturated_layout(saturated_graph, saturated_contract, saturated_model, args.source_dir.resolve(),
-                             args.cache_dir.resolve(), args.cutlass_dir.resolve(), (0, 1), saturated,
+        run_saturated_layout(saturated_graph, saturated_contract, saturated_model, source_dir, cache_dir, cutlass_dir, (0, 1), saturated,
                              source_sha=args.source_sha, wheel_sha256=args.wheel_sha256,
                              run_id=args.acceptance_run_id),
     ]

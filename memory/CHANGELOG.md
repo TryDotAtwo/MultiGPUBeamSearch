@@ -1,3 +1,8 @@
+## 2026-12-01 - Stage an installed-wheel CUDA permutation candidate
+
+- Publish the tested Linux wheel with the standalone permutation verifier and its exact source revision. The launcher binds the wheel SHA-256, installs it into a fresh venv and uses its bundled native sources.
+- Run the standalone launcher's CPU fixture mode on hosted Linux before publishing. GPU mode writes the paired 1/2-GPU report under `test_results/` and takes an explicit CUTLASS directory on the authorized host. It does not require private CNOT sources, models, or receipts.
+
 ## 2026-12-01 - Validate installed permutation fixtures before CUDA
 
 - Generate the synthetic FP16 input matrix from graph geometry. The saturated LRX(5) case previously wrote LRX(4)-sized weights.

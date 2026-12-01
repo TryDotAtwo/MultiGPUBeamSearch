@@ -45,6 +45,7 @@ on:
       - CMakeLists.txt
       - tools/production_runner.cu
       - tools/verify_permutation_cuda.py
+      - tools/run_permutation_wheel.sh
       - tools/vast_cnot_gpu_acceptance.sh
       - tools/permutation_acceptance.py
       - tools/test_permutation_acceptance.py
@@ -310,12 +311,33 @@ jobs:
       - name: Verify saturated permutation fixtures with the installed wheel on CPU
         if: always() && steps.wheel_smoke.outcome == 'success'
         id: permutation_acceptance_cpu
+        env:
+          SUITE: ${{ inputs.suite }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"
           env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_permutation_acceptance.py" -v
-          env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/verify_permutation_cuda.py" --fixture-only \
-            --cache-dir "$RUNNER_TEMP/mgbs-permutation-fixtures"
+          if [[ "$SUITE" == permutation ]]; then
+            bundle="$RUNNER_TEMP/mgbs-permutation-wheel-bundle"
+            mkdir "$bundle"
+            cp "$RUNNER_TEMP/mgbs-wheel-dist"/multigpubeamsearch-*.whl "$bundle/"
+            cp "$GITHUB_WORKSPACE"/tools/{run_permutation_wheel.sh,verify_permutation_cuda.py,permutation_acceptance.py} "$bundle/"
+            printf '%s\n' "$GITHUB_SHA" > "$bundle/source.sha"
+            sha256sum "$bundle"/multigpubeamsearch-*.whl | cut -d' ' -f1 > "$bundle/wheel.sha256"
+            bash "$bundle/run_permutation_wheel.sh" "$RUNNER_TEMP/mgbs-permutation-fixtures" \
+              "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --fixture-only
+          else
+            env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/verify_permutation_cuda.py" --fixture-only \
+              --cache-dir "$RUNNER_TEMP/mgbs-permutation-fixtures"
+          fi
+      - name: Upload the tested standalone permutation wheel
+        if: inputs.suite == 'permutation' && steps.permutation_acceptance_cpu.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: permutation-wheel-${{ github.sha }}
+          path: ${{ runner.temp }}/mgbs-permutation-wheel-bundle/
+          if-no-files-found: error
+          retention-days: 14
       - name: Verify the installed wheel packages CUDA identity helper
         id: wheel_gpu_identity
         working-directory: ${{ runner.temp }}
