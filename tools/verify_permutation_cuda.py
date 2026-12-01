@@ -320,7 +320,7 @@ def main():
     mode.add_argument("--fixture-only", action="store_true",
                       help="check both models through the installed wheel on CPU")
     mode.add_argument("--compile-sm86", action="store_true",
-                      help="compile the installed CUTLASS runner and inspect its Rust ABI without a GPU")
+                      help="compile the installed RTX 3060 runner, calibration helper and Rust ABI without a GPU")
     parser.add_argument("--source-dir", type=Path,
                         help="optional checkout override; defaults to verified native sources in the wheel")
     parser.add_argument("--cache-dir", type=Path, required=True)
@@ -380,25 +380,44 @@ def main():
         return
 
     if args.compile_sm86:
-        from multigpubeamsearch.build import ensure_runner
+        from unittest.mock import patch
+
+        from multigpubeamsearch.backend import prepare_runtime
         from multigpubeamsearch.native_library import ensure_native_library
 
+        if torch.version.cuda != "12.8":
+            raise ValueError(f"sm86 compile requires CUDA Torch 12.8, got {torch.version.cuda}")
         run_dir = args.cache_dir / "sm86"
         run_dir.mkdir(parents=True)
         options = prepare_sources(NativeOptions(
             source_dir=args.source_dir, cutlass_dir=args.cutlass_dir, cache_dir=args.cache_dir,
-            inference_backend="cutlass", autotune=False,
         ))
         model = prepare_model(saturated_model, saturated_contract, options, run_dir)
-        runner, metadata = ensure_runner(saturated_contract, model, options, (86,), run_dir)
+        # Supply device properties on the CPU runner. The installed planner,
+        # CMake build, CUDA Torch and NCCL inputs are all used as shipped.
+        with (
+            patch.object(torch.cuda, "get_device_capability", return_value=(8, 6)),
+            patch.object(torch.cuda, "get_device_name", return_value="NVIDIA GeForce RTX 3060"),
+        ):
+            runtime = prepare_runtime(saturated_contract, model, options, run_dir, (0,))
+        metadata = runtime.build_metadata
+        helper = metadata.get("calibration_binary_name")
+        if (runtime.architectures != (86,) or metadata.get("inference_backend") != "cutlass"
+                or helper != "stream1_native_mlp_benchmark"):
+            raise AssertionError(f"unexpected RTX 3060 build {runtime.profile}, calibration helper {helper}")
         _, receipt = ensure_native_library(
-            saturated_contract, model, options, (86,), run_dir, runner, metadata
+            saturated_contract, model, options, runtime.architectures,
+            run_dir, runtime.runner, metadata,
         )
         print(json.dumps({
             "cuda_architectures": metadata["cuda_architectures"],
             "inference_backend": metadata["inference_backend"],
             "acceptance_rank_trace": metadata.get("acceptance_rank_trace", False),
             "runner_sha256": metadata["binary_sha256"],
+            "calibration_binary_name": helper,
+            "calibration_binary_sha256": metadata["calibration_binary_sha256"],
+            "torch": metadata["torch"]["version"],
+            "torch_cuda": metadata["torch"]["cuda"],
             "library_sha256": receipt["library_sha256"],
             "layout": receipt["layout"],
         }, sort_keys=True))

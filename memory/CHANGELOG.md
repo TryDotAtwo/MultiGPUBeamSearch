@@ -1,3 +1,7 @@
+## 2026-12-02 - Compile the default RTX 3060 path with CUDA Torch
+
+- Reuse the installed wheel sm86 job with the actual runtime builder and default autotuning. Supply only RTX 3060 device properties on the hosted CPU runner, compile the selected CUTLASS runner and its Torch calibration helper with CUDA 12.8, and inspect the real Rust-loaded CUDA ABI.
+
 ## 2026-12-02 - Report external rank cancellation after a successful child exit
 
 - Publish the shared failure marker if the Python signal handler interrupts an external Rust rank even when its child has already exited successfully. Preserve the signal return status and the first failure reported by any rank. Extend the installed CLI signal test to order the child and Rust thread exits before the Python cancellation.
