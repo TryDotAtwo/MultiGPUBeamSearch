@@ -302,6 +302,23 @@ impl PreparedLaunch {
         .map_err(Error::Message)?
         .command;
         let mut environment = self.environment;
+        // Bind the rank group to the same visibility snapshot used by the
+        // session identity. The rendezvous belongs to this group's first run.
+        let visible = crate::cluster::cuda_visibility(
+            &identity.devices,
+            identity.cuda_visible_devices.as_deref(),
+        )
+        .map_err(|error| Error::Message(error.to_string()))?;
+        environment.insert("CUDA_VISIBLE_DEVICES".into(), visible);
+        environment.remove("CUDA_DEVICE_ORDER");
+        if let Some(order) = &identity.cuda_device_order {
+            environment.insert("CUDA_DEVICE_ORDER".into(), order.clone());
+        }
+        let rendezvous = self.cwd.join("nccl-id.bin");
+        let rendezvous = rendezvous
+            .to_str()
+            .ok_or_else(|| Error::Message("prepared run directory is not UTF-8".into()))?;
+        environment.insert("BEAM_NCCL_ID_FILE".into(), rendezvous.into());
         environment.insert("BEAM_NATIVE_LIBRARY".into(), self.native_library);
         environment.insert(
             "BEAM_SOLVED_NEIGHBORHOOD_RADIUS".into(),

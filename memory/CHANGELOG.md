@@ -1,3 +1,7 @@
+## 2026-12-01 - Bind prepared permutation ranks in the Rust runtime
+
+- Derive CUDA visibility, device order and the NCCL rendezvous from the prepared session and its launch directory for both the Python API and the Rust CLI. Keep the rendezvous for the lifetime of the rank group. The installed-wheel fixture observes these values inside both rank processes, including a repeated request on the same workers.
+
 ## 2026-12-01 - Share permutation launch admission across Python and the Rust CLI
 
 - Use the Rust start-state decision and forward/touch depth budget in the installed Python API and prepared Rust launches. Skip worker and output-directory setup for an already solved start or zero-depth request. Apply the existing five-bit suffix packing limit to prepared jobs after depth clipping.

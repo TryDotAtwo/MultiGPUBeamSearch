@@ -1502,6 +1502,19 @@ def test_installed_real_resident_worker_binds_loaded_images(tmp_path, monkeypatc
         session.close()
 
 
+def _assert_prepared_rank_environment(job_dir, initial_dir, visible, order):
+    expected = {
+        "fixture_CUDA_VISIBLE_DEVICES": visible,
+        "fixture_CUDA_DEVICE_ORDER": order,
+        "fixture_BEAM_NCCL_ID_FILE": str(initial_dir / "nccl-id.bin"),
+    }
+    for rank in range(2):
+        log = (job_dir / f"resident-rank-{rank}.log").read_text(encoding="utf-8")
+        observed = dict(line.split("=", 1) for line in log.splitlines()
+                        if line.startswith("fixture_"))
+        assert observed == expected
+
+
 @pytest.mark.parametrize("receipt", [None, "valid", "missing", "wrong", "duplicate"])
 def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeypatch, receipt):
     from multigpubeamsearch import (
@@ -1552,6 +1565,16 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
         }, (86,),
     )
     monkeypatch.setenv("MGBS_TEST_PREPARED_RESIDENT", "1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-first,GPU-second")
+    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    child_environment = backend.child_environment
+
+    def stale_rank_environment(devices, run_dir, environ=None):
+        return dict(child_environment(devices, run_dir, environ),
+                    CUDA_VISIBLE_DEVICES="GPU-stale", CUDA_DEVICE_ORDER="stale",
+                    BEAM_NCCL_ID_FILE=str(tmp_path / "stale-id.bin"))
+
+    monkeypatch.setattr(backend, "child_environment", stale_rank_environment)
     if receipt is not None:
         # Exercise the configured binding protocol without a real CUTLASS model.
         monkeypatch.setattr(model_snapshot, "requires_mlp_host_binding", lambda *args: True)
@@ -1597,6 +1620,7 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
         )
 
     ranks = None
+    initial_dir = None
     with NativeSession(engine="rust"):
         if receipt in ("missing", "wrong", "duplicate"):
             problem = "missing" if receipt == "missing" else "invalid"
@@ -1621,9 +1645,12 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             assert session["reused"] is (index == 1)
             assert session["request_count"] == index + 1
             assert len(set(session["worker_pids"])) == 2
+            job_dir = Path(result.native_metadata["run_dir"])
             if ranks is None:
                 ranks = session["worker_pids"]
+                initial_dir = job_dir
             assert session["worker_pids"] == ranks
+            _assert_prepared_rank_environment(job_dir, initial_dir, "GPU-first,GPU-second", "<unset>")
     assert misleading_commands
     assert budgets
     assert all(budget["native_forward_depth_limit"] == 3
@@ -1662,6 +1689,8 @@ def test_installed_prepared_search_cli(tmp_path):
                 "native_library_sha256": digests["library_sha256"],
             },
             "devices": [0, 1],
+            "cuda_visible_devices": "GPU-second,GPU-first",
+            "cuda_device_order": "PCI_BUS_ID",
             "beam_width": 64,
             "max_steps": 5,
             "options": {
@@ -1677,6 +1706,9 @@ def test_installed_prepared_search_cli(tmp_path):
         "environment": {
             "MGBS_TEST_PREPARED_RESIDENT": "1",
             "MGBS_ACCEPTANCE_RANK_TRACE": "1",
+            "CUDA_VISIBLE_DEVICES": "GPU-stale",
+            "CUDA_DEVICE_ORDER": "stale",
+            "BEAM_NCCL_ID_FILE": str(tmp_path / "stale-id.bin"),
             "BEAM_SOLVE_BUCKET_MODE": "0",
             "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": "41",
         },
@@ -1693,7 +1725,9 @@ def test_installed_prepared_search_cli(tmp_path):
     completed = invoke(job)
     assert completed.returncode == 0, completed.stderr
     result = json.loads(completed.stdout)
-    outcome_path = Path(job["run_dir"]) / "native-outcome.json"
+    run_dir = Path(job["run_dir"])
+    _assert_prepared_rank_environment(run_dir, run_dir, "GPU-second,GPU-first", "PCI_BUS_ID")
+    outcome_path = run_dir / "native-outcome.json"
     durable = outcome_path.read_text(encoding="utf-8")
     assert result == json.loads(durable)
     assert result["path"] == [0]

@@ -175,6 +175,13 @@ int run_production_runner(int argc, char** argv) {
                 control->throw_if_cancelled();
             }
             std::ofstream log(std::filesystem::path(job.directory) / ("resident-rank-" + rank + ".log"));
+            if (prepared_fixture) {
+                for (const auto* name : {"CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
+                                         "BEAM_NCCL_ID_FILE"}) {
+                    const char* value = std::getenv(name);
+                    log << "fixture_" << name << '=' << (value ? value : "<unset>") << '\n';
+                }
+            }
             log << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << argv[3] << "\n";
             if (rank == "0")
                 log << "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m0\n";

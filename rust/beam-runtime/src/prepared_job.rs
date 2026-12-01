@@ -1,7 +1,7 @@
 //! File-based submission of one already prepared permutation search.
 use crate::{
     calibration::Environment,
-    cluster::{cuda_visibility, MAX_WORLD_SIZE},
+    cluster::MAX_WORLD_SIZE,
     search_session::{
         LaunchSpec, Outcome, PreparedLaunch, RequestedBeam, SearchSession, SessionIdentity,
     },
@@ -68,7 +68,7 @@ impl PreparedJob {
                 .ok_or_else(|| Error::Message("prepared executable path is not UTF-8".into()))
         }
 
-        let mut launch = LaunchSpec::Prepared(PreparedLaunch {
+        let launch = LaunchSpec::Prepared(PreparedLaunch {
             worker: executable_path(worker)?,
             native_library: executable_path(&self.native_library)?,
             requested_beam: self.requested_beam,
@@ -77,7 +77,7 @@ impl PreparedJob {
         })
         .into_launch(&self.identity, &self.start_state)?;
 
-        let mut run_dir = self.run_dir;
+        let run_dir = self.run_dir;
         if !launch.command.is_empty() {
             if !self.native_library.is_file() {
                 return Err(Error::Message(format!(
@@ -85,27 +85,8 @@ impl PreparedJob {
                     self.native_library.display()
                 )));
             }
-            let visible = cuda_visibility(
-                &self.identity.devices,
-                self.identity.cuda_visible_devices.as_deref(),
-            )
-            .map_err(|error| Error::Message(error.to_string()))?;
-            launch.environment.insert("CUDA_VISIBLE_DEVICES".into(), visible);
-            launch.environment.remove("CUDA_DEVICE_ORDER");
-            if let Some(order) = &self.identity.cuda_device_order {
-                launch.environment.insert("CUDA_DEVICE_ORDER".into(), order.clone());
-            }
-            // Each launch claims its own rendezvous, logs, and request directory.
+            // Each invocation claims a fresh directory for its rendezvous and results.
             fs::create_dir(&run_dir)?;
-            run_dir = run_dir.canonicalize()?;
-            let rendezvous = run_dir.join("nccl-id.bin");
-            let rendezvous = rendezvous
-                .to_str()
-                .ok_or_else(|| Error::Message("prepared run directory is not UTF-8".into()))?;
-            launch
-                .environment
-                .insert("BEAM_NCCL_ID_FILE".into(), rendezvous.into());
-            launch.cwd = run_dir.clone();
         }
         session.run(
             &self.identity,
