@@ -10,6 +10,7 @@ import re
 import shlex
 import signal
 import subprocess
+import tarfile
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -277,6 +278,42 @@ def remote_run(args, label, archive, archive_digest, sha, directory, work_deadli
                 run_error.add_note("Could not retrieve remote test results. See ssh.log.")
 
 
+def read_remote_result(directory, passed):
+    path = directory / "remote-results.tar.gz"
+    if not passed and not path.is_file():
+        return
+    with tarfile.open(path, "r:gz") as archive:
+        if not passed:
+            # These are fixture-owned logs. Read bounded tails without
+            # extracting any guest-supplied paths on the Actions runner.
+            for name in ("campaign-remote.log", "legacy/rank-0.log", "legacy/rank-1.log",
+                         "birth_aware/rank-0.log", "birth_aware/rank-1.log"):
+                try:
+                    member = archive.getmember("./" + name)
+                except KeyError:
+                    continue
+                if not member.isfile() or member.size > 2 * 1024 * 1024:
+                    continue
+                data = archive.extractfile(member).read()
+                print(name + ":\n" + "\n".join(
+                    data.decode("utf-8", errors="replace").splitlines()[-12:]))
+            return
+        member = archive.getmember("./result.json")
+        if not member.isfile() or member.size > 32768:
+            raise RuntimeError("unexpected remote fixture report")
+        report = json.load(archive.extractfile(member))
+    if report.get("status") != "passed" or report.get("frontier_scores_equal") is not True:
+        raise RuntimeError("the paired CUDA fixture did not pass")
+    summary = {key: value for key, value in report.items() if key != "runs"}
+    summary["runs"] = {
+        name: {**row, "layers": [{key: value for key, value in layer.items() if key != "selected"}
+                                 for layer in row["layers"]]}
+        for name, row in report["runs"].items()
+    }
+    write_report(directory, "physical-summary.json", summary)
+    print("Physical CUDA/NCCL result", json.dumps(summary), flush=True)
+
+
 def run(options, label):
     offer_id = positive_id(options.offer)
     max_rate = options.max_rate
@@ -339,7 +376,15 @@ def run(options, label):
                                  min(attempt_start + BOOT_SECONDS, deadline - DESTROY_SECONDS), directory)
             receipt["observed_hourly_rate_usd"] = str(rate)
             write_report(directory, "campaign.json", receipt)
-            remote_run(args, label, options.source, archive_digest, sha, directory, deadline - DESTROY_SECONDS)
+            try:
+                remote_run(args, label, options.source, archive_digest, sha, directory, deadline - DESTROY_SECONDS)
+            except Exception as error:
+                try:
+                    read_remote_result(directory, passed=False)
+                except (OSError, tarfile.TarError) as diagnostics:
+                    error.add_note(f"Cannot read remote diagnostics: {diagnostics}")
+                raise
+            read_remote_result(directory, passed=True)
             receipt["test_state"] = "passed"
     except BaseException as error:
         run_error = error
