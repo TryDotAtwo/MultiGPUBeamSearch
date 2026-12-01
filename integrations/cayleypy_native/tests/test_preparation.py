@@ -75,7 +75,7 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
 
 
 
-@pytest.mark.parametrize("pipeline_phase", [None, "component_calibrated", "diagnostic_only"])
+@pytest.mark.parametrize("pipeline_phase", [None, "component_calibrated", "diagnostic_only", "maximum"])
 def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     configured, monkeypatch, tmp_path, pipeline_phase,
 ):
@@ -86,7 +86,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     from multigpubeamsearch import beam_search, disable_native, enable_native
     from multigpubeamsearch import (
         autotune, backend, dispatch, inference_admission, local_launcher, maximum_beam,
-        persistent, pipeline_autotune, rust_control,
+        persistent, pipeline_autotune, rust_control, working_capacity,
     )
 
     if os.name != "posix":
@@ -103,6 +103,18 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     assert runtime_extension.FIXED_SOLVE_LAUNCH_VERSION == 1
     native_launch = runtime_extension.resolve_fixed_solve_launch
     rust_launches = []
+    maximum = pipeline_phase == "maximum"
+    rust_refinements = []
+    if maximum:
+        assert runtime_extension.MAXIMUM_REFINEMENT_VERSION == 1
+        native_refine = runtime_extension.refine_maximum_frontier
+
+        def observe_refinement(*args):
+            result = native_refine(*args)
+            rust_refinements.append(result)
+            return result
+
+        monkeypatch.setattr(runtime_extension, "refine_maximum_frontier", observe_refinement)
 
     def observe_rust_launch(request):
         response = native_launch(request)
@@ -160,19 +172,38 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
 
     search_options = prepared.options
     beam = 3
+    measures = []
+    admissions = []
     if pipeline_phase is not None:
-        beam = 11
-        search_options = replace(search_options, autotune=True, calibration_discover_capacity=True,
+        beam = "max" if maximum else 11
+        search_options = replace(search_options, autotune=True, calibration_discover_capacity=not maximum,
                                  report_calibration=False)
         metadata["calibration_binary_name"] = "stream1_native_mlp_benchmark"
 
         def measure(*args):
-            assert args[5] == beam
-            return dict(parent_batch=1, reserve_bytes=20, estimate={"median": .0001})
+            width = args[5]
+            if maximum:
+                parent_batch, reserve = (1, 20) if width == 1_048_576 else (2, 40)
+            else:
+                assert width == beam
+                parent_batch, reserve = 1, 20
+            report = dict(parent_batch=parent_batch, reserve_bytes=reserve,
+                          estimate={"median": .0001}, signature={"requested_beam_width": width})
+            measures.append(report)
+            return report
 
         def probe_capacity(*args, **kwargs):
+            env = args[3]
+            if maximum:
+                assert kwargs["working"]
+                batch = int(env["BEAM_ENSEMBLE_INFERENCE_MICRO"])
+                capacity = dict(effective_beam={1: 16, 2: 11}[batch],
+                                profile={"BEAM_B_MICRO": env["BEAM_B_MICRO"]},
+                                plans=({"used_bytes": 1}, {"used_bytes": 2}))
+                admissions.append(capacity)
+                return capacity
             # Run on a detached diagnostic environment and report a different width.
-            args[3]["BEAM_TEST_DIAGNOSTIC_MARKER"] = "1"
+            env["BEAM_TEST_DIAGNOSTIC_MARKER"] = "1"
             return dict(effective_beam=23, profile={"BEAM_TEST_DIAGNOSTIC_MARKER": "1"})
 
         def admit(contract, model, runtime, options, devices, width, run_dir, env, runner, calibration,
@@ -184,16 +215,29 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             return calibration, SimpleNamespace(close=lambda: None)
 
         def pipeline(contract, model, runtime, options, devices, width, run_dir, env, runner,
-                     calibration, *, planning_session):
-            assert width == beam
+                     calibration, *, planning_session=None):
+            assert width == 11
             assert env["BEAM_B_MICRO"] == "6"
-            return {"phase": pipeline_phase, "environment": {"BEAM_B_MICRO": "10"}}
+            if maximum:
+                assert calibration is measures[-1]
+                phase = "pipeline_measured"
+            else:
+                phase = pipeline_phase
+            return {"phase": phase, "environment": {"BEAM_B_MICRO": "10"}}
 
         monkeypatch.setattr(autotune, "tune_inference", measure)
         monkeypatch.setattr(maximum_beam, "capacity_seed", lambda data: data)
         monkeypatch.setattr(maximum_beam, "discover_capacity", probe_capacity)
         monkeypatch.setattr(inference_admission, "admit_inference", admit)
         monkeypatch.setattr(pipeline_autotune, "tune_downstream", pipeline)
+        if maximum:
+            def choose(capacity, downstream, calibration, cache, *, measure):
+                assert capacity is admissions[-1]
+                assert calibration is measures[-1]
+                assert isinstance(capacity["plans"], tuple)
+                return 7, downstream, {"test_working_width": 7}
+
+            monkeypatch.setattr(working_capacity, "choose_working_capacity", choose)
 
     search = dict(predictor=prepared.model, start_state=start, beam_width=beam, max_steps=1, return_path=True)
     direct = beam_search(graph, backend="native", native_options=search_options, **search)
@@ -207,18 +251,68 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         assert result.native_metadata["devices"] == [0, 1]
         assert result.native_metadata["worker_logs_complete"]
         assert len(result.native_metadata["worker_streams"]) == 4
-        assert result.native_metadata["effective_beam_width"] == beam
+        assert result.native_metadata["effective_beam_width"] == (7 if maximum else beam)
         assert result.native_metadata["execution_parameters"]["NATIVE_FORWARD_DEPTH"] == 1
         if pipeline_phase is not None:
-            selected = pipeline_phase == "component_calibrated"
+            selected = pipeline_phase in ("component_calibrated", "maximum")
             expected_rows = 10 if selected else 6
             microbatch = result.native_metadata["microbatch"]
             assert result.native_metadata["profile"]["pipeline_autotuned"] is selected
-            assert result.native_metadata["profile"]["maximum_beam"]["execution_width_changed"] is False
+            capacity = result.native_metadata["profile"]["maximum_beam"]
+            if maximum:
+                assert result.native_metadata["requested_beam_width"] == "max"
+                assert capacity["full_step_boundary_beam"] == 11
+                assert capacity["inference_refinement"] == [
+                    dict(beam=16, parent_batch=2, reserve_bytes=40, readmitted=True),
+                    dict(beam=11, parent_batch=2, reserve_bytes=40, readmitted=False),
+                ]
+            else:
+                assert capacity["execution_width_changed"] is False
             assert microbatch["configured_row_budget"] == expected_rows
             assert microbatch["derived_parent_batch"] == expected_rows // contract.move_count
             assert microbatch["derived_candidates_per_slot"] == (9 if selected else 6)
             assert result.native_metadata["execution_parameters"]["BEAM_B_MICRO"] == expected_rows
+
+    if maximum:
+        assert len(rust_refinements) == 2
+        assert not rust_launches
+        assert [row["signature"]["requested_beam_width"] for row in measures] == [1_048_576, 16, 11] * 2
+
+        with pytest.raises(RuntimeError, match="did not converge"):
+            maximum_beam.refine_maximum({}, {}, tune=forbidden, discover=forbidden, max_rounds=0)
+        limited_rounds = []
+
+        def new_reserve(width, index):
+            limited_rounds.append(("tune", width, index))
+            return dict(signature={"requested_beam_width": width}, parent_batch=1, reserve_bytes=21)
+
+        def smaller_width(report, index):
+            limited_rounds.append(("admit", report["reserve_bytes"], index))
+            return {"effective_beam": 15}
+
+        with pytest.raises(RuntimeError, match="did not converge"):
+            maximum_beam.refine_maximum({"effective_beam": 16}, {"parent_batch": 1, "reserve_bytes": 20},
+                                        tune=new_reserve, discover=smaller_width, max_rounds=1)
+        assert limited_rounds == [("tune", 16, 0), ("admit", 21, 0)]
+
+        with pytest.raises(ValueError, match="not bound to the exact frontier"):
+            missing_width = lambda width, index: {"signature": {"requested_beam_width": width + 1}}
+            maximum_beam.refine_maximum({"effective_beam": 16}, {}, tune=missing_width, discover=forbidden)
+        previous = dict(parent_batch=1, reserve_bytes=20)
+
+        def unverified(width, index):
+            return dict(signature={"requested_beam_width": width},
+                        rejected={"1": "GPU telemetry missing"})
+
+        with pytest.raises(RuntimeError, match="cannot confirm inference winner"):
+            maximum_beam.refine_maximum({"effective_beam": 16}, previous, tune=unverified, discover=forbidden)
+
+        def interrupted(*args):
+            raise KeyboardInterrupt("calibration cancelled")
+
+        with pytest.raises(KeyboardInterrupt, match="calibration cancelled"):
+            maximum_beam.refine_maximum({"effective_beam": 16}, previous, tune=interrupted, discover=forbidden)
+        return
 
     assert len(rust_launches) == 2
     for request, launch in rust_launches:

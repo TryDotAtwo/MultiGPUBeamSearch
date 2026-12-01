@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
+    result::Result as StdResult,
     sync::{atomic::AtomicBool, Arc},
     time::Instant,
 };
@@ -76,52 +77,153 @@ pub fn validate(request: &Request) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InferenceFootprint {
+    pub parent_batch: u64,
+    pub reserve_bytes: u64,
+}
+
+pub enum MaximumMeasurement<T> {
+    TelemetryRejected,
+    Ready {
+        report: T,
+        previous: InferenceFootprint,
+        chosen: InferenceFootprint,
+    },
+}
+
+pub enum MaximumRefinementError<E> {
+    Source(E),
+    TelemetryRejected,
+    DidNotConverge,
+}
+
+#[derive(Serialize)]
+pub struct InferenceRefinement {
+    pub beam: u64,
+    pub parent_batch: u64,
+    pub reserve_bytes: u64,
+    pub readmitted: bool,
+}
+
+pub struct MaximumRefinement<C, T> {
+    pub capacity: C,
+    pub calibration: T,
+    pub history: Vec<InferenceRefinement>,
+}
+
+/// Search for a fixed point using the caller's exact-width measurements.
+/// Report and capacity values stay with their respective caller.
+pub fn reconcile_maximum<C, T, E>(
+    mut capacity: C,
+    mut previous: T,
+    max_rounds: usize,
+    mut width: impl FnMut(&C) -> StdResult<u64, E>,
+    mut measure: impl FnMut(u64, usize, &T) -> StdResult<MaximumMeasurement<T>, E>,
+    mut readmit: impl FnMut(&T, usize) -> StdResult<C, E>,
+) -> StdResult<MaximumRefinement<C, T>, MaximumRefinementError<E>> {
+    use MaximumRefinementError as Failure;
+
+    let mut history = vec![];
+    for round in 0..max_rounds {
+        let beam = width(&capacity).map_err(Failure::Source)?;
+        let observation = measure(beam, round, &previous).map_err(Failure::Source)?;
+        let MaximumMeasurement::Ready {
+            report,
+            previous: old,
+            chosen,
+        } = observation
+        else {
+            return Err(Failure::TelemetryRejected);
+        };
+        let readmitted = chosen != old;
+        if readmitted {
+            capacity = readmit(&report, round).map_err(Failure::Source)?;
+        }
+        history.push(InferenceRefinement {
+            beam,
+            parent_batch: chosen.parent_batch,
+            reserve_bytes: chosen.reserve_bytes,
+            readmitted,
+        });
+        if width(&capacity).map_err(Failure::Source)? == beam {
+            return Ok(MaximumRefinement {
+                capacity,
+                calibration: report,
+                history,
+            });
+        }
+        previous = report;
+    }
+    Err(Failure::DidNotConverge)
+}
+
+fn admitted_width(capacity: &Value) -> Result<u64> {
+    capacity["effective_beam"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| Error::Message("missing admitted maximum width".into()))
+}
+
+fn measured_footprint(report: &Value) -> Result<InferenceFootprint> {
+    let field = |key: &str| {
+        report[key]
+            .as_u64()
+            .ok_or_else(|| Error::Message(format!("missing inference {key}")))
+    };
+    Ok(InferenceFootprint {
+        parent_batch: field("parent_batch")?,
+        reserve_bytes: field("reserve_bytes")?,
+    })
+}
+
 pub fn refine_maximum(
-    mut capacity: Value,
-    mut previous: Value,
+    capacity: Value,
+    previous: Value,
     max_batch: u64,
     mut tune: impl FnMut(u64, usize) -> Result<Value>,
-    mut discover: impl FnMut(&Value, usize) -> Result<Value>,
+    discover: impl FnMut(&Value, usize) -> Result<Value>,
 ) -> Result<(Value, Value)> {
-    let mut history = vec![];
-    for round in 0..3 {
-        let beam = capacity["effective_beam"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| Error::Message("missing admitted maximum width".into()))?;
-        let measured = tune(beam, round)?;
-        if measured["signature"]["requested_beam_width"].as_u64() != Some(beam) {
-            return Err(Error::Message(
-                "maximum inference is not bound to exact frontier".into(),
-            ));
-        }
-        let calibration = profile_cache::normalize(&measured, &measured["signature"], max_batch)?;
-        let old = previous["parent_batch"].to_string();
-        if calibration["rejected"][&old]
-            .as_str()
-            .is_some_and(|s| s.contains("GPU telemetry"))
-        {
-            return Err(Error::Message("cannot expand maximum by dropping a previous winner with missing/throttled GPU telemetry".into()));
-        }
-        let changed = ["parent_batch", "reserve_bytes"]
-            .iter()
-            .any(|key| calibration[*key] != previous[*key]);
-        if changed {
-            capacity = discover(&calibration, round)?;
-        }
-        history.push(
-            json!({"beam":beam,"parent_batch":calibration["parent_batch"],
-            "reserve_bytes":calibration["reserve_bytes"],"readmitted":changed}),
-        );
-        if capacity["effective_beam"].as_u64() == Some(beam) {
-            capacity["inference_refinement"] = json!(history);
-            return Ok((capacity, calibration));
-        }
-        previous = calibration;
-    }
-    Err(Error::Message(
-        "maximum frontier/inference calibration did not converge".into(),
-    ))
+    let result = reconcile_maximum(
+        capacity,
+        previous,
+        3,
+        admitted_width,
+        |beam, round, previous| {
+            let measured = tune(beam, round)?;
+            if measured["signature"]["requested_beam_width"].as_u64() != Some(beam) {
+                return Err(Error::Message(
+                    "maximum inference is not bound to exact frontier".into(),
+                ));
+            }
+            let calibration = profile_cache::normalize(&measured, &measured["signature"], max_batch)?;
+            let old = previous["parent_batch"].to_string();
+            if calibration["rejected"][&old]
+                .as_str()
+                .is_some_and(|s| s.contains("GPU telemetry"))
+            {
+                return Ok(MaximumMeasurement::TelemetryRejected);
+            }
+            Ok(MaximumMeasurement::Ready {
+                previous: measured_footprint(previous)?,
+                chosen: measured_footprint(&calibration)?,
+                report: calibration,
+            })
+        },
+        discover,
+    )
+    .map_err(|error| match error {
+        MaximumRefinementError::Source(error) => error,
+        MaximumRefinementError::TelemetryRejected => Error::Message(
+            "cannot expand maximum by dropping a previous winner with missing/throttled GPU telemetry".into(),
+        ),
+        MaximumRefinementError::DidNotConverge => Error::Message(
+            "maximum frontier/inference calibration did not converge".into(),
+        ),
+    })?;
+    let mut capacity = result.capacity;
+    capacity["inference_refinement"] = json!(result.history);
+    Ok((capacity, result.calibration))
 }
 pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
     validate(request)?;

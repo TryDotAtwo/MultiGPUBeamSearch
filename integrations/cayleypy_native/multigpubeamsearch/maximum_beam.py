@@ -26,6 +26,13 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
     A changed inference batch/reserve invalidates admission and requires a new
     capacity search. Never label the bootstrap's small-beam cache as exact.
     """
+    from .rust_control import refine_maximum_frontier
+
+    result = refine_maximum_frontier(initial_capacity, initial_inference, tune, discover, max_rounds)
+    if result is not None:
+        return result
+
+    # The previous wheel does not export refinement yet.
     capacity=initial_capacity;previous=initial_inference;history=[]
     for round_index in range(max_rounds):
         beam=capacity['effective_beam'];calibration=tune(beam,round_index)

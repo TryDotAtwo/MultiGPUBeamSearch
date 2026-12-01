@@ -1006,6 +1006,28 @@ def resolve_fixed_solve_launch(request):
     return launch
 
 
+def refine_maximum_frontier(capacity, previous, tune, discover, max_rounds):
+    """Use the Rust maximum-width controller when the installed wheel exports it."""
+    from operator import index
+
+    try:
+        native = extension()
+    except NativeUnavailable as error:
+        if 'incompatible' in str(error) or 'could not be loaded' in str(error):
+            raise NativeBackendError("Rust maximum refinement runtime could not be loaded") from error
+        return None
+    except ImportError:
+        return None
+    refine = getattr(native, "refine_maximum_frontier", None)
+    version = getattr(native, "MAXIMUM_REFINEMENT_VERSION", None)
+    if version is None and not callable(refine):
+        return None
+    if version != 1 or not callable(refine):
+        raise NativeBackendError("Rust maximum refinement ABI is incompatible")
+    # The callbacks below still own the measurements and their Python errors.
+    return refine(capacity, previous, tune, discover, max(0, index(max_rounds)))
+
+
 def validate_search_controls(params):
     """Delegate normalized public search-control checks to beam-core when available."""
     beam_mode = params["beam_mode"]

@@ -1,3 +1,8 @@
+## 2026-12-01 - Reconcile maximum-width inference and admission in Rust
+
+- The public `beam_width="max"` path uses the Rust refinement loop for exact-width inference measurement, capacity readmission and convergence. The existing measurement and admission providers pass their original reports through PyO3.
+- Keep the round limit, telemetry refusals, callback exceptions and existing refinement metadata. The installed public test changes the admitted width once and verifies the separately measured working width reaches both fixture ranks.
+
 ## 2026-12-01 - Prepare the fixed-width permutation solve in Rust
 
 - The installed Rust launch planner decides whether to apply the downstream calibration result, computes its microbatch metadata, and constructs the fixed-width command used by local and resident launches.

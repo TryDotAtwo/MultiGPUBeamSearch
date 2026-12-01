@@ -1,6 +1,8 @@
+use beam_runtime::frontier_job::{self, InferenceFootprint, MaximumMeasurement, MaximumRefinementError};
 use pyo3::{
     exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
+    types::PyDict,
 };
 use std::{
     collections::BTreeMap,
@@ -160,7 +162,83 @@ impl PlanningSession {
         })
     }
 }
+fn python_footprint(report: &Bound<'_, PyDict>) -> PyResult<InferenceFootprint> {
+    Ok(InferenceFootprint {
+        parent_batch: report.as_any().get_item("parent_batch")?.extract()?,
+        reserve_bytes: report.as_any().get_item("reserve_bytes")?.extract()?,
+    })
+}
+
+#[pyfunction]
+fn refine_maximum_frontier<'py>(
+    py: Python<'py>,
+    capacity: Bound<'py, PyDict>,
+    previous: Bound<'py, PyDict>,
+    tune: &Bound<'py, PyAny>,
+    discover: &Bound<'py, PyAny>,
+    max_rounds: usize,
+) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
+    let result = frontier_job::reconcile_maximum(
+        capacity,
+        previous,
+        max_rounds,
+        |capacity| capacity.as_any().get_item("effective_beam")?.extract(),
+        |beam, round, previous| {
+            let report = tune.call1((beam, round))?.downcast_into::<PyDict>()?;
+            let receipt_matches = if let Some(signature) = report.get_item("signature")? {
+                signature
+                    .call_method1("get", ("requested_beam_width",))?
+                    .eq(beam)?
+            } else {
+                false
+            };
+            if !receipt_matches {
+                return Err(PyValueError::new_err(
+                    "maximum inference receipt is not bound to the exact frontier",
+                ));
+            }
+            if let Some(rejected) = report.get_item("rejected")? {
+                let key = previous.as_any().get_item("parent_batch")?.str()?;
+                if rejected
+                    .call_method1("get", (key, ""))?
+                    .contains("GPU telemetry")?
+                {
+                    return Ok(MaximumMeasurement::TelemetryRejected);
+                }
+            }
+            Ok(MaximumMeasurement::Ready {
+                previous: python_footprint(previous)?,
+                chosen: python_footprint(&report)?,
+                report,
+            })
+        },
+        |report, round| Ok(discover.call1((report, round))?.downcast_into::<PyDict>()?),
+    )
+    .map_err(|error| match error {
+        MaximumRefinementError::Source(error) => error,
+        MaximumRefinementError::TelemetryRejected => PyRuntimeError::new_err(
+            "cannot confirm inference winner: previous fastest batch has missing, incomplete or throttled GPU telemetry; maximum frontier must not expand by treating that cohort as a slower batch",
+        ),
+        MaximumRefinementError::DidNotConverge => PyRuntimeError::new_err(
+            "maximum frontier/inference calibration did not converge",
+        ),
+    })?;
+    let mut history = Vec::with_capacity(result.history.len());
+    for step in result.history {
+        let row = PyDict::new(py);
+        row.set_item("beam", step.beam)?;
+        row.set_item("parent_batch", step.parent_batch)?;
+        row.set_item("reserve_bytes", step.reserve_bytes)?;
+        row.set_item("readmitted", step.readmitted)?;
+        history.push(row);
+    }
+    result.capacity.set_item("inference_refinement", history)?;
+    Ok((result.capacity, result.calibration))
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("MAXIMUM_REFINEMENT_VERSION", 1)?;
+    module.add_function(wrap_pyfunction!(refine_maximum_frontier, module)?)?;
     module.add_class::<PlanningSession>()?;
     module.add(
         "CapacityRejected",
