@@ -150,7 +150,7 @@ impl SearchSession {
         let identity = serde_json::from_str(identity).map_err(error)?;
         let launch = serde_json::from_str::<LaunchSpec>(launch)
             .map_err(error)?
-            .into_launch(&identity)
+            .into_launch(&identity, &start)
             .map_err(error)?;
         let metadata = serde_json::from_str(metadata).map_err(error)?;
         crate::interrupt::run(py, &self.cancel, || {

@@ -63,6 +63,25 @@ impl PermutationGraph {
         Ok(state == self.center)
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermutationRoute {
+    AlreadyAtGoal,
+    ZeroDepthBudget,
+    Search,
+}
+
+pub fn permutation_route(at_goal: bool, max_steps: u32) -> PermutationRoute {
+    if at_goal {
+        PermutationRoute::AlreadyAtGoal
+    } else if max_steps == 0 {
+        PermutationRoute::ZeroDepthBudget
+    } else {
+        PermutationRoute::Search
+    }
+}
+
+pub const TOUCH_BFS_SUFFIX_PACKING: &str = "touch BFS suffix move packing";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchBudget {
     pub requested_max_steps: u32,
@@ -78,12 +97,12 @@ pub fn search_budget(
     moves: u32,
     max_entries: u64,
 ) -> Result<SearchBudget> {
-    if moves == 0 || moves > 255 || radius > 12 || max_entries == 0 {
+    let effective_radius = radius.min(max_steps.saturating_sub(1));
+    if moves == 0 || moves > 255 || effective_radius > 12 || max_entries == 0 {
         return Err(ContractError::Invalid("touch BFS configuration"));
     }
-    let effective_radius = radius.min(max_steps.saturating_sub(1));
     if effective_radius > 0 && moves > 32 {
-        return Err(ContractError::Invalid("touch BFS suffix move packing"));
+        return Err(ContractError::Invalid(TOUCH_BFS_SUFFIX_PACKING));
     }
     let total = crate::search::touch_bfs_worst_case_entries(moves, effective_radius, max_entries)?;
     Ok(SearchBudget {

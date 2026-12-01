@@ -15,8 +15,7 @@ from cayleypy import CayleyGraph
 import cayleypy
 from cayleypy.algo.beam_search import BeamSearchAlgorithm
 
-from .backend import (native_depth_budget, prepare_runtime, run_native, runtime_devices,
-                      validate_touch_bfs_contract)
+from .backend import prepare_runtime, resolve_permutation_admission, run_native, runtime_devices
 from .contracts import GraphContract
 from .errors import NativeBackendError, NativeFallbackWarning, NativeUnavailable
 from .models import NativeModel, NativeEnsemble, prepare_model
@@ -228,11 +227,12 @@ def _search_impl(original, graph, kwargs, options, mode):
     try:
         params = _parameters(kwargs)
         contract = GraphContract.from_graph(graph, params["start_state"])
-        trivial = contract.start == contract.center or params["max_steps"] == 0
+        route, search_budget = resolve_permutation_admission(
+            contract, options, params["max_steps"], at_goal=contract.start == contract.center
+        )
         devices, model, runtime = (), None, None
-        if not trivial:
-            _, effective_touch_bfs_radius = native_depth_budget(params["max_steps"], options.touch_bfs_radius)
-            validate_touch_bfs_contract(contract, effective_touch_bfs_radius, options.touch_bfs_max_entries)
+        if route == "search":
+            effective_touch_bfs_radius = search_budget["effective_touch_bfs_radius"]
             devices = runtime_devices(graph, options)
             from .bootstrap import prepare_sources
             options = prepare_sources(options)
@@ -271,10 +271,10 @@ def _search_impl(original, graph, kwargs, options, mode):
         return _torch_call(original, graph, kwargs)
 
     try:
-        if contract.start == contract.center:
-            outcome = NativeOutcome((), 0.0, None, run_dir, {"execution": "already_at_goal"})
-        elif params["max_steps"] == 0:
-            outcome = NativeOutcome(None, 0.0, None, run_dir, {"execution": "zero_depth_budget"})
+        if route == "already_at_goal":
+            outcome = NativeOutcome((), 0.0, None, run_dir, {"execution": route})
+        elif route == "zero_depth_budget":
+            outcome = NativeOutcome(None, 0.0, None, run_dir, {"execution": route})
         else:
             outcome = run_native(contract, model, options, params["beam_width"], params["max_steps"], run_dir, devices,
                                  runtime=runtime)

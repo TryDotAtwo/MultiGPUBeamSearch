@@ -1,8 +1,7 @@
 # Submit a prepared permutation search on Linux
 
 The wheel includes `beam-runner`. Locate it with
-`multigpubeamsearch.rust_control.worker_executable()` and pass its path to the
-shell:
+`multigpubeamsearch.rust_control.worker_executable()` and invoke it from the shell.
 
 ```sh
 "$BEAM_RUNNER" search --job /absolute/path/to/prepared.json
@@ -14,7 +13,7 @@ would pass to a Rust-backed `NativeSession`. The job provides trusted build
 artifacts and loader settings. Python model export and calibration remain
 available through the existing preparation API.
 
-The JSON object has these fields:
+The job uses a JSON object with the following fields.
 
 | Field | Value |
 | --- | --- |
@@ -34,6 +33,8 @@ from that identity, and reserves a job-specific NCCL rendezvous path.
 
 The command prints one Rust search-outcome JSON object to stdout after closing
 the rank group. A search that starts ranks also saves that outcome as
-`native-outcome.json` in the run directory. SIGINT and SIGTERM interrupt the
+`native-outcome.json` in the run directory. A solved start or zero-depth job
+returns immediately without loading the native library or creating the run
+directory. SIGINT and SIGTERM interrupt the
 session and trigger rank shutdown. For external multi-node scheduler
 assignment, use [the cluster entry points](CLUSTER.md).

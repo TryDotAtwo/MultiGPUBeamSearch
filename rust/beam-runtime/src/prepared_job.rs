@@ -57,7 +57,7 @@ impl PreparedJob {
             ));
         }
         fn executable_path(path: &Path) -> Result<String> {
-            if !path.is_absolute() || !path.is_file() {
+            if !path.is_absolute() {
                 return Err(Error::Message(format!(
                     "prepared search needs an absolute file path: {}",
                     path.display()
@@ -68,37 +68,45 @@ impl PreparedJob {
                 .ok_or_else(|| Error::Message("prepared executable path is not UTF-8".into()))
         }
 
-        let mut environment = self.environment;
-        let visible = cuda_visibility(
-            &self.identity.devices,
-            self.identity.cuda_visible_devices.as_deref(),
-        )
-        .map_err(|error| Error::Message(error.to_string()))?;
-        environment.insert("CUDA_VISIBLE_DEVICES".into(), visible);
-        environment.remove("CUDA_DEVICE_ORDER");
-        if let Some(order) = &self.identity.cuda_device_order {
-            environment.insert("CUDA_DEVICE_ORDER".into(), order.clone());
-        }
         let mut launch = LaunchSpec::Prepared(PreparedLaunch {
             worker: executable_path(worker)?,
             native_library: executable_path(&self.native_library)?,
             requested_beam: self.requested_beam,
-            environment,
+            environment: self.environment,
             cwd: self.run_dir.clone(),
         })
-        .into_launch(&self.identity)?;
+        .into_launch(&self.identity, &self.start_state)?;
 
-        // Each launch claims its own rendezvous, logs, and request directory.
-        fs::create_dir(&self.run_dir)?;
-        let run_dir = self.run_dir.canonicalize()?;
-        let rendezvous = run_dir.join("nccl-id.bin");
-        let rendezvous = rendezvous
-            .to_str()
-            .ok_or_else(|| Error::Message("prepared run directory is not UTF-8".into()))?;
-        launch
-            .environment
-            .insert("BEAM_NCCL_ID_FILE".into(), rendezvous.into());
-        launch.cwd = run_dir.clone();
+        let mut run_dir = self.run_dir;
+        if !launch.command.is_empty() {
+            if !self.native_library.is_file() {
+                return Err(Error::Message(format!(
+                    "prepared native library is unavailable: {}",
+                    self.native_library.display()
+                )));
+            }
+            let visible = cuda_visibility(
+                &self.identity.devices,
+                self.identity.cuda_visible_devices.as_deref(),
+            )
+            .map_err(|error| Error::Message(error.to_string()))?;
+            launch.environment.insert("CUDA_VISIBLE_DEVICES".into(), visible);
+            launch.environment.remove("CUDA_DEVICE_ORDER");
+            if let Some(order) = &self.identity.cuda_device_order {
+                launch.environment.insert("CUDA_DEVICE_ORDER".into(), order.clone());
+            }
+            // Each launch claims its own rendezvous, logs, and request directory.
+            fs::create_dir(&run_dir)?;
+            run_dir = run_dir.canonicalize()?;
+            let rendezvous = run_dir.join("nccl-id.bin");
+            let rendezvous = rendezvous
+                .to_str()
+                .ok_or_else(|| Error::Message("prepared run directory is not UTF-8".into()))?;
+            launch
+                .environment
+                .insert("BEAM_NCCL_ID_FILE".into(), rendezvous.into());
+            launch.cwd = run_dir.clone();
+        }
         session.run(
             &self.identity,
             &launch,

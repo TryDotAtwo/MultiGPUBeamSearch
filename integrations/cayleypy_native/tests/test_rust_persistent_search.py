@@ -1513,7 +1513,18 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
     library_path = os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY")
     if not library_path:
         pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
-    assert rust_control.extension().RESIDENT_PREPARED_LAUNCH_VERSION == 1
+    native = rust_control.extension()
+    assert native.RESIDENT_PREPARED_LAUNCH_VERSION == 1
+    resolve = native.resolve_permutation_admission
+    budgets = []
+
+    def observe_admission(*args):
+        route, budget = resolve(*args)
+        assert route == "search"
+        budgets.append(json.loads(budget))
+        return route, budget
+
+    monkeypatch.setattr(native, "resolve_permutation_admission", observe_admission)
     library = Path(library_path)
     worker = rust_control.worker_executable()
     center = list(range(96))
@@ -1614,6 +1625,9 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
                 ranks = session["worker_pids"]
             assert session["worker_pids"] == ranks
     assert misleading_commands
+    assert budgets
+    assert all(budget["native_forward_depth_limit"] == 3
+               and budget["effective_touch_bfs_radius"] == 2 for budget in budgets)
 
 
 
@@ -1708,6 +1722,39 @@ def test_installed_prepared_search_cli(tmp_path):
     assert rejected.returncode != 0
     assert "final beam width differs" in rejected.stderr
     assert not invalid_dir.exists()
+
+    wide_graph = rust_control.build_graph_contract(
+        center, start, [start] * 33, [f"g{index}" for index in range(33)],
+    )
+    wide_identity = dict(
+        job["identity"], graph={"center": center, "generators": [start] * 33},
+        graph_hash=wide_graph["graph_hash"],
+    )
+    packing_dir = tmp_path / "invalid-packing"
+    rejected = invoke(dict(job, identity=wide_identity, run_dir=str(packing_dir)))
+    assert rejected.returncode != 0
+    assert "touch BFS suffix move packing" in rejected.stderr
+    assert not packing_dir.exists()
+
+    missing_library = str(tmp_path / "missing-library.so")
+    clamped = invoke(dict(job, identity=dict(wide_identity, max_steps=1),
+                          native_library=missing_library, run_dir=str(packing_dir)))
+    assert clamped.returncode != 0
+    assert "prepared native library is unavailable" in clamped.stderr
+    assert not packing_dir.exists()
+
+    for state, expected_path, flag in (
+        (center, [], "already_solved"), (start, None, "budget_exhausted"),
+    ):
+        terminal_dir = tmp_path / flag
+        terminal = invoke(dict(job, identity=dict(wide_identity, max_steps=0),
+                               start_state=state, native_library=missing_library,
+                               run_dir=str(terminal_dir)))
+        assert terminal.returncode == 0, terminal.stderr
+        result = json.loads(terminal.stdout)
+        assert result["path"] == expected_path
+        assert result["metadata"][flag] is True
+        assert not terminal_dir.exists()
 
     cancel_dir = tmp_path / "cancelled"
     waiting = dict(job["environment"], MGBS_TEST_PREPARED_RESIDENT="cancel")

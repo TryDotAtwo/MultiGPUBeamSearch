@@ -3,9 +3,9 @@ use crate::{
     calibration::Environment, probes::ProbeSession, resident_image::ImageDigests, Error,
     ResidentWorkers, Result,
 };
-use beam_core::search::{
-    native_depth_budget, permutation_graph_hash, touch_bfs_worst_case_entries, PermutationGraph,
-    TerminalParser, TerminalResult,
+use beam_core::{
+    permutation::{permutation_route, search_budget, PermutationRoute},
+    search::{permutation_graph_hash, PermutationGraph, TerminalParser, TerminalResult},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -255,16 +255,16 @@ struct PreparedSolveOptions {
 }
 
 impl LaunchSpec {
-    pub fn into_launch(self, identity: &SessionIdentity) -> Result<Launch> {
+    pub fn into_launch(self, identity: &SessionIdentity, start: &[u8]) -> Result<Launch> {
         match self {
-            Self::Prepared(launch) => launch.into_launch(identity),
+            Self::Prepared(launch) => launch.into_launch(identity, start),
             Self::Compatibility(launch) => Ok(launch),
         }
     }
 }
 
 impl PreparedLaunch {
-    fn into_launch(self, identity: &SessionIdentity) -> Result<Launch> {
+    fn into_launch(self, identity: &SessionIdentity, start: &[u8]) -> Result<Launch> {
         if matches!(self.requested_beam, RequestedBeam::Exact(width) if width != identity.beam_width) {
             return Err(Error::Message(
                 "resident final beam width differs from the requested width".into(),
@@ -273,19 +273,28 @@ impl PreparedLaunch {
         if self.native_library.is_empty() {
             return Err(Error::Message("missing resident native library".into()));
         }
+        if permutation_route(start == identity.graph.center, identity.max_steps)
+            != PermutationRoute::Search
+        {
+            return Ok(Launch {
+                command: Vec::new(),
+                protocol_command: Vec::new(),
+                environment: self.environment,
+                cwd: self.cwd,
+            });
+        }
         let policy: PreparedSolveOptions = serde_json::from_value(identity.options.clone())?;
-        let (forward_depth, touch_radius) =
-            native_depth_budget(u64::from(identity.max_steps), policy.touch_bfs_radius);
-        touch_bfs_worst_case_entries(
+        let budget = search_budget(
+            identity.max_steps,
+            policy.touch_bfs_radius,
             u32::try_from(identity.graph.generators.len())
                 .map_err(|_| Error::Message("resident move count exceeds uint32".into()))?,
-            touch_radius,
             policy.touch_bfs_max_entries,
         )?;
         let command = crate::search_plan::resolve_fixed_solve_launch(
             crate::search_plan::FixedSolveLaunchRequest {
                 runner: self.worker.clone(),
-                forward_depth,
+                forward_depth: u64::from(budget.native_forward_depth_limit),
                 beam_width: identity.beam_width,
                 pipeline: None,
             },
@@ -296,7 +305,7 @@ impl PreparedLaunch {
         environment.insert("BEAM_NATIVE_LIBRARY".into(), self.native_library);
         environment.insert(
             "BEAM_SOLVED_NEIGHBORHOOD_RADIUS".into(),
-            touch_radius.to_string(),
+            budget.effective_touch_bfs_radius.to_string(),
         );
         environment.insert(
             "BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES".into(),
@@ -548,8 +557,9 @@ impl SearchSession {
         {
             self.release()?;
         }
-        if start == identity.graph.center || identity.max_steps == 0 {
-            let solved = start == identity.graph.center;
+        let route = permutation_route(start == identity.graph.center, identity.max_steps);
+        if route != PermutationRoute::Search {
+            let solved = route == PermutationRoute::AlreadyAtGoal;
             return Ok(Outcome {
                 path: solved.then(Vec::new),
                 elapsed_seconds: 0.,

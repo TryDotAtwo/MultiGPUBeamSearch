@@ -1,3 +1,7 @@
+## 2026-12-01 - Share permutation launch admission across Python and the Rust CLI
+
+- Use the Rust start-state decision and forward/touch depth budget in the installed Python API and prepared Rust launches. Skip worker and output-directory setup for an already solved start or zero-depth request. Apply the existing five-bit suffix packing limit to prepared jobs after depth clipping.
+
 ## 2026-12-01 - Verify loaded MLP weights before publishing resident results
 
 - Let the Rust session check the existing native host-binding receipt from each rank before the first outcome is written. Keep the verification with the live worker group. Preserve the Python log check for legacy runtimes and the existing opt-in scope. The installed two-rank fixture covers missing, wrong, and duplicate receipts and a successful retry in the same public session.

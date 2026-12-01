@@ -53,6 +53,42 @@ fn resolve_runtime_device_plan(
 }
 
 #[pyfunction]
+fn resolve_permutation_admission(
+    at_goal: bool,
+    max_steps: u32,
+    move_count: u32,
+    radius: u32,
+    max_entries: u64,
+) -> PyResult<(&'static str, Option<String>)> {
+    use beam_core::permutation::{
+        permutation_route, search_budget, PermutationRoute, TOUCH_BFS_SUFFIX_PACKING,
+    };
+    use beam_core::ContractError;
+
+    match permutation_route(at_goal, max_steps) {
+        PermutationRoute::AlreadyAtGoal => Ok(("already_at_goal", None)),
+        PermutationRoute::ZeroDepthBudget => Ok(("zero_depth_budget", None)),
+        PermutationRoute::Search => {
+            let budget = search_budget(max_steps, radius, move_count, max_entries)
+                .map_err(|error| {
+                    let message = match error {
+                        ContractError::Invalid(TOUCH_BFS_SUFFIX_PACKING) =>
+                            "native touch-BFS suffix packing supports at most 32 generators".into(),
+                        ContractError::Capacity { .. } | ContractError::Overflow(_) => format!(
+                            "native touch-BFS worst-case host allocation exceeds the {max_entries}-entry budget; reduce touch_bfs_radius or increase touch_bfs_max_entries ({error})"
+                        ),
+                        _ => error.to_string(),
+                    };
+                    PyValueError::new_err(message)
+                })?;
+            let budget = serde_json::to_string(&budget)
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            Ok(("search", Some(budget)))
+        }
+    }
+}
+
+#[pyfunction]
 fn native_depth_budget(max_steps: u64, touch_bfs_radius: u32) -> (u64, u32) {
     beam_core::search::native_depth_budget(max_steps, touch_bfs_radius)
 }
@@ -449,6 +485,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add_function(wrap_pyfunction!(resolve_runtime_devices, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_runtime_device_plan, module)?)?;
+    module.add_function(wrap_pyfunction!(resolve_permutation_admission, module)?)?;
     module.add_function(wrap_pyfunction!(native_depth_budget, module)?)?;
     module.add_function(wrap_pyfunction!(touch_bfs_worst_case_entries, module)?)?;
     module.add_function(wrap_pyfunction!(validate_options, module)?)?;
