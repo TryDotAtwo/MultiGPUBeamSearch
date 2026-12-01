@@ -47,6 +47,7 @@ on:
       - tools/production_runner.cu
       - tests/native_abi_tests.cpp
       - tools/verify_permutation_cuda.py
+      - tools/verify_permutation_report.py
       - tools/run_permutation_wheel.sh
       - tools/vast_cnot_gpu_acceptance.sh
       - tools/permutation_acceptance.py
@@ -346,13 +347,14 @@ jobs:
           if [[ "$SUITE" == permutation ]]; then
             env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_verify_cnot_gpu_pair.py" \
               VerifyCnotGpuPairTests.test_receipt_binds_saturated_permutation_report_and_parity \
-              VerifyCnotGpuPairTests.test_rejects_foreign_or_incomplete_saturated_permutation_evidence
+              VerifyCnotGpuPairTests.test_rejects_foreign_or_incomplete_saturated_permutation_evidence \
+              VerifyCnotGpuPairTests.test_standalone_permutation_report_cli
           fi
           if [[ "$SUITE" == permutation ]]; then
             bundle="$RUNNER_TEMP/mgbs-permutation-wheel-bundle"
             mkdir "$bundle"
             cp "$RUNNER_TEMP/mgbs-wheel-dist"/multigpubeamsearch-*.whl "$bundle/"
-            cp "$GITHUB_WORKSPACE"/tools/{run_permutation_wheel.sh,verify_permutation_cuda.py,permutation_acceptance.py} "$bundle/"
+            cp "$GITHUB_WORKSPACE"/tools/{run_permutation_wheel.sh,verify_permutation_cuda.py,verify_permutation_report.py,permutation_acceptance.py} "$bundle/"
             printf '%s\n' "$GITHUB_SHA" > "$bundle/source.sha"
             sha256sum "$bundle"/multigpubeamsearch-*.whl | cut -d' ' -f1 > "$bundle/wheel.sha256"
             bash "$bundle/run_permutation_wheel.sh" "$RUNNER_TEMP/mgbs-permutation-fixtures" \

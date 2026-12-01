@@ -1,3 +1,7 @@
+## 2026-12-01 - Validate standalone permutation wheel reports
+
+- Use the same paired CUDA report validator in the standalone permutation wheel bundle and the combined campaign. Bind the saturated and smoke results to the source, installed wheel and run ID. The standalone validator requires only Python's standard library and checks the exact cutoff, replay, rank identity and session reuse evidence.
+
 ## 2026-12-01 - Enforce the permutation CUDA ABI in Rust
 
 - Share the permutation layout contract between the isolated worker's ABI report, Python build preparation and resident ranks. Check the returned C ABI header, state storage, generator count, and candidate and hash layout. Each Rust rank checks its loaded library against the admitted graph and the declared build alignment before creating a GPU context. Handwritten jobs that omit build shape retain support for valid library alignments. Keep the ABI report and Python compatibility path for older extensions.

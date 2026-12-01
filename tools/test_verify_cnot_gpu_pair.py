@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import hashlib
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -613,6 +615,40 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
             self.assertEqual(result["permutation_report_sha256"], report["report_sha256"])
             self.assertEqual(result["permutation_saturated_world_sizes"], [1, 2])
             self.assertTrue(result["permutation_saturated_survivor_hashes_match"])
+
+    def test_standalone_permutation_report_cli(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            for name in ("permutation_acceptance.py", "verify_permutation_report.py"):
+                shutil.copyfile(TOOLS / name, bundle / name)
+            report = _build_permutation_report()
+            _write_permutation_report(root, report)
+            command = [
+                sys.executable, "-E", "-S", str(bundle / "verify_permutation_report.py"),
+                "--report", "permutation-1-and-2-gpu.json",
+                "--source-sha", SOURCE_SHA, "--wheel-sha256", WHEEL_SHA,
+                "--run-id", RUN_ID,
+            ]
+
+            accepted = subprocess.run(command, cwd=root, capture_output=True, text=True, check=True)
+            verdict = json.loads(accepted.stdout)
+            self.assertEqual(verdict["report_sha256"], report["report_sha256"])
+            self.assertEqual(verdict["saturated_world_sizes"], [1, 2])
+
+            for argument, foreign in (
+                ("--source-sha", "f" * 40),
+                ("--wheel-sha256", "f" * 64),
+                ("--run-id", "other-attempt"),
+            ):
+                with self.subTest(argument=argument):
+                    changed = command.copy()
+                    changed[changed.index(argument) + 1] = foreign
+                    rejected = subprocess.run(changed, cwd=root, capture_output=True, text=True)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("permutation report belongs to another source, wheel or acceptance run",
+                                  rejected.stderr)
 
     def test_rejects_world_size_only_permutation_report(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -50,8 +50,13 @@ if not package_path.is_relative_to(Path(sys.prefix).resolve()):
     raise SystemExit(f"permutation verifier imported outside its wheel venv: {package_path}")
 PY
 
-exec "$venv_python" "$bundle/verify_permutation_cuda.py" \
-  --cache-dir "$PWD/permutation-cache" \
-  --output "$PWD/test_results/permutation-1-and-2-gpu.json" \
+report="$PWD/test_results/permutation-1-and-2-gpu.json"
+"$venv_python" "$bundle/verify_permutation_cuda.py" \
+  --cache-dir "$PWD/permutation-cache" --output "$report" \
   --source-sha "$source_sha" --wheel-sha256 "$wheel_sha256" --acceptance-run-id "$run_id" \
   "${verifier_args[@]}"
+
+if [[ "$3" == --cutlass-dir ]]; then
+  exec "$venv_python" "$bundle/verify_permutation_report.py" --report "$report" \
+    --source-sha "$source_sha" --wheel-sha256 "$wheel_sha256" --run-id "$run_id"
+fi
