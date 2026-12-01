@@ -1,3 +1,8 @@
+## 2026-12-01 - Run public downstream calibration cohorts in Rust
+
+- Supervise the ranks used for full-frontier timing, text admission, and standalone component measurements. Share direct log and process ownership with Stream 1, while preserving the downstream candidate deadline and rank-ordered failure behavior.
+- Keep Python profile policy, telemetry and result parsing. Exercise exact rank environment, odd frontier quotas, failure cleanup, and fresh-rendezvous retry through a hosted installed wheel.
+
 ## 2026-12-01 - Supervise public one-shot Stream 1 probes in Rust
 
 - Run and reap each one-shot calibration cohort under Rust, including native CUDA Graph and LibTorch MLP helpers. Preserve each rank's exit status and combined log, partial measurements and the existing calibration and cache policy.

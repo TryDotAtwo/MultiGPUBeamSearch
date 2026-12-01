@@ -1,6 +1,7 @@
 //! Coarse native pipeline calibration. Complete steps are the timing unit.
 use crate::{
     calibration::{tune_profiles, Environment, Profile, ProfileEvaluator, Selection},
+    cluster::LocalOwnedChild,
     planning::PlanningSession,
     probes::ProbeCohort,
     telemetry::Telemetry,
@@ -16,12 +17,100 @@ use std::collections::BTreeMap;
 use std::{
     fs,
     path::PathBuf,
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
+
+pub struct PublicProbeCohort {
+    pub runner: PathBuf,
+    pub puzzle_id: u64,
+    pub depth: u64,
+    pub beam: u64,
+    pub world: u32,
+    pub directory: PathBuf,
+    pub environment: Environment,
+    pub fixtures: Option<Vec<PathBuf>>,
+}
+
+/// Run the public pipeline probe without opening a new persistent planner.
+pub fn run_public_probe(
+    request: PublicProbeCohort,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>> {
+    if !(1..=65535).contains(&request.world)
+        || request.beam == 0
+        || request.depth == 0
+        || timeout.is_zero()
+        || request
+            .fixtures
+            .as_ref()
+            .is_some_and(|files| files.len() != request.world as usize)
+    {
+        return Err(Error::Message("invalid pipeline probe cohort".into()));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| Error::Message("pipeline probe deadline overflow".into()))?;
+
+    let mut ranks = Vec::with_capacity(request.world as usize);
+    for rank in 0..request.world {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Message("pipeline calibration cancelled".into()));
+        }
+        let log = request.directory.join(format!("rank-{rank}.log"));
+        let rank_str = rank.to_string();
+        let world_str = request.world.to_string();
+        let mut command = Command::new(&request.runner);
+        command
+            .arg(request.puzzle_id.to_string())
+            .arg(request.depth.to_string())
+            .arg(request.beam.to_string())
+            .arg(&world_str)
+            .arg(&rank_str)
+            .current_dir(&request.directory)
+            .env_clear()
+            .envs(&request.environment)
+            .env("WORLD_SIZE", &world_str)
+            .env("RANK", &rank_str)
+            .env("LOCAL_RANK", &rank_str);
+        if let Some(fixtures) = &request.fixtures {
+            command.env("BEAM_BENCHMARK_FRONTIER_FILE", &fixtures[rank as usize]);
+        }
+        ranks.push((LocalOwnedChild::launch_to_log(command, &log)?, log));
+    }
+
+    let mut texts = Vec::with_capacity(ranks.len());
+    for (mut process, path) in ranks {
+        let until = deadline.max(Instant::now() + Duration::from_millis(100));
+        let status = process.wait_before(until, cancel)?.ok_or_else(|| {
+            Error::Message(format!(
+                "native calibration timed out: {}",
+                request.directory.display()
+            ))
+        })?;
+        process.release_after_exit();
+        let bytes = fs::read(&path)?;
+        let mut text = String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        // Match text-mode reads used by the Python compatibility runner.
+        if text.contains('\r') {
+            text = text.replace("\r\n", "\n").replace('\r', "\n");
+        }
+        if !status.success() || text.contains("production_runner_error=") {
+            return Err(Error::Message(format!(
+                "native calibration failed: {}",
+                path.display()
+            )));
+        }
+        texts.push(text);
+    }
+    Ok(texts)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

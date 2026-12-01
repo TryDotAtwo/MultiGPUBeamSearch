@@ -9,6 +9,7 @@ import subprocess
 import time
 import uuid
 
+from .calibration_session import _rust_probe_runtime
 from .calibration_stats import Measurement
 from .pipeline_profiles import validate_rank_plans, rank_frontier_counts
 from .calibration_telemetry import CalibrationTelemetry
@@ -82,7 +83,6 @@ class NativePipelineProbe:
         self.planning_session = planning_session
 
     def _run(self, environment, *, planning, components=False):
-        from .backend import _stop_process_tree
         if time.monotonic() >= self.deadline:
             raise ValueError('pipeline calibration budget expired')
         # A failed candidate must not consume the whole search. After a valid
@@ -114,18 +114,32 @@ class NativePipelineProbe:
                 env['BEAM_BENCHMARK_GROW_STEPS'] = str(self.repeats)
             env['BEAM_HISTORY_DIR'] = str(directory/'history')
             env['BEAM_HISTORY_DISK_PATH'] = str(directory/'history')
+        depth = 1 if planning else (32 + self.repeats if self.grow and not components else self.repeats)
+        fixtures = self.fixtures if not planning and not components and not self.grow else None
+        native = getattr(_rust_probe_runtime(), "run_pipeline_probe_ranks", None) if os.name == "posix" else None
+        if callable(native):
+            return native(self.runner, self.puzzle_id, depth, self.beam, self.world, directory, env,
+                          fixtures, max(.001, run_deadline - time.monotonic()))
+
+        from .backend import _stop_process_tree
+
         processes = []
         try:
             for rank in range(self.world):
                 rank_env = dict(env, RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(self.world))
-                if not planning and not components and not self.grow:
-                    rank_env['BEAM_BENCHMARK_FRONTIER_FILE'] = str(self.fixtures[rank])
-                log = (directory/f'rank-{rank}.log').open('wb')
-                command = [str(self.runner), str(self.puzzle_id), '1' if planning else str(32+self.repeats if self.grow and not components else self.repeats),
-                           str(self.beam), str(self.world), str(rank)]
-                process = subprocess.Popen(command, env=rank_env, cwd=directory, stdout=log,
-                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-                processes.append((process, log, directory/f'rank-{rank}.log'))
+                if fixtures is not None:
+                    rank_env['BEAM_BENCHMARK_FRONTIER_FILE'] = str(fixtures[rank])
+                path = directory / f'rank-{rank}.log'
+                log = path.open('wb')
+                command = [str(self.runner), str(self.puzzle_id), str(depth), str(self.beam),
+                           str(self.world), str(rank)]
+                try:
+                    process = subprocess.Popen(command, env=rank_env, cwd=directory, stdout=log,
+                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+                except BaseException:
+                    log.close()
+                    raise
+                processes.append((process, log, path))
             texts = []
             for process, log, path in processes:
                 try:

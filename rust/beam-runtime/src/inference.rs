@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -83,9 +83,7 @@ pub fn run_oneshot_batch(
     let mut ranks = Vec::with_capacity(request.world as usize);
     for rank in 0..request.world {
         check_cancel()?;
-        let log = fs::File::create(
-            request.directory.join(format!("batch-{}-rank-{rank}.log", request.batch)),
-        )?;
+        let log = request.directory.join(format!("batch-{}-rank-{rank}.log", request.batch));
         let mut command = Command::new(&request.helper);
         command
             .arg(&request.inputs)
@@ -93,34 +91,19 @@ pub fn run_oneshot_batch(
             .arg(request.parents.to_string())
             .arg(rank.to_string())
             .env_clear()
-            .envs(&request.environment)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        ranks.push(LocalOwnedChild::new(command.spawn()?));
+            .envs(&request.environment);
+        ranks.push(LocalOwnedChild::launch_to_log(command, &log)?);
     }
 
     let mut exits = Vec::with_capacity(ranks.len());
     for mut rank in ranks {
         let until = deadline.max(Instant::now() + Duration::from_millis(100));
-        loop {
-            check_cancel()?;
-            if let Some(status) = rank.child.try_wait()? {
-                exits.push(status.code().unwrap_or(-1));
-                rank.release_after_exit();
-                break;
-            }
-            if Instant::now() >= until {
-                exits.push(-1);
-                // The owned group is stopped and reaped before reading its log.
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
+        if let Some(status) = rank.wait_before(until, cancel)? {
+            exits.push(status.code().unwrap_or(-1));
+            rank.release_after_exit();
+        } else {
+            // The owned group is stopped and reaped before reading its log.
+            exits.push(-1);
         }
     }
     Ok(exits)

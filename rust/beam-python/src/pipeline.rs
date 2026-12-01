@@ -5,6 +5,7 @@ use pyo3::{
 };
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -95,7 +96,47 @@ impl PipelineProbe {
         py.allow_threads(|| self.inner.lock().map_err(error)?.close().map_err(error))
     }
 }
+#[pyfunction]
+#[pyo3(signature = (runner, puzzle_id, depth, beam, world, directory, environment, fixtures, timeout))]
+fn run_pipeline_probe_ranks(
+    py: Python<'_>,
+    runner: PathBuf,
+    puzzle_id: u64,
+    depth: u64,
+    beam: u64,
+    world: u32,
+    directory: PathBuf,
+    environment: BTreeMap<String, String>,
+    fixtures: Option<Vec<PathBuf>>,
+    timeout: f64,
+) -> PyResult<Vec<String>> {
+    use beam_runtime::pipeline::{run_public_probe, PublicProbeCohort};
+
+    if !timeout.is_finite() || timeout <= 0. {
+        return Err(PyValueError::new_err("timeout must be finite and positive"));
+    }
+    let timeout = Duration::try_from_secs_f64(timeout).map_err(error)?;
+    let request = PublicProbeCohort {
+        runner,
+        puzzle_id,
+        depth,
+        beam,
+        world,
+        directory,
+        environment,
+        fixtures,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    crate::interrupt::run(py, &cancel, || {
+        run_public_probe(request, timeout, &cancel).map_err(|failure| match failure {
+            beam_runtime::Error::Io(error) => PyErr::from(error),
+            other => PyValueError::new_err(other.to_string()),
+        })
+    })
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PipelineProbe>()?;
+    module.add_function(wrap_pyfunction!(run_pipeline_probe_ranks, module)?)?;
     Ok(())
 }

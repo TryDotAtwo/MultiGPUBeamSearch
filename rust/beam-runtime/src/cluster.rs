@@ -543,6 +543,44 @@ impl LocalOwnedChild {
         }
     }
 
+    /// Launch with one open file shared by stdout and stderr and null stdin.
+    pub(crate) fn launch_to_log(mut command: Command, path: &Path) -> io::Result<Self> {
+        let log = File::create(path)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        Ok(Self::new(command.spawn()?))
+    }
+
+    pub(crate) fn wait_before(
+        &mut self,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> io::Result<Option<std::process::ExitStatus>> {
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "rank wait cancelled",
+                ));
+            }
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(Some(status));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    }
+
     /// Release ownership after try_wait has already reaped a normal exit.
     pub(crate) fn release_after_exit(mut self) {
         self.cleanup_group = false;
