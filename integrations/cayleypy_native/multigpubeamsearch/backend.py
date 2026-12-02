@@ -1308,12 +1308,12 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             name: value for name, value in env.items()
             if name in _PREPARED_LOADER_ENV or name not in ambient
         }
-        verify_prepared_model(model, contract)
+        model_pins = verify_prepared_model(model, contract, record_pins=True)
         return write_prepared_resident_job(
             job_path, output_dir, args, contract=contract, model=model, options=options,
             max_steps=max_steps, devices=devices, runtime=runtime, run_dir=run_dir,
             env=job_environment, world=len(devices), solve_width=beam_width,
-            requested_beam=requested_beam,
+            requested_beam=requested_beam, prepared_model_pins=model_pins,
         )
     log = run_dir / "native.log"
     process_log = log

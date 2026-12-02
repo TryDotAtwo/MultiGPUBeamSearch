@@ -1,3 +1,8 @@
+## 2026-12-03 - Verify prepared permutation model files before CLI launch
+
+- Collect pins from the existing model verification pass. Bind the private snapshot and effective loader paths for model and ensemble jobs without changing aggregate artifact identities or the v1 envelope.
+- The installed CLI rejects a same-length change in an MLP or second ensemble member. An ensemble job with a changed primary loader path also fails before ranks start.
+
 ## 2026-12-03 - Bind the prepared permutation CLI to its native image
 
 - Mark managed version 1 jobs at the Rust writer. Each worker verifies its executable and opens the pinned native library before loading the CUDA ABI. Existing version 1 files keep their loader semantics.

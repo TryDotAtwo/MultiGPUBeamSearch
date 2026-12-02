@@ -38,7 +38,7 @@ def tensor_shapes():
     return shapes
 
 
-def validate_bundle(path, contract, backend):
+def validate_bundle(path, contract, backend, *, record_pins=False):
     import numpy as np
     from .models import PreparedModel
     def unique(pairs):
@@ -60,7 +60,9 @@ def validate_bundle(path, contract, backend):
             raise ValueError('Cube444 graph or bundle contract mismatch')
         bindings = manifest['files']
         if not isinstance(bindings, dict): raise ValueError('invalid bundle bindings')
-        digest = hashlib.sha256(raw); digest.update(contract.graph_hash.encode())
+        digest = hashlib.sha256(raw)
+        pins = [('blend.json', len(raw), digest.hexdigest())] if record_pins else []
+        digest.update(contract.graph_hash.encode())
         files = ['blend.json']
         for name, expected in sorted(bindings.items()):
             if (name != 'tensors.tsv' and re.fullmatch(r'[0-9a-f]{64}\.bin', name) is None
@@ -69,9 +71,14 @@ def validate_bundle(path, contract, backend):
             source = (path/name).resolve()
             if not source.is_relative_to(path): raise ValueError('bundle file escaped snapshot')
             sha = hashlib.sha256()
+            size = 0
             with source.open('rb') as stream:
-                for chunk in iter(lambda: stream.read(1 << 20), b''): sha.update(chunk)
+                for chunk in iter(lambda: stream.read(1 << 20), b''):
+                    sha.update(chunk)
+                    size += len(chunk)
             if sha.hexdigest() != expected: raise ValueError('bundle checksum mismatch: '+name)
+            if record_pins:
+                pins.append((name, size, expected))
             digest.update(name.encode()); digest.update(sha.digest()); files.append(name)
         expected_shapes = tensor_shapes(); seen = set(); used = {'tensors.tsv'}
         for line in (path/'tensors.tsv').read_text().splitlines():
@@ -99,7 +106,8 @@ def validate_bundle(path, contract, backend):
         if seen != set(expected_shapes) or used != set(bindings):
             raise ValueError('missing or unbound Cube444 tensors')
         execution = dict(manifest, dtype='fp16', source_dtype='fp32', graph_hash=contract.graph_hash)
-        return PreparedModel(path,execution,backend,digest.hexdigest(),tuple(files))
+        return PreparedModel(path, execution, backend, digest.hexdigest(), tuple(files),
+                             artifact_pins=tuple(pins))
     except (OSError,ValueError,KeyError,TypeError) as error:
         raise NativeBackendError('invalid Cube444 native artifact: '+str(error)) from error
 

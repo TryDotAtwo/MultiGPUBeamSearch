@@ -13,7 +13,10 @@ would pass to a Rust-backed `NativeSession`. The job provides trusted build
 artifacts and loader settings. Jobs emitted by `prepare_search_job` bind the
 Rust worker and the native library to the hashes in `identity.runtime_build`.
 Each rank verifies the image it will load before calling the native ABI.
-Older version 1 jobs keep their existing loader behavior. Python model export
+The Rust launcher verifies the prepared model files and their loader paths
+before creating the result directory. The model binding assumes the private
+snapshot stays immutable throughout the invocation. Older version 1 jobs
+keep their existing loader behavior. Python model export
 and calibration remain available through the existing preparation API.
 
 The job uses a JSON object with the following fields.

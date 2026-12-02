@@ -47,7 +47,7 @@ def export_gnn(model, contract, run_dir):
     (directory/'gnn.json').write_text(json.dumps(metadata,indent=2)+'\n',encoding='utf-8')
     return validate_gnn(directory,contract)
 
-def validate_gnn(directory, contract):
+def validate_gnn(directory, contract, *, record_pins=False):
     from .models import PreparedModel, _load_unambiguous_manifest
     directory=Path(directory).resolve()
     try:
@@ -67,10 +67,16 @@ def validate_gnn(directory, contract):
         if set(metadata['files'])!={'backbone.pt'}:
             raise NativeBackendError('unexpected GNN artifact files')
         payload=(directory/'backbone.pt').read_bytes()
-        if hashlib.sha256(payload).hexdigest()!=metadata['files']['backbone.pt']:
+        payload_hash = hashlib.sha256(payload).hexdigest()
+        if payload_hash != metadata['files']['backbone.pt']:
             raise NativeBackendError('GNN backbone checksum mismatch')
         digest=hashlib.sha256(raw+manifest_raw+payload+contract.graph_hash.encode('ascii')).hexdigest()
-        return PreparedModel(directory,dict(manifest,gnn=metadata),'pancake_gnn',digest,
-                             ('manifest.json','gnn.json','backbone.pt'))
+        pins = (
+            ('manifest.json', len(manifest_raw), hashlib.sha256(manifest_raw).hexdigest()),
+            ('gnn.json', len(raw), hashlib.sha256(raw).hexdigest()),
+            ('backbone.pt', len(payload), payload_hash),
+        ) if record_pins else ()
+        return PreparedModel(directory, dict(manifest, gnn=metadata), 'pancake_gnn', digest,
+                             ('manifest.json', 'gnn.json', 'backbone.pt'), artifact_pins=pins)
     except (OSError,KeyError,TypeError,ValueError) as error:
         raise NativeBackendError(f'invalid GNN artifact: {error}') from error

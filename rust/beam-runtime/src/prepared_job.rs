@@ -1,5 +1,6 @@
 //! File-based submission of one already prepared permutation search.
 use crate::{
+    artifacts::Artifact,
     calibration::Environment,
     cluster::MAX_WORLD_SIZE,
     resident_image::{ImageDigests, PREPARED_IMAGE_BINDING},
@@ -11,11 +12,88 @@ use crate::{
 use beam_core::search::{permutation_route, PermutationRoute};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::BufReader,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
+
+const PREPARED_MODEL_BINDING: &str = "prepared_model_binding";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedModelBinding {
+    root: PathBuf,
+    first_member: Option<PathBuf>,
+    files: Vec<Artifact>,
+}
+
+impl PreparedModelBinding {
+    fn check_layout(&self, environment: &Environment, model_backend: &str) -> Result<()> {
+        let relative = |path: &Path| {
+            !path.as_os_str().is_empty()
+                && path.components().all(|part| matches!(part, Component::Normal(_)))
+        };
+        let ensemble = model_backend == "ensemble";
+        if !self.root.is_absolute()
+            || self.first_member.is_some() != ensemble
+            || self.first_member.as_deref().is_some_and(|path| {
+                path != Path::new(".") && !relative(path)
+            })
+        {
+            return Err(Error::Message("invalid prepared model binding layout".into()));
+        }
+        let weight_dir = self
+            .first_member
+            .as_ref()
+            .map_or_else(|| self.root.clone(), |member| self.root.join(member));
+        let bound_path = |name| environment.get(name).map(Path::new);
+        if bound_path("BEAM_WEIGHT_DIR") != Some(weight_dir.as_path())
+            || bound_path("BEAM_BLEND_DIR") != ensemble.then_some(self.root.as_path())
+        {
+            return Err(Error::Message(
+                "prepared model binding does not match the loader paths".into(),
+            ));
+        }
+
+        let mut paths = BTreeSet::new();
+        for file in &self.files {
+            if file.bytes.is_none() || !relative(&file.path) || !paths.insert(file.path.as_path()) {
+                return Err(Error::Message("invalid prepared model binding file".into()));
+            }
+        }
+        let manifest = if ensemble { "ensemble.json" } else { "manifest.json" };
+        if !paths.contains(Path::new(manifest)) {
+            return Err(Error::Message("prepared model binding lacks its manifest".into()));
+        }
+        Ok(())
+    }
+
+    fn verify(&self, environment: &Environment, model_backend: &str) -> Result<()> {
+        self.check_layout(environment, model_backend)?;
+        if self.root.canonicalize()? != self.root {
+            return Err(Error::Message("prepared model binding root changed".into()));
+        }
+        for file in &self.files {
+            let path = self.root.join(&file.path);
+            let artifact_error = |error: Error| {
+                Error::Message(format!("prepared model artifact {}: {error}", file.path.display()))
+            };
+            let resolved = path
+                .canonicalize()
+                .map_err(|error| artifact_error(error.into()))?;
+            if resolved != path {
+                return Err(Error::Message(format!(
+                    "prepared model artifact is no longer a regular file path: {}",
+                    file.path.display()
+                )));
+            }
+            file.verify_at(&path).map_err(artifact_error)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +139,10 @@ impl PreparedJob {
         ) == PermutationRoute::Search
         {
             ImageDigests::from_build(&job.identity.runtime_build)?;
+            if let Some(pins) = job.identity.runtime_build.get(PREPARED_MODEL_BINDING) {
+                let binding: PreparedModelBinding = serde_json::from_value(pins.clone())?;
+                binding.check_layout(&job.environment, &job.identity.model_backend)?;
+            }
             job.identity.runtime_build[PREPARED_IMAGE_BINDING] = serde_json::Value::Bool(true);
         }
         crate::artifacts::create_json(path, &job)
@@ -106,6 +188,7 @@ impl PreparedJob {
                 .ok_or_else(|| Error::Message("prepared executable path is not UTF-8".into()))
         }
 
+        let mut identity = self.identity;
         let launch = LaunchSpec::Prepared(PreparedLaunch {
             worker: executable_path(worker)?,
             native_library: executable_path(&self.native_library)?,
@@ -113,7 +196,7 @@ impl PreparedJob {
             environment: self.environment,
             cwd: self.run_dir.clone(),
         })
-        .into_launch(&self.identity, &self.start_state)?;
+        .into_launch(&identity, &self.start_state)?;
 
         let run_dir = self.run_dir;
         if !launch.command.is_empty() {
@@ -123,11 +206,19 @@ impl PreparedJob {
                     self.native_library.display()
                 )));
             }
+            if let Some(pins) = identity
+                .runtime_build
+                .as_object_mut()
+                .and_then(|build| build.remove(PREPARED_MODEL_BINDING))
+            {
+                let binding: PreparedModelBinding = serde_json::from_value(pins)?;
+                binding.verify(&launch.environment, &identity.model_backend)?;
+            }
             // Each invocation claims a fresh directory for its rendezvous and results.
             fs::create_dir(&run_dir)?;
         }
         session.run(
-            &self.identity,
+            &identity,
             &launch,
             &self.start_state,
             &run_dir,

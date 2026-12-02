@@ -23,6 +23,7 @@ TERMINAL_FIELDS = (
 def _resident_launch(
     command, *, contract, model, options, max_steps, devices, runtime, run_dir,
     env, world, session_identity=None, solve_width=None, requested_beam=None, output_dir=None,
+    prepared_model_pins=None,
 ):
     if runtime is None or len(command) != 4 or world != len(devices):
         raise NativeBackendError("Rust resident launch has incomplete prepared inputs")
@@ -38,6 +39,15 @@ def _resident_launch(
     worker = worker_executable()
     build = dict(runtime.build_metadata, native_library_sha256=receipt['library_sha256'],
                  rust_worker_sha256=receipt['specification']['worker_sha256'], abi_version=1)
+    if prepared_model_pins is not None:
+        first_member = None
+        if model.backend == "ensemble":
+            first_member = Path(model.manifest["ensemble"]["models"][0]["weights_dir"]).as_posix()
+        build["prepared_model_binding"] = dict(
+            root=str(model.weights_dir),
+            first_member=first_member,
+            files=[dict(path=name, bytes=size, sha256=sha256) for name, size, sha256 in prepared_model_pins],
+        )
     rust_launch = (solve_width is not None
                    and getattr(module, "RESIDENT_PREPARED_LAUNCH_VERSION", None) == 1)
     effective_width = solve_width if rust_launch else int(command[3])

@@ -1869,15 +1869,19 @@ def test_installed_native_ranks_exit_after_python_owner_is_killed(tmp_path, mode
                         pass
 
 
-def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ensemble", [False, True], ids=["mlp", "ensemble"])
+def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch, ensemble):
     import shutil
     import subprocess
 
     import cayleypy_native
     from multigpubeamsearch import (
-        backend, bootstrap, dispatch, local_launcher, native_library, prepare_search_job, rust_control,
+        NativeEnsemble, NativeModel, backend, bootstrap, dispatch, local_launcher, native_library,
+        prepare_search_job, rust_control,
     )
     from multigpubeamsearch.build import file_sha256, shape_contract
+    from multigpubeamsearch.contracts import GraphContract
+    from multigpubeamsearch.hamming import write_hamming_artifact
 
     fixture = os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY")
     if not fixture:
@@ -1934,6 +1938,12 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
     job_path, output_dir = tmp_path / "emitted-job.json", tmp_path / "result"
     request = dict(start_state=start, beam_width=64, max_steps=5, native_options=options,
                    job_path=job_path, output_dir=output_dir)
+    if ensemble:
+        contract = GraphContract.from_graph(graph, start)
+        members = tuple(NativeModel(write_hamming_artifact(contract, tmp_path / f"model-{rank}"),
+                                    contract.graph_hash)
+                        for rank in range(2))
+        request.update(predictor=NativeEnsemble(members, (0.25, 0.75)), use_child_scores=True)
     with pytest.raises(ValueError, match="preparation cache"):
         prepare_search_job(graph, **dict(request, output_dir=options.cache_dir))
     assert not job_path.exists() and not options.cache_dir.exists()
@@ -1953,7 +1963,22 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
     digests = {"worker_sha256": file_sha256(worker), "library_sha256": file_sha256(library)}
     puzzle = Path(environment["BEAM_PUZZLE_INFO_JSON"])
     assert puzzle.is_file() and Path(environment["BEAM_TEST_CSV"]).is_file()
-    assert (Path(environment["BEAM_WEIGHT_DIR"]) / "manifest.json").is_file()
+    weight_dir = Path(environment["BEAM_WEIGHT_DIR"])
+    assert (weight_dir / "manifest.json").is_file()
+    binding = build["prepared_model_binding"]
+    root = Path(binding["root"])
+    if ensemble:
+        assert root == Path(environment["BEAM_BLEND_DIR"])
+        manifest = json.loads((root / "ensemble.json").read_text())
+        first, second = [root / row["weights_dir"] for row in manifest["models"]]
+        assert first == weight_dir == root / binding["first_member"]
+        changed_weights = second / "output_bias.fp16"
+    else:
+        assert root == weight_dir and binding["first_member"] is None
+        changed_weights = weight_dir / "output_bias.fp16"
+    by_name = {file["path"]: file for file in binding["files"]}
+    pin = by_name[changed_weights.relative_to(root).as_posix()]
+    assert (pin["bytes"], pin["sha256"]) == (2, file_sha256(changed_weights))
     assert str(puzzle.parent / "relative-libs") in environment["LD_LIBRARY_PATH"].split(os.pathsep)
     with pytest.raises(FileExistsError):
         prepare_search_job(graph, **request)
@@ -1961,6 +1986,26 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools"))
     from permutation_acceptance import execute_prepared_cli
+
+    rejected_dir = tmp_path / "invalid-model"
+    rejected_job = tmp_path / "invalid-model.json"
+
+    def reject_model(changes, reason):
+        rejected_job.write_text(json.dumps(dict(job, **changes, run_dir=str(rejected_dir))),
+                                encoding="utf-8")
+        result = subprocess.run([entry, "search", "--job", str(rejected_job)],
+                                cwd=tmp_path, capture_output=True, text=True, timeout=20)
+        assert result.returncode != 0 and reason in result.stderr, result.stderr
+        assert not rejected_dir.exists()
+
+    original_weights = changed_weights.read_bytes()
+    changed_weights.write_bytes(b"\x00\x3c")  # A different finite FP16 value of the same length.
+    assert original_weights == b"\x00\x00"
+    reject_model({}, "prepared model artifact " + changed_weights.relative_to(root).as_posix())
+    changed_weights.write_bytes(original_weights)
+    if ensemble:
+        reject_model({"environment": dict(environment, BEAM_WEIGHT_DIR=str(second))},
+                     "prepared model binding does not match the loader paths")
 
     # Trailing bytes change the binding while the native ABI remains loadable.
     with library.open("ab") as image:
@@ -1981,7 +2026,9 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
 
     # An older version 1 job still uses its existing path-based loader.
     legacy = json.loads(encoded)
-    del legacy["identity"]["runtime_build"]["prepared_resident_image_bound"]
+    legacy_build = legacy["identity"]["runtime_build"]
+    del legacy_build["prepared_resident_image_bound"]
+    del legacy_build["prepared_model_binding"]
     legacy_dir = tmp_path / "legacy"
     legacy["run_dir"] = str(legacy_dir)
     legacy_job = tmp_path / "legacy-job.json"
