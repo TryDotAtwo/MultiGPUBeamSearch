@@ -156,6 +156,29 @@ def _parameters(kwargs):
     return params
 
 
+def _project_public_result(primary_length, return_path, model_output_dim):
+    from .rust_control import extension
+
+    try:
+        project = getattr(extension(), "project_public_permutation_result", None)
+    except NativeUnavailable:
+        project = None
+    if project is not None:
+        return project(primary_length, return_path, model_output_dim)
+
+    found = primary_length is not None
+    return {
+        "path_found": found,
+        "path_length": primary_length if found else 0,
+        "show_path": found and (return_path or primary_length == 0),
+        "replay_valid": True if found else None,
+        "status": "found" if found else "not_found_within_budget",
+        "scoring": "not_evaluated" if model_output_dim is None else (
+            "scalar_children" if model_output_dim == 1 else "parent_q"
+        ),
+    }
+
+
 def _write_metadata(path: Path, metadata):
     path.write_text(json.dumps(metadata, indent=2, default=str) + "\n", encoding="utf-8")
 
@@ -294,12 +317,16 @@ def _search_impl(original, graph, kwargs, options, mode, *, prepared_job=None):
         else:
             outcome = run_native(contract, model, options, params["beam_width"], params["max_steps"], run_dir, devices,
                                  runtime=runtime, admitted_budget=admitted_budget)
-        found = outcome.path is not None
-        if found and not contract.replay(outcome.path):
+        primary = outcome.path
+        if primary is not None and not contract.replay(primary):
             raise NativeBackendError("native solution failed independent graph replay")
         metadata = dict(outcome.metadata)
         if model_snapshot_info is not None:
             metadata["model_snapshot"] = dict(session.model_snapshot_cache.last)
+        projection = _project_public_result(
+            None if primary is None else len(primary), params["return_path"],
+            None if model is None else model.manifest["output_dim"],
+        )
         metadata.update({"backend": "native", "graph_hash": contract.graph_hash,
                          "inference_backend": None if runtime is None else runtime.build_metadata.get("inference_backend"),
                          "heuristic": None if model is None else model.manifest.get("heuristic"),
@@ -307,18 +334,19 @@ def _search_impl(original, graph, kwargs, options, mode, *, prepared_job=None):
                          "requested_beam_width": params["beam_width"], "effective_beam_width": outcome.effective_beam_width,
                          "devices": list(devices), "elapsed_seconds": outcome.elapsed_seconds,
                          "run_dir": None if outcome.run_dir is None else str(outcome.run_dir),
-                         "replay_valid": True if found else None,
-                         "scoring": "not_evaluated" if model is None else (
-                             "scalar_children" if model.manifest["output_dim"] == 1 else "parent_q"),
-                         "status": "found" if found else "not_found_within_budget"})
+                         "replay_valid": projection["replay_valid"],
+                         "scoring": projection["scoring"],
+                         "status": projection["status"]})
         if run_dir is not None:
             _write_metadata(run_dir / "adapter-result.json", metadata)
-        path = list(outcome.path) if found and (params["return_path"] or not outcome.path) else None
-        solutions = tuple(tuple(row['path']) for row in metadata.get('collected_solutions', []))
-        if not solutions and found:
-            solutions = (tuple(outcome.path),)
-        return NativeBeamSearchResult(found, len(outcome.path) if found else 0, path, {}, graph.definition,
-                                      native_metadata=metadata, solutions=solutions)
+        path = list(primary) if projection["show_path"] else None
+        solutions = tuple(tuple(row["path"]) for row in metadata.get("collected_solutions", []))
+        if not solutions and projection["path_found"]:
+            solutions = (tuple(primary),)
+        return NativeBeamSearchResult(
+            projection["path_found"], projection["path_length"], path, {}, graph.definition,
+            native_metadata=metadata, solutions=solutions,
+        )
     except BaseException as exc:
         if run_dir is not None:
             try:

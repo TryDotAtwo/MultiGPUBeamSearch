@@ -542,6 +542,22 @@ def test_trivial_native_result_needs_no_gpu_model_or_cache(
 ):
     from cayleypy_native import NativeModel
 
+    try:
+        native = extension()
+    except NativeUnavailable:
+        native = None
+    project = getattr(native, "project_public_permutation_result", None)
+    if os.environ.get("REQUIRE_RUST_PREPARATION_IDENTITY") == "1":
+        assert project is not None
+
+    arguments = []
+    if project is not None:
+        def observe(*args):
+            arguments.append(args)
+            return project(*args)
+
+        monkeypatch.setattr(native, "project_public_permutation_result", observe)
+
     def forbidden(*args, **kwargs):
         pytest.fail("trivial native result must not probe CUDA, prepare a model, build, or launch")
 
@@ -551,22 +567,38 @@ def test_trivial_native_result_needs_no_gpu_model_or_cache(
     model = NativeModel.for_graph(g, tmp_path / "missing-weights")
     blocked_cache = tmp_path / "cache-is-a-file"
     blocked_cache.write_text("must remain untouched")
-    result = dispatch.beam_search(
-        g,
-        backend=backend,
-        native_options=NativeOptions(cache_dir=blocked_cache),
-        start_state=[0, 1, 2, 3, 4] if solved else [1, 0, 2, 3, 4],
-        predictor=model,
-        max_steps=4 if solved else 0,
-        return_path=True,
-    )
+    def search():
+        return dispatch.beam_search(
+            g,
+            backend=backend,
+            native_options=NativeOptions(cache_dir=blocked_cache),
+            start_state=[0, 1, 2, 3, 4] if solved else [1, 0, 2, 3, 4],
+            predictor=model,
+            max_steps=4 if solved else 0,
+            return_path=False,
+        )
+
+    result = search()
     assert result.path_found is solved
     assert result.path == ([] if solved else None)
+    assert result.path_length == 0
+    assert result.solutions == (((),) if solved else ())
+    assert result.native_metadata["replay_valid"] is (True if solved else None)
+    assert result.native_metadata["status"] == ("found" if solved else "not_found_within_budget")
     assert result.native_metadata["devices"] == []
     assert result.native_metadata["model_hash"] is None
     assert result.native_metadata["scoring"] == "not_evaluated"
     assert result.native_metadata["run_dir"] is None
     assert blocked_cache.read_text() == "must remain untouched"
+    if project is not None:
+        assert arguments == [(0 if solved else None, False, None)]
+        with monkeypatch.context() as legacy:
+            legacy.delattr(native, "project_public_permutation_result")
+            reference = search()
+        assert reference.path == result.path
+        assert reference.path_found is result.path_found
+        assert reference.solutions == result.solutions
+        assert reference.native_metadata == result.native_metadata
 
 
 def test_auto_preserves_unsupported_upstream_kwargs_and_predictor(tmp_path, monkeypatch):

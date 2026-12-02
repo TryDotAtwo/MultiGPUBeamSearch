@@ -1,11 +1,13 @@
 use crate::configuration::PermutationAdmission;
 use beam_core::search::PermutationGraph;
 use beam_runtime::search_session::{
-    LaunchSpec, PreparationIdentity, RequestedBeam, ResolvedInferencePlanIdentity, SessionIdentity,
+    LaunchSpec, PreparationIdentity, PublicPermutationResult, RequestedBeam,
+    ResolvedInferencePlanIdentity, SessionIdentity,
 };
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
+    types::PyDict,
 };
 use std::{
     path::PathBuf,
@@ -400,7 +402,28 @@ fn check_native_layout(
         .map_err(error)
 }
 
+#[pyfunction]
+#[pyo3(signature = (primary_length, return_path, model_output_dim))]
+fn project_public_permutation_result<'py>(
+    py: Python<'py>,
+    primary_length: Option<usize>,
+    return_path: bool,
+    model_output_dim: Option<u32>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let result =
+        PublicPermutationResult::from_replayed_path(primary_length, return_path, model_output_dim);
+    let projection = PyDict::new(py);
+    projection.set_item("path_found", result.path_found)?;
+    projection.set_item("path_length", result.path_length)?;
+    projection.set_item("show_path", result.show_path)?;
+    projection.set_item("replay_valid", result.replay_valid)?;
+    projection.set_item("status", result.status)?;
+    projection.set_item("scoring", result.scoring)?;
+    Ok(projection)
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(project_public_permutation_result, module)?)?;
     module.add_function(wrap_pyfunction!(check_native_layout, module)?)?;
     module.add("SEARCH_TERMINAL_RESULT_VERSION", 1)?;
     module.add("RESIDENT_PREPARED_LAUNCH_VERSION", 1)?;

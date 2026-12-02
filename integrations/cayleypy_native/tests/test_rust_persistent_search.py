@@ -1145,6 +1145,14 @@ def test_installed_public_beam_search_and_cayleypy_method_select_compiled_rust_o
         pytest.skip("Rust extension is not built in this CPU-only job")
     assert callable(getattr(extension, "SearchSession", None))
     assert getattr(extension, "SEARCH_TERMINAL_RESULT_VERSION", None) == 1
+    project = extension.project_public_permutation_result
+    projections = []
+
+    def observe(*args):
+        projections.append(args)
+        return project(*args)
+
+    monkeypatch.setattr(extension, "project_public_permutation_result", observe)
 
     definition = SimpleNamespace(
         is_permutation_group=lambda: True,
@@ -1315,6 +1323,9 @@ while not (session / "stop").exists():
 
     contract = GraphContract.from_graph(graph, [1, 0, 2, 3])
     assert result.path == [0] and contract.replay(result.path)
+    assert result.path_found and result.path_length == 1
+    assert result.solutions == ((0,),)
+    assert projections == [(1, True, 1)]
     assert result.native_metadata["backend"] == "native"
     assert result.native_metadata["devices"] == list(range(world))
     persistent = result.native_metadata["persistent_session"]
@@ -1353,6 +1364,7 @@ while not (session / "stop").exists():
 
     assert graph_method_result.path == [0]
     assert method_contract.replay(graph_method_result.path)
+    assert projections == [(1, True, 1)] * 2
     assert graph_method_result.native_metadata["backend"] == "native"
     assert graph_method_result.native_metadata["devices"] == list(range(world))
     method_session = graph_method_result.native_metadata["persistent_session"]
@@ -1370,7 +1382,7 @@ while not (session / "stop").exists():
     session_graph = graph
     session_contract = contract
 
-    def session_search(current_graph, start_state, current_predictor=default_predictor):
+    def session_search(current_graph, start_state, current_predictor=default_predictor, *, return_path=True):
         return session.beam_search(
             current_graph,
             backend="native",
@@ -1379,7 +1391,7 @@ while not (session / "stop").exists():
             start_state=start_state,
             beam_width=64,
             max_steps=1,
-            return_path=True,
+            return_path=return_path,
         )
 
     try:
@@ -1391,12 +1403,22 @@ while not (session / "stop").exists():
         assert first_session_persistent["request_count"] == 1
         assert first_session_result.path == [0] and session_contract.replay(first_session_result.path)
 
-        second_session_result = session_search(session_graph, [1, 0, 2, 3])
+        second_session_result = session_search(session_graph, [1, 0, 2, 3], return_path=False)
         second_session_persistent = second_session_result.native_metadata["persistent_session"]
         assert tuple(second_session_persistent["worker_pids"]) == first_session_pids
         assert second_session_persistent["reused"] is True
         assert second_session_persistent["request_count"] == 2
-        assert second_session_result.path == [0] and session_contract.replay(second_session_result.path)
+        assert second_session_result.path_found and second_session_result.path_length == 1
+        assert second_session_result.path is None
+        assert second_session_result.solutions == ((0,),)
+        assert session_contract.replay(second_session_result.solutions[0])
+        assert projections[-2:] == [(1, True, 1), (1, False, 1)]
+        metadata = second_session_result.native_metadata
+        assert metadata["replay_valid"] is True
+        assert metadata["status"] == "found"
+        assert metadata["scoring"] == "scalar_children"
+        sidecar = Path(metadata["run_dir"]) / "adapter-result.json"
+        assert json.loads(sidecar.read_text()) == json.loads(json.dumps(metadata, default=str))
 
         changed_model_predictor = SimpleNamespace(artifact_hash=alternate_model.artifact_hash)
         changed_model_result = session_search(

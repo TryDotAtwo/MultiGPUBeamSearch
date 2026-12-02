@@ -443,6 +443,43 @@ pub struct Outcome {
     pub effective_beam_width: Option<u64>,
     pub metadata: Value,
 }
+/// Public result semantics after the caller has replayed the primary path.
+pub struct PublicPermutationResult {
+    pub path_found: bool,
+    pub path_length: usize,
+    pub show_path: bool,
+    pub replay_valid: Option<bool>,
+    pub status: &'static str,
+    pub scoring: &'static str,
+}
+
+impl PublicPermutationResult {
+    pub fn from_replayed_path(
+        primary_length: Option<usize>,
+        return_path: bool,
+        model_output_dim: Option<u32>,
+    ) -> Self {
+        let path_found = primary_length.is_some();
+        let path_length = primary_length.unwrap_or(0);
+        Self {
+            path_found,
+            path_length,
+            show_path: path_found && (return_path || path_length == 0),
+            replay_valid: path_found.then_some(true),
+            status: if path_found {
+                "found"
+            } else {
+                "not_found_within_budget"
+            },
+            scoring: match model_output_dim {
+                None => "not_evaluated",
+                Some(1) => "scalar_children",
+                Some(_) => "parent_q",
+            },
+        }
+    }
+}
+
 pub fn parse_terminal(
     path: &Path,
     graph: &PermutationGraph,

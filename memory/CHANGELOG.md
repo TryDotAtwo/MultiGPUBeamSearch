@@ -1,3 +1,8 @@
+## 2026-12-03 - Project the public permutation result in Rust
+
+- Use the Rust runtime for status, replay and scoring fields, and for result length and path visibility. Keep the independent replay and existing CayleyPy object and metadata layout.
+- Verify a hidden path with a reused installed session, solved and exhausted trivial requests, and old-wheel compatibility.
+
 ## 2026-12-03 - Score public permutation component measurements in Rust
 
 - Use the shared Rust arithmetic for Stream 3, Stream 4, NCCL and union costs from measured rank receipts. Return the median estimate and all five aligned repeats together for tuning and baseline retry. Retain the Python evaluator for older wheels.

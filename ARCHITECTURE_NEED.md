@@ -1,3 +1,14 @@
+## Rust-owned public permutation result semantics — 2026-12-03
+
+After the adapter independently replays the primary path, the installed Rust
+runtime determines whether it is found, the path length and visibility, and
+the status, replay and scoring metadata. A solution at the initial state has
+an empty visible path even if the caller suppresses paths. The adapter creates
+the existing CayleyPy result, preserves the collected paths and diagnostic
+fields, and writes the same adapter result schema. The CLI terminal format
+and the reflection adapter keep their existing contracts. Older wheels retain
+the equivalent Python projection.
+
 ## Rust-owned permutation component costs — 2026-12-03
 
 The public calibration path passes the observed Stream 3, Stream 4, transport
