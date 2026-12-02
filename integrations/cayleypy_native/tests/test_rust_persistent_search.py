@@ -1541,6 +1541,10 @@ def _assert_prepared_rank_environment(job_dir, initial_dir, visible, order):
 
 @pytest.mark.parametrize("receipt", [None, "valid", "missing", "wrong", "duplicate"])
 def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeypatch, receipt):
+    _run_managed_solve_fixture(tmp_path, monkeypatch, receipt)
+
+
+def _run_managed_solve_fixture(tmp_path, monkeypatch, receipt, *, on_reuse=None):
     from multigpubeamsearch import (
         backend, beam_search, bootstrap, dispatch, model_snapshot, models,
         native_library, persistent, rust_control,
@@ -1619,7 +1623,8 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             "nccl": {"library": str(nccl), "library_sha256": file_sha256(nccl)},
         }, (86,),
     )
-    monkeypatch.setenv("MGBS_TEST_PREPARED_RESIDENT", "1")
+    monkeypatch.setenv("MGBS_TEST_PREPARED_RESIDENT",
+                       "signal-after-outcome" if on_reuse is not None else "1")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-first,GPU-second")
     monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
     child_environment = backend.child_environment
@@ -1701,7 +1706,7 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
         assert session._workers is None
         assert not publications
 
-    if receipt is None:
+    if receipt is None and on_reuse is None:
         with NativeSession(engine="rust") as cancelled_session:
             reject_terminal(cancelled_session, cancel=True)
             assert cancelled_session.closed
@@ -1709,7 +1714,7 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
     ranks = None
     initial_dir = None
     with NativeSession(engine="rust") as native_session:
-        if receipt is None:
+        if receipt is None and on_reuse is None:
             # Hold depth and radius fixed so only native request binding can reject this.
             def different_move_count(at_goal, max_steps, moves, radius, max_entries):
                 return admit(at_goal, max_steps, moves + 1, radius, max_entries)
@@ -1759,6 +1764,9 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             _assert_prepared_rank_environment(job_dir, initial_dir, "GPU-first,GPU-second", "<unset>")
         assert publications == accepted
         assert len(configure_calls) == configured_before_pair + 1
+        if on_reuse is not None:
+            on_reuse(ranks, job_dir)
+            return
         if receipt is None:
             owner = native_session._workers._owner
             budget = admit(False, 5, 1, 2, 20)[1]
@@ -1780,6 +1788,78 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
     assert all(budget["native_forward_depth_limit"] == 3
                and budget["effective_touch_bfs_radius"] == 2 for budget in budgets)
 
+
+
+def _hold_resident_owner_fixture(root):
+    import signal
+
+    def ready(pids, job_dir):
+        temporary = root / "owner-ready.tmp"
+        temporary.write_text(json.dumps({"pids": pids, "job_dir": str(job_dir)}))
+        temporary.rename(root / "owner-ready.json")
+        signal.pause()
+
+    with pytest.MonkeyPatch.context() as patch:
+        _run_managed_solve_fixture(root, patch, None, on_reuse=ready)
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfd")
+def test_installed_native_session_ranks_exit_after_python_owner_is_killed(tmp_path):
+    import select
+    import signal
+    import subprocess
+    import sys
+    import time
+    from contextlib import ExitStack
+
+    if not os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY"):
+        pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
+    entry = (
+        "import runpy, sys; from pathlib import Path; "
+        "runpy.run_path(sys.argv[1])['_hold_resident_owner_fixture'](Path(sys.argv[2]))"
+    )
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    log_path = tmp_path / "python-owner.log"
+    ready = tmp_path / "owner-ready.json"
+    with log_path.open("w") as log, ExitStack() as descriptors:
+        owner = subprocess.Popen(
+            [sys.executable, "-c", entry, str(Path(__file__).resolve()), str(tmp_path)],
+            cwd=tmp_path, env=env, stdout=log, stderr=subprocess.STDOUT,
+        )
+        ranks = {}
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.is_file():
+                assert owner.poll() is None and time.monotonic() < deadline, log_path.read_text()
+                time.sleep(0.02)
+            status = json.loads(ready.read_text())
+            for pid in status["pids"]:
+                fd = os.pidfd_open(pid)
+                descriptors.callback(os.close, fd)
+                poll = select.poll()
+                poll.register(fd, select.POLLIN)
+                assert not poll.poll(0), f"resident rank {pid} exited before the Python owner"
+                ranks[fd] = poll
+            assert len(ranks) == 2
+
+            owner.kill()
+            assert owner.wait(timeout=5) == -signal.SIGKILL
+            for poll in ranks.values():
+                assert poll.poll(3000), "resident rank survived SIGKILL of the Python owner"
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+                owner.wait(timeout=5)
+            if ready.is_file():
+                # Let the CPU ABI fixture leave its native wait even on regression.
+                job_dir = Path(json.loads(ready.read_text())["job_dir"])
+                (job_dir / "release-rank-cleanup").touch()
+                for fd, poll in ranks.items():
+                    if not poll.poll(500):
+                        try:
+                            signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
 
 
 def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):

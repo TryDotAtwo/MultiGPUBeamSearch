@@ -17,6 +17,64 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "linux")]
+const OWNER_PID_ENV: &str = "BEAM_RESIDENT_OWNER_PID";
+
+/// Watch the process that owns this resident worker, even during a native call.
+#[cfg(target_os = "linux")]
+pub fn watch_resident_owner() -> Result<()> {
+    use rustix::{
+        event::{poll, PollFd, PollFlags},
+        io::{retry_on_intr, Errno},
+        process::{getpid, getppid, kill_process, pidfd_open, Pid, PidfdFlags, Signal},
+    };
+    use std::{env, io};
+
+    let value = match env::var(OWNER_PID_ENV) {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(()),
+        Err(error) => return Err(Error::Message(format!("invalid {OWNER_PID_ENV}: {error}"))),
+    };
+    let owner = value
+        .parse::<i32>()
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| Error::Message(format!("invalid {OWNER_PID_ENV}")))?;
+    let owner_is_parent = move || getppid() == Some(owner);
+    let missing_owner = || Error::Message("resident worker lost its process owner".into());
+    if !owner_is_parent() {
+        return Err(missing_owner());
+    }
+    let descriptor = match pidfd_open(owner, PidfdFlags::empty()) {
+        Ok(fd) => Some(fd),
+        // Older kernels and sandboxed containers can lack pidfd_open.
+        Err(Errno::NOSYS | Errno::PERM | Errno::ACCESS) => None,
+        Err(error) => return Err(io::Error::from(error).into()),
+    };
+    // Check the relationship again after acquiring the process descriptor.
+    if !owner_is_parent() {
+        return Err(missing_owner());
+    }
+    thread::Builder::new()
+        .name("resident-owner".into())
+        .spawn(move || {
+            if let Some(fd) = descriptor {
+                let mut events = [PollFd::new(&fd, PollFlags::IN)];
+                // A pidfd signals process exit, independently of the request
+                // thread that spawned this worker. A broken watch fails closed.
+                let _ = retry_on_intr(|| poll(&mut events, None));
+            } else {
+                while owner_is_parent() {
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+            // Only signal this rank. Native teardown may be stuck in CUDA/NCCL.
+            let _ = kill_process(getpid(), Signal::KILL);
+            std::process::abort();
+        })?;
+    Ok(())
+}
+
 fn observe_exit(child: &mut Child) -> std::io::Result<Option<i32>> {
     #[cfg(target_os = "linux")]
     {
@@ -117,6 +175,8 @@ impl ResidentWorkers {
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
                 .stderr(log);
+            #[cfg(target_os = "linux")]
+            child.env(OWNER_PID_ENV, group.owner_pid.to_string());
             if let Some(expected) = image_env.as_ref() {
                 child.env(EXPECTED_IMAGE_ENV, expected);
             }

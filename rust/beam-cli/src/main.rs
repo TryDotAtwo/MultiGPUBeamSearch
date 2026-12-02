@@ -42,6 +42,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     if let Some(root) = session.as_ref() {
         use beam_runtime::resident_image::{VerifiedLibrary, EXPECTED_IMAGE_ENV};
 
+        beam_runtime::watch_resident_owner()?;
         if let Some(expected) = env::var_os(EXPECTED_IMAGE_ENV) {
             let verified = VerifiedLibrary::open(&library, &expected)?;
             beam_runtime::run_attested_native_worker(&verified, &args, root)?;

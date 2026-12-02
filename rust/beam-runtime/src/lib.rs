@@ -46,6 +46,8 @@ pub mod shared_profiles;
 pub mod telemetry;
 mod worker;
 pub mod working_capacity;
+#[cfg(target_os = "linux")]
+pub use resident::watch_resident_owner;
 pub use resident::ResidentWorkers;
 #[cfg(target_os = "linux")]
 pub use worker::run_attested_native_worker;

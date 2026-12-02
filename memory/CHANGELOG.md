@@ -1,3 +1,8 @@
+## 2026-12-03 - Bind resident permutation ranks to the owner process
+
+- Start an independent Linux owner watch before loading the runtime image, using a process pidfd or a parent-identity check on hosts where pidfd is unavailable. Kill only the affected rank on owner death, including while a native call is blocked.
+- Reuse the installed public Python session for two calls and kill its Python process while both CPU ABI ranks are held in native cleanup. Confirm both resident PIDs exit.
+
 ## 2026-12-03 - Stop the scheduled native rank if the Rust supervisor dies
 
 - Arm the Linux parent-death signal before exec and reject a parent that exited during spawn. Keep the existing signal and process-group cleanup while the supervisor is alive.
