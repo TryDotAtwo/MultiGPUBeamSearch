@@ -2,6 +2,7 @@
 
 - Add the installed `multigpubeamsearch cluster-prepare` command. Resolve graph and model paths relative to the spec, derive model inventories with the admission rules, and publish a new job atomically.
 - Exercise the output through both installed rank entry points. Reject changed model bytes before either child starts, then use the same job after restoring the original model.
+- Reject a named pipe supplied instead of a job before it can strand a rank. Exercise peer shutdown and reuse of the scheduler run ID on the following attempt.
 
 ## 2026-12-03 - Bind actual model files for prepared scheduler jobs
 

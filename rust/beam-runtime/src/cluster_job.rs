@@ -370,6 +370,27 @@ fn capture_models(
     }
 }
 
+fn open_job(path: &Path) -> Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+
+    // A FIFO supplied in place of a job must not stop the worker from
+    // observing the peer failure marker or its cancellation flag.
+    let handle = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let file = File::from(handle);
+    if !file.metadata()?.is_file() {
+        return Err(ClusterError::Invalid(format!(
+            "scheduled job must be a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
 /// Bind staged artifacts and publish a new version-1 scheduler job.
 pub fn prepare(spec: &Path, output: &Path, caller_dir: &Path) -> Result<()> {
     use rustix::fs::{access, Access};
@@ -378,7 +399,7 @@ pub fn prepare(spec: &Path, output: &Path, caller_dir: &Path) -> Result<()> {
     let spec_dir = spec.parent().ok_or_else(|| {
         ClusterError::Invalid("scheduled job spec needs a parent directory".into())
     })?;
-    let source: Job<PathBuf, PathBuf> = serde_json::from_reader(File::open(&spec)?)?;
+    let source: Job<PathBuf, PathBuf> = serde_json::from_reader(open_job(&spec)?)?;
     source.validate()?;
     let output = resolve_scheduler_path(caller_dir, output)?;
     let weights = spec_dir.join(source.weights).canonicalize()?;
@@ -442,7 +463,8 @@ pub(super) fn bind(
     request: &mut Request,
     check: impl Fn() -> Result<()>,
 ) -> Result<String> {
-    let mut job: Job<Artifact, ModelDirectory> = serde_json::from_reader(File::open(path)?)?;
+    check()?;
+    let mut job: Job<Artifact, ModelDirectory> = serde_json::from_reader(open_job(path)?)?;
     job.validate()?;
     if job.world_size != rank.world_size {
         return Err(ClusterError::Invalid(format!(

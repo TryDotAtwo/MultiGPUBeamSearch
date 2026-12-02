@@ -1068,7 +1068,7 @@ def test_installed_rust_local_rank_launcher_preserves_rank_contract_and_reaps_fa
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduled permutation job")
 @pytest.mark.parametrize("mismatch", [
-    "beam", "input", "inline-start", "missing-input",
+    "beam", "input", "inline-start", "missing-input", "job-fifo",
     "weights-bytes", "weights-override", "unlisted-model", "ensemble-escape", "overlap",
 ])
 def test_installed_scheduled_permutation_checks_agreement_before_launch(tmp_path, mismatch):
@@ -1134,12 +1134,14 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
     ]
     shared = tmp_path / "shared"
 
-    def launch(attempt, override, prepared=None):
-        paths = [prepared, prepared] if prepared else rank_jobs
+    def launch(attempt, override, prepared=None, *, second_job=None):
+        paths = [prepared, prepared] if prepared is not None else rank_jobs.copy()
         if prepared is None:
             for rank, path in enumerate(paths):
                 payload = job if rank == 0 else dict(job, **override)
                 path.write_text(json.dumps(payload), encoding="utf-8")
+        if second_job is not None:
+            paths[1] = second_job
 
         def invoke(rank):
             env = dict(torch_env(rank, local_world=1),
@@ -1149,13 +1151,15 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
             return subprocess.run(
                 [*launchers[rank], "--shared-dir", str(shared), "--timeout", "10",
                  "--job", str(paths[rank])],
-                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
+                cwd=tmp_path, env=env, capture_output=True, text=True,
+                timeout=8 if second_job is not None else 20,
             )
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             return list(pool.map(invoke, range(2)))
 
     prepared = None
+    second_job = None
     if mismatch == "beam":
         override, message = {"beam_width": 4100}, "scheduled jobs disagree"
     elif mismatch == "input":
@@ -1168,6 +1172,10 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
     elif mismatch == "missing-input":
         override = {"inputs": {key: pin for key, pin in inputs.items() if key != "BEAM_GENERATOR_PATH"}}
         message = "scheduled job requires pinned input BEAM_GENERATOR_PATH"
+    elif mismatch == "job-fifo":
+        second_job = tmp_path / "rank-job.fifo"
+        os.mkfifo(second_job)
+        override, message = {}, "scheduled job must be a regular file"
     elif mismatch == "weights-bytes":
         spec = tmp_path / "paths.json"
         spec.write_text(json.dumps(dict(
@@ -1223,7 +1231,7 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
         good_blend = job["blend"]
         job["blend"] = model_directory(blend, blend_weight, ensemble, weight)
         override, message = {}, "scheduled ensemble member must be a directory inside its pinned blend"
-    rejected = launch(0, override, prepared)
+    rejected = launch(0, override, prepared, second_job=second_job)
     rejected_root = shared / "cluster-test" / "attempt-0"
     assert all(row.returncode != 0 for row in rejected), rejected
     assert message in (rejected_root / "FAILED").read_text(encoding="utf-8")
