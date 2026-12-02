@@ -1065,3 +1065,86 @@ def test_installed_rust_local_rank_launcher_preserves_rank_contract_and_reaps_fa
         )
     assert time.monotonic() - started < 5
 
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduled permutation job")
+@pytest.mark.parametrize("mismatch", ["beam", "input"])
+def test_installed_scheduled_permutation_checks_agreement_before_launch(tmp_path, mismatch):
+    from hashlib import sha256
+
+    def artifact(path):
+        content = path.read_bytes()
+        return {"path": str(path), "sha256": sha256(content).hexdigest(), "bytes": len(content)}
+
+    runner = tmp_path / "rank-probe"
+    runner.write_text(r"""#!/bin/sh
+: > started
+set -eu
+printf '%s\n' "$#" "$1" "$2" "$3" "$RANK" "$WORLD_SIZE" "$LOCAL_RANK" \
+    "$CUDA_VISIBLE_DEVICES" "$BEAM_B_MICRO" "$BEAM_START_STATE_FILE" >> started
+cat "$BEAM_START_STATE_FILE" >> started
+""", encoding="utf-8")
+    runner.chmod(0o755)
+    start = tmp_path / "start.txt"
+    start.write_text("1 0 2\n", encoding="utf-8")
+    pinned_start = artifact(start)
+    job = {
+        "version": 1,
+        "world_size": 2,
+        "puzzle_id": 17,
+        "forward_depth": 7,
+        "beam_width": 4096,
+        "runner": artifact(runner),
+        "environment": {"BEAM_B_MICRO": "1234"},
+        "inputs": {"BEAM_START_STATE_FILE": pinned_start},
+    }
+    rank_jobs = [tmp_path / f"job-rank-{rank}.json" for rank in range(2)]
+    launchers = [
+        [sys.executable, "-m", "multigpubeamsearch.cluster_worker"],
+        [worker_executable(), "cluster-rank"],
+    ]
+    shared = tmp_path / "shared"
+
+    def launch(attempt, override):
+        for rank, path in enumerate(rank_jobs):
+            payload = job if rank == 0 else dict(job, **override)
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+        def invoke(rank):
+            env = dict(torch_env(rank, local_world=1),
+                       TORCHELASTIC_RESTART_COUNT=str(attempt), CUDA_VISIBLE_DEVICES=str(rank),
+                       BEAM_B_MICRO="777", BEAM_START_STATE_FILE="ambient-start.txt")
+            return subprocess.run(
+                [*launchers[rank], "--shared-dir", str(shared), "--timeout", "10",
+                 "--job", str(rank_jobs[rank])],
+                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return list(pool.map(invoke, range(2)))
+
+    if mismatch == "beam":
+        override, message = {"beam_width": 4100}, "scheduled jobs disagree"
+    else:
+        override = {"inputs": {"BEAM_START_STATE_FILE": dict(pinned_start, sha256="0" * 64)}}
+        message = "artifact changed"
+    rejected = launch(0, override)
+    rejected_root = shared / "cluster-test" / "attempt-0"
+    assert all(row.returncode != 0 for row in rejected), rejected
+    assert message in (rejected_root / "FAILED").read_text(encoding="utf-8")
+    assert not (rejected_root / "ADMITTED.json").exists()
+    assert not list(rejected_root.glob("rank-*/started"))
+
+    accepted = launch(1, {})
+    accepted_root = shared / "cluster-test" / "attempt-1"
+    assert all(row.returncode == 0 for row in accepted), accepted
+    assert not (accepted_root / "FAILED").exists()
+    digest = json.loads((accepted_root / "ADMITTED.json").read_text(encoding="utf-8"))
+    for rank, row in enumerate(accepted):
+        directory = accepted_root / f"rank-{rank}"
+        assert Path(row.stdout.strip()) == directory
+        settings = json.loads((directory / "launch.json").read_text(encoding="utf-8"))
+        assert settings["scheduled_job_sha256"] == digest
+        assert (directory / "started").read_text(encoding="utf-8").splitlines() == [
+            "3", "17", "7", "4096", str(rank), "2", "0", str(rank),
+            "1234", str(start), "1 0 2",
+        ]

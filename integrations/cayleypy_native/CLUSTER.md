@@ -71,6 +71,29 @@ experimental adapter currently requires UTF-8-compatible arguments and
 environment values; the original supervisor continues to support the existing
 Python/OS representation for other values.
 
+## Submit a prepared permutation job
+
+Use `--job /shared/search/job.json` in place of `-- "$RUNNER" 0 20 1000003` in
+either scheduler command. The installed Python module replaces itself with
+the Rust `beam-runner cluster-rank` entry for this mode. Both support the same
+`--shared-dir`, `--run-id`, and `--timeout` options.
+
+The JSON job has `version: 1`, `world_size`, `puzzle_id`, `forward_depth`,
+`beam_width` (global), and `runner`. An artifact such as `runner` has
+`path` (absolute), lowercase `sha256`, and optional `bytes`.
+The optional `inputs` object maps `BEAM_PUZZLE_INFO_JSON`, `BEAM_TEST_CSV`,
+`BEAM_GENERATOR_PATH`, `BEAM_START_STATE_FILE`, or
+`BEAM_TARGET_STATE_FILE` to artifacts. The optional `environment` object
+sets common string-valued `BEAM_*` search controls. The scheduler still owns
+device placement and NCCL transport. Include the consumed graph and state files
+in `inputs`, and stage the same immutable runner and model paths on every node.
+This job version verifies the declared files. It currently uses one common
+runner digest and does not enumerate or hash all files inside a weight directory.
+
+Rust checks each local copy and waits for all declared ranks to agree before
+starting any native process. Admission and the search share the same timeout.
+Run files stay in the existing attempt and rank directories.
+
 ## Inputs, placement, and results
 
 - `RANK` identifies the communicator peer. In a conventional 2×8 block

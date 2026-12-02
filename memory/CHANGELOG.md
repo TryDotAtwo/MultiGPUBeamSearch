@@ -1,3 +1,8 @@
+## 2026-12-03 - Agree on a prepared scheduler job before native launch
+
+- Add `cluster-rank --job` and route the installed Python scheduler entry to the Rust branch for this mode. Verify the pinned runner and declared inputs, agree on the job at rank zero, then launch the existing standalone CUDA runner.
+- Check a mismatched beam and an invalid input pin through both installed entries. Verify that failed admission starts neither child and a fresh matching attempt consumes the requested inputs.
+
 ## 2026-12-02 - Report invalid Rust scheduler placement to peers
 
 - Publish the existing failure marker from Rust when local torchrun or Slurm placement is invalid and the attempt and global rank can be claimed. Keep the first failure and preserve existing launches on a duplicate claim.

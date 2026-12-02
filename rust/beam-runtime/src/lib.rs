@@ -3,6 +3,8 @@
 pub mod artifacts;
 pub mod calibration;
 pub mod cluster;
+#[cfg(target_os = "linux")]
+mod cluster_job;
 pub mod cnot_exchange;
 pub mod cnot_search;
 pub mod cnot_selection;

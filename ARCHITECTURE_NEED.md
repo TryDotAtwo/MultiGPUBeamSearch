@@ -1,3 +1,14 @@
+## Prepared permutation jobs under an external scheduler — 2026-12-03
+
+The installed scheduler entry can pass a versioned prepared job directly to
+the Rust rank supervisor. Rust owns validation of the scheduler world size,
+the runner SHA-256, declared input files, and the common search options. Each
+rank publishes its verified job digest in its owned attempt directory. Rank
+zero approves only after receiving the same digest from every scheduled rank.
+Admission uses the existing error marker, cancellation signal and timeout.
+The existing one-shot CUDA runner performs the search and initializes NCCL.
+See the cluster guide for the common-path and model-directory staging contracts.
+
 ## Publication of configured Rust permutation results — 2026-12-02
 
 The configured Rust session retains the parsed outcome until `NativeSession.run` accepts it. The first call attaches its validated preparation identity and complete metadata. Reused calls carry the metadata from that preparation and the new terminal record. Rust checks the pending run directory and publishes `native-outcome.json` atomically. The Python cancellation lock closes acceptance of new cancellation requests at this boundary. An error or accepted cancellation before publication drops the pending result and releases the resident rank group. The public Python adapter emits its separate `adapter-result.json` after the session returns. Standalone prepared Rust CLI and older wheels keep their existing publication contracts.

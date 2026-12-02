@@ -1068,13 +1068,24 @@ impl Drop for OwnedChild {
 
 /// Own a single scheduler-assigned native child until it exits or is cancelled.
 pub fn run(request: Request, cancel: &AtomicBool) -> Result<PathBuf> {
-    run_rank(request, cancel, None)
+    run_rank(request, cancel, None, None)
 }
 
 /// Resolve launch paths in the scheduler caller's directory before entering its rank directory.
 #[cfg(target_os = "linux")]
 pub fn run_from_cwd(request: Request, caller_dir: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
-    run_rank(request, cancel, Some(caller_dir))
+    run_rank(request, cancel, Some(caller_dir), None)
+}
+
+/// Supervise one rank of a common, prepared permutation job.
+#[cfg(target_os = "linux")]
+pub fn run_job_from_cwd(
+    request: Request,
+    job: &Path,
+    caller_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    run_rank(request, cancel, Some(caller_dir), Some(job))
 }
 
 fn scheduler_attempt(
@@ -1149,6 +1160,7 @@ fn run_rank(
     mut request: Request,
     cancel: &AtomicBool,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] caller_dir: Option<&Path>,
+    prepared_job: Option<&Path>,
 ) -> Result<PathBuf> {
     let rank = match scheduler_rank(&request.environment) {
         Ok(rank) => rank,
@@ -1158,7 +1170,10 @@ fn run_rank(
             return Err(error);
         }
     };
-    if request.command.is_empty() || !request.timeout.is_finite() || request.timeout <= 0.0 {
+    if (prepared_job.is_none() && request.command.is_empty())
+        || !request.timeout.is_finite()
+        || request.timeout <= 0.0
+    {
         return Err(ClusterError::Invalid(
             "a native argument vector and a positive finite timeout are required".into(),
         ));
@@ -1177,6 +1192,17 @@ fn run_rank(
                 failed.display()
             )));
         }
+        let admission_started = Instant::now();
+        #[cfg(target_os = "linux")]
+        let job_sha = prepared_job
+            .map(|job| {
+                crate::cluster_job::bind(
+                    &caller_dir.unwrap_or(Path::new(".")).join(job),
+                    &rank,
+                    &mut request,
+                )
+            })
+            .transpose()?;
         #[cfg(target_os = "linux")]
         if let Some(caller_dir) = caller_dir {
             prepare_caller_paths(&mut request, caller_dir)?;
@@ -1211,9 +1237,22 @@ fn run_rank(
             ))
         })?;
         request.command[0] = executable.to_string_lossy().into_owned();
-        let launch = serde_json::json!({"argv":request.command,"rank":rank.global_rank,"world_size":rank.world_size,
+        let mut launch = serde_json::json!({"argv":request.command,"rank":rank.global_rank,"world_size":rank.world_size,
             "node":rank.node_rank,"local_rank":rank.local_rank,"local_world_size":rank.local_world_size,
             "cuda_visible_devices":request.environment.get("CUDA_VISIBLE_DEVICES")});
+        #[cfg(target_os = "linux")]
+        if let Some(digest) = &job_sha {
+            crate::cluster_job::admit(
+                &root,
+                &directory,
+                &rank,
+                digest,
+                admission_started,
+                request.timeout,
+                cancel,
+            )?;
+            launch["scheduled_job_sha256"] = digest.clone().into();
+        }
         let mut manifest = File::create(directory.join("launch.json"))?;
         serde_json::to_writer_pretty(&mut manifest, &launch)?;
         writeln!(manifest)?;
@@ -1222,7 +1261,16 @@ fn run_rank(
         if cancel.load(Ordering::Acquire) {
             return Err(ClusterError::Runtime("native rank cancelled".into()));
         }
-        let started = Instant::now();
+        let started = if prepared_job.is_some() {
+            if admission_started.elapsed().as_secs_f64() >= request.timeout {
+                return Err(ClusterError::Runtime(
+                    "scheduled job timed out before native launch".into(),
+                ));
+            }
+            admission_started
+        } else {
+            Instant::now()
+        };
         let mut command = Command::new(executable);
         command
             .args(&request.command[1..])
