@@ -13,6 +13,9 @@
 #include <string>
 #include <thread>
 #include <utility>
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
 
 struct DepthProbe {
     std::uint32_t calls = 0;
@@ -186,7 +189,16 @@ int run_production_runner(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 control->throw_if_cancelled();
             }
-            std::ofstream log(std::filesystem::path(job.directory) / ("resident-rank-" + rank + ".log"));
+            const auto log_path = std::filesystem::path(job.directory) / ("resident-rank-" + rank + ".log");
+#if defined(__linux__)
+            if (prepared_fixture && std::string(prepared_fixture) == "cancel-during-log-merge" && rank == "1") {
+                if (::mkfifo(log_path.c_str(), 0600) != 0)
+                    throw std::runtime_error("resident image fixture could not create the terminal log FIFO");
+                control->complete(job.sequence);
+                continue;
+            }
+#endif
+            std::ofstream log(log_path);
             if (is_prepared) {
                 for (const auto* name : {"CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
                                          "BEAM_NCCL_ID_FILE"}) {
@@ -202,6 +214,13 @@ int run_production_runner(int argc, char** argv) {
                 throw std::runtime_error("resident image fixture could not write the terminal log");
             control->complete(job.sequence);
         }
+#if defined(__linux__)
+        if (prepared_fixture && std::string(prepared_fixture) == "signal-after-outcome") {
+            const auto release = std::filesystem::path(job.directory) / "release-rank-cleanup";
+            while (!std::filesystem::exists(release))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+#endif
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "expect-graph")

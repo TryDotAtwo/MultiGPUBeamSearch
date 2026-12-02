@@ -81,12 +81,24 @@ pub(crate) struct Receipt {
     pub image: Option<resident_image::LoadedImage>,
 }
 pub(crate) fn atomic_json(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    atomic_json_checked(path, value, || Ok(()))
+}
+
+pub(crate) fn atomic_json_checked(
+    path: &std::path::Path,
+    value: &impl serde::Serialize,
+    before_publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     use std::io::Write;
     let temporary = path.with_extension("tmp");
     let mut file = std::fs::File::create(&temporary)?;
     serde_json::to_writer(&mut file, value)?;
     file.flush()?;
     drop(file);
+    if let Err(error) = before_publish() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     std::fs::rename(temporary, path)?;
     Ok(())
 }

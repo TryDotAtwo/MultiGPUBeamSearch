@@ -674,7 +674,11 @@ impl SearchSession {
         let deadline = started
             .checked_add(timeout)
             .ok_or_else(|| Error::Message("session deadline overflow".into()))?;
+        let cancellation = self.cancellation.clone();
         let remaining = || {
+            if cancellation.load(Ordering::Acquire) {
+                return Err(Error::Message("native session cancelled".into()));
+            }
             deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
@@ -903,9 +907,8 @@ impl SearchSession {
             effective_beam_width: terminal.effective_beam_width,
             metadata: output,
         };
-        remaining()?;
         let outcome_path = run_dir.join("native-outcome.json");
-        crate::atomic_json(&outcome_path, &outcome)?;
+        crate::atomic_json_checked(&outcome_path, &outcome, || remaining().map(|_| ()))?;
         self.last_outcome_path = Some(outcome_path);
         Ok(outcome)
     }

@@ -1,5 +1,5 @@
 use crate::{
-    atomic_json,
+    atomic_json_checked,
     resident_image::{ImageDigests, EXPECTED_IMAGE_ENV},
     Error, Receipt, Request, Result,
 };
@@ -215,6 +215,18 @@ impl ResidentWorkers {
         }
         result
     }
+    fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Acquire)
+            || self
+                .parent_cancel
+                .as_ref()
+                .is_some_and(|v| v.load(Ordering::Acquire))
+        {
+            return Err(Error::Message("resident search cancelled".into()));
+        }
+        Ok(())
+    }
+
     fn submit_inner(
         &mut self,
         start: &[u8],
@@ -240,16 +252,9 @@ impl ResidentWorkers {
         if serde_json::to_vec(&request)?.len() > 65536 {
             return Err(Error::Message("resident request too large".into()));
         }
-        atomic_json(&path, &request)?;
+        atomic_json_checked(&path, &request, || self.check_cancelled())?;
         let rank_images = loop {
-            if self.cancel.load(Ordering::Acquire)
-                || self
-                    .parent_cancel
-                    .as_ref()
-                    .is_some_and(|v| v.load(Ordering::Acquire))
-            {
-                return Err(Error::Message("resident search cancelled".into()));
-            }
+            self.check_cancelled()?;
             let codes = self.exit_codes()?;
             if codes.iter().any(Option::is_some) {
                 return Err(Error::Message(format!(
@@ -309,6 +314,7 @@ impl ResidentWorkers {
             writeln!(output)?;
         }
         output.flush()?;
+        self.check_cancelled()?;
         self.sequence = self
             .sequence
             .checked_add(1)

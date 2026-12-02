@@ -31,7 +31,8 @@ pub fn run(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
     let result = PreparedJob::read(Path::new(path))?.run(&mut session, &env::current_exe()?);
     let closed = session.close();
     let received = signal.load(Ordering::Acquire);
-    if received != 0 {
+    // Successful publication wins over a signal received during rank cleanup.
+    if result.is_err() && received != 0 {
         eprintln!("beam_runtime_error=prepared search interrupted by signal {received}");
         return Ok(128 + received as i32);
     }

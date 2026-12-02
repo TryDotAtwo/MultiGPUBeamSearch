@@ -1835,6 +1835,7 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
 
 
 def test_installed_prepared_search_cli(tmp_path, monkeypatch):
+    import errno
     import shutil
     import signal
     import subprocess
@@ -2030,26 +2031,65 @@ def test_installed_prepared_search_cli(tmp_path, monkeypatch):
         assert result["metadata"][flag] is True
         assert not terminal_dir.exists()
 
-    cancel_dir = tmp_path / "cancelled"
-    waiting = dict(job["environment"], MGBS_TEST_PREPARED_RESIDENT="cancel")
-    job_path.write_text(json.dumps(dict(job, environment=waiting, run_dir=str(cancel_dir),
-                                       timeout_ms=20_000)), encoding="utf-8")
-    process = subprocess.Popen(command, cwd=tmp_path, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True)
-    try:
-        deadline = time.monotonic() + 8
-        while not all((cancel_dir / f"resident-waiting-{rank}").exists() for rank in range(2)):
-            assert process.poll() is None and time.monotonic() < deadline
-            time.sleep(0.01)
-        children = Path(f"/proc/{process.pid}/task/{process.pid}/children")
-        active = children.read_text().split()
-        assert len(set(active)) == 2
-        process.send_signal(signal.SIGTERM)
-        stdout, stderr = process.communicate(timeout=10)
-        assert process.returncode == 128 + signal.SIGTERM, stderr
-        assert not stdout and not (cancel_dir / "native-outcome.json").exists()
-        assert all(not Path(f"/proc/{pid}").exists() for pid in active)
-    finally:
-        if process.poll() is None:
-            process.terminate()
-            process.communicate(timeout=10)
+    for mode in ("cancel", "cancel-during-log-merge", "signal-after-outcome"):
+        cancel_dir = tmp_path / mode
+        outcome_file = cancel_dir / "native-outcome.json"
+        release_cleanup = cancel_dir / "release-rank-cleanup"
+        waiting = dict(job["environment"], MGBS_TEST_PREPARED_RESIDENT=mode)
+        job_path.write_text(json.dumps(dict(job, environment=waiting, run_dir=str(cancel_dir),
+                                           timeout_ms=20_000)), encoding="utf-8")
+        process = subprocess.Popen(command, cwd=tmp_path, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        log_writer = None
+        try:
+            deadline = time.monotonic() + 8
+            if mode == "cancel":
+                waiting_paths = [cancel_dir / f"resident-waiting-{rank}" for rank in range(2)]
+                while not all(path.exists() for path in waiting_paths):
+                    assert process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.01)
+            elif mode == "signal-after-outcome":
+                while not outcome_file.is_file():
+                    assert process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.01)
+            else:
+                # Opening the writer succeeds once Rust has both receipts and
+                # starts reading the rank-1 log. Hold the log open until SIGTERM.
+                fifo = cancel_dir / "resident-rank-1.log"
+                while log_writer is None:
+                    try:
+                        log_writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError as error:
+                        if error.errno not in (errno.ENOENT, errno.ENXIO):
+                            raise
+                        assert process.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.01)
+            children = Path(f"/proc/{process.pid}/task/{process.pid}/children")
+            active = children.read_text().split()
+            assert len(set(active)) == 2
+            process.send_signal(signal.SIGTERM)
+            if log_writer is not None:
+                os.write(log_writer, b"GLOBAL_BEAM_WIDTH_EFFECTIVE=64\n")
+                os.close(log_writer)
+                log_writer = None
+            if mode == "signal-after-outcome":
+                release_cleanup.touch()
+            stdout, stderr = process.communicate(timeout=10)
+            if mode == "signal-after-outcome":
+                assert process.returncode == 0, stderr
+                result = json.loads(stdout)
+                assert result["path"] == [0]
+                assert result == json.loads(outcome_file.read_text(encoding="utf-8"))
+            else:
+                assert process.returncode == 128 + signal.SIGTERM, (mode, stderr)
+                assert not stdout and not outcome_file.exists()
+                assert not (cancel_dir / "native-outcome.tmp").exists()
+            assert all(not Path(f"/proc/{pid}").exists() for pid in active)
+        finally:
+            if log_writer is not None:
+                os.close(log_writer)
+            if process.poll() is None:
+                if mode == "signal-after-outcome" and cancel_dir.is_dir():
+                    release_cleanup.touch()
+                process.terminate()
+                process.communicate(timeout=10)

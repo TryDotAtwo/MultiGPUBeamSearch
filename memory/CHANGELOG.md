@@ -1,3 +1,8 @@
+## 2026-12-02 - Respect cancellation at resident request and outcome publication
+
+- Observe cancellation before resident requests and final outcomes become visible. Cancelled requests leave no pending request file, and a signal during the final log merge leaves no success outcome.
+- Preserve a prepared CLI result already committed before a signal during rank cleanup. Exercise SIGTERM during an active ABI fixture request, during the post-receipt log merge, and after publication in the installed CPU wheel.
+
 ## 2026-12-02 - Keep permutation session cancellation available to Python callers
 
 - Release the GIL while the compiled session's `pids` and `closed` getters wait for the Rust session mutex.

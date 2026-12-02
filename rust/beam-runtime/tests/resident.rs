@@ -96,9 +96,13 @@ fn timeout_and_cancellation_are_terminal() {
     group
         .cancellation()
         .store(true, std::sync::atomic::Ordering::Release);
-    assert!(group
+    let error = group
         .submit(&[1], &second.0, Duration::from_secs(1))
-        .is_err());
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    let session_dir = second.0.join("session");
+    assert!(!session_dir.join("request-0.json").exists());
+    assert!(!session_dir.join("request-0.tmp").exists());
     assert!(group.is_closed());
 }
 
