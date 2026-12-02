@@ -434,11 +434,9 @@ fn public_observations(
         {
             return Ok(None);
         }
-        let passed = row
-            .get_item("correctness_passed")?
-            .is_some_and(|value| {
-                value.is_exact_instance_of::<PyBool>() && value.extract::<bool>().unwrap_or(false)
-            });
+        let passed = row.get_item("correctness_passed")?.is_some_and(|value| {
+            value.is_exact_instance_of::<PyBool>() && value.extract::<bool>().unwrap_or(false)
+        });
         let correctness_passed = passed
             && match row.get_item("numeric_error")? {
                 Some(value) => !value.ne(0)?,
