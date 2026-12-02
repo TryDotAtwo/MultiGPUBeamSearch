@@ -1,8 +1,10 @@
-//! Artifact identity published only by strict resident workers.
+//! Artifact identity for resident workers that load a pinned image.
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 pub const EXPECTED_IMAGE_ENV: &str = "BEAM_EXPECTED_RESIDENT_IMAGE";
+// This producer-owned policy fits the open runtime-build object in v1 jobs.
+pub(crate) const PREPARED_IMAGE_BINDING: &str = "prepared_resident_image_bound";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

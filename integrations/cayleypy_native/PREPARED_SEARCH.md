@@ -10,8 +10,11 @@ The wheel includes `beam-runner`. Locate it with
 This entry point runs one local rank group from an already prepared job. Use
 the same graph, native library, runtime build, and search environment that you
 would pass to a Rust-backed `NativeSession`. The job provides trusted build
-artifacts and loader settings. Python model export and calibration remain
-available through the existing preparation API.
+artifacts and loader settings. Jobs emitted by `prepare_search_job` bind the
+Rust worker and the native library to the hashes in `identity.runtime_build`.
+Each rank verifies the image it will load before calling the native ABI.
+Older version 1 jobs keep their existing loader behavior. Python model export
+and calibration remain available through the existing preparation API.
 
 The job uses a JSON object with the following fields.
 

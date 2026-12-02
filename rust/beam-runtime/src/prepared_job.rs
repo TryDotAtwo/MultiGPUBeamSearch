@@ -2,11 +2,13 @@
 use crate::{
     calibration::Environment,
     cluster::MAX_WORLD_SIZE,
+    resident_image::{ImageDigests, PREPARED_IMAGE_BINDING},
     search_session::{
         LaunchSpec, Outcome, PreparedLaunch, RequestedBeam, SearchSession, SessionIdentity,
     },
     Error, Result,
 };
+use beam_core::search::{permutation_route, PermutationRoute};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -40,7 +42,7 @@ impl PreparedJob {
         start_state: Vec<u8>,
         timeout_ms: u64,
     ) -> Result<()> {
-        let job = Self {
+        let mut job = Self {
             version: 1,
             identity,
             native_library: PathBuf::from(launch.native_library),
@@ -53,6 +55,14 @@ impl PreparedJob {
         job.validate_limits()?;
         job.identity.validate()?;
         job.identity.graph.validate_start(&job.start_state)?;
+        if permutation_route(
+            job.start_state == job.identity.graph.center,
+            job.identity.max_steps,
+        ) == PermutationRoute::Search
+        {
+            ImageDigests::from_build(&job.identity.runtime_build)?;
+            job.identity.runtime_build[PREPARED_IMAGE_BINDING] = serde_json::Value::Bool(true);
+        }
         crate::artifacts::create_json(path, &job)
     }
 

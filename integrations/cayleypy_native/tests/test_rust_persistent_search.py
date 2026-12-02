@@ -1885,7 +1885,8 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
     assert cayleypy_native.prepare_search_job is prepare_search_job
     entry = shutil.which("multigpubeamsearch")
     assert entry is not None, "installed wheel must expose its public CLI"
-    library = Path(fixture).resolve()
+    library = tmp_path / "managed-native.so"
+    shutil.copyfile(fixture, library)
     worker = rust_control.worker_executable()
     center = list(range(96))
     start = [1, 0, *center[2:]]
@@ -1921,6 +1922,7 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
     ))
     monkeypatch.setenv("PRIVATE_TOKEN_FIXTURE", "ambient-secret")
     monkeypatch.setenv("BEAM_PRIVATE_TOKEN_FIXTURE", "ambient-control-secret")
+    monkeypatch.delenv("MGBS_ACCEPTANCE_RANK_TRACE", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-second,GPU-first")
     monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     monkeypatch.setenv("LD_LIBRARY_PATH", "relative-libs")
@@ -1944,6 +1946,11 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
     assert job["start_state"] == start and job["run_dir"] == str(output_dir)
     assert "ambient-secret" not in encoded and "ambient-control-secret" not in encoded
     environment = job["environment"]
+    build = job["identity"]["runtime_build"]
+    assert job["native_library"] == str(library)
+    assert build["prepared_resident_image_bound"] is True
+    assert "MGBS_ACCEPTANCE_RANK_TRACE" not in environment
+    digests = {"worker_sha256": file_sha256(worker), "library_sha256": file_sha256(library)}
     puzzle = Path(environment["BEAM_PUZZLE_INFO_JSON"])
     assert puzzle.is_file() and Path(environment["BEAM_TEST_CSV"]).is_file()
     assert (Path(environment["BEAM_WEIGHT_DIR"]) / "manifest.json").is_file()
@@ -1955,6 +1962,34 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools"))
     from permutation_acceptance import execute_prepared_cli
 
+    # Trailing bytes change the binding while the native ABI remains loadable.
+    with library.open("ab") as image:
+        image.write(b"changed after preparation")
+    assert file_sha256(library) != digests["library_sha256"]
+    stale_dir = tmp_path / "stale-image"
+    stale_job = tmp_path / "stale-job.json"
+    stale_job.write_text(json.dumps(dict(job, run_dir=str(stale_dir))), encoding="utf-8")
+    rejected = subprocess.run(
+        [entry, "search", "--job", str(stale_job)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert rejected.returncode != 0, rejected.stdout
+    assert "resident worker exited" in rejected.stderr
+    rank_logs = (stale_dir / "resident-session").glob("bootstrap-*.log")
+    assert any("strict resident CUDA library digest mismatch" in log.read_text() for log in rank_logs)
+    assert not (stale_dir / "native-outcome.json").exists()
+
+    # An older version 1 job still uses its existing path-based loader.
+    legacy = json.loads(encoded)
+    del legacy["identity"]["runtime_build"]["prepared_resident_image_bound"]
+    legacy_dir = tmp_path / "legacy"
+    legacy["run_dir"] = str(legacy_dir)
+    legacy_job = tmp_path / "legacy-job.json"
+    legacy_job.write_text(json.dumps(legacy), encoding="utf-8")
+    legacy_outcome = execute_prepared_cli(entry, legacy_job, legacy_dir, timeout=20)
+    assert legacy_outcome["path"] == [0]
+
+    shutil.copyfile(fixture, library)
     outcome = execute_prepared_cli(entry, job_path, output_dir, timeout=20)
     command = [entry, "search", "--job", str(job_path)]
     assert outcome["path"] == [0]
@@ -1964,6 +1999,10 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
     assert metadata["replay_valid"] and metadata["devices"] == [0, 1]
     pids = metadata["persistent_session"]["worker_pids"]
     assert len(pids) == len(set(pids)) == 2
+    assert metadata["resident_rank_images"] == [
+        {"sequence": 0, "rank": rank, "image": {"pid": pid, "digests": digests}}
+        for rank, pid in enumerate(pids)
+    ]
     assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
     _assert_prepared_rank_environment(output_dir, output_dir, "GPU-second,GPU-first", "PCI_BUS_ID")
     durable_path = output_dir / "native-outcome.json"

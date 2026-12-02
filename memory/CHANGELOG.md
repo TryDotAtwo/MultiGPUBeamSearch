@@ -1,3 +1,8 @@
+## 2026-12-03 - Bind the prepared permutation CLI to its native image
+
+- Mark managed version 1 jobs at the Rust writer. Each worker verifies its executable and opens the pinned native library before loading the CUDA ABI. Existing version 1 files keep their loader semantics.
+- Through the installed CLI, reject a changed but ABI-compatible fixture, accept it through the legacy job, and replay the prepared result after restoring the pinned bytes.
+
 ## 2026-12-03 - Stop direct local permutation ranks when their owner dies
 
 - Arm the existing Linux parent-death signal for direct ranks launched through an explicit prepared runner. The scoped Rust supervisor owns these children through completion.

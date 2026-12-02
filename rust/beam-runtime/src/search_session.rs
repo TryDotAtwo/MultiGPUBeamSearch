@@ -3,7 +3,7 @@ use crate::{
     calibration::Environment,
     native_layout::{Geometry, EXPECTED_GEOMETRY_ENV},
     probes::ProbeSession,
-    resident_image::ImageDigests,
+    resident_image::{ImageDigests, PREPARED_IMAGE_BINDING},
     Error, ResidentWorkers, Result,
 };
 use beam_core::search::{
@@ -863,12 +863,23 @@ impl SearchSession {
         if !metadata.is_object() || timeout.is_zero() {
             return Err(Error::Message("invalid session metadata/timeout".into()));
         }
-        let expected_image = (launch
+        let route = permutation_route(start == identity.graph.center, identity.max_steps);
+        let verify_image = match identity.runtime_build.get(PREPARED_IMAGE_BINDING) {
+            None => false,
+            Some(Value::Bool(true)) => route == PermutationRoute::Search,
+            Some(_) => {
+                return Err(Error::Message(
+                    "invalid prepared resident image binding".into(),
+                ));
+            }
+        };
+        let acceptance_trace = launch
             .environment
             .get("MGBS_ACCEPTANCE_RANK_TRACE")
-            .is_some_and(|value| value == "1"))
-        .then(|| ImageDigests::from_build(&identity.runtime_build))
-        .transpose()?;
+            .is_some_and(|value| value == "1");
+        let expected_image = (verify_image || acceptance_trace)
+            .then(|| ImageDigests::from_build(&identity.runtime_build))
+            .transpose()?;
         let bind_mlp_host = match (
             launch.environment.get("BEAM_MLP_GRAPH_HASH"),
             launch.environment.get("BEAM_MLP_ARTIFACT_HASH"),
@@ -895,7 +906,6 @@ impl SearchSession {
         {
             self.release()?;
         }
-        let route = permutation_route(start == identity.graph.center, identity.max_steps);
         if route != PermutationRoute::Search {
             if publication == OutcomePublication::Deferred {
                 return Err(Error::Message(
