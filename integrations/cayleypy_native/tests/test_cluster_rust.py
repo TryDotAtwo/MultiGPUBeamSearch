@@ -410,10 +410,15 @@ def test_slurm_step_rank_cli(tmp_path, engine, layout, task_ids, expected_error)
         env=env, capture_output=True, text=True, timeout=20)
     if expected_error:
         assert worker.returncode != 0 and expected_error in worker.stderr
-        assert not (tmp_path / "slurm-99-2").exists()
         if engine == "python":
+            assert not (tmp_path / "slurm-99-2").exists()
             with pytest.raises(ValueError, match=expected_error):
                 cluster._scheduler_rank_python(env)
+        else:
+            attempt = tmp_path / "slurm-99-2" / "attempt-0"
+            assert (attempt / "FAILED").read_text() == f"rank {rank}: {expected_error}\n"
+            assert not (attempt / f"rank-{rank}" / "native.log").exists()
+            assert not (attempt / "nccl-id.bin").exists()
         return
     assert worker.returncode == 0, worker.stderr
     worker_placement = cluster.ScheduledRank(rank, 1, local, world, local_size)
