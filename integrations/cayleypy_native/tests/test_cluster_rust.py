@@ -215,6 +215,87 @@ def test_peer_failure_stops_owned_child(tmp_path, engine):
     assert "rank 1" in (tmp_path / "cluster-test/attempt-0/FAILED").read_text()
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" or not hasattr(os, "pidfd_open"),
+    reason="Linux process groups and pidfds",
+)
+@pytest.mark.parametrize("engine", ["rust", "native"])
+@pytest.mark.parametrize("cause", ["peer", "leader"])
+def test_failed_scheduler_rank_stops_owned_descendants(tmp_path, engine, cause):
+    ready = tmp_path / "descendant-pid"
+    release = tmp_path / "exit-leader"
+    descendant = """
+import os, pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+ready = pathlib.Path(sys.argv[1])
+staging = ready.with_suffix(".tmp")
+staging.write_text(str(os.getpid()))
+staging.replace(ready)
+while True:
+    time.sleep(.02)
+"""
+    wrapper = """
+import pathlib, subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
+release = pathlib.Path(sys.argv[3])
+while not release.exists():
+    time.sleep(.02)
+raise SystemExit(7)
+"""
+    command = [*rank_cli_args(engine), "--shared-dir", str(tmp_path), "--timeout", "15",
+               "--", sys.executable, "-c"]
+    worker = subprocess.Popen(
+        [*command, wrapper, descendant, str(ready), str(release)],
+        env=torch_env(0 if cause == "peer" else 1),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    pidfd = None
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert worker.poll() is None and time.monotonic() < deadline
+            time.sleep(.02)
+        pidfd = os.pidfd_open(int(ready.read_text()))
+        poll = select.poll()
+        poll.register(pidfd, select.POLLIN)
+        if cause == "peer":
+            peer = subprocess.run(
+                [*command, "raise SystemExit(7)"], env=torch_env(1),
+                capture_output=True, text=True, timeout=10,
+            )
+            assert peer.returncode != 0 and "exited 7" in peer.stderr
+        else:
+            release.touch()
+        _, stderr = worker.communicate(timeout=10)
+        assert worker.returncode != 0
+        assert ("a peer failed" if cause == "peer" else "exited 7") in stderr
+        assert poll.poll(2000), "scheduler rank left a live descendant"
+        failure = (tmp_path / "cluster-test/attempt-0/FAILED").read_text()
+        assert failure.startswith("rank 1:") and "exited 7" in failure
+    finally:
+        if pidfd is not None:
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                os.close(pidfd)
+        if worker.poll() is None:
+            release.touch()
+            worker.terminate()
+            worker.communicate(timeout=10)
+
+    healthy_env = torch_env(0, 1, 1)
+    healthy_env["TORCHELASTIC_RESTART_COUNT"] = "1"
+    healthy = subprocess.run(
+        [*command, "from pathlib import Path; Path('healthy').touch()"], env=healthy_env,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert healthy.returncode == 0, healthy.stderr
+    assert (tmp_path / "cluster-test/attempt-1/rank-0/healthy").is_file()
+    assert not (tmp_path / "cluster-test/attempt-1/FAILED").exists()
+
+
 @pytest.mark.parametrize("engine", ["python", "rust"])
 def test_timeout_records_failure(tmp_path, engine):
     with pytest.raises(RuntimeError, match="timed out"):
@@ -356,14 +437,16 @@ while True: time.sleep(.02)
             time.sleep(.02)
         assert ready.exists(), worker.communicate(timeout=2) if worker.poll() is not None else "worker did not start"
         if signal_group:
-            # Torch Elastic signals the whole group. Resume the supervisor only
-            # once the child has exited successfully, to exercise the race.
-            pidfd = os.pidfd_open(int(ready.read_text()))
+            # Order a Torch Elastic supervisor signal and an independently
+            # terminating native rank before the supervisor can observe either.
+            child = int(ready.read_text())
+            pidfd = os.pidfd_open(child)
             try:
                 worker.send_signal(signal.SIGSTOP)
                 _, status = os.waitpid(worker.pid, os.WUNTRACED)
                 assert os.WIFSTOPPED(status)
                 os.killpg(worker.pid, signal.SIGTERM)
+                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
                 poll = select.poll()
                 poll.register(pidfd, select.POLLIN)
                 assert poll.poll(5000), "the native child did not exit"

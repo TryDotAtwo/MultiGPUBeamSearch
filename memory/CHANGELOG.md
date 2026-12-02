@@ -1,3 +1,8 @@
+## 2026-12-02 - Reap the whole Rust-owned scheduler rank on failure
+
+- Start Linux scheduler rank commands in an isolated process group. Preserve the leader PID until the Rust supervisor has signalled the group, including when the leader has already exited.
+- Exercise peer failure and leader exit with a TERM-resistant subprocess through the installed Python Rust worker and native rank CLI. Check the first failure, process termination and the next attempt.
+
 ## 2026-12-02 - Exercise the compiled permutation consumers in the source suite
 
 - Use a real ordered graph contract in the runner protocol fixtures. Keep the existing checks on CSV serialization, model snapshots, rank log collection and replay.

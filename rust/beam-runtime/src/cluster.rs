@@ -984,7 +984,59 @@ fn valid_run_id(id: &str) -> bool {
 }
 
 struct OwnedChild(Child);
+
+impl OwnedChild {
+    #[cfg(target_os = "linux")]
+    fn exit_code(&mut self) -> io::Result<Option<i32>> {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+
+        // Keep the leader PID reserved until its group has been cleaned up.
+        let pid = Pid::from_child(&self.0);
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let status = rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), options))?;
+        Ok(status.map(|status| {
+            status
+                .exit_status()
+                .unwrap_or_else(|| -status.terminating_signal().unwrap_or(0))
+        }))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn exit_code(&mut self) -> io::Result<Option<i32>> {
+        Ok(self.0.try_wait()?.map(|status| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                status.code().unwrap_or_else(|| -status.signal().unwrap_or(0))
+            }
+            #[cfg(not(unix))]
+            status.code().unwrap_or(-1)
+        }))
+    }
+}
+
 impl Drop for OwnedChild {
+    #[cfg(target_os = "linux")]
+    fn drop(&mut self) {
+        let mut status = self.exit_code();
+        if status.is_err() {
+            return;
+        }
+        let pid = self.0.id();
+        let _ = beam_native_sys::terminate_process_group(pid);
+        let began = Instant::now();
+        while matches!(status, Ok(None)) && began.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+            status = self.exit_code();
+        }
+        if status.is_ok() {
+            // Even a terminal leader can still have live descendants.
+            let _ = beam_native_sys::kill_process_group(pid);
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(None)) {
             return;
@@ -1127,32 +1179,30 @@ fn run_rank(
             return Err(ClusterError::Runtime("native rank cancelled".into()));
         }
         let started = Instant::now();
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .args(&request.command[1..])
             .env_clear()
             .envs(&request.environment)
             .current_dir(&directory)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .spawn()?;
-        owned_child = Some(OwnedChild(child));
+            .stderr(Stdio::from(log));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        owned_child = Some(OwnedChild(command.spawn()?));
         loop {
-            let status = owned_child.as_mut().expect("owned child").0.try_wait()?;
+            let code = owned_child.as_mut().expect("owned child").exit_code()?;
             if cancel.load(Ordering::Acquire) {
                 return Err(ClusterError::Runtime("native rank cancelled".into()));
             }
-            if let Some(status) = status {
-                if status.success() {
+            if let Some(code) = code {
+                if code == 0 {
                     return Ok(directory.clone());
                 }
-                #[cfg(unix)]
-                let code = status.code().unwrap_or_else(|| {
-                    use std::os::unix::process::ExitStatusExt;
-                    -status.signal().unwrap_or(0)
-                });
-                #[cfg(not(unix))]
-                let code = status.code().unwrap_or(-1);
                 return Err(ClusterError::Runtime(format!(
                     "native rank {} exited {code}; see {}",
                     rank.global_rank,
