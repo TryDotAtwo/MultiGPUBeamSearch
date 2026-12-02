@@ -1,3 +1,7 @@
+## Rust-retained permutation rank launch — 2026-12-02
+
+The matching public permutation wheel sends the session identity, launch settings and admitted budget to Rust at configuration. Rust stores the prepared command and environment with the rank group. Compatible submissions supply the start state, output directory and timeout. Replacing or invalidating a configuration releases its rank group. A failed replacement leaves the session unconfigured. The legacy per-request adapter and prepared file format stay available.
+
 ## Rust-owned permutation depth budget — 2026-12-02
 
 Public permutation search resolves the route and touch-BFS capacity before model or CUDA preparation. A matching wheel carries the Rust admission value into the resident launch and binds it to that session's requested depth, generator count and touch-BFS configuration. Reused workers retain the same launch budget under the existing session identity. The Python adapter uses the budget's existing six metadata fields for reporting. Direct preparation and the prepared file launch retain their existing validation.

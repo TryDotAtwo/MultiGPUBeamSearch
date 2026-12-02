@@ -32,8 +32,6 @@ class RustResidentWorkers:
         self._outcome = None
         self._metadata_owned = False
         self._last_reused = False
-        self._identity = None
-        self._launch = None
         self.configure(command, contract=contract, model=model, options=options,
             max_steps=max_steps, devices=devices, runtime=runtime, run_dir=run_dir,
             env=env, world=world, session_identity=session_identity,
@@ -96,9 +94,18 @@ class RustResidentWorkers:
                           environment=dict(env, BEAM_NATIVE_LIBRARY=str(library)), cwd=cwd)
         owner = self._owner if self._owner is not None else module.SearchSession()
         self._owner = owner
-        self._identity = identity_json
-        self._launch = json.dumps(launch)
-        self._admitted_budget = admitted_budget if rust_launch else None
+        launch_json = json.dumps(launch)
+        configure_resident = getattr(owner, "configure_resident_launch", None)
+        self._configured = False
+        self._legacy_launch = None
+        if rust_launch and admitted_budget is not None and callable(configure_resident):
+            try:
+                configure_resident(identity_json, launch_json, list(contract.start), admitted_budget)
+            except (RuntimeError, ValueError, TypeError, OverflowError) as error:
+                raise NativeBackendError(f'Rust resident configuration failed: {error}') from error
+            self._configured = True
+        else:
+            self._legacy_launch = (identity_json, launch_json, admitted_budget if rust_launch else None)
         self._terminal = None
         self._outcome = None
         self._metadata_owned = False
@@ -171,10 +178,15 @@ class RustResidentWorkers:
         self._outcome = None
         self._last_reused = False
         try:
-            args = (self._identity, self._launch, list(start), Path(directory), timeout, '{}')
-            if self._admitted_budget is not None:
-                args += (self._admitted_budget,)
-            result = json.loads(self._owner.run(*args))
+            if self._configured:
+                wire = self._owner.run_configured(list(start), Path(directory), timeout)
+            else:
+                identity, launch, admitted_budget = self._legacy_launch
+                args = (identity, launch, list(start), Path(directory), timeout, '{}')
+                if admitted_budget is not None:
+                    args += (admitted_budget,)
+                wire = self._owner.run(*args)
+            result = json.loads(wire)
             metadata = result['metadata']
             persistent = metadata.get('persistent_session') if type(metadata) is dict else None
             reused = persistent.get('reused') if type(persistent) is dict else None

@@ -1,3 +1,8 @@
+## 2026-12-02 - Retain the permutation rank launch in the Rust session
+
+- Configure the ordinary installed permutation session once with its bound launch and admitted budget. Submit successive starts to Rust without rebuilding or resending the session identity and command.
+- Release the previous rank group before replacing the configuration. A rejected replacement leaves no retained launch. Preserve the older wheel path and prepared job format.
+
 ## 2026-12-02 - Carry one permutation depth budget into the Rust rank session
 
 - Resolve the forward depth and touch-BFS bound once per public search and carry the admitted budget through preparation. A matching extension keeps the Rust value through resident launch and checks its depth, generator count and touch configuration against the session request.

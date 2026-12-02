@@ -18,6 +18,13 @@ use std::{
 fn error(e: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
+
+fn search_timeout(timeout: f64) -> PyResult<Duration> {
+    if !timeout.is_finite() || timeout <= 0.0 {
+        return Err(PyValueError::new_err("timeout must be finite and positive"));
+    }
+    Duration::try_from_secs_f64(timeout).map_err(error)
+}
 #[pyfunction]
 #[pyo3(signature=(center, generators, graph_hash, model_artifact_hash, model_backend, devices, beam_width, max_steps, runtime_build, options, cuda_visible_devices, cuda_device_order))]
 fn build_session_identity(
@@ -146,10 +153,7 @@ impl SearchSession {
         metadata: &str,
         admitted_budget: Option<PyRef<'_, PermutationAdmission>>,
     ) -> PyResult<String> {
-        if !timeout.is_finite() || timeout <= 0. {
-            return Err(PyValueError::new_err("timeout must be finite and positive"));
-        }
-        let timeout = Duration::try_from_secs_f64(timeout).map_err(error)?;
+        let timeout = search_timeout(timeout)?;
         let identity = serde_json::from_str(identity).map_err(error)?;
         let launch = serde_json::from_str::<LaunchSpec>(launch)
             .map_err(error)?
@@ -166,6 +170,42 @@ impl SearchSession {
             })?;
             let result = inner
                 .run(&identity, &launch, &start, &run_dir, timeout, &metadata)
+                .map_err(error)?;
+            serde_json::to_string(&result).map_err(error)
+        })
+    }
+    fn configure_resident_launch(
+        &self,
+        py: Python<'_>,
+        identity: &str,
+        launch: &str,
+        start: Vec<u8>,
+        admitted_budget: PyRef<'_, PermutationAdmission>,
+    ) -> PyResult<()> {
+        let budget = &admitted_budget.budget;
+        py.allow_threads(|| {
+            let mut inner = self.inner.try_lock().map_err(|_| {
+                PyRuntimeError::new_err("concurrent native session searches are unsupported")
+            })?;
+            inner
+                .configure_resident_launch(identity, launch, &start, budget)
+                .map_err(error)
+        })
+    }
+    fn run_configured(
+        &self,
+        py: Python<'_>,
+        start: Vec<u8>,
+        run_dir: PathBuf,
+        timeout: f64,
+    ) -> PyResult<String> {
+        let timeout = search_timeout(timeout)?;
+        crate::interrupt::run(py, &self.cancel, || {
+            let mut inner = self.inner.try_lock().map_err(|_| {
+                PyRuntimeError::new_err("concurrent native session searches are unsupported")
+            })?;
+            let result = inner
+                .run_configured(&start, &run_dir, timeout)
                 .map_err(error)?;
             serde_json::to_string(&result).map_err(error)
         })

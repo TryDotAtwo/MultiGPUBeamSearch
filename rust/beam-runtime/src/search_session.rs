@@ -468,6 +468,7 @@ pub struct SearchSession {
     workers: Option<ResidentWorkers>,
     identity: Option<SessionIdentity>,
     preparation_identity: Option<PreparationIdentity>,
+    configured_launch: Option<(SessionIdentity, Launch)>,
     metadata: Option<Value>,
     last_outcome_path: Option<PathBuf>,
     mlp_host_bound: bool,
@@ -486,6 +487,7 @@ impl SearchSession {
             workers: None,
             identity: None,
             preparation_identity: None,
+            configured_launch: None,
             metadata: None,
             last_outcome_path: None,
             mlp_host_bound: false,
@@ -567,6 +569,7 @@ impl SearchSession {
     fn release(&mut self) -> Result<()> {
         self.identity.take();
         self.preparation_identity = None;
+        self.configured_launch = None;
         self.metadata.take();
         self.last_outcome_path = None;
         self.mlp_host_bound = false;
@@ -581,6 +584,49 @@ impl SearchSession {
         self.cancellation.store(true, Ordering::Release);
         self.release()
     }
+    /// Replace the retained command and its rank group, including after an invalid request.
+    pub fn configure_resident_launch(
+        &mut self,
+        identity: &str,
+        launch: &str,
+        start: &[u8],
+        admitted: &AdmittedSearchBudget,
+    ) -> Result<()> {
+        self.check_owner()?;
+        if self.closed || self.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Message("native session cancelled or closed".into()));
+        }
+        self.release()?;
+        let identity = serde_json::from_str(identity)?;
+        let launch = serde_json::from_str::<PreparedLaunch>(launch)?
+            .into_launch(&identity, start, Some(admitted))?;
+        if launch.command.is_empty() {
+            return Err(Error::Message(
+                "cannot retain a resident launch for an early search result".into(),
+            ));
+        }
+        self.configured_launch = Some((identity, launch));
+        Ok(())
+    }
+
+    pub fn run_configured(
+        &mut self,
+        start: &[u8],
+        run_dir: &Path,
+        timeout: Duration,
+    ) -> Result<Outcome> {
+        // The first run may release worker state while binding this identity.
+        let (identity, launch) = self
+            .configured_launch
+            .take()
+            .ok_or_else(|| Error::Message("no configured resident launch".into()))?;
+        let result = self.run(&identity, &launch, start, run_dir, timeout, &json!({}));
+        if result.is_ok() {
+            self.configured_launch = Some((identity, launch));
+        }
+        result
+    }
+
     pub fn run(
         &mut self,
         identity: &SessionIdentity,
@@ -593,6 +639,11 @@ impl SearchSession {
         self.check_owner()?;
         if self.closed || self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Message("native session cancelled or closed".into()));
+        }
+        // An explicit launch supersedes any retained command. run_configured
+        // has already taken its command out of this slot.
+        if self.configured_launch.is_some() {
+            self.release()?;
         }
         self.last_outcome_path = None;
         let result = self.run_inner(identity, launch, start, run_dir, timeout, metadata);

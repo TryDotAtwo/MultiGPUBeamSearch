@@ -1530,6 +1530,24 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
     assert native.RESIDENT_PREPARED_LAUNCH_VERSION == 1
     admit = native.admit_permutation_search
     budgets = []
+    configure_calls = []
+    rust_owner = native.SearchSession
+
+    class ConfiguredSession:
+        def __init__(self):
+            self.inner = rust_owner()
+
+        def __getattr__(self, key):
+            return getattr(self.inner, key)
+
+        def configure_resident_launch(self, *args):
+            configure_calls.append(None)
+            self.inner.configure_resident_launch(*args)
+
+        def run(self, *args):
+            pytest.fail("the installed runtime must submit to its configured Rust session")
+
+    monkeypatch.setattr(native, "SearchSession", ConfiguredSession)
 
     def observe_admission(*args):
         route, budget = admit(*args)
@@ -1624,7 +1642,7 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
 
     ranks = None
     initial_dir = None
-    with NativeSession(engine="rust"):
+    with NativeSession(engine="rust") as native_session:
         if receipt is None:
             # Hold depth and radius fixed so only native request binding can reject this.
             def different_move_count(at_goal, max_steps, moves, radius, max_entries):
@@ -1641,6 +1659,7 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             assert not list(tmp_path.rglob("native-outcome.json"))
             assert not list(tmp_path.rglob("adapter-result.json"))
             monkeypatch.setenv("MGBS_TEST_MLP_RECEIPT", "valid")
+        configured_before_pair = len(configure_calls)
         for index in range(2):
             result = solve()
             assert result.path_found and result.path == [0]
@@ -1663,8 +1682,24 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
                 initial_dir = job_dir
             assert session["worker_pids"] == ranks
             _assert_prepared_rank_environment(job_dir, initial_dir, "GPU-first,GPU-second", "<unset>")
+        assert len(configure_calls) == configured_before_pair + 1
+        if receipt is None:
+            owner = native_session._workers._owner
+            budget = admit(False, 5, 1, 2, 20)[1]
+            with pytest.raises(RuntimeError, match="missing field"):
+                owner.configure_resident_launch("{}", "{}", start, budget)
+            stale_dir = tmp_path / "stale-launch"
+            assert owner.pids == []
+            with pytest.raises(RuntimeError, match="no configured resident launch"):
+                owner.run_configured(start, stale_dir, 5)
+            assert not stale_dir.exists()
+            recovered = solve()
+            assert recovered.path == [0] and contract.replay(recovered.path)
+            new_session = recovered.native_metadata["persistent_session"]
+            assert new_session["reused"] is False and new_session["request_count"] == 1
+            assert len(set(new_session["worker_pids"])) == 2
     assert misleading_commands
-    assert len(budgets) == (3 if receipt in ("missing", "wrong", "duplicate") else 2)
+    assert len(budgets) == (2 if receipt == "valid" else 3)
     assert all(budget["native_forward_depth_limit"] == 3
                and budget["effective_touch_bfs_radius"] == 2 for budget in budgets)
 
