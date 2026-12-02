@@ -187,12 +187,28 @@ fn slurm_counts(value: &str) -> Result<Vec<u64>> {
     Ok(counts)
 }
 
+fn is_torchrun(env: &BTreeMap<String, String>) -> bool {
+    env.contains_key("TORCHELASTIC_RUN_ID") || !env.contains_key("SLURM_PROCID")
+}
+
+fn scheduler_global_rank(env: &BTreeMap<String, String>) -> Result<(u64, u64)> {
+    if is_torchrun(env) {
+        Ok((number(env, "WORLD_SIZE")?, number(env, "RANK")?))
+    } else {
+        let world_key = if env.contains_key("SLURM_STEP_NUM_TASKS") {
+            "SLURM_STEP_NUM_TASKS"
+        } else {
+            "SLURM_NTASKS"
+        };
+        Ok((number(env, world_key)?, number(env, "SLURM_PROCID")?))
+    }
+}
+
 pub fn scheduler_rank(env: &BTreeMap<String, String>) -> Result<ScheduledRank> {
-    let (world, rank, local_size, local, node);
+    let (world, rank) = scheduler_global_rank(env)?;
+    let (local_size, local, node);
     let mut rank_offset = None;
-    if env.contains_key("TORCHELASTIC_RUN_ID") || !env.contains_key("SLURM_PROCID") {
-        world = number(env, "WORLD_SIZE")?;
-        rank = number(env, "RANK")?;
+    if is_torchrun(env) {
         local_size = number(env, "LOCAL_WORLD_SIZE")?;
         local = number(env, "LOCAL_RANK")?;
         node = number(env, "GROUP_RANK")?;
@@ -202,15 +218,6 @@ pub fn scheduler_rank(env: &BTreeMap<String, String>) -> Result<ScheduledRank> {
             ));
         }
     } else {
-        world = number(
-            env,
-            if env.contains_key("SLURM_STEP_NUM_TASKS") {
-                "SLURM_STEP_NUM_TASKS"
-            } else {
-                "SLURM_NTASKS"
-            },
-        )?;
-        rank = number(env, "SLURM_PROCID")?;
         local = number(env, "SLURM_LOCALID")?;
         node = number(env, "SLURM_NODEID")?;
         let counts = slurm_counts(
@@ -1070,24 +1077,23 @@ pub fn run_from_cwd(request: Request, caller_dir: &Path, cancel: &AtomicBool) ->
     run_rank(request, cancel, Some(caller_dir))
 }
 
-fn run_rank(
-    mut request: Request,
-    cancel: &AtomicBool,
+fn scheduler_attempt(
+    request: &Request,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] caller_dir: Option<&Path>,
-) -> Result<PathBuf> {
-    let rank = scheduler_rank(&request.environment)?;
-    if request.command.is_empty() || !request.timeout.is_finite() || request.timeout <= 0.0 {
-        return Err(ClusterError::Invalid(
-            "a native argument vector and a positive finite timeout are required".into(),
-        ));
-    }
+) -> Result<(String, PathBuf)> {
     #[cfg(target_os = "linux")]
-    if let Some(caller_dir) = caller_dir {
-        request.shared_dir = resolve_scheduler_path(caller_dir, &request.shared_dir)?;
-    }
+    let resolved_dir;
+    let shared_dir = match caller_dir {
+        #[cfg(target_os = "linux")]
+        Some(caller_dir) => {
+            resolved_dir = resolve_scheduler_path(caller_dir, &request.shared_dir)?;
+            &resolved_dir
+        }
+        _ => &request.shared_dir,
+    };
     let run_id = request
         .run_id
-        .take()
+        .clone()
         .or_else(|| {
             request
                 .environment
@@ -1118,10 +1124,46 @@ fn run_rank(
     } else {
         0
     };
-    let root = request
-        .shared_dir
-        .join(&run_id)
-        .join(format!("attempt-{attempt}"));
+    let root = shared_dir.join(&run_id).join(format!("attempt-{attempt}"));
+    Ok((run_id, root))
+}
+
+fn publish_placement_failure(
+    request: &Request,
+    caller_dir: Option<&Path>,
+    error: &ClusterError,
+) -> Result<()> {
+    let (world, rank) = scheduler_global_rank(&request.environment)?;
+    if !(1..=MAX_WORLD_SIZE).contains(&world) || rank >= world {
+        return Ok(());
+    }
+    let (_, root) = scheduler_attempt(request, caller_dir)?;
+    fs::create_dir_all(&root)?;
+    // Another process already owns this rank if the directory exists.
+    fs::create_dir(root.join(format!("rank-{rank}")))?;
+    publish_rank_failure(&root.join("FAILED"), rank, error)?;
+    Ok(())
+}
+
+fn run_rank(
+    mut request: Request,
+    cancel: &AtomicBool,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] caller_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let rank = match scheduler_rank(&request.environment) {
+        Ok(rank) => rank,
+        Err(error) => {
+            // Keep the original error if the attempt or rank cannot be claimed.
+            let _ = publish_placement_failure(&request, caller_dir, &error);
+            return Err(error);
+        }
+    };
+    if request.command.is_empty() || !request.timeout.is_finite() || request.timeout <= 0.0 {
+        return Err(ClusterError::Invalid(
+            "a native argument vector and a positive finite timeout are required".into(),
+        ));
+    }
+    let (run_id, root) = scheduler_attempt(&request, caller_dir)?;
     fs::create_dir_all(&root)?;
     let directory = root.join(format!("rank-{}", rank.global_rank));
     fs::create_dir(&directory)?;

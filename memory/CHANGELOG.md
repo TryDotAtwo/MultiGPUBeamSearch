@@ -1,3 +1,8 @@
+## 2026-12-02 - Report invalid Rust scheduler placement to peers
+
+- Publish the existing failure marker from Rust when local torchrun or Slurm placement is invalid and the attempt and global rank can be claimed. Keep the first failure and preserve existing launches on a duplicate claim.
+- Exercise both installed Rust scheduler entry points with two processes, a rejected placement and a clean retry.
+
 ## 2026-12-02 - Commit the configured Rust session result after acceptance
 
 - Retain the native outcome in Rust until the Python session accepts terminal, width and preparation metadata. Publish it atomically for both fresh and reused calls.

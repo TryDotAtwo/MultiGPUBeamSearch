@@ -92,7 +92,9 @@ Python/OS representation for other values.
   `$RUNS/<run-id>/attempt-<restart>/rank-<global-rank>/`. The solving rank's
   native log reports `puzzle_solved=1` and the replayed solution. A failed
   worker writes `FAILED` in the attempt directory. Peers observe that file
-  and terminate their native children. `--timeout` bounds each worker's wall
+  and terminate their native children. The Rust supervisor also reports invalid
+  scheduler placement before launch when the shared attempt and global rank
+  identify an unclaimed rank slot. `--timeout` bounds each worker's wall
   time. `BEAM_NCCL_RENDEZVOUS_TIMEOUT_SECONDS` sets the native wait for
   rank zero's ID (default 60 seconds).
 - Use a fresh ID for every launch. The default is the torchrun rendezvous ID

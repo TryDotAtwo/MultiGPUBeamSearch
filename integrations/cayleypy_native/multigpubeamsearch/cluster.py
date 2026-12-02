@@ -293,13 +293,16 @@ def _run_cluster_rank_rust(command, *, shared_dir, run_id, timeout, environ):
     if getattr(runtime, "CLUSTER_RANK_VERSION", None) != 1:
         raise NativeUnavailable("Rust runtime does not support cluster ranks; rebuild the matching PyO3 module")
     env = dict(os.environ if environ is None else environ)
-    # Preserve the legacy validation order before inspecting argv and paths.
-    runtime.validate_cluster_rank(env)
+    run_from_cwd = getattr(runtime, "run_cluster_rank_from_cwd", None)
+    native_paths = getattr(runtime, "CLUSTER_RANK_PATHS_VERSION", None) == 1 and callable(run_from_cwd)
+    if not native_paths:
+        runtime.validate_cluster_rank(env)
     if not command or isinstance(command, (str, bytes)) or not math.isfinite(timeout) or timeout <= 0:
+        if native_paths:
+            runtime.validate_cluster_rank(env)
         raise ValueError("a native argument vector and a positive finite timeout are required")
     argv = [os.fsdecode(value) for value in map(os.fspath, command)]
-    run_from_cwd = getattr(runtime, "run_cluster_rank_from_cwd", None)
-    if getattr(runtime, "CLUSTER_RANK_PATHS_VERSION", None) == 1 and callable(run_from_cwd):
+    if native_paths:
         return Path(run_from_cwd(argv, Path(shared_dir), run_id, timeout, env))
 
     # Older extensions expose only the prepared-launch ABI.

@@ -139,6 +139,84 @@ def test_rust_rank_input_preparation_failure_stops_peer(tmp_path, target, error_
     ).read_text()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Rust scheduler entry points")
+@pytest.mark.parametrize("entry", ["rust", "native"])
+@pytest.mark.parametrize("scheduler", ["torchrun", "slurm"])
+def test_invalid_scheduler_placement_stops_peer_in_the_same_attempt(tmp_path, entry, scheduler):
+    def environment(rank, retry=False):
+        if scheduler == "torchrun":
+            env = torch_env(rank, world=2, local_world=1)
+            env["TORCHELASTIC_RESTART_COUNT"] = str(int(retry))
+            root = "cluster-test/attempt-1" if retry else "cluster-test/attempt-0"
+        else:
+            env = torch_env(rank, world=2, local_world=1)
+            for key in ("TORCHELASTIC_RESTART_COUNT", "TORCHELASTIC_RUN_ID"):
+                env.pop(key, None)
+            step = "8" if retry else "7"
+            env.update(SLURM_JOB_ID="41", SLURM_STEP_ID=step, SLURM_STEP_NUM_TASKS="2",
+                       SLURM_PROCID=str(rank), SLURM_LOCALID="0", SLURM_NODEID=str(rank),
+                       SLURM_STEP_TASKS_PER_NODE="1(x2)", SLURM_GTIDS=str(rank))
+            root = f"slurm-41-{step}/attempt-0"
+        return env, tmp_path / root
+
+    if scheduler == "torchrun":
+        broken = {"LOCAL_RANK": "1"}
+        message = "invalid rank or world size"
+    else:
+        broken = {"SLURM_GTIDS": "bad"}
+        message = "invalid Slurm SLURM_GTIDS task list"
+
+    launch = [*rank_cli_args(entry), "--shared-dir", str(tmp_path), "--timeout",
+              "20", "--", sys.executable, "-c"]
+    env, attempt = environment(0)
+    ready = attempt / "rank-0" / "child-ready"
+    worker = subprocess.Popen(
+        [*launch, "from pathlib import Path; import time; Path('child-ready').touch(); time.sleep(60)"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            assert worker.poll() is None and time.monotonic() < deadline
+            time.sleep(.02)
+
+        def reject(rank):
+            env, _ = environment(rank)
+            rejected = subprocess.run(
+                [*launch, "raise AssertionError('unexpected launch')"], env=dict(env, **broken),
+                capture_output=True, text=True, timeout=5,
+            )
+            assert rejected.returncode != 0 and message in rejected.stderr
+
+        reject(0)
+        assert not (attempt / "FAILED").exists()
+        assert worker.poll() is None
+
+        reject(1)
+        _, stderr = worker.communicate(timeout=5)
+        assert worker.returncode != 0 and "a peer failed" in stderr
+        assert (attempt / "FAILED").read_text().startswith(f"rank 1: {message}")
+        assert not (attempt / "rank-1" / "launch.json").exists()
+        assert not (attempt / "nccl-id.bin").exists()
+    finally:
+        if worker.poll() is None:
+            worker.terminate()
+            worker.communicate(timeout=5)
+
+    def retry(rank):
+        env, fresh = environment(rank, retry=True)
+        completed = subprocess.run(
+            [*launch, "from pathlib import Path; Path('healthy').touch()"], env=env,
+            capture_output=True, text=True, timeout=5,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert (fresh / f"rank-{rank}" / "healthy").is_file()
+        assert not (fresh / "FAILED").exists()
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(retry, (0, 1)))
+
+
 @pytest.mark.parametrize("changes", [
     {}, {"LOCAL_WORLD_SIZE": "0"}, {"RANK": "2"}, {"LOCAL_RANK": "2"},
     {"WORLD_SIZE": "129"}, {"GROUP_RANK": "1"}, {"LOCAL_RANK": "1.0"},
