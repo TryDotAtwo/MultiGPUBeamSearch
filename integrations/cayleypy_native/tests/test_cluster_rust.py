@@ -1272,8 +1272,35 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
         ]
 
 
+def _kill_torchrun_supervisor(launcher, attempt):
+    started_files = [attempt / f"rank-{rank}" / "started.json" for rank in (0, 1)]
+    deadline = time.monotonic() + 30
+    while not all(path.is_file() for path in started_files):
+        assert launcher.poll() is None and time.monotonic() < deadline, "old ranks never started"
+        time.sleep(0.02)
+
+    old = json.loads(started_files[1].read_text())
+    child = os.pidfd_open(old["pid"])
+    try:
+        supervisor = os.pidfd_open(old["supervisor_pid"])
+        try:
+            signal.pidfd_send_signal(supervisor, signal.SIGKILL)
+        finally:
+            os.close(supervisor)
+        exited = select.poll()
+        exited.register(child, select.POLLIN)
+        if not exited.poll(4000):
+            # Reap the fixture's resource use even when testing a regressed launcher.
+            signal.pidfd_send_signal(child, signal.SIGKILL)
+            pytest.fail("native rank survived SIGKILL of its Rust supervisor")
+    finally:
+        os.close(child)
+    return old["pid"]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduled permutation job")
-def test_installed_torchrun_restarts_prepared_permutation_job(tmp_path):
+@pytest.mark.parametrize("failure", ["native", "supervisor"])
+def test_installed_torchrun_restarts_prepared_permutation_job(tmp_path, failure):
     runner = tmp_path / "rank-probe"
     runner.write_text(f"#!{sys.executable}\n" + """\
 import json
@@ -1287,12 +1314,12 @@ attempt = int(os.environ["TORCHELASTIC_RESTART_COUNT"])
 rendezvous = Path(os.environ["BEAM_NCCL_ID_FILE"])
 started = {
     "rank": rank, "attempt": attempt, "pid": os.getpid(),
-    "argv": sys.argv[1:], "rendezvous": str(rendezvous),
+    "supervisor_pid": os.getppid(), "argv": sys.argv[1:], "rendezvous": str(rendezvous),
 }
 Path("starting.json").write_text(json.dumps(started))
 Path("starting.json").rename("started.json")
 if attempt == 0:
-    if rank == 1:
+    if rank == 1 and os.environ["MGBS_TEST_TORCHRUN_FAILURE"] == "native":
         peer = rendezvous.parent / "rank-0" / "started.json"
         deadline = time.monotonic() + 8
         while not peer.exists() and time.monotonic() < deadline:
@@ -1320,18 +1347,39 @@ Path("completed").touch()
         cwd=tmp_path, capture_output=True, text=True, timeout=15,
     )
     assert prepared.returncode == 0, prepared
-    launched = subprocess.run([
+    command = [
         sys.executable, "-m", "torch.distributed.run", "--nnodes=1", "--nproc-per-node=2",
         "--rdzv-backend=c10d", "--rdzv-endpoint=localhost:0", "--rdzv-id=permutation-probe",
         "--max-restarts=1", "--monitor-interval=0.1",
         "--module", "multigpubeamsearch.cluster_worker", "--shared-dir", "shared",
         "--timeout", "12", "--job", "job.json",
-    ], cwd=tmp_path, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""),
-        capture_output=True, text=True, timeout=60)
-    assert launched.returncode == 0, launched
+    ]
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", MGBS_TEST_TORCHRUN_FAILURE=failure)
     root = tmp_path / "shared" / "permutation-probe"
+    confirmed_exit = None
+    if failure == "native":
+        launched = subprocess.run(command, cwd=tmp_path, env=env,
+                                  capture_output=True, text=True, timeout=60)
+        assert launched.returncode == 0, launched
+        assert "native rank 1 exited 37" in (root / "attempt-0" / "FAILED").read_text()
+    else:
+        log_path = tmp_path / "torchrun.log"
+        with log_path.open("w") as log:
+            launcher = subprocess.Popen(command, cwd=tmp_path, env=env, stdout=log,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                confirmed_exit = _kill_torchrun_supervisor(launcher, root / "attempt-0")
+                assert launcher.wait(timeout=45) == 0, log_path.read_text()
+            finally:
+                if launcher.poll() is None:
+                    launcher.terminate()
+                    try:
+                        launcher.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        launcher.kill()
+                        launcher.wait()
+
     assert sorted(path.name for path in root.iterdir()) == ["attempt-0", "attempt-1"]
-    assert "native rank 1 exited 37" in (root / "attempt-0" / "FAILED").read_text()
     assert not (root / "attempt-1" / "FAILED").exists()
     digests = set()
     for attempt in (0, 1):
@@ -1349,13 +1397,16 @@ Path("completed").touch()
             assert launch["scheduled_job_sha256"] == digest
             started = json.loads((rank_dir / "started.json").read_text())
             pids.add(started.pop("pid"))
+            assert started.pop("supervisor_pid") > 1
             assert started == {
                 "rank": rank, "attempt": attempt, "argv": ["17", "7", "19"],
                 "rendezvous": str(attempt_dir / "nccl-id.bin"),
             }
             assert (rank_dir / "completed").exists() == (attempt == 1)
         assert len(pids) == 2
-        for pid in pids:
+        # A killed supervisor cannot reap the direct child. Its pidfd above
+        # proves kernel exit even if a zombie survives until reparenting.
+        for pid in pids - ({confirmed_exit} if attempt == 0 else set()):
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
     assert len(digests) == 1

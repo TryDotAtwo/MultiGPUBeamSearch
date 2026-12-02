@@ -1294,6 +1294,7 @@ fn run_rank(
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+            beam_native_sys::terminate_child_on_parent_exit(&mut command);
         }
         owned_child = Some(OwnedChild(command.spawn()?));
         loop {

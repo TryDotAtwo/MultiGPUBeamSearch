@@ -478,6 +478,35 @@ pub fn terminate_process(pid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Have Linux send SIGKILL to the direct child if the spawning thread dies.
+#[cfg(target_os = "linux")]
+pub fn terminate_child_on_parent_exit(command: &mut std::process::Command) {
+    use std::{io, os::unix::process::CommandExt};
+
+    let parent = std::process::id();
+    // SAFETY: this post-fork hook captures a PID and only performs the Linux
+    // prctl/getppid calls and constructs errors from OS codes.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // The parent may have died before the child installed the signal.
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Process APIs are kept at the same audited FFI boundary as CUDA entry points.
 /// Send SIGTERM to every process in one owned worker process group.
 pub fn terminate_process_group(pid: u32) -> std::io::Result<()> {

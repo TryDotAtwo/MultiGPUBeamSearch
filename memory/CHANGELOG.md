@@ -1,3 +1,8 @@
+## 2026-12-03 - Stop the scheduled native rank if the Rust supervisor dies
+
+- Arm the Linux parent-death signal before exec and reject a parent that exited during spawn. Keep the existing signal and process-group cleanup while the supervisor is alive.
+- Kill the installed Rust rank supervisor after two native test ranks start under torchrun. Check the old child with a pidfd and reuse the prepared job for a successful attempt.
+
 ## 2026-12-03 - Publish the final permutation guest status with its diagnostics
 
 - Record the launcher exit status after result collection. Preserve a native failure and report failed collection after a successful native run.
