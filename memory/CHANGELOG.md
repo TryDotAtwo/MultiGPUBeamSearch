@@ -1,3 +1,8 @@
+## 2026-12-03 - Publish the final permutation guest status with its diagnostics
+
+- Record the launcher exit status after result collection. Preserve a native failure and report failed collection after a successful native run.
+- Include the Rust admission record with both rank logs. Run the real guest wrapper on hosted CPU with a successful synthetic search and an oversized snapshot that fails collection.
+
 ## 2026-12-03 - Exercise the prepared Rust scheduler path in permutation acceptance
 
 - Keep the loaded-state mismatch in the raw command test so native admission can reject it. Route the healthy torchrun search and replay through the installed Rust job publisher and supervisor.

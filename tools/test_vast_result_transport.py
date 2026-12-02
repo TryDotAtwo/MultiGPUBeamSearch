@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Vast result retrieval after the remote command revokes its SSH key."""
+"""Exercise guest result publication and retrieval after SSH-key revocation."""
 
 from __future__ import annotations
 
@@ -364,6 +364,52 @@ class VastResultTransportTests(unittest.TestCase):
         self.assertTrue(log_path.is_file(), "failed runs must retain the completed tee log")
         self.assertIn("synthetic GPU execution log", log_path.read_text(encoding="utf-8"))
         self.assertEqual(events, [{"phase": "worker_started", "receipt": "running"}])
+
+
+
+@unittest.skipUnless(sys.platform == "linux", "the guest bundle runner requires Linux")
+class PermutationBundlePublicationTests(unittest.TestCase):
+    def test_guest_publishes_the_exit_status_after_collecting_results(self):
+        wrapper = Path(__file__).with_name("run_permutation_bundle.sh")
+        source_sha = "a" * 40
+        admitted = "b" * 64
+        for native_status, frontier_size, expected_status in ((0, 32, 0), (0, 4097, 1), (23, 4097, 23)):
+            with self.subTest(native_status=native_status, frontier_size=frontier_size):
+                with tempfile.TemporaryDirectory(prefix="mgbs-permutation-results-") as directory:
+                    root = Path(directory)
+                    staged = root / "bundle"
+                    staged.mkdir()
+                    (staged / wrapper.name).write_bytes(wrapper.read_bytes())
+                    (staged / "source.sha").write_text(source_sha + "\n")
+                    (staged / "run_permutation_wheel.sh").write_text(textwrap.dedent(f"""\
+                        set -euo pipefail
+                        attempt="$1/permutation-cache/torchrun-fixture/runs/common-start/attempt-0"
+                        frontier="$1/permutation-cache/runs/search"
+                        mkdir -p -- "$attempt/rank-0" "$frontier" "$1/test_results"
+                        printf '%s\\n' '{{}}' > "$1/test_results/permutation-1-and-2-gpu.json"
+                        printf '%s\\n' '"{admitted}"' > "$attempt/ADMITTED.json"
+                        printf '%s\\n' 'native rank log' > "$attempt/rank-0/native.log"
+                        truncate -s {frontier_size} "$frontier/acceptance_frontier_call_0_rank_0.bin"
+                        exit {native_status}
+                    """))
+                    destination = root / "results"
+                    destination.mkdir()
+                    result = subprocess.run(
+                        ["bash", str(staged / wrapper.name), str(root / "work"), str(destination),
+                         "fixture", source_sha, "--bundle-fixture"],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    results = destination / "installed-permutation"
+                    self.assertEqual(result.returncode, expected_status, result.stderr)
+                    self.assertEqual((results / "launcher.exit").read_text(), f"{expected_status}\n")
+                    self.assertTrue((results / "permutation-1-and-2-gpu.json").is_file())
+                    if frontier_size > 4096:
+                        self.assertIn("unexpectedly large permutation acceptance snapshot",
+                                      (results / "launcher.log").read_text())
+                    else:
+                        attempt = results / "diagnostics/torchrun-fixture/runs/common-start/attempt-0"
+                        self.assertEqual(json.loads((attempt / "ADMITTED.json").read_text()), admitted)
+                        self.assertEqual((attempt / "rank-0/native.log").read_text(), "native rank log\n")
 
 
 if __name__ == "__main__":

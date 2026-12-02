@@ -43,7 +43,7 @@ collect_results() {
     "$run_dir"/permutation-cache/prepared-cli/*/*/output/resident-session/bootstrap-*.log \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-torchrun.log \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-status/rank-*.json \
-    "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/runs/*/attempt-0/{FAILED,rank-*/launch.json,rank-*/native.log}; do
+    "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/runs/*/attempt-0/{FAILED,ADMITTED.json,rank-*/launch.json,rank-*/native.log}; do
     [[ -f "$path" ]] || continue
     relative="${path#"$run_dir"/permutation-cache/}"
     target="$results/diagnostics/$relative"
@@ -62,11 +62,11 @@ collect_results() {
 status=0
 owns_work=false
 run_bundle > "$results/launcher.log" 2>&1 || status=$?
-printf '%s\n' "$status" > "$results/launcher.exit"
-if "$owns_work" && ! collect_results; then
-  echo "could not collect permutation bundle diagnostics" >&2
+if "$owns_work" && ! collect_results 2>> "$results/launcher.log"; then
+  echo "could not collect permutation bundle diagnostics; see $results/launcher.log" >&2
   if [[ "$status" == 0 ]]; then
-    exit 1
+    status=1
   fi
 fi
+printf '%s\n' "$status" > "$results/launcher.exit"
 exit "$status"
