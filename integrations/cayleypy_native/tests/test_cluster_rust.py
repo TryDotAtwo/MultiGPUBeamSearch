@@ -1069,7 +1069,7 @@ def test_installed_rust_local_rank_launcher_preserves_rank_contract_and_reaps_fa
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduled permutation job")
 @pytest.mark.parametrize("mismatch", [
     "beam", "input", "inline-start", "missing-input",
-    "weights-bytes", "weights-override", "unlisted-model", "ensemble-escape",
+    "weights-bytes", "weights-override", "unlisted-model", "ensemble-escape", "overlap",
 ])
 def test_installed_scheduled_permutation_checks_agreement_before_launch(tmp_path, mismatch):
     from hashlib import sha256
@@ -1100,14 +1100,12 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
         fixture = tmp_path / name
         fixture.write_text("scheduler input fixture\n", encoding="utf-8")
         inputs[key] = artifact(fixture)
-    weights = tmp_path / "weights"
-    weights.mkdir()
+    blend = tmp_path / "blend"
+    weights = blend / "member"
+    weights.mkdir(parents=True)
     weight = weights / "input_bias.fp16"
     weight.write_bytes(b"base\n")
-    blend = tmp_path / "blend"
-    member = blend / "member"
-    member.mkdir(parents=True)
-    blend_weight = member / "output_bias.fp16"
+    blend_weight = weights / "output_bias.fp16"
     blend_weight.write_bytes(b"head\n")
     ensemble = blend / "ensemble.json"
     ensemble.write_text(json.dumps({"models": [{"weights_dir": "member"}]}), encoding="utf-8")
@@ -1124,8 +1122,8 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
         "forward_depth": 7,
         "beam_width": 4096,
         "runner": artifact(runner),
-        "weights": model_directory(weights, weight),
-        "blend": model_directory(blend, blend_weight, ensemble),
+        "weights": model_directory(weights, weight, blend_weight),
+        "blend": model_directory(blend, blend_weight, ensemble, weight),
         "environment": {"BEAM_B_MICRO": "1234"},
         "inputs": inputs,
     }
@@ -1174,16 +1172,22 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
         override = {"environment": dict(job["environment"], BEAM_WEIGHT_DIR=str(blend))}
         message = "scheduled job cannot set environment variable BEAM_WEIGHT_DIR"
     elif mismatch == "unlisted-model":
-        extra = blend / "member" / "unlisted.fp16"
+        extra = weights / "unlisted.fp16"
         extra.write_bytes(b"unbound")
         override, message = {}, "unlisted scheduled model file: member/unlisted.fp16"
+    elif mismatch == "overlap":
+        changed = dict(job["weights"]["files"][0], sha256="0" * 64)
+        override = {"weights": dict(job["weights"], files=[changed, job["weights"]["files"][1]])}
+        message = "overlapping scheduled model pins disagree"
     else:
         # Both manifests bind exactly the bytes on disk. The model reference,
         # rather than the bytes or world agreement, must be rejected.
         good_ensemble = ensemble.read_bytes()
-        ensemble.write_text(json.dumps({"models": [{"weights_dir": str(weights)}]}), encoding="utf-8")
+        external = tmp_path / "external"
+        external.mkdir()
+        ensemble.write_text(json.dumps({"models": [{"weights_dir": str(external)}]}), encoding="utf-8")
         good_blend = job["blend"]
-        job["blend"] = model_directory(blend, blend_weight, ensemble)
+        job["blend"] = model_directory(blend, blend_weight, ensemble, weight)
         override, message = {}, "scheduled ensemble member must be a directory inside its pinned blend"
     rejected = launch(0, override)
     rejected_root = shared / "cluster-test" / "attempt-0"

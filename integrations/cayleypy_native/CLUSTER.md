@@ -93,8 +93,9 @@ Provide `weights` and, when used, `blend` model bindings. Each has an absolute
 `directory` and a `files` array of artifact descriptors with relative paths.
 The list covers every file in that staged directory. Use regular files and
 directories inside the tree. Ensemble members use paths relative to their blend
-directory. Rust validates the local files and sets the native weight and blend
-paths from the verified directories. Stage all bindings at the same paths on
+directory. When one model directory contains the other, Rust requires matching
+pins for the common files and verifies the enclosing tree once. It sets the
+native weight and blend paths from the verified directories. Stage all bindings at the same paths on
 each node and keep the files immutable through native loading. This job version
 uses one common runner digest.
 

@@ -61,7 +61,7 @@ fn relative_model_path(path: &Path) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
-fn verify_ensemble(pin: &Artifact, path: &Path, root: &Path) -> Result<()> {
+fn verify_ensemble(pin: &Artifact, path: &Path) -> Result<()> {
     let bytes = fs::read(path)?;
     if pin.bytes.is_some_and(|size| size != bytes.len() as u64)
         || sha256_bytes(&bytes) != pin.sha256
@@ -71,6 +71,9 @@ fn verify_ensemble(pin: &Artifact, path: &Path, root: &Path) -> Result<()> {
             path.display()
         )));
     }
+    let root = path.parent().ok_or_else(|| {
+        ClusterError::Invalid("scheduled ensemble manifest needs a parent directory".into())
+    })?;
     let ensemble: EnsembleModels = serde_json::from_slice(&bytes)?;
     if ensemble.models.is_empty() {
         return Err(ClusterError::Invalid("scheduled ensemble has no members".into()));
@@ -119,7 +122,29 @@ impl ModelDirectory {
         Ok(self.directory.canonicalize()?)
     }
 
-    fn verify(&self, root: &Path, ensemble: bool, check: &impl Fn() -> Result<()>) -> Result<()> {
+    fn require_subtree(&self, relative: &Path, nested: &Self) -> Result<()> {
+        let outer = self.files.iter().filter_map(|file| {
+            let path = file.path.strip_prefix(relative).ok()?;
+            Some((path, file.sha256.as_str(), file.bytes))
+        });
+        let inner = nested
+            .files
+            .iter()
+            .map(|file| (file.path.as_path(), file.sha256.as_str(), file.bytes));
+        if !outer.eq(inner) {
+            return Err(ClusterError::Invalid(
+                "overlapping scheduled model pins disagree".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify(
+        &self,
+        root: &Path,
+        ensemble: Option<&Path>,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
         let mut remaining: BTreeMap<_, _> = self
             .files
             .iter()
@@ -142,8 +167,8 @@ impl ModelDirectory {
                             relative.display()
                         ))
                     })?;
-                    if ensemble && relative == Path::new("ensemble.json") {
-                        verify_ensemble(pin, &entry.path(), root)?;
+                    if ensemble == Some(relative.as_path()) {
+                        verify_ensemble(pin, &entry.path())?;
                     } else {
                         pin.verify_at(&entry.path()).map_err(|error| {
                             ClusterError::Runtime(format!("scheduled model artifact: {error}"))
@@ -248,16 +273,21 @@ pub(super) fn bind(
     }
     let weights = job.weights.prepare()?;
     let blend = job.blend.as_mut().map(ModelDirectory::prepare).transpose()?;
-    let shared_model = blend.as_deref() == Some(weights.as_path());
-    job.weights.verify(&weights, shared_model, &check)?;
     if let (Some(model), Some(path)) = (&job.blend, &blend) {
-        if !shared_model {
-            model.verify(path, true, &check)?;
-        } else if model.files != job.weights.files {
-            return Err(ClusterError::Invalid(
-                "base and blend pins for the same model directory disagree".into(),
-            ));
+        let ensemble = Path::new("ensemble.json");
+        if let Ok(nested) = weights.strip_prefix(path) {
+            model.require_subtree(nested, &job.weights)?;
+            model.verify(path, Some(ensemble), &check)?;
+        } else if let Ok(nested) = path.strip_prefix(&weights) {
+            job.weights.require_subtree(nested, model)?;
+            job.weights
+                .verify(&weights, Some(&nested.join(ensemble)), &check)?;
+        } else {
+            job.weights.verify(&weights, None, &check)?;
+            model.verify(path, Some(ensemble), &check)?;
         }
+    } else {
+        job.weights.verify(&weights, None, &check)?;
     }
     check()?;
     verify(&job.runner)?;

@@ -1201,8 +1201,10 @@ fn run_rank(
                     &caller_dir.unwrap_or(Path::new(".")).join(job),
                     &rank,
                     &mut request,
-                    || crate::cluster_job::check_wait(&root, admission_started, timeout, cancel)
-                        .map(|_| ()),
+                    || {
+                        crate::cluster_job::check_wait(&root, admission_started, timeout, cancel)
+                            .map(|_| ())
+                    },
                 )
             })
             .transpose()?;
