@@ -649,7 +649,8 @@ multigpubeamsearch search --job permutation-job.json
 ```
 
 Use a noncentral start and a positive depth budget. Choose a fresh output
-directory with an existing parent. Keep the job and its cache on the same host,
+directory with an existing parent and keep the preparation cache outside it.
+Keep the job and its cache on the same host,
 with its absolute input paths accessible to the matching installed wheel. The
 CLI prints the Rust outcome as JSON and writes the same outcome, rank logs and
 search artifacts under the output directory. The scheduler entry for torchrun

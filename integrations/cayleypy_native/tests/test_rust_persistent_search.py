@@ -1768,6 +1768,9 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
     job_path, output_dir = tmp_path / "emitted-job.json", tmp_path / "result"
     request = dict(start_state=start, beam_width=64, max_steps=5, native_options=options,
                    job_path=job_path, output_dir=output_dir)
+    with pytest.raises(ValueError, match="preparation cache"):
+        prepare_search_job(graph, **dict(request, output_dir=options.cache_dir))
+    assert not job_path.exists() and not options.cache_dir.exists()
     assert prepare_search_job(graph, **request) == job_path
     assert not output_dir.exists()
     encoded = job_path.read_text(encoding="utf-8")

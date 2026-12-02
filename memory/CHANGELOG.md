@@ -2,6 +2,7 @@
 
 - Export a v1 job from the public managed search preparation. Share the resident launch identity, final beam width and runtime controls with Python search. Rust writes the file with exclusive publication.
 - Add `multigpubeamsearch search --job` to the wheel. Execute the bundled Rust command directly to preserve signals and rank cleanup.
+- Check that the preparation cache will leave the output directory fresh for the Rust command.
 - Exercise the emitted file outside the checkout with two native ABI fixture ranks, independent replay, fresh output, repeat refusal and exclusion of unrelated ambient environment. Exercise the existing CLI cancellation and legacy job fixtures through the installed command.
 
 ## 2026-12-02 - Retain the permutation rank launch in the Rust session

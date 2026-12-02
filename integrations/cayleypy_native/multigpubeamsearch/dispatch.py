@@ -361,6 +361,8 @@ def prepare_search_job(graph, *, start_state, beam_width, max_steps, job_path, o
     job_path, output_dir = job_path.resolve(), output_dir.resolve()
     if job_path.is_relative_to(output_dir):
         raise ValueError("job_path must be outside the fresh output_dir")
+    if options.cache_dir.is_relative_to(output_dir):
+        raise ValueError("the preparation cache must be outside the fresh output_dir")
     if not output_dir.parent.is_dir():
         raise FileNotFoundError(output_dir.parent)
     return _search_impl(
