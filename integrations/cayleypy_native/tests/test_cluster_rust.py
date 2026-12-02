@@ -225,19 +225,45 @@ def test_timeout_records_failure(tmp_path, engine):
 
 
 @pytest.mark.parametrize("engine", RANK_CLI_ENGINES)
-def test_slurm_step_rank_cli(tmp_path, engine):
-    env = dict(os.environ, SLURM_PROCID="12", SLURM_LOCALID="4", SLURM_NODEID="1",
-               SLURM_STEP_NUM_TASKS="14", SLURM_STEP_TASKS_PER_NODE="8,6",
+@pytest.mark.parametrize(("layout", "task_ids", "expected_error"), [
+    ("block", None, None),
+    ("cyclic", "1,3", None),
+    ("cyclic", "0,2", "Slurm rank does not match node/local assignment"),
+    ("cyclic", "1,1", "invalid Slurm SLURM_GTIDS task list"),
+    ("cyclic", "1,4", "invalid Slurm SLURM_GTIDS task list"),
+    ("cyclic", "1", "invalid Slurm SLURM_GTIDS task list"),
+])
+def test_slurm_step_rank_cli(tmp_path, engine, layout, task_ids, expected_error):
+    rank, local, local_size, world, counts = (
+        (12, 4, 6, 14, "8,6") if layout == "block" else (1, 0, 2, 4, "2(x2)")
+    )
+    env = dict(os.environ, SLURM_PROCID=str(rank), SLURM_LOCALID=str(local), SLURM_NODEID="1",
+               SLURM_STEP_NUM_TASKS=str(world), SLURM_STEP_TASKS_PER_NODE=counts,
                SLURM_JOB_ID="99", SLURM_STEP_ID="2", CUDA_VISIBLE_DEVICES="GPU-four")
-    for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID", "TORCHELASTIC_RESTART_COUNT"):
+    for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID",
+                 "TORCHELASTIC_RESTART_COUNT", "SLURM_GTIDS"):
         env.pop(name, None)
+    if task_ids is not None:
+        env["SLURM_GTIDS"] = task_ids
     probe = "import json,os;print(json.dumps([os.environ[k] for k in ('RANK','GROUP_RANK','LOCAL_RANK','LOCAL_WORLD_SIZE','CUDA_VISIBLE_DEVICES')]))"
     worker = subprocess.run([*rank_cli_args(engine),
         "--shared-dir", str(tmp_path), "--", sys.executable, "-c", probe],
         env=env, capture_output=True, text=True, timeout=20)
+    if expected_error:
+        assert worker.returncode != 0 and expected_error in worker.stderr
+        assert not (tmp_path / "slurm-99-2").exists()
+        if engine == "python":
+            with pytest.raises(ValueError, match=expected_error):
+                cluster._scheduler_rank_python(env)
+        return
     assert worker.returncode == 0, worker.stderr
-    log = tmp_path / "slurm-99-2/attempt-0/rank-12/native.log"
-    assert json.loads(log.read_text()) == ["12", "1", "4", "6", "GPU-four"]
+    worker_placement = cluster.ScheduledRank(rank, 1, local, world, local_size)
+    if engine == "python":
+        assert cluster._scheduler_rank_python(env) == worker_placement
+    rank_dir = tmp_path / f"slurm-99-2/attempt-0/rank-{rank}"
+    assert json.loads((rank_dir / "native.log").read_text()) == [
+        str(rank), "1", str(local), str(local_size), "GPU-four",
+    ]
 
 
 @pytest.mark.parametrize("engine", RANK_CLI_ENGINES)

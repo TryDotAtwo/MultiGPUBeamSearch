@@ -1,6 +1,6 @@
 //! Externally scheduled rank supervision. CUDA and NCCL remain in the child.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -125,16 +125,31 @@ pub struct ScheduledRank {
     pub local_world_size: u64,
 }
 
-fn number(env: &BTreeMap<String, String>, name: &str) -> Result<u64> {
-    let value = env.get(name).map(String::as_str).unwrap_or("");
+fn decimal(value: &str) -> Option<u64> {
     if value.is_empty() || value.len() > 10 || !value.bytes().all(|c| c.is_ascii_digit()) {
-        return Err(ClusterError::Invalid(format!(
-            "missing or invalid scheduler variable {name}"
-        )));
+        return None;
     }
-    value
-        .parse()
-        .map_err(|_| ClusterError::Invalid(format!("missing or invalid scheduler variable {name}")))
+    value.parse().ok()
+}
+
+fn number(env: &BTreeMap<String, String>, name: &str) -> Result<u64> {
+    env.get(name).and_then(|value| decimal(value)).ok_or_else(|| {
+        ClusterError::Invalid(format!("missing or invalid scheduler variable {name}"))
+    })
+}
+
+fn slurm_task_rank(value: &str, world: u64, local: u64, local_size: u64) -> Result<u64> {
+    let invalid = || ClusterError::Invalid("invalid Slurm SLURM_GTIDS task list".into());
+    let ranks = value
+        .split(',')
+        .take(local_size as usize + 1)
+        .map(|id| decimal(id).filter(|&id| id < world).ok_or_else(invalid))
+        .collect::<Result<Vec<_>>>()?;
+    let distinct = ranks.iter().collect::<BTreeSet<_>>();
+    if ranks.len() != local_size as usize || distinct.len() != ranks.len() {
+        return Err(invalid());
+    }
+    Ok(ranks[local as usize])
 }
 
 fn slurm_counts(value: &str) -> Result<Vec<u64>> {
@@ -216,7 +231,12 @@ pub fn scheduler_rank(env: &BTreeMap<String, String>) -> Result<ScheduledRank> {
         )));
     }
     if let Some(offset) = rank_offset {
-        if rank != offset + local {
+        // Slurm lists the actual global IDs in node-local task order.
+        let expected_rank = match env.get("SLURM_GTIDS") {
+            Some(ids) => slurm_task_rank(ids, world, local, local_size)?,
+            None => offset + local,
+        };
+        if rank != expected_rank {
             return Err(ClusterError::Invalid(
                 "Slurm rank does not match node/local assignment".into(),
             ));

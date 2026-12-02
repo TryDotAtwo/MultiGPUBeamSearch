@@ -33,6 +33,8 @@ export RUNS=/shared/search/runs
 
 Inside a two-node Slurm allocation, run the following once. Slurm binds one
 visible GPU to each task and terminates the step if any task fails.
+The launcher uses Slurm's `SLURM_GTIDS` list when present, including for
+cyclic task placement. With no list it expects the conventional block layout.
 
 ```bash
 srun --nodes=2 --ntasks=16 --ntasks-per-node=8 --gpus-per-task=1 \

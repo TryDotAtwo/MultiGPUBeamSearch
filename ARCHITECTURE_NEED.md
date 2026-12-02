@@ -699,13 +699,15 @@ beam-runner cluster-rank --shared-dir DIR [--run-id ID] [--timeout SECONDS] -- N
 
 ### Slurm rank mapping, 2026-11-22
 
-Перед созданием rank-owned каталогов Python и Rust проверяют, что
+Перед созданием rank-owned каталогов Python и Rust сверяют `SLURM_PROCID`
+с `SLURM_GTIDS[SLURM_LOCALID]`. Это поддерживает циклическое назначение задач.
+При отсутствии списка сохраняется блочная проверка
 `SLURM_PROCID = sum(SLURM_STEP_TASKS_PER_NODE[..SLURM_NODEID]) + SLURM_LOCALID`.
-Это сохраняет раздачу непрерывных глобальных рангов при неодинаковом числе
-задач на узел и отклоняет противоречивое окружение до запуска дочернего
-процесса. На source SHA `901a7c630d6be25555fe7a8154bd9bb45b537f33`
-hosted CNOT CPU run [44959505649](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/44959505649)
-прошёл; Rust contract и Python compatibility-набор зелёные. Installed-wheel
+Противоречивое окружение отклоняется до запуска дочернего процесса.
+
+Прежняя блочная проверка на source SHA `901a7c630d6be25555fe7a8154bd9bb45b537f33`
+прошла в Rust и Python. [Hosted CPU run 44959505649](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/44959505649).
+Installed-wheel
 run [44959505809](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/44959505809)
 прошёл. RED run [44959263103](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/44959263103)
 подтвердил принятие неправильного rank до исправления. GPU acceptance

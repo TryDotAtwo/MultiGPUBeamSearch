@@ -156,8 +156,19 @@ def _scheduler_rank_python(environ=None):
         rank_offset = sum(counts[:node])
     if not 1 <= world <= MAX_WORLD_SIZE or rank >= world or local >= local_size:
         raise ValueError(f"invalid rank or world size (maximum {MAX_WORLD_SIZE})")
-    if rank_offset is not None and rank != rank_offset + local:
-        raise ValueError("Slurm rank does not match node/local assignment")
+    if rank_offset is not None:
+        expected_rank = rank_offset + local
+        if "SLURM_GTIDS" in env:
+            # Slurm lists the actual global IDs in node-local task order.
+            ids = env["SLURM_GTIDS"].split(",", local_size)
+            if len(ids) != local_size or not all(re.fullmatch(r"[0-9]{1,10}", value) for value in ids):
+                raise ValueError("invalid Slurm SLURM_GTIDS task list")
+            ranks = list(map(int, ids))
+            if any(value >= world for value in ranks) or len(set(ranks)) != local_size:
+                raise ValueError("invalid Slurm SLURM_GTIDS task list")
+            expected_rank = ranks[local]
+        if rank != expected_rank:
+            raise ValueError("Slurm rank does not match node/local assignment")
     return ScheduledRank(rank, node, local, world, local_size)
 
 
