@@ -476,6 +476,40 @@ enum OutcomePublication {
     Deferred,
 }
 
+/// Cancellation and publication decisions for one public search, including
+/// preparation before a resident group exists.
+#[derive(Default)]
+pub struct PublicSearchOperation {
+    preparation_sealed: bool,
+    cancelled: bool,
+}
+
+impl PublicSearchOperation {
+    pub fn request_cancel(&mut self, rank_run_active: bool) -> bool {
+        if self.preparation_sealed && !rank_run_active {
+            return false;
+        }
+        self.cancelled = true;
+        true
+    }
+
+    pub fn cancellation_requested(&self) -> bool {
+        self.cancelled
+    }
+
+    pub fn seal_preparation(&mut self) {
+        self.preparation_sealed = true;
+    }
+
+    pub fn accept_result(&mut self) -> bool {
+        if self.cancelled {
+            return false;
+        }
+        self.seal_preparation();
+        true
+    }
+}
+
 pub struct SearchSession {
     workers: Option<ResidentWorkers>,
     identity: Option<SessionIdentity>,
@@ -1112,5 +1146,31 @@ impl SearchSession {
 impl Drop for SearchSession {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod public_search_operation_tests {
+    use super::PublicSearchOperation;
+
+    #[test]
+    fn committed_result_accepts_cancellation_only_during_another_rank_run() {
+        let mut operation = PublicSearchOperation::default();
+        assert!(operation.accept_result());
+        assert!(!operation.request_cancel(false));
+        assert!(!operation.cancellation_requested());
+        assert!(operation.request_cancel(true));
+        assert!(!operation.accept_result());
+    }
+
+    #[test]
+    fn cancelled_result_does_not_close_preparation_until_handoff() {
+        let mut operation = PublicSearchOperation::default();
+        assert!(operation.request_cancel(false));
+        assert!(!operation.accept_result());
+        assert!(operation.request_cancel(false));
+        operation.seal_preparation();
+        assert!(!operation.request_cancel(false));
+        assert!(operation.cancellation_requested());
     }
 }

@@ -33,6 +33,16 @@ def _rust_resident_available():
         return False
 
 
+def _new_rust_public_operation():
+    from .rust_control import extension
+
+    try:
+        factory = getattr(extension(), "PublicSearchOperation", None)
+    except NativeUnavailable:
+        return None
+    return factory() if callable(factory) else None
+
+
 class NativeSession:
     """Keep compatible native workers alive inside ``with NativeSession():``.
 
@@ -88,6 +98,7 @@ class NativeSession:
         self._operation_owner = None
         self._run_owner = None
         self._cancel_lock = threading.Lock()
+        self._operation_gate = None
         self._operation_cancellable = False
         self._cancel_requested = threading.Event()
 
@@ -149,17 +160,22 @@ class NativeSession:
                 raise RuntimeError('concurrent native session searches are unsupported')
             try:
                 if self.closed:raise RuntimeError('native session is closed')
+                gate = None
+                if cancellable and self._engine == "rust":
+                    gate = _new_rust_public_operation()
                 with self._cancel_lock:
                     self._cancel_requested.clear()
                     self._operation_owner = threading.get_ident()
-                    self._operation_cancellable = cancellable
+                    self._operation_gate = gate
+                    self._operation_cancellable = cancellable and gate is None
             finally:self._lock.release()
             try:
                 yield
             finally:
                 with self._cancel_lock:
                     self._operation_cancellable = False
-                    cancelled = self._cancel_requested.is_set()
+                    cancelled = self._cancellation_requested_locked()
+                    self._operation_gate = None
                 try:
                     if cancelled and not self.closed:
                         self._close_owned()
@@ -172,7 +188,10 @@ class NativeSession:
     def commit_torch_fallback(self):
         """Stop accepting native cancellation before entering the Torch callback."""
         with self._cancel_lock:
-            self._operation_cancellable = False
+            if self._operation_gate is not None:
+                self._operation_gate.seal_preparation()
+            else:
+                self._operation_cancellable = False
         self._cancel_if_requested()
 
     @contextmanager
@@ -215,34 +234,52 @@ class NativeSession:
         with self._cancel_lock:
             if self.closed or self._engine != 'rust':
                 return False
-            if not self._operation_cancellable and self._run_owner is None:
+            gate = self._operation_gate
+            rank_run_active = self._run_owner is not None
+            if gate is None and not self._operation_cancellable and not rank_run_active:
                 return False
-            workers = self._workers if self._run_owner is not None else None
+            workers = self._workers if rank_run_active else None
             notify = getattr(workers, 'cancel', None)
             if workers is not None and (
                     not callable(notify) or not getattr(workers, 'can_cancel', True)):
                 return False
-            self._cancel_requested.set()
+            if gate is not None:
+                if not gate.request_cancel(rank_run_active):
+                    return False
+            else:
+                self._cancel_requested.set()
         if notify is not None:
             notify()
         return True
 
+    def _cancellation_requested_locked(self):
+        gate = self._operation_gate
+        if gate is not None:
+            return gate.cancellation_requested()
+        return self._cancel_requested.is_set()
+
     def _cancel_if_requested(self):
-        if not self._cancel_requested.is_set():
-            return
-        workers = self._workers
+        with self._cancel_lock:
+            if not self._cancellation_requested_locked():
+                return
+            workers = self._workers
         cancel = getattr(workers, 'cancel', None) if workers is not None else None
         if callable(cancel):
             cancel()
         raise NativeBackendError('native session cancelled')
 
     def _accept_native_result(self):
-        # Stop admitting Python cancellation after outcome validation. Release
-        # this lock before entering Rust to commit the result.
+        # Clear the rank owner in the same critical section that accepts the
+        # result, before publishing it outside the lock.
         with self._cancel_lock:
-            if self._cancel_requested.is_set():
-                raise NativeBackendError('native session cancelled')
-            self._operation_cancellable = False
+            gate = self._operation_gate
+            if gate is not None:
+                if not gate.accept_result():
+                    raise NativeBackendError('native session cancelled')
+            else:
+                if self._cancel_requested.is_set():
+                    raise NativeBackendError('native session cancelled')
+                self._operation_cancellable = False
             self._run_owner = None
 
     def _close_owned(self):
@@ -616,7 +653,7 @@ class NativeSession:
         finally:
             with self._cancel_lock:
                 self._run_owner = None
-                cancelled = self._cancel_requested.is_set()
+                cancelled = self._cancellation_requested_locked()
             try:
                 if cancelled and not scoped:
                     self._close_owned()

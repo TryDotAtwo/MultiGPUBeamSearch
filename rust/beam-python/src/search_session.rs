@@ -127,6 +127,36 @@ fn build_preparation_identity(
     serde_json::to_string(&identity).map_err(error)
 }
 #[pyclass]
+#[derive(Default)]
+struct PublicSearchOperation {
+    gate: beam_runtime::search_session::PublicSearchOperation,
+}
+
+#[pymethods]
+impl PublicSearchOperation {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn request_cancel(&mut self, rank_run_active: bool) -> bool {
+        self.gate.request_cancel(rank_run_active)
+    }
+
+    fn cancellation_requested(&self) -> bool {
+        self.gate.cancellation_requested()
+    }
+
+    fn seal_preparation(&mut self) {
+        self.gate.seal_preparation();
+    }
+
+    fn accept_result(&mut self) -> bool {
+        self.gate.accept_result()
+    }
+}
+
+#[pyclass]
 struct SearchSession {
     inner: Mutex<beam_runtime::search_session::SearchSession>,
     cancel: Arc<AtomicBool>,
@@ -379,6 +409,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(build_preparation_identity, module)?)?;
     module.add_function(wrap_pyfunction!(build_session_identity, module)?)?;
     module.add_class::<SearchSession>()?;
+    module.add_class::<PublicSearchOperation>()?;
     module.add_function(wrap_pyfunction!(parse_terminal, module)?)?;
     #[cfg(target_os = "linux")]
     module.add_function(wrap_pyfunction!(write_prepared_search_job, module)?)?;

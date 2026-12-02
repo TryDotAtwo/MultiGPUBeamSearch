@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import threading
 import warnings
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from cayleypy import CayleyGraph, PermutationGroups, Predictor
 from cayleypy.algo.beam_search_result import BeamSearchResult
 
 import cayleypy_native.dispatch as dispatch
+from multigpubeamsearch.rust_control import extension
 from cayleypy_native.errors import NativeBackendError, NativeFallbackWarning, NativeUnavailable
 from cayleypy_native.options import NativeOptions, NativeOutcome
 from cayleypy_native import NativeSession
@@ -52,7 +54,19 @@ def test_auto_fallback_preserves_original_result_and_reason(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("backend", ["native", "auto"])
-def test_public_rust_session_cancels_preparation(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize("legacy_wheel", [False, True])
+def test_public_rust_session_cancels_preparation(tmp_path, monkeypatch, backend, legacy_wheel):
+    try:
+        native = extension()
+    except NativeUnavailable:
+        native = None
+    operation_type = getattr(native, "PublicSearchOperation", None)
+    if os.environ.get("REQUIRE_RUST_PREPARATION_IDENTITY") == "1":
+        assert operation_type is not None
+    if legacy_wheel and operation_type is not None:
+        monkeypatch.delattr(native, "PublicSearchOperation")
+        operation_type = None
+
     preparing = threading.Event()
     resume = threading.Event()
 
@@ -80,11 +94,24 @@ def test_public_rust_session_cancels_preparation(tmp_path, monkeypatch, backend)
                              start_state=[1, 0, 2, 3, 4], max_steps=2)
         try:
             assert preparing.wait(8)
+            assert session._workers is None
+            gate = session._operation_gate
+            if operation_type is None:
+                assert gate is None
+            else:
+                assert isinstance(gate, operation_type)
+                assert gate.cancellation_requested() is False
             assert session.cancel() is True
+            if gate is None:
+                assert session._cancel_requested.is_set()
+            else:
+                assert gate.cancellation_requested() is True
+                assert not session._cancel_requested.is_set()
         finally:
             resume.set()
         with pytest.raises(NativeBackendError, match="native session cancelled"):
             search.result(timeout=8)
+    assert session._operation_gate is None
     assert session.closed
     assert session.cancel() is False
 

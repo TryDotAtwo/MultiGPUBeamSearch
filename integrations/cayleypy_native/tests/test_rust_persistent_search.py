@@ -1577,7 +1577,10 @@ def _run_managed_solve_fixture(tmp_path, monkeypatch, receipt, *, on_reuse=None)
             directory = Path(run_dir)
             target = directory / "native-outcome.json"
             assert not target.exists()
-            assert persistent.current_session().cancel() is False
+            session = persistent.current_session()
+            assert isinstance(session._operation_gate, native.PublicSearchOperation)
+            assert session.cancel() is False
+            assert not session._operation_gate.cancellation_requested()
             self.inner.publish_configured_outcome(directory, identity, metadata)
             assert target.is_file()
             publications.append((directory, identity is not None))

@@ -1,3 +1,8 @@
+## 2026-12-03 - Own public permutation cancellation in Rust
+
+- Carry one Rust operation gate from public preparation through deferred publication. Preserve resident rank cancellation, the Torch handoff boundary, and old-wheel cancellation behavior.
+- Exercise cancellation before rank launch and at result publication through the installed public session, including the old-wheel compatibility path.
+
 ## 2026-12-03 - Qualify public permutation inference cohorts in Rust
 
 - Check rank coverage, common measured work and repeats, compute reserve and order calibrated candidates in Rust before fixed-width admission and maximum-width seeding. Preserve the public telemetry gates, estimator and stable ties.
