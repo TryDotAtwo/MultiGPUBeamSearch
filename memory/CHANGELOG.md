@@ -1,3 +1,8 @@
+## 2026-12-03 - Score public permutation component measurements in Rust
+
+- Use the shared Rust arithmetic for Stream 3, Stream 4, NCCL and union costs from measured rank receipts. Return the median estimate and all five aligned repeats together for tuning and baseline retry. Retain the Python evaluator for older wheels.
+- The installed-wheel test compares both evaluators on three ranks with an uneven transport volume, a retry, an exact frontier width and a transport plateau.
+
 ## 2026-12-03 - Own public permutation cancellation in Rust
 
 - Carry one Rust operation gate from public preparation through deferred publication. Preserve resident rank cancellation, the Torch handoff boundary, and old-wheel cancellation behavior.

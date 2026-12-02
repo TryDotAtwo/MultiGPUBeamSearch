@@ -52,12 +52,12 @@ fn exact_service_contracts_and_reference_proxy() {
         let mut bad = rows.clone();
         match mutate {
             0 => bad[1].rank = 0,
-            1 => bad[1].outer_candidates += 1,
-            2 => bad[1].shard_capacity -= 1,
+            1 => bad[1].timing.outer_candidates += 1,
+            2 => bad[1].timing.shard_capacity -= 1,
             3 => bad[1].correctness_passed = false,
-            4 => bad[1].stream3_seconds[0] = f64::NAN,
-            5 => bad[1].transport[0].seconds.truncate(4),
-            _ => bad[1].sort_jobs_concurrent = 0,
+            4 => bad[1].timing.stream3_seconds[0] = f64::NAN,
+            5 => bad[1].timing.transport[0].seconds.truncate(4),
+            _ => bad[1].timing.sort_jobs_concurrent = 0,
         }
         assert!(
             validate_components(&bad, &plans, 65, 24).is_err(),
@@ -74,7 +74,7 @@ fn exact_service_contracts_and_reference_proxy() {
         plan.sort_slots = 10;
     }
     for row in &mut bounded_rows {
-        row.sort_jobs_concurrent = 4;
+        row.timing.sort_jobs_concurrent = 4;
     }
     validate_components(&bounded_rows, &bounded_plans, 65, 24).unwrap();
 }

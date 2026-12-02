@@ -1,3 +1,14 @@
+## Rust-owned permutation component costs — 2026-12-03
+
+The public calibration path passes the observed Stream 3, Stream 4, transport
+and union measurements directly to Rust after its existing probe checks. The
+calculation yields the median service estimate and the five aligned downstream
+costs used for baseline retry and profile selection. NCCL costs use the actual
+volume measured for each rank. Coarse and fine profiling use the same Rust
+calculation for their median estimates. Existing probe admission, telemetry,
+calibration policy and result fields remain in place. Older wheels retain the
+Python calculation.
+
 ## Rust-owned public inference cohort qualification — 2026-12-03
 
 The public permutation runner passes its calibration observations to Rust

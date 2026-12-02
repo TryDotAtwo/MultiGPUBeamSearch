@@ -159,6 +159,103 @@ def test_installed_full_frontier_uses_rust_calibration_statistics(tmp_path, monk
     assert str(native_failure.value) == str(python_failure.value)
 
 
+def test_installed_public_component_costs_preserve_retry_and_selection(monkeypatch):
+    from multigpubeamsearch import component_autotune
+    from multigpubeamsearch.errors import NativeUnavailable
+    from multigpubeamsearch.rust_control import extension
+
+    try:
+        native = extension()
+    except NativeUnavailable:
+        native = None
+    evaluate = getattr(native, "evaluate_public_component_costs", None)
+    if evaluate is None:
+        if os.environ.get("REQUIRE_RUST_PUBLIC_CALIBRATION_STATS") == "1":
+            pytest.fail("installed wheel lacks the Rust component-cost evaluator")
+        pytest.skip("requires the installed Rust component-cost evaluator")
+
+    native_calls = []
+
+    def observe(rows, plan, moves, inference_seconds, include_repeats):
+        native_calls.append(include_repeats)
+        return evaluate(rows, plan, moves, inference_seconds, include_repeats)
+
+    monkeypatch.setattr(native, "evaluate_public_component_costs", observe)
+    plan = dict(
+        frontier_state_capacity=1000, GLOBAL_BEAM_WIDTH_EFFECTIVE=2999,
+        WORLD_SIZE=3, SHARD_COUNT=1, SHARD_CAPACITY_CANDIDATES=4000,
+        STREAM4_BATCH_CANDIDATES=500, STREAM4_BATCH_ALIGNMENT=1,
+        STREAM4_ACTIVE_SORT_SLOTS=1, STREAM3_RING_SLOTS=2, B_MICRO=500,
+    )
+    baseline = dict(
+        BEAM_B_MICRO="500", BEAM_STREAM3_RING_SLOTS="2",
+        BEAM_STREAM4_BATCH_CANDIDATES="500", BEAM_STREAM4_ACTIVE_SORT_SLOTS="1",
+    )
+    bulk = dict(baseline, BEAM_STREAM4_BATCH_CANDIDATES="1000")
+
+    class Planner:
+        supports_components = True
+
+        def admit(self, beam, environment):
+            assert beam == 2999
+            return [dict(plan, STREAM4_BATCH_CANDIDATES=int(
+                environment["BEAM_STREAM4_BATCH_CANDIDATES"])) for _ in range(3)]
+
+    class Probe:
+        deadline = float("inf")
+        beam = 2999
+
+        def __init__(self):
+            self.measured = []
+
+        def measure_components(self, environment, plans, *, move_count):
+            assert move_count == 1 and len(plans) == 3
+            self.measured.append(int(environment["BEAM_STREAM4_BATCH_CANDIDATES"]))
+            seconds = [0.5, 0.5, 2.5, 5.0, 5.0] if len(self.measured) == 1 else [0.5] * 5
+            # The NCCL probe divides the outer count into equal per-rank
+            # volumes. With three ranks, 1000 candidates gives 999 items.
+            return [dict(
+                rank=rank, component_calibration=True, correctness_passed=True,
+                full_step_verified=False, outer_candidates=1000, shard_capacity=4000,
+                sort_jobs_concurrent=1, stream3_seconds=[0.003 * scale] * 5,
+                stream4_group_seconds=[0.3 * scale] * 5, union_seconds=[0.01 * scale] * 5,
+                transport=[dict(items=249, seconds=[0.25 * scale] * 5),
+                           dict(items=999, seconds=[value * scale for value in seconds])],
+            ) for rank, scale in enumerate((0.75, 0.875, 1.0))]
+
+    def run():
+        probe = Probe()
+        coarse_estimates = []
+
+        def candidate_factory(rows, admitted, _):
+            coarse_estimates.append(component_autotune.service_envelope(
+                rows, admitted, moves=1, inference_seconds=0.0001, parent_batch=500))
+            return [("bulk", bulk)]
+
+        result = component_autotune.tune_components(
+            probe, Planner(), [plan] * 3, baseline, [], moves=1,
+            inference={"estimate": {"median": 0.0001}, "parent_batch": 500},
+            candidate_factory=candidate_factory,
+        )
+        assert probe.measured == [500, 1000, 500]
+        assert result["baseline_retry"]["status"] == "recovered"
+        assert result["baseline_retry"]["attempts"] == 1
+        assert result["requested_beam_effective"] == 2999
+        assert result["selection"] == "bulk"
+        estimates = {row["name"]: row["estimate"] for row in result["tested"]}
+        assert estimates["baseline"]["service_envelope_seconds"] == pytest.approx(1.01)
+        assert estimates["bulk"]["service_envelope_seconds"] == pytest.approx(1.01)
+        assert estimates["baseline"]["downstream_service_work_seconds"] == pytest.approx(1.613)
+        assert estimates["bulk"]["downstream_service_work_seconds"] == pytest.approx(1.313)
+        assert estimates["bulk"]["inference_seconds"] == pytest.approx(0.3)
+        return result, coarse_estimates
+
+    compiled = run()
+    assert native_calls == [True, False, True, True]
+    monkeypatch.delattr(native, "evaluate_public_component_costs")
+    assert run() == compiled
+
+
 def setup_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False,
                         statistics_rows=None):
     from multigpubeamsearch.calibration_stats import Measurement

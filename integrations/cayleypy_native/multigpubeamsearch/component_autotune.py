@@ -1,11 +1,51 @@
 """Bounded exact-capacity service probes; no small-frontier profile transfer."""
 from __future__ import annotations
+import json
 import math
 import statistics
 import time
 
+from .errors import NativeUnavailable
+
 
 def service_envelope(rows, plan, *, moves, inference_seconds, parent_batch):
+    estimate, _ = _evaluate_component_costs(
+        rows, plan, moves=moves, inference_seconds=inference_seconds, include_repeats=False)
+    return estimate
+
+
+def _evaluate_component_costs(rows, plan, *, moves, inference_seconds, include_repeats):
+    from .rust_control import extension
+
+    try:
+        evaluate = getattr(extension(), "evaluate_public_component_costs", None)
+    except NativeUnavailable:
+        evaluate = None
+    if evaluate is not None:
+        estimate, repeats = json.loads(evaluate(rows, plan, moves, inference_seconds, include_repeats))
+        return estimate, repeats
+
+    estimate = _service_envelope_python(rows, plan, moves=moves, inference_seconds=inference_seconds)
+    repeats = []
+    if include_repeats:
+        for index in range(5):
+            cohort = []
+            for row in rows:
+                sample = dict(row)
+                for key in ("stream3_seconds", "stream4_group_seconds", "union_seconds"):
+                    sample[key] = [row[key][index]]
+                sample["transport"] = [
+                    dict(volume, seconds=[volume["seconds"][index]])
+                    for volume in row["transport"]
+                ]
+                cohort.append(sample)
+            repeats.append(_service_envelope_python(
+                cohort, plan, moves=moves,
+                inference_seconds=inference_seconds)["downstream_service_work_seconds"])
+    return estimate, repeats
+
+
+def _service_envelope_python(rows, plan, *, moves, inference_seconds):
     """Conservative scheduling proxy, NOT a measured complete depth.
 
     Sort cost is measured at actual C with actual concurrent lanes. Transport
@@ -67,8 +107,9 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
         if time.monotonic()>=probe.deadline:break
         try:
             rows=probe.measure_components(env,target,move_count=moves)
-            estimate=service_envelope(rows,target[0],moves=moves,
-                inference_seconds=inference['estimate']['median'],parent_batch=inference['parent_batch'])
+            estimate, repeat_costs = _evaluate_component_costs(
+                rows, target[0], moves=moves, inference_seconds=inference['estimate']['median'],
+                include_repeats=True)
             tested.append({'name':name,'environment':env,'plans':target,
                            'rank_measurements':rows,'estimate':estimate})
             if name=='baseline':
@@ -126,19 +167,9 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
                         except ValueError as error:
                             tested.append({"name":next_name,"rejected":str(error)})
                             continue
-            for repeat in range(5):
-                cohort=[]
-                for row in rows:
-                    item=dict(row)
-                    for key in ('stream3_seconds','stream4_group_seconds','union_seconds'):
-                        item[key]=[row[key][repeat]]
-                    item['transport']=[dict(t,seconds=[t['seconds'][repeat]]) for t in row['transport']]
-                    cohort.append(item)
-                value=service_envelope(cohort,target[0],moves=moves,
-                    inference_seconds=inference['estimate']['median'],parent_batch=inference['parent_batch'])
-                samples.append(Measurement(name,plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
-                    # Frozen inference is a constant, not an improvement hurdle.
-                    (value['downstream_service_work_seconds'],),True,True))
+            # Frozen inference is a constant, not an improvement hurdle.
+            samples.extend(Measurement(name, plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
+                (cost,), True, True) for cost in repeat_costs)
         except ValueError as error:
             if name=='baseline':raise
             tested.append({'name':name,'rejected':str(error)})
@@ -162,20 +193,12 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
             baseline_result['baseline_retry']={'status':'failed','attempts':1,
                 'initial_error':str(initial_error),'retry_error':str(retry_error)}
             raise ValueError('baseline component calibration retry failed after initial instability: '+str(retry_error)) from retry_error
-        retry_samples=[]
-        for repeat in range(5):
-            cohort=[]
-            for row in retry_rows:
-                item=dict(row)
-                for key in ('stream3_seconds','stream4_group_seconds','union_seconds'):
-                    item[key]=[row[key][repeat]]
-                item['transport']=[dict(t,seconds=[t['seconds'][repeat]]) for t in row['transport']]
-                cohort.append(item)
-            value=service_envelope(cohort,baseline_result['plans'][0],moves=moves,
-                inference_seconds=inference['estimate']['median'],parent_batch=inference['parent_batch'])
-            retry_samples.append(Measurement('baseline',
-                baseline_result['plans'][0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
-                (value['downstream_service_work_seconds'],),True,True))
+        retry_cost, retry_repeats = _evaluate_component_costs(
+            retry_rows, baseline_result['plans'][0], moves=moves,
+            inference_seconds=inference['estimate']['median'], include_repeats=True)
+        retry_samples = [Measurement('baseline',
+            baseline_result['plans'][0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'], (cost,), True, True)
+            for cost in retry_repeats]
         try:
             retry_estimate=estimate_samples('baseline',retry_samples)
         except ValueError as retry_error:
@@ -186,9 +209,7 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
         baseline_result['initial_rank_measurements']=baseline_result['rank_measurements']
         baseline_result['rank_measurements']=retry_rows
         baseline_result['initial_estimate']=baseline_result['estimate']
-        baseline_result['estimate']=service_envelope(retry_rows,baseline_result['plans'][0],
-            moves=moves,inference_seconds=inference['estimate']['median'],
-            parent_batch=inference['parent_batch'])
+        baseline_result['estimate']=retry_cost
         baseline_retry={'status':'recovered','attempts':1,'initial_error':str(initial_error),
             'estimate':retry_estimate.__dict__}
         baseline_result['baseline_retry']=baseline_retry
