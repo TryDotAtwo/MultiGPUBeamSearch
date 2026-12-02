@@ -1,3 +1,8 @@
+## 2026-12-02 - Exercise the compiled permutation consumers in the source suite
+
+- Use a real ordered graph contract in the runner protocol fixtures. Keep the existing checks on CSV serialization, model snapshots, rank log collection and replay.
+- Test NCCL identity changes through the actual managed runner cache with a CPU fixture for CMake. Check reuse for unchanged bytes and a new build key and executable path after a same-size library change.
+
 ## 2026-12-02 - Respect cancellation at resident request and outcome publication
 
 - Observe cancellation before resident requests and final outcomes become visible. Cancelled requests leave no pending request file, and a signal during the final log merge leaves no success outcome.
