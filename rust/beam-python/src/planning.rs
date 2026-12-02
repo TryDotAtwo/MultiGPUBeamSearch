@@ -5,11 +5,14 @@ use beam_core::{
 use beam_runtime::frontier_job::{
     self, InferenceFootprint, MaximumMeasurement, MaximumRefinementError,
 };
-use beam_runtime::maximum_beam;
+use beam_runtime::{
+    inference_admission::{self, PublicInferenceObservation, PublicMeasurements},
+    maximum_beam,
+};
 use pyo3::{
     exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
-    types::{PyDict, PyType},
+    types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple, PyType},
 };
 use std::{
     collections::BTreeMap,
@@ -342,6 +345,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add_function(wrap_pyfunction!(shortlist_profiles, module)?)?;
     module.add_function(wrap_pyfunction!(admit_public_inference, module)?)?;
+    module.add_function(wrap_pyfunction!(qualify_public_inference, module)?)?;
     module.add_function(wrap_pyfunction!(estimate_public_profile, module)?)?;
     module.add_function(wrap_pyfunction!(select_public_profile, module)?)?;
     module.add_function(wrap_pyfunction!(select_profile, module)?)?;
@@ -384,6 +388,131 @@ fn admit_public_inference(
         }
     })?;
     Ok(choice.map(|choice| (choice.candidate, choice.output, choice.rejected)))
+}
+
+fn public_unsigned(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<u64>> {
+    Ok(dict
+        .get_item(key)?
+        .filter(|value| value.is_exact_instance_of::<PyInt>())
+        .and_then(|value| value.extract().ok()))
+}
+
+fn public_observations(
+    records: &Bound<'_, PyAny>,
+    world: u64,
+    max_batch: u64,
+) -> PyResult<Option<Vec<PublicInferenceObservation>>> {
+    if !records.is_exact_instance_of::<PyList>() && !records.is_exact_instance_of::<PyTuple>() {
+        return Ok(None);
+    }
+    let mut result = Vec::new();
+    for raw in records.try_iter()? {
+        let raw = raw?;
+        if !raw.is_exact_instance_of::<PyDict>() {
+            return Ok(None);
+        }
+        let row = raw.downcast::<PyDict>()?;
+        // Python groups equal mixed numeric keys (for example 1 and 1.0).
+        // Keep legacy handling for records outside the native input contract.
+        let Some(batch) = public_unsigned(row, "batch")? else {
+            return Ok(None);
+        };
+        if batch == 0 || batch > max_batch {
+            continue;
+        }
+        let (Some(rank), Some(parents), Some(peak_bytes)) = (
+            public_unsigned(row, "device")?,
+            public_unsigned(row, "parents")?,
+            public_unsigned(row, "torch_reserved_peak_bytes")?,
+        ) else {
+            return Ok(None);
+        };
+        if parents.checked_mul(world).is_none()
+            || peak_bytes
+                .checked_add(inference_admission::PEAK_RESERVE_MARGIN_BYTES)
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let passed = row
+            .get_item("correctness_passed")?
+            .is_some_and(|value| {
+                value.is_exact_instance_of::<PyBool>() && value.extract::<bool>().unwrap_or(false)
+            });
+        let correctness_passed = passed
+            && match row.get_item("numeric_error")? {
+                Some(value) => !value.ne(0)?,
+                None => false,
+            };
+        let Some(seconds) = row.get_item("seconds")? else {
+            return Ok(None);
+        };
+        if !seconds.is_exact_instance_of::<PyList>() && !seconds.is_exact_instance_of::<PyTuple>() {
+            return Ok(None);
+        }
+        let mut timings = Vec::new();
+        for time in seconds.try_iter()? {
+            let time = time?;
+            if !time.is_exact_instance_of::<PyFloat>() {
+                return Ok(None);
+            }
+            timings.push(time.extract()?);
+        }
+        result.push(PublicInferenceObservation {
+            batch,
+            rank,
+            parents,
+            peak_bytes,
+            correctness_passed,
+            seconds: timings,
+        });
+    }
+    Ok(Some(result))
+}
+
+type QualifiedPublicInference = (u64, u64, ProfileEstimate);
+
+#[pyfunction]
+fn qualify_public_inference(
+    py: Python<'_>,
+    records: &Bound<'_, PyAny>,
+    controls: (u64, u64, u64, u64),
+    verify_telemetry: &Bound<'_, PyAny>,
+) -> PyResult<Option<Vec<QualifiedPublicInference>>> {
+    let (world, preferred_batch, max_batch, telemetry_schema) = controls;
+    let Some(observations) = public_observations(records, world, max_batch)? else {
+        return Ok(None);
+    };
+    let measurements = PublicMeasurements {
+        world,
+        preferred_batch,
+        max_batch,
+        telemetry_schema,
+        observations,
+    };
+    let verify_telemetry = verify_telemetry.clone().unbind();
+    let candidates = py.allow_threads(|| {
+        inference_admission::public_measured_candidates(&measurements, |batch, full_check| {
+            Python::with_gil(|py| {
+                verify_telemetry
+                    .bind(py)
+                    .call1((batch, full_check))?
+                    .extract::<bool>()
+            })
+        })
+    })?;
+    Ok(Some(
+        candidates
+            .into_iter()
+            .map(|candidate| {
+                (
+                    candidate.parent_batch,
+                    candidate.reserve_bytes,
+                    profile_estimate(candidate.estimate),
+                )
+            })
+            .collect(),
+    ))
 }
 
 type InputMeasurement = (String, u64, Vec<f64>, bool, bool, bool);

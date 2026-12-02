@@ -1,3 +1,8 @@
+## 2026-12-03 - Qualify public permutation inference cohorts in Rust
+
+- Check rank coverage, common measured work and repeats, compute reserve and order calibrated candidates in Rust before fixed-width admission and maximum-width seeding. Preserve the public telemetry gates, estimator and stable ties.
+- Compare the installed route and compatibility reader with a two-rank capacity rejection and tied valid challengers at the same requested width.
+
 ## 2026-12-03 - Move public permutation capacity discovery to Rust
 
 - Use the existing Rust capacity loop and all-rank planner for symbolic beam width and explicit fixed-width diagnostics. Keep the public flush rule, probe accounting and report schema, with the Python path available for older wheels.

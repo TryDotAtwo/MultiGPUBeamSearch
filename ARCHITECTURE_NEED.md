@@ -1,3 +1,12 @@
+## Rust-owned public inference cohort qualification — 2026-12-03
+
+The public permutation runner passes its calibration observations to Rust
+before admission. Rust checks rank coverage and the common measured workload,
+calculates reserves from the observed peak, and orders candidates using the
+public estimator and the original encounter order for ties. Python supplies
+the calibrated telemetry reader and preserves the corresponding schema gates.
+The planner attempts candidates at the original requested frontier width.
+
 ## Rust-owned permutation capacity discovery — 2026-12-03
 
 For symbolic beam width and explicit fixed-width diagnostics, the installed

@@ -80,7 +80,8 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
 
 
 @pytest.mark.parametrize("pipeline_phase", [
-    None, "component_calibrated", "calibrated_batch_legacy", "calibrated_batch_error",
+    None, "component_calibrated", "admission_rank_order", "admission_rank_order_legacy",
+    "calibrated_batch_legacy", "calibrated_batch_error",
     "diagnostic_only", "capacity_rust", "capacity_legacy", "downstream_failure", "fatal_admission",
     "maximum", "maximum_cached", "maximum_cached_legacy", "maximum_working_failure",
     "bundle_legacy", "bundle_nccl_mismatch", "bundle_runner_mismatch", "bundle_results_link",
@@ -197,6 +198,11 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     rust_launches = []
     rust_preparations = []
     live_planners = []
+    rank_order = pipeline_phase in ("admission_rank_order", "admission_rank_order_legacy")
+    legacy_qualification = pipeline_phase == "admission_rank_order_legacy"
+    admitted_batch = 3 if rank_order else 1
+    if rank_order:
+        pipeline_phase = "component_calibrated"
     failed_downstream = pipeline_phase == 'downstream_failure'
     fatal_admission = pipeline_phase == 'fatal_admission'
     actual_admission = pipeline_phase in ('component_calibrated', 'downstream_failure', 'fatal_admission')
@@ -209,6 +215,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         "MGBS_ACCEPTANCE_WHEEL_SHA256": "d" * 64,
     }
     rust_admissions = []
+    rust_qualifications = []
     diagnostic_runs = []
     real_capacity = pipeline_phase in ("capacity_rust", "capacity_legacy")
     if real_capacity:
@@ -244,6 +251,29 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             if os.environ.get('REQUIRE_RUST_PUBLIC_INFERENCE_ADMISSION') == '1':
                 pytest.fail('installed wheel lacks Rust inference admission')
             pytest.skip('installed Rust inference admission required')
+
+        qualify = getattr(runtime_extension, "qualify_public_inference", None)
+        if not callable(qualify):
+            if os.environ.get("REQUIRE_RUST_PUBLIC_INFERENCE_ADMISSION") == "1":
+                pytest.fail("installed wheel lacks Rust inference qualification")
+            pytest.skip("installed Rust inference qualification required")
+
+        if legacy_qualification:
+            monkeypatch.delattr(runtime_extension, "qualify_public_inference")
+        else:
+            def observe_qualification(*args):
+                result = qualify(*args)
+                assert result is not None
+                rust_qualifications.append([row[0] for row in result])
+                return result
+
+            def unexpected_qualification_fallback(*args):
+                pytest.fail("installed Rust inference qualification fell back to Python")
+
+            monkeypatch.setattr(runtime_extension, "qualify_public_inference", observe_qualification)
+            monkeypatch.setattr(
+                inference_admission, "_measured_candidates_python", unexpected_qualification_fallback,
+            )
 
         def observe_admission(candidates, admit, rejected_type):
             attempted = []
@@ -339,7 +369,8 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "    assert int(os.environ['BEAM_B_MICRO']) == 3 * batch\n"
             "    capacity = os.environ.get('MGBS_TEST_CAPACITY_SEARCH') == '1'\n"
             "    if not capacity:\n"
-            "        assert int(os.environ['BEAM_ENSEMBLE_RESERVE_BYTES']) == (512 << 20) + batch\n"
+            f"        peak = 1 if batch == {admitted_batch} else batch\n"
+            "        assert int(os.environ['BEAM_ENSEMBLE_RESERVE_BYTES']) == (512 << 20) + peak\n"
             "    print(json.dumps(dict(ready=True, rank=rank, component_protocol='persistent-exact-capacity-v1')), flush=True)\n"
             "    if capacity:\n"
             "        with (root / f'queries-{rank}.jsonl').open('w') as queries:\n"
@@ -382,9 +413,9 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "    sys.exit(0)\n"
             "if os.environ.get('BEAM_EXPECT_ADMITTED_OWNER') == '1':\n"
             "    assert all((Path.cwd() / 'inference-admission' / str(batch) / f'closed-{peer}').is_file() "
-            "for batch in (1, 2) for peer in (0, 1))\n"
+            f"for batch in ({admitted_batch}, 2) for peer in (0, 1))\n"
             "    assert os.environ['BEAM_B_MICRO'] == '10'\n"
-            "    assert os.environ['BEAM_ENSEMBLE_INFERENCE_MICRO'] == '1'\n"
+            f"    assert os.environ['BEAM_ENSEMBLE_INFERENCE_MICRO'] == '{admitted_batch}'\n"
             "    assert int(os.environ['BEAM_ENSEMBLE_RESERVE_BYTES']) == (512 << 20) + 1\n"
             "assert sys.argv[4:] == [os.environ['WORLD_SIZE'], os.environ['RANK']]\n"
             f"owner_probe = {(str(tmp_path) if owner_probe else None)!r}\n"
@@ -474,8 +505,10 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     reference_failure = ValueError("working reference failed")
     if pipeline_phase is not None:
         beam = "max" if maximum else 11
-        search_options = replace(search_options, autotune=True, calibration_discover_capacity=not maximum,
-                                 report_calibration=False)
+        search_options = replace(
+            search_options, autotune=True, calibration_discover_capacity=not maximum and not rank_order,
+            report_calibration=False,
+        )
         metadata["calibration_binary_name"] = "stream1_native_mlp_benchmark"
         if real_capacity:
             metadata["plan_calibration_protocol"] = "json-session-v1"
@@ -500,7 +533,30 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
                 parent_batch, reserve = (2, 40) if actual_admission else (1, 20)
             report = dict(parent_batch=parent_batch, reserve_bytes=reserve,
                           estimate={"median": .0001}, signature=dict(identity, requested_beam_width=width))
-            if actual_admission:
+            if rank_order:
+                report["signature"].update(schema=6, gpu_uuids=["a", "b"], device_indices=[0, 1])
+                complete_telemetry = dict(throttled=False, errors=[], samples=[
+                    [dict(uuid="GPU-A", throttled=False), dict(uuid="GPU-B", throttled=False)]
+                    for _ in range(2)
+                ])
+                report["gpu_telemetry"] = {str(batch): complete_telemetry for batch in (2, 4, 5, 3, 1)}
+                report["gpu_telemetry"]["6"] = {"throttled": False}
+                cohorts = [
+                    (2, (0, 1), (.25, .25), 2),
+                    (4, (0,), (.03125,), 1),
+                    (5, (0, 0), (.03125, .03125), 1),
+                    (6, (0, 1), (.03125, .03125), 1),
+                    (3, (0, 1), (.125, .125), 1),
+                    (1, (0, 1), (.0625, .125), 1),
+                ]
+                report["records"] = [
+                    dict(batch=batch, device=rank, parents=64, seconds=[seconds] * 5,
+                         correctness_passed=True, numeric_error=0, torch_reserved_peak_bytes=peak)
+                    for batch, ranks, times, peak in cohorts
+                    for rank, seconds in zip(ranks, times, strict=True)
+                ]
+                next(row for row in report["records"] if row["batch"] == 3)["seconds"].append(0.0)
+            elif actual_admission:
                 report["records"] = [
                     dict(batch=batch, device=rank, parents=64, seconds=[seconds] * 5,
                          correctness_passed=True, numeric_error=0, torch_reserved_peak_bytes=batch)
@@ -543,13 +599,16 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         def pipeline(contract, model, runtime, options, devices, width, run_dir, env, runner,
                      calibration, *, planning_session=None):
             assert width == (24 if maximum else 11)
-            assert env["BEAM_B_MICRO"] == ("3" if actual_admission else "6")
+            assert env["BEAM_B_MICRO"] == (str(3 * admitted_batch) if actual_admission else "6")
             if maximum:
                 assert calibration is measures[-1]
                 assert isinstance(admissions[-1]["plans"], tuple)
                 return full_step(width, 5.0)
             if actual_admission:
-                assert calibration is measures[-1] and calibration['parent_batch'] == 1
+                assert calibration is measures[-1] and calibration["parent_batch"] == admitted_batch
+                if rank_order:
+                    assert calibration["estimate"]["median"] == .125 / 128
+                    assert calibration["estimate"]["repeats"] == 5
                 receipt = calibration['inference_admission']
                 assert receipt['requested_beam'] == 11
                 assert [row['admitted'] for row in receipt['attempts']] == [False, True]
@@ -720,7 +779,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             expected_rows = 10 if selected else 6
             microbatch = result.native_metadata["microbatch"]
             assert result.native_metadata["profile"]["pipeline_autotuned"] is selected
-            capacity = result.native_metadata["profile"]["maximum_beam"]
+            capacity = result.native_metadata["profile"].get("maximum_beam")
             if maximum:
                 assert result.native_metadata["requested_beam_width"] == "max"
                 assert capacity["full_step_boundary_beam"] == 24
@@ -732,6 +791,11 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
                     dict(beam=32, parent_batch=2, reserve_bytes=40, readmitted=True),
                     dict(beam=24, parent_batch=2, reserve_bytes=40, readmitted=False),
                 ]
+            elif rank_order:
+                assert capacity is None
+                assert {path.name for path in (run_directory / "inference-admission").iterdir()} == {
+                    "2", "3", "selection.json",
+                }
             else:
                 assert capacity["execution_width_changed"] is False
                 assert capacity["effective_beam"] == (16 if real_capacity else 23)
@@ -787,7 +851,7 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             assert {
                 ("mlp", 1, 3, 2, 40),
                 ("mlp", 1, 3, 2, (512 << 20) + 2),
-                ("mlp", 1, 3, 1, (512 << 20) + 1),
+                ("mlp", 1, 3, admitted_batch, (512 << 20) + 1),
             } <= set(batch_projections)
             _, env, microbatch = native_batch("ensemble", 0, 3, 9, 123)
             assert env["BEAM_B_MICRO"] == "9"
@@ -885,7 +949,9 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         assert launch["command"][1:] == ["0", "1", str(beam)]
         assert (launch["applied_pipeline"] is not None) is (pipeline_phase == "component_calibrated")
     if actual_admission:
-        assert rust_admissions == [[2, 1], [2, 1]]
+        assert rust_admissions == [[2, admitted_batch], [2, admitted_batch]]
+        expected_candidates = [2, 3, 1] if rank_order else [2, 1]
+        assert rust_qualifications == ([] if legacy_qualification else [expected_candidates] * 2)
         assert len(live_planners) == 2
         assert all(owner.exit_codes() == [0, 0] for owner, _ in live_planners)
 

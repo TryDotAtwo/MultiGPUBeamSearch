@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 import time
 from pathlib import Path
-from .calibration_stats import Measurement, estimate
+from .calibration_stats import Estimate, Measurement, estimate
 from .beam_capacity import CapacityRejected
 from .errors import NativeBackendError
 from .calibration_telemetry import verified_telemetry
@@ -11,6 +11,29 @@ from .calibration_telemetry import verified_telemetry
 
 def measured_candidates(calibration):
     """Discard incomplete cohorts, unsafe readouts and unstable measurements."""
+    from .calibration_session import _rust_probe_runtime
+
+    qualify = getattr(_rust_probe_runtime(), "qualify_public_inference", None)
+    if callable(qualify):
+        signature = calibration["signature"]
+        controls = (signature["world_size"], calibration["parent_batch"],
+                    signature.get("max_batch", 65536), signature.get("schema", 0))
+        if all(type(value) is int and 0 <= value < 2**64 for value in controls):
+            def telemetry_allowed(batch, full_check):
+                receipt = calibration.get("gpu_telemetry", {}).get(str(batch))
+                return bool(receipt and receipt.get("throttled") is False
+                            and (not full_check or verified_telemetry(receipt, signature)))
+
+            candidates = qualify(calibration["records"], controls, telemetry_allowed)
+            if candidates is not None:
+                return [
+                    dict(parent_batch=batch, reserve_bytes=reserve, estimate=Estimate(*score).__dict__)
+                    for batch, reserve, score in candidates
+                ]
+    return _measured_candidates_python(calibration)
+
+
+def _measured_candidates_python(calibration):
     world=calibration["signature"]["world_size"]
     groups=defaultdict(list)
     for row in calibration["records"]:
