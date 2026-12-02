@@ -1007,7 +1007,9 @@ impl OwnedChild {
             #[cfg(unix)]
             {
                 use std::os::unix::process::ExitStatusExt;
-                status.code().unwrap_or_else(|| -status.signal().unwrap_or(0))
+                status
+                    .code()
+                    .unwrap_or_else(|| -status.signal().unwrap_or(0))
             }
             #[cfg(not(unix))]
             status.code().unwrap_or(-1)
