@@ -1816,8 +1816,8 @@ def test_installed_native_ranks_exit_after_python_owner_is_killed(tmp_path, mode
     import time
     from contextlib import ExitStack
 
-    if mode == "resident" and not os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY"):
-        pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
+    if not os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY"):
+        pytest.skip("owner-death fixtures require the installed-wheel check")
     source = Path(__file__).resolve()
     if mode == "direct":
         source = source.with_name("test_preparation.py")

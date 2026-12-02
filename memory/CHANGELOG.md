@@ -1,12 +1,12 @@
 ## 2026-12-03 - Stop direct local permutation ranks when their owner dies
 
 - Arm the existing Linux parent-death signal for direct ranks launched through an explicit prepared runner. The scoped Rust supervisor owns these children through completion.
-- Run both public owner-death scenarios by explicit pytest node in installed-wheel CI. The earlier wheel selector omitted the resident scenario.
+- Run both public owner-death scenarios by explicit pytest node in installed-wheel CI. Source-only jobs skip these cases before spawning an owner without an installed wheel.
 
 ## 2026-12-03 - Bind resident permutation ranks to the owner process
 
 - Start an independent Linux owner watch before loading the runtime image, using a process pidfd or a parent-identity check on hosts where pidfd is unavailable. Kill only the affected rank on owner death, including while a native call is blocked.
-- Reuse the installed public Python session for two calls and kill its Python process while both CPU ABI ranks are held in native cleanup. Confirm both resident PIDs exit.
+- Reuse the installed public Python session for two calls and kill its Python process after two successful requests. Confirm both live resident PIDs exit.
 
 ## 2026-12-03 - Stop the scheduled native rank if the Rust supervisor dies
 
