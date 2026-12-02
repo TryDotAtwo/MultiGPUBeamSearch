@@ -841,6 +841,9 @@ pub fn run_local_search_ranks(request: LocalRanksRequest, cancel: &AtomicBool) -
             use std::os::unix::process::CommandExt;
             child_command.process_group(0);
         }
+        // The spawning thread supervises these ranks until the request ends.
+        #[cfg(target_os = "linux")]
+        beam_native_sys::terminate_child_on_parent_exit(&mut child_command);
         children.push(LocalOwnedChild::new(child_command.spawn()?));
     }
 

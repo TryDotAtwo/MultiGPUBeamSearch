@@ -1794,9 +1794,12 @@ def _hold_resident_owner_fixture(root):
     import signal
 
     def ready(pids, job_dir):
-        temporary = root / "owner-ready.tmp"
-        temporary.write_text(json.dumps({"pids": pids, "job_dir": str(job_dir)}))
-        temporary.rename(root / "owner-ready.json")
+        cleanup = job_dir / "release-rank-cleanup"
+        for rank, pid in enumerate(pids):
+            ready_path = root / f"owner-rank-{rank}.json"
+            temporary = ready_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps({"pid": pid, "cleanup": str(cleanup)}))
+            temporary.rename(ready_path)
         signal.pause()
 
     with pytest.MonkeyPatch.context() as patch:
@@ -1804,7 +1807,8 @@ def _hold_resident_owner_fixture(root):
 
 
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="requires Linux pidfd")
-def test_installed_native_session_ranks_exit_after_python_owner_is_killed(tmp_path):
+@pytest.mark.parametrize("mode", ["resident", "direct"])
+def test_installed_native_ranks_exit_after_python_owner_is_killed(tmp_path, mode):
     import select
     import signal
     import subprocess
@@ -1812,54 +1816,57 @@ def test_installed_native_session_ranks_exit_after_python_owner_is_killed(tmp_pa
     import time
     from contextlib import ExitStack
 
-    if not os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY"):
+    if mode == "resident" and not os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY"):
         pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
+    source = Path(__file__).resolve()
+    if mode == "direct":
+        source = source.with_name("test_preparation.py")
     entry = (
         "import runpy, sys; from pathlib import Path; "
-        "runpy.run_path(sys.argv[1])['_hold_resident_owner_fixture'](Path(sys.argv[2]))"
+        "runpy.run_path(sys.argv[1])[sys.argv[2]](Path(sys.argv[3]))"
     )
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     log_path = tmp_path / "python-owner.log"
-    ready = tmp_path / "owner-ready.json"
+    ready = [tmp_path / f"owner-rank-{rank}.json" for rank in range(2)]
     with log_path.open("w") as log, ExitStack() as descriptors:
         owner = subprocess.Popen(
-            [sys.executable, "-c", entry, str(Path(__file__).resolve()), str(tmp_path)],
+            [sys.executable, "-c", entry, str(source), f"_hold_{mode}_owner_fixture", str(tmp_path)],
             cwd=tmp_path, env=env, stdout=log, stderr=subprocess.STDOUT,
         )
         ranks = {}
         try:
             deadline = time.monotonic() + 30
-            while not ready.is_file():
+            while not all(path.is_file() for path in ready):
                 assert owner.poll() is None and time.monotonic() < deadline, log_path.read_text()
                 time.sleep(0.02)
-            status = json.loads(ready.read_text())
-            for pid in status["pids"]:
+            pids = {json.loads(path.read_text())["pid"] for path in ready}
+            assert len(pids) == 2
+            for pid in pids:
                 fd = os.pidfd_open(pid)
                 descriptors.callback(os.close, fd)
                 poll = select.poll()
                 poll.register(fd, select.POLLIN)
-                assert not poll.poll(0), f"resident rank {pid} exited before the Python owner"
+                assert not poll.poll(0), f"{mode} rank {pid} exited before the Python owner"
                 ranks[fd] = poll
-            assert len(ranks) == 2
 
             owner.kill()
             assert owner.wait(timeout=5) == -signal.SIGKILL
             for poll in ranks.values():
-                assert poll.poll(3000), "resident rank survived SIGKILL of the Python owner"
+                assert poll.poll(3000), f"{mode} rank survived SIGKILL of the Python owner"
         finally:
             if owner.poll() is None:
                 owner.kill()
                 owner.wait(timeout=5)
-            if ready.is_file():
-                # Let the CPU ABI fixture leave its native wait even on regression.
-                job_dir = Path(json.loads(ready.read_text())["job_dir"])
-                (job_dir / "release-rank-cleanup").touch()
-                for fd, poll in ranks.items():
-                    if not poll.poll(500):
-                        try:
-                            signal.pidfd_send_signal(fd, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+            # Release blocked executables even if the parent-death guard regresses.
+            for path in ready:
+                if path.is_file():
+                    Path(json.loads(path.read_text())["cleanup"]).touch()
+            for fd, poll in ranks.items():
+                if not poll.poll(500):
+                    try:
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
 
 def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):

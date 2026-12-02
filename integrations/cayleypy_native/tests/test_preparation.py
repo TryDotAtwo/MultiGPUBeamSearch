@@ -30,6 +30,10 @@ def make_artifact(directory):
 
 @pytest.fixture
 def configured(tmp_path, monkeypatch):
+    return _configure_preparation(tmp_path, monkeypatch)
+
+
+def _configure_preparation(tmp_path, monkeypatch):
     monkeypatch.setattr("cayleypy_native.bootstrap.prepare_sources", lambda options: options)
     graph = CayleyGraph(PermutationGroups.lrx(4), device="cpu", random_seed=1729)
     weights = make_artifact(tmp_path / "source_weights")
@@ -83,7 +87,7 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
     "bundle_runner_collision", "terminal_legacy",
 ])
 def test_installed_public_prepared_runner_uses_rust_local_supervisor(
-    configured, monkeypatch, tmp_path, pipeline_phase,
+    configured, monkeypatch, tmp_path, pipeline_phase, *, owner_probe=False,
 ):
     import os
     import sys
@@ -329,6 +333,17 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "    assert os.environ['BEAM_ENSEMBLE_INFERENCE_MICRO'] == '1'\n"
             "    assert int(os.environ['BEAM_ENSEMBLE_RESERVE_BYTES']) == (512 << 20) + 1\n"
             "assert sys.argv[4:] == [os.environ['WORLD_SIZE'], os.environ['RANK']]\n"
+            f"owner_probe = {(str(tmp_path) if owner_probe else None)!r}\n"
+            "if owner_probe is not None:\n"
+            "    import time\n"
+            "    root = Path(owner_probe)\n"
+            "    ready = root / f'owner-rank-{rank}.json'\n"
+            "    cleanup = root / 'release-rank-cleanup'\n"
+            "    temporary = ready.with_suffix('.tmp')\n"
+            "    temporary.write_text(json.dumps(dict(pid=os.getpid(), cleanup=str(cleanup))))\n"
+            "    temporary.rename(ready)\n"
+            "    while not cleanup.is_file():\n"
+            "        time.sleep(0.02)\n"
             "if os.environ.get('MGBS_TEST_STRICT_TRACE') == '1':\n"
             "    trace = {key: value for key, value in os.environ.items() if key.startswith('MGBS_ACCEPTANCE_')}\n"
             "    assert os.environ['BEAM_SHARD_COUNT'] == '64'\n"
@@ -347,7 +362,10 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         return runtime
 
     monkeypatch.setattr(preparation, "prepare_runtime", build_prepared_fixture)
-    prepared = prepare_native(graph, model, native_options=replace(options, autotune=False, timeout_seconds=10))
+    prepared = prepare_native(
+        graph, model,
+        native_options=replace(options, autotune=False, timeout_seconds=45 if owner_probe else 10),
+    )
     runner = prepared.options.runner_path
     metadata = json.loads(runner.with_name("native-build.json").read_text(encoding="utf-8"))
     nccl_source = tmp_path / "fixture-nccl-bytes"
@@ -872,3 +890,12 @@ def test_snapshot_binary_is_checked_after_copy(configured, monkeypatch):
 def test_artifact_hash_pin_must_be_sha256(tmp_path, pin):
     with pytest.raises(ValueError, match="expected_artifact_hash"):
         NativeModel(tmp_path, "graph", None, "mlp", pin)
+
+
+def _hold_direct_owner_fixture(root):
+    with pytest.MonkeyPatch.context() as patch:
+        configured = _configure_preparation(root, patch)
+        test_installed_public_prepared_runner_uses_rust_local_supervisor(
+            configured, patch, root, None, owner_probe=True,
+        )
+        pytest.fail("direct rank owner returned before the supervisor was killed")

@@ -201,6 +201,8 @@ jobs:
           c++ -std=c++17 -O2 -fPIC -shared -pthread -Wl,-z,defs -I "$GITHUB_WORKSPACE/native" \
             "$GITHUB_WORKSPACE/native/beam_native.cpp" "$GITHUB_WORKSPACE/tests/native_abi_tests.cpp" \
             -o "$MGBS_TEST_RESIDENT_IMAGE_LIBRARY"
+          env -u PYTHONPATH python -m pytest -v \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_rust_persistent_search.py::test_installed_native_ranks_exit_after_python_owner_is_killed"
           mkdir -p "$(dirname "$log")"
           if env -u PYTHONPATH python -m pytest -q \
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_rust_persistent_search.py" \
