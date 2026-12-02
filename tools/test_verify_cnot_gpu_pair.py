@@ -669,6 +669,57 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
             accepted = subprocess.run(strict, cwd=root, capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(accepted.stdout)["external_torchrun"], report["external_torchrun"])
 
+            strict = [*strict, "--require-prepared-cli"]
+            missing = subprocess.run(strict, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("missing the one- and two-GPU prepared CLI cases", missing.stderr)
+
+            prepared = []
+            for world, saturated in enumerate(report["saturated_b3"], start=1):
+                call = saturated["calls"][0]
+                ranks = [
+                    dict(rank=row["rank"], pid=row["pid"] + 100, gpu_uuid=row["gpu_uuid"])
+                    for row in call["rank_evidence"]
+                ]
+                images = deepcopy(call["resident_rank_images"])
+                for image, rank in zip(images, ranks, strict=True):
+                    image["image"]["pid"] = rank["pid"]
+                prepared.append({
+                    "case_id": f"permutation-prepared-cli-world-{world}",
+                    "source_sha": SOURCE_SHA, "wheel_sha256": WHEEL_SHA,
+                    "acceptance_run_id": RUN_ID, "devices": list(range(world)),
+                    "recovered_path": report["runs"][world - 1]["searches"][0]["path"],
+                    "replay_valid": True, "build_key": call["build_key"],
+                    "binary_sha256": call["binary_sha256"], "rank_devices": ranks,
+                    "resident_rank_images": images,
+                    "ordered_survivor_hashes": saturated["ordered_survivor_hashes"],
+                })
+            report["prepared_cli"] = prepared
+            write_report(report)
+            accepted = subprocess.run(strict, cwd=root, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(accepted.stdout)["prepared_cli_world_sizes"], [1, 2])
+
+            for mutation, reason in (
+                ({"acceptance_run_id": "another-attempt"}, "belongs to another case"),
+                ({"recovered_path": [0]}, "exact-length solution"),
+                ({"ordered_survivor_hashes": prepared[1]["ordered_survivor_hashes"][::-1]},
+                 "different ordered saturated frontier"),
+                ({"rank_devices": prepared[1]["rank_devices"][:1]}, "missing rank device evidence"),
+                ({"rank_devices": [prepared[1]["rank_devices"][0],
+                                   dict(prepared[1]["rank_devices"][1], gpu_uuid="0" * 32)]},
+                 "different physical GPU"),
+                ({"rank_devices": [prepared[1]["rank_devices"][0],
+                                   dict(prepared[1]["rank_devices"][1], pid=prepared[1]["rank_devices"][0]["pid"])]},
+                 "distinct worker PIDs"),
+                ({"resident_rank_images": []}, "missing resident rank image evidence"),
+            ):
+                with self.subTest(reason=reason):
+                    altered = dict(report, prepared_cli=[prepared[0], dict(prepared[1], **mutation)])
+                    write_report(altered)
+                    rejected = subprocess.run(strict, cwd=root, capture_output=True, text=True)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn(reason, rejected.stderr)
+
             for target, field, value, error in (
                 (None, "acceptance_run_id", "foreign", "belongs to another source"),
                 (None, "binary_sha256", "e" * 64, "differs from the prepared two-GPU runner"),

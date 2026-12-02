@@ -1788,10 +1788,11 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
         prepare_search_job(graph, **request)
     assert job_path.read_text(encoding="utf-8") == encoded
 
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools"))
+    from permutation_acceptance import execute_prepared_cli
+
+    outcome = execute_prepared_cli(entry, job_path, output_dir, timeout=20)
     command = [entry, "search", "--job", str(job_path)]
-    completed = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=20)
-    assert completed.returncode == 0, completed.stderr
-    outcome = json.loads(completed.stdout)
     assert outcome["path"] == [0]
     assert [start[i] for i in job["identity"]["graph"]["generators"][0]] == center
     assert outcome["effective_beam_width"] == 64

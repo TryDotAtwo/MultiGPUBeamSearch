@@ -12,7 +12,35 @@ from functools import lru_cache
 import hashlib
 import json
 import re
+import subprocess
 from typing import Iterable, Sequence
+
+
+def execute_prepared_cli(entry, job_path, output_dir, *, timeout):
+    """Run the installed console entry from the job's directory and read its outcome."""
+    command = [str(entry), "search", "--job", str(job_path)]
+    stderr_path = job_path.parent / "cli-stderr.log"
+    with stderr_path.open("w", encoding="utf-8") as stderr, subprocess.Popen(
+        command, cwd=job_path.parent, stdout=subprocess.PIPE, stderr=stderr, text=True,
+    ) as process:
+        try:
+            stdout, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+            raise
+    if process.returncode != 0:
+        raise RuntimeError(f"{job_path.parent.name}: installed CLI exited {process.returncode}: "
+                           f"{stderr_path.read_text(encoding='utf-8').strip()}")
+    outcome = json.loads(stdout)
+    durable = json.loads((output_dir / "native-outcome.json").read_text(encoding="utf-8"))
+    if outcome != durable:
+        raise ValueError(f"{job_path.parent.name}: CLI stdout differs from the durable Rust outcome")
+    return outcome
 
 
 _MASK64 = (1 << 64) - 1

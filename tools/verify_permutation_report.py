@@ -43,7 +43,52 @@ def _validate_hash128_rows(rows, name):
     return tuple(normalized)
 
 
-def validate_permutation_report(report, source_sha, wheel_sha, run_id, *, require_external_torchrun=False):
+def _validate_prepared_cli(cases, report, source_sha, wheel_sha, run_id):
+    require(isinstance(cases, list) and len(cases) == 2,
+            "permutation report is missing the one- and two-GPU prepared CLI cases")
+    for world, (case, smoke, saturated) in enumerate(
+        zip(cases, report["runs"], report["saturated_b3"], strict=True), start=1,
+    ):
+        name = f"permutation-prepared-cli-world-{world}"
+        require(isinstance(case, dict) and case.get("case_id") == name
+                and case.get("source_sha") == source_sha and case.get("wheel_sha256") == wheel_sha
+                and case.get("acceptance_run_id") == run_id,
+                f"{name}: CLI evidence belongs to another case, source, wheel or acceptance run")
+        path = case.get("recovered_path")
+        require(case.get("devices") == list(range(world)) and case.get("replay_valid") is True
+                and isinstance(path, list) and len(path) == smoke["exact_distance"]
+                and all(_is_int(move) and 0 <= move < report["move_count"] for move in path),
+                f"{name}: CLI did not provide a replayed exact-length solution")
+        require(case.get("ordered_survivor_hashes") == saturated["ordered_survivor_hashes"],
+                f"{name}: CLI selected a different ordered saturated frontier")
+        python_call = saturated["calls"][0]
+        require(case.get("build_key") == python_call["build_key"]
+                and case.get("binary_sha256") == python_call["binary_sha256"],
+                f"{name}: CLI saturated build differs from the public Python search")
+        ranks = case.get("rank_devices")
+        require(isinstance(ranks, list) and len(ranks) == world,
+                f"{name}: CLI is missing rank device evidence")
+        pids = []
+        for rank, (row, expected) in enumerate(zip(ranks, python_call["rank_evidence"], strict=True)):
+            require(isinstance(row, dict) and _is_int(row.get("rank")) and row["rank"] == rank
+                    and _is_int(row.get("pid")) and row["pid"] > 0,
+                    f"{name}: CLI rank or PID is invalid")
+            uuid = row.get("gpu_uuid")
+            require(isinstance(uuid, str) and UUID32.fullmatch(uuid)
+                    and uuid.lower().removeprefix("gpu-") == expected["gpu_uuid"].lower().removeprefix("gpu-"),
+                    f"{name}: CLI used a different physical GPU for rank {rank}")
+            pids.append(row["pid"])
+        require(len(set(pids)) == world, f"{name}: CLI ranks must have distinct worker PIDs")
+        loaded = validate_resident_rank_images(
+            case.get("resident_rank_images"), sequence=0, rank_pids=pids, label=name,
+        )
+        expected_image = python_call["resident_rank_images"][0]["image"]["digests"]
+        require(loaded == (expected_image["worker_sha256"], expected_image["library_sha256"]),
+                f"{name}: CLI loaded different worker or native library bytes")
+
+
+def validate_permutation_report(report, source_sha, wheel_sha, run_id, *,
+                                require_external_torchrun=False, require_prepared_cli=False):
     """Validate the exact public permutation smoke and saturated B=3 pair."""
     require(isinstance(report, dict), "permutation acceptance report is not an object")
     digest = report.get("report_sha256")
@@ -367,6 +412,9 @@ def validate_permutation_report(report, source_sha, wheel_sha, run_id, *, requir
         saturated_uuids = [uuid.lower().removeprefix("gpu-") for uuid in case_summaries[1]["rank_uuids"]]
         require(uuids == saturated_uuids, "external torchrun used a different physical GPU pair")
         verdict["external_torchrun"] = external
+    if "prepared_cli" in report or require_prepared_cli:
+        _validate_prepared_cli(report.get("prepared_cli"), report, source_sha, wheel_sha, run_id)
+        verdict["prepared_cli_world_sizes"] = [1, 2]
     return verdict
 
 
@@ -377,6 +425,7 @@ def main(argv=None):
     parser.add_argument("--wheel-sha256", required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--require-external-torchrun", action="store_true")
+    parser.add_argument("--require-prepared-cli", action="store_true")
     args = parser.parse_args(argv)
     try:
         require(re.fullmatch(r"[0-9a-f]{40}", args.source_sha),
@@ -389,6 +438,7 @@ def main(argv=None):
         verdict = validate_permutation_report(
             report, args.source_sha, args.wheel_sha256, args.run_id,
             require_external_torchrun=args.require_external_torchrun,
+            require_prepared_cli=args.require_prepared_cli,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))

@@ -1,3 +1,9 @@
+## 2026-12-02 - Include the public Rust CLI in permutation GPU acceptance
+
+- Launch the installed command from a job emitted by the public preparation API on each physical topology. Independently replay the solved LRX(4) path and check the LRX(5) B=3 frontier against the same independent cutoff oracle used by the persistent Python API.
+- Match the new CLI cases to the observed CUDA UUIDs, loaded Rust worker/library and ordered survivors. Reuse the existing standalone verifier and keep reports from the combined CNOT campaign compatible.
+- The hosted wheel check exercises the CLI invocation through the resident ABI fixture. Physical execution remains a separate gate.
+
 ## 2026-12-02 - Expose prepared permutation search through the installed Rust CLI
 
 - Export a v1 job from the public managed search preparation. Share the resident launch identity, final beam width and runtime controls with Python search. Rust writes the file with exclusive publication.

@@ -9,7 +9,9 @@ import itertools
 import json
 import os
 import re
+import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import cayleypy as cp
 import torch
@@ -23,6 +25,7 @@ from multigpubeamsearch.build import shape_contract
 from permutation_acceptance import (
     build_saturated_reference_fixture,
     decode_frontier_snapshot,
+    execute_prepared_cli,
     hash_state,
     validate_depth_flow_trace,
     validate_resident_rank_images,
@@ -170,20 +173,64 @@ def run_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, devic
         }, prepared
 
 
-def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, devices, fixture, *, source_sha, wheel_sha256, run_id):
-    """Run the B=3 cutoff twice in one Rust session and validate rank-local CUDA evidence."""
-    world_size = len(devices)
-    case_id = f"permutation-saturated-b3-world-{world_size}"
-    identity = {
+def rank_trace_environment(case_id, *, source_sha, wheel_sha256, run_id):
+    return {
         "MGBS_ACCEPTANCE_RANK_TRACE": "1",
         "MGBS_ACCEPTANCE_RUN_ID": run_id,
         "MGBS_ACCEPTANCE_CASE_ID": case_id,
         "MGBS_ACCEPTANCE_SOURCE_SHA": source_sha,
         "MGBS_ACCEPTANCE_WHEEL_SHA256": wheel_sha256,
     }
-    old_environment = {name: os.environ.get(name) for name in identity}
-    os.environ.update(identity)
-    try:
+
+
+def observe_saturated_frontier(log_path, contract, expected, *, source_sha, wheel_sha256,
+                               run_id, case_id, call_id, world_size, build_key, binary_sha256):
+    rows = validate_depth_flow_trace(
+        log_path.read_text(encoding="utf-8", errors="replace"),
+        run_id=run_id, case_id=case_id, call_id=call_id,
+        world_size=world_size, depth=1, beam_width=3,
+        source_sha=source_sha, wheel_sha256=wheel_sha256,
+        build_key=build_key, binary_sha256=binary_sha256,
+        require_frontier_snapshot=True,
+    )
+    for field, value in {
+        "shard_count": 64,
+        "final_global_less": 0,
+        "final_global_equal": expected.eligible_distinct,
+        "final_total_available": expected.eligible_distinct,
+        "final_global_keep": 3,
+    }.items():
+        if any(int(row[field]) != value for row in rows):
+            raise AssertionError(f"rank {field} differs from the independent cutoff oracle")
+    if [int(row["next_frontier_size"]) for row in rows] != [len(values) for values in expected.frontier_by_rank]:
+        raise AssertionError("rank-local winner counts differ from the CPU partition")
+    if [int(row["frontier_size"]) for row in rows] != list(expected.input_counts):
+        raise AssertionError("rank input counts differ from the CPU frontier partition")
+    if [int(row["generated"]) for row in rows] != [count * contract.move_count for count in expected.input_counts]:
+        raise AssertionError("rank expansion counts differ from frontier size times move count")
+
+    storage_len = shape_contract(contract)["storage_len"]
+    observed = []
+    for rank, row in enumerate(rows):
+        raw = Path(str(row["frontier_snapshot"])).read_bytes()
+        states = decode_frontier_snapshot(raw, state_len=contract.state_len, storage_len=storage_len)
+        expected_states = tuple(candidate.state for candidate in expected.frontier_by_rank[rank])
+        if states != expected_states:
+            raise AssertionError(f"rank {rank} frontier differs from the independent CPU winner oracle")
+        observed.extend(states)
+    if tuple(observed) != tuple(candidate.state for candidate in expected.ordered_survivors):
+        raise AssertionError("observed rank frontiers do not preserve the global survivor order")
+    hashes = [hash_state(state) for state in observed]
+    return rows, [{"lo": f"{lo:016x}", "hi": f"{hi:016x}"} for lo, hi in hashes]
+
+
+def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_dir, devices, fixture, *, source_sha, wheel_sha256, run_id):
+    """Run the B=3 cutoff twice in one Rust session and validate rank-local CUDA evidence."""
+    world_size = len(devices)
+    case_id = f"permutation-saturated-b3-world-{world_size}"
+    with patch.dict(os.environ, rank_trace_environment(
+        case_id, source_sha=source_sha, wheel_sha256=wheel_sha256, run_id=run_id,
+    )):
         options = NativeOptions(source_dir=source_dir, cache_dir=cache_dir, cutlass_dir=cutlass_dir, devices=devices)
         expected = fixture.worlds[world_size].steps[1]
         if expected.keep_count != 3 or expected.eligible_distinct <= 3:
@@ -216,42 +263,11 @@ def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_
                 log_path = Path(log_value or "")
                 if not log_path.is_file():
                     raise AssertionError(f"per-rank native log is missing: {log_path}")
-                rows = validate_depth_flow_trace(
-                    log_path.read_text(encoding="utf-8", errors="replace"),
-                    run_id=run_id, case_id=case_id, call_id=call_id,
-                    world_size=world_size, depth=1, beam_width=3,
-                    source_sha=source_sha, wheel_sha256=wheel_sha256,
+                rows, winners = observe_saturated_frontier(
+                    log_path, contract, expected, run_id=run_id, case_id=case_id, call_id=call_id,
+                    world_size=world_size, source_sha=source_sha, wheel_sha256=wheel_sha256,
                     build_key=build_key, binary_sha256=binary_sha256,
-                    require_frontier_snapshot=True,
                 )
-                if any(int(row["shard_count"]) != 64 for row in rows):
-                    raise AssertionError("the accepted search did not use the requested 64 shards")
-                if any(int(row["final_global_less"]) != 0 for row in rows):
-                    raise AssertionError("equal-score fixture unexpectedly has candidates below its cutoff")
-                if any(int(row["final_global_equal"]) != expected.eligible_distinct for row in rows):
-                    raise AssertionError("global equal-score count differs from the independent distinct oracle")
-                if any(int(row["final_total_available"]) != expected.eligible_distinct for row in rows):
-                    raise AssertionError("global candidate total differs from the independent distinct oracle")
-                if any(int(row["final_global_keep"]) != 3 for row in rows):
-                    raise AssertionError("the global winner count differs from the requested B=3")
-                if [int(row["next_frontier_size"]) for row in rows] != [len(frontier) for frontier in expected.frontier_by_rank]:
-                    raise AssertionError("rank-local winner counts differ from the CPU partition")
-                if [int(row["frontier_size"]) for row in rows] != list(expected.input_counts):
-                    raise AssertionError("rank input counts differ from the CPU frontier partition")
-                if [int(row["generated"]) for row in rows] != [count * contract.move_count for count in expected.input_counts]:
-                    raise AssertionError("rank expansion counts differ from frontier size times move count")
-                observed_frontier = []
-                for rank, row in enumerate(rows):
-                    raw = Path(str(row["frontier_snapshot"])).read_bytes()
-                    states = decode_frontier_snapshot(raw, state_len=contract.state_len,
-                                                     storage_len=shape_contract(contract)["storage_len"])
-                    expected_states = tuple(candidate.state for candidate in expected.frontier_by_rank[rank])
-                    if states != expected_states:
-                        raise AssertionError(f"rank {rank} frontier differs from the independent CPU winner oracle")
-                    observed_frontier.extend(states)
-                expected_order = tuple(candidate.state for candidate in expected.ordered_survivors)
-                if tuple(observed_frontier) != expected_order:
-                    raise AssertionError("observed rank frontiers do not preserve the global survivor order")
                 for candidate in expected.ordered_survivors:
                     replayed = tuple(fixture.start)
                     for move_index in candidate.path:
@@ -295,10 +311,7 @@ def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_
                         {key: row[key] for key in ("rank", "pid", "gpu_uuid", "frontier_size", "generated", "final_global_less", "final_global_equal", "final_total_available", "final_global_keep", "final_candidate_count", "final_request_count", "next_frontier_size", "frontier_snapshot")}
                         for row in rows
                     ],
-                    "ordered_survivor_hashes": [
-                        {"lo": f"{candidate.hash128[0]:016x}", "hi": f"{candidate.hash128[1]:016x}"}
-                        for candidate in expected.ordered_survivors
-                    ],
+                    "ordered_survivor_hashes": winners,
                 })
             return {
                 "case_id": case_id, "world_size": world_size,
@@ -311,12 +324,97 @@ def run_saturated_layout(graph, contract, model, source_dir, cache_dir, cutlass_
                 "ordered_survivor_hashes": reports[0]["ordered_survivor_hashes"],
                 "calls": reports, "independent_replay": True,
             }
-    finally:
-        for name, old_value in old_environment.items():
-            if old_value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = old_value
+
+
+def launch_prepared_search(graph, contract, model, options, case_dir, *,
+                           case_id, beam_width, max_steps, source_sha, wheel_sha256, run_id):
+    from multigpubeamsearch import prepare_search_job
+
+    case_dir.mkdir(parents=True)
+    job_path, output_dir = case_dir / "job.json", case_dir / "output"
+    with patch.dict(os.environ, rank_trace_environment(
+        case_id, source_sha=source_sha, wheel_sha256=wheel_sha256, run_id=run_id,
+    )):
+        prepare_search_job(
+            graph, start_state=list(contract.start), predictor=model, native_options=options,
+            beam_width=beam_width, max_steps=max_steps, job_path=job_path, output_dir=output_dir,
+        )
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    identity = job["identity"]
+    build = identity["runtime_build"]
+    if (identity["devices"] != list(options.devices) or identity["beam_width"] != beam_width
+            or identity["max_steps"] != max_steps or job["start_state"] != list(contract.start)
+            or build["acceptance_rank_trace"] is not True):
+        raise AssertionError(f"{case_id}: prepared job differs from the requested CUDA search")
+    outcome = execute_prepared_cli(
+        Path(sys.executable).with_name("multigpubeamsearch"), job_path, output_dir,
+        timeout=job["timeout_ms"] / 1000 + 15,
+    )
+    metadata = outcome["metadata"]
+    session = metadata["persistent_session"]
+    pids = session["worker_pids"]
+    if (outcome["effective_beam_width"] != beam_width or metadata["devices"] != identity["devices"]
+            or metadata["graph_hash"] != identity["graph_hash"]
+            or metadata["model_artifact_hash"] != identity["model_artifact_hash"]
+            or session["request_count"] != 1 or session["reused"] is not False
+            or len(pids) != len(options.devices) or len(set(pids)) != len(pids)
+            or Path(metadata["log_path"]) != output_dir / "native.log"):
+        raise AssertionError(f"{case_id}: CLI outcome differs from the submitted job")
+    images = metadata["resident_rank_images"]
+    if validate_resident_rank_images(images, sequence=0, rank_pids=pids, label=case_id) != (
+        build["rust_worker_sha256"], build["native_library_sha256"],
+    ):
+        raise AssertionError(f"{case_id}: loaded worker images differ from the prepared build")
+    return outcome, build, pids
+
+
+def run_prepared_cli(smoke, saturated, fixture, exact_distance, options, *,
+                     source_sha, wheel_sha256, run_id):
+    world_size = len(options.devices)
+    case_id = f"permutation-prepared-cli-world-{world_size}"
+    case_dir = options.cache_dir / "prepared-cli" / case_id
+    binding = {"source_sha": source_sha, "wheel_sha256": wheel_sha256, "run_id": run_id}
+    smoke_graph, smoke_contract, smoke_model = smoke
+    solved, _, _ = launch_prepared_search(
+        smoke_graph, smoke_contract, smoke_model, options, case_dir / "smoke",
+        case_id=case_id + "-smoke", beam_width=64, max_steps=exact_distance, **binding,
+    )
+    path = solved["path"]
+    if (not isinstance(path, list) or len(path) != exact_distance
+            or any(type(index) is not int or not 0 <= index < smoke_contract.move_count for index in path)):
+        raise AssertionError(f"{case_id}: CLI did not return a valid exact-length solution")
+    replayed = tuple(smoke_contract.start)
+    for move_index in path:
+        replayed = move(replayed, smoke_contract.generators[move_index])
+    if replayed != tuple(smoke_contract.center):
+        raise AssertionError(f"{case_id}: CLI solution failed independent replay")
+
+    graph, contract, model = saturated
+    outcome, build, pids = launch_prepared_search(
+        graph, contract, model, options, case_dir / "saturated",
+        case_id=case_id, beam_width=3, max_steps=2, **binding,
+    )
+    if outcome["path"] is not None:
+        raise AssertionError(f"{case_id}: saturated fixture unexpectedly solved within two steps")
+    metadata = outcome["metadata"]
+    rows, winners = observe_saturated_frontier(
+        Path(metadata["log_path"]), contract, fixture.worlds[world_size].steps[1],
+        case_id=case_id, call_id=1, world_size=world_size,
+        build_key=build["build_key"], binary_sha256=build["binary_sha256"], **binding,
+    )
+    if [int(row["pid"]) for row in rows] != pids:
+        raise AssertionError(f"{case_id}: CUDA trace PIDs differ from the CLI worker processes")
+    return {
+        "case_id": case_id, "source_sha": source_sha, "wheel_sha256": wheel_sha256,
+        "acceptance_run_id": run_id, "devices": list(options.devices),
+        "recovered_path": path, "replay_valid": True,
+        "build_key": build["build_key"], "binary_sha256": build["binary_sha256"],
+        "rank_devices": [{key: row[key] for key in ("rank", "pid", "gpu_uuid")} for row in rows],
+        "resident_rank_images": metadata["resident_rank_images"],
+        "ordered_survivor_hashes": winners,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -331,6 +429,8 @@ def main():
                         help="verified, pinned CUTLASS source prepared before the GPU smoke")
     parser.add_argument("--external-torchrun", action="store_true",
                         help="also check the installed external rank supervisor")
+    parser.add_argument("--prepared-cli", action="store_true",
+                        help="also check installed Rust CLI submissions on each physical layout")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source-sha")
     parser.add_argument("--wheel-sha256")
@@ -395,8 +495,6 @@ def main():
         return
 
     if args.compile_sm86:
-        from unittest.mock import patch
-
         from multigpubeamsearch.backend import prepare_runtime
         from multigpubeamsearch.native_library import ensure_native_library
 
@@ -488,6 +586,16 @@ def main():
     }
     if external is not None:
         report["external_torchrun"] = external
+    if args.prepared_cli:
+        report["prepared_cli"] = [
+            run_prepared_cli(
+                (graph, contract, model), (saturated_graph, saturated_contract, saturated_model),
+                saturated, exact,
+                NativeOptions(source_dir=source_dir, cache_dir=cache_dir, cutlass_dir=cutlass_dir, devices=devices),
+                source_sha=args.source_sha, wheel_sha256=args.wheel_sha256, run_id=args.acceptance_run_id,
+            )
+            for devices in ((0,), (0, 1))
+        ]
     report["report_sha256"] = permutation_report_sha256(report)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

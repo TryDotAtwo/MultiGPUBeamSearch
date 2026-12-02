@@ -36,6 +36,9 @@ collect_results() {
     "$run_dir"/permutation-cache/runs/*/{cmake-configure.log,cmake-build.log,native-library-configure.log,native-library-build.log,native.log,resident-protocol.log,adapter-error.json} \
     "$run_dir"/permutation-cache/runs/*/native-library-abi-*/{stdout.json,stderr.log} \
     "$run_dir"/permutation-cache/runs/*/resident-session/bootstrap-*.log \
+    "$run_dir"/permutation-cache/prepared-cli/*/*/cli-stderr.log \
+    "$run_dir"/permutation-cache/prepared-cli/*/*/output/{native.log,native-outcome.json,resident-rank-*.log} \
+    "$run_dir"/permutation-cache/prepared-cli/*/*/output/resident-session/bootstrap-*.log \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-torchrun.log \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/*-status/rank-*.json \
     "$run_dir"/permutation-cache/{torchrun-fixture,external-torchrun}/runs/*/attempt-0/{FAILED,rank-*/launch.json,rank-*/native.log}; do

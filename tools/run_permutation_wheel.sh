@@ -16,12 +16,12 @@ case "$mode" in
     ;;
   --bundled-cutlass)
     [[ $# == 3 ]]
-    verifier_args=()
+    verifier_args=(--prepared-cli)
     ;;
   --cutlass-dir)
     [[ $# == 4 && -s "$4/include/cutlass/cutlass.h" ]]
     cutlass_dir="$(cd -- "$4" && pwd -P)"
-    verifier_args=(--cutlass-dir "$cutlass_dir")
+    verifier_args=(--cutlass-dir "$cutlass_dir" --prepared-cli)
     ;;
   *)
     echo "invalid permutation wheel launch mode: $mode" >&2
@@ -82,5 +82,5 @@ report="$PWD/test_results/permutation-1-and-2-gpu.json"
 if [[ "$mode" == --cutlass-dir || "$mode" == --bundled-cutlass ]]; then
   exec "$venv_python" "$bundle/verify_permutation_report.py" --report "$report" \
     --source-sha "$source_sha" --wheel-sha256 "$wheel_sha256" --run-id "$run_id" \
-    --require-external-torchrun
+    --require-external-torchrun --require-prepared-cli
 fi
