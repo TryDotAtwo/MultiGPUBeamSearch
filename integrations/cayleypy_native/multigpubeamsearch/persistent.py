@@ -236,6 +236,15 @@ class NativeSession:
             cancel()
         raise NativeBackendError('native session cancelled')
 
+    def _accept_native_result(self):
+        # Stop admitting Python cancellation after outcome validation. Release
+        # this lock before entering Rust to commit the result.
+        with self._cancel_lock:
+            if self._cancel_requested.is_set():
+                raise NativeBackendError('native session cancelled')
+            self._operation_cancellable = False
+            self._run_owner = None
+
     def _close_owned(self):
         self._release()
         if self.nccl_digest_cache is not None:self.nccl_digest_cache.clear()
@@ -557,12 +566,20 @@ class NativeSession:
                 request_count=0 if self._workers is None else self._workers.sequence)
             if not rust_outcome_owned:
                 outcome.metadata['persistent_session'] = persistent_metadata
+            deferred_publication = (
+                getattr(self._workers, 'defers_publication', False) is True
+            )
             if remember_preparation and self._workers is not None:
-                result_recorder = getattr(self._workers, 'remember_preparation_result', None)
-                rust_owns_metadata = (rust_preparation_identity_supported
-                    and self._engine == 'rust'
-                    and callable(result_recorder)
-                    and result_recorder(identity_key, outcome.metadata))
+                if deferred_publication:
+                    if identity_key is None:
+                        raise NativeBackendError('Rust resident publication requires a preparation identity')
+                    rust_owns_metadata = True
+                else:
+                    result_recorder = getattr(self._workers, 'remember_preparation_result', None)
+                    rust_owns_metadata = (rust_preparation_identity_supported
+                        and self._engine == 'rust'
+                        and callable(result_recorder)
+                        and result_recorder(identity_key, outcome.metadata))
                 self._rust_metadata_owned = rust_owns_metadata
                 recorder = getattr(self._workers, 'remember_preparation', None)
                 rust_owns_identity = rust_owns_metadata or (
@@ -582,10 +599,16 @@ class NativeSession:
                         or owner_metadata.get('reused') is not reused
                         or owner_metadata.get('request_count') != persistent_metadata['request_count']):
                     raise NativeBackendError('Rust resident session metadata is inconsistent')
-            else:
+            elif not deferred_publication:
                 Path(run_dir,'native-outcome.json').write_text(json.dumps(dict(path=outcome.path,
                     elapsed_seconds=outcome.elapsed_seconds,effective_beam_width=outcome.effective_beam_width,
                     metadata=outcome.metadata),indent=2),encoding='utf-8')
+            if deferred_publication:
+                self._accept_native_result()
+                if remember_preparation:
+                    self._workers.publish_deferred_outcome(run_dir, identity_key, outcome.metadata)
+                else:
+                    self._workers.publish_deferred_outcome(run_dir)
             self._cancel_if_requested()
         except BaseException:
             self._release()

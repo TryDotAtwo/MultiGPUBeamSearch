@@ -1,3 +1,7 @@
+## Publication of configured Rust permutation results — 2026-12-02
+
+The configured Rust session retains the parsed outcome until `NativeSession.run` accepts it. The first call attaches its validated preparation identity and complete metadata. Reused calls carry the metadata from that preparation and the new terminal record. Rust checks the pending run directory and publishes `native-outcome.json` atomically. The Python cancellation lock closes acceptance of new cancellation requests at this boundary. An error or accepted cancellation before publication drops the pending result and releases the resident rank group. The public Python adapter emits its separate `adapter-result.json` after the session returns. Standalone prepared Rust CLI and older wheels keep their existing publication contracts.
+
 ## Installed Rust permutation search command — 2026-12-02
 
 The strict Python preparation entry uses the ordinary graph admission, model and native build, calibration, and final solve settings. At the launch boundary it gives Rust the same resident identity and settings used by a Python session. Rust atomically publishes the existing prepared job v1. The installed console entry executes the bundled Rust binary, which reads the file, claims the fresh output directory and supervises the ranks. The preparation cache contains the inputs and calibration diagnostics. The file carries generated controls and the ambient loader settings used for the job. It targets one host and its managed CUDA runner.

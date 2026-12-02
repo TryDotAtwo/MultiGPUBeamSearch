@@ -1,3 +1,8 @@
+## 2026-12-02 - Commit the configured Rust session result after acceptance
+
+- Retain the native outcome in Rust until the Python session accepts terminal, width and preparation metadata. Publish it atomically for both fresh and reused calls.
+- Exercise cancellation and a failure after the real terminal receipt through the installed public permutation search. Check output files, recovery and worker reuse.
+
 ## 2026-12-02 - Reap the whole Rust-owned scheduler rank on failure
 
 - Start Linux scheduler rank commands in an isolated process group. Preserve the leader PID until the Rust supervisor has signalled the group, including when the leader has already exited.

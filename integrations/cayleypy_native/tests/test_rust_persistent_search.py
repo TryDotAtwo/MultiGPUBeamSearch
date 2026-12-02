@@ -1555,6 +1555,7 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
     admit = native.admit_permutation_search
     budgets = []
     configure_calls = []
+    publications = []
     rust_owner = native.SearchSession
 
     class ConfiguredSession:
@@ -1567,6 +1568,15 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
         def configure_resident_launch(self, *args):
             configure_calls.append(None)
             self.inner.configure_resident_launch(*args)
+
+        def publish_configured_outcome(self, run_dir, identity=None, metadata=None):
+            directory = Path(run_dir)
+            target = directory / "native-outcome.json"
+            assert not target.exists()
+            assert persistent.current_session().cancel() is False
+            self.inner.publish_configured_outcome(directory, identity, metadata)
+            assert target.is_file()
+            publications.append((directory, identity is not None))
 
         def run(self, *args):
             pytest.fail("the installed runtime must submit to its configured Rust session")
@@ -1664,6 +1674,38 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             predictor=model, beam_width=64, max_steps=5, return_path=True,
         )
 
+    # Inject after consuming a real terminal from the installed Rust owner.
+    def reject_terminal(session, *, cancel):
+        original = session.terminal_result
+        directories = []
+
+        def intercept(log_path, contract, **kwargs):
+            terminal = original(log_path, contract, **kwargs)
+            assert terminal[:2] == ((0,), 64)
+            directories.append(Path(log_path).parent)
+            if cancel:
+                assert session.cancel() is True
+                return terminal
+            raise NativeBackendError("injected post-terminal failure")
+
+        expected = "cancelled" if cancel else "injected post-terminal failure"
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "terminal_result", intercept)
+            with pytest.raises(NativeBackendError, match=expected):
+                solve()
+        failed_dir, = directories
+        assert (failed_dir / "native.log").is_file()
+        assert (failed_dir / "adapter-error.json").is_file()
+        assert not (failed_dir / "native-outcome.json").exists()
+        assert not (failed_dir / "adapter-result.json").exists()
+        assert session._workers is None
+        assert not publications
+
+    if receipt is None:
+        with NativeSession(engine="rust") as cancelled_session:
+            reject_terminal(cancelled_session, cancel=True)
+            assert cancelled_session.closed
+
     ranks = None
     initial_dir = None
     with NativeSession(engine="rust") as native_session:
@@ -1683,7 +1725,10 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             assert not list(tmp_path.rglob("native-outcome.json"))
             assert not list(tmp_path.rglob("adapter-result.json"))
             monkeypatch.setenv("MGBS_TEST_MLP_RECEIPT", "valid")
+        if receipt == "valid":
+            reject_terminal(native_session, cancel=False)
         configured_before_pair = len(configure_calls)
+        accepted = []
         for index in range(2):
             result = solve()
             assert result.path_found and result.path == [0]
@@ -1694,18 +1739,25 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             if receipt is not None:
                 expected = {"artifact_hash": model.artifact_hash, "ranks": 2}
                 assert result.native_metadata["mlp_host_binding"] == expected
-                persisted = Path(result.native_metadata["run_dir"]) / "native-outcome.json"
-                assert json.loads(persisted.read_text())["metadata"]["mlp_host_binding"] == expected
             session = result.native_metadata["persistent_session"]
             assert session["reused"] is (index == 1)
             assert session["request_count"] == index + 1
             assert len(set(session["worker_pids"])) == 2
             job_dir = Path(result.native_metadata["run_dir"])
+            persisted = json.loads((job_dir / "native-outcome.json").read_text())
+            assert persisted["path"] == [0]
+            assert persisted["effective_beam_width"] == 64
+            assert persisted["metadata"]["persistent_session"] == session
+            assert persisted["metadata"]["model_manifest"] == model.manifest
+            if receipt is not None:
+                assert persisted["metadata"]["mlp_host_binding"] == expected
+            accepted.append((job_dir, index == 0))
             if ranks is None:
                 ranks = session["worker_pids"]
                 initial_dir = job_dir
             assert session["worker_pids"] == ranks
             _assert_prepared_rank_environment(job_dir, initial_dir, "GPU-first,GPU-second", "<unset>")
+        assert publications == accepted
         assert len(configure_calls) == configured_before_pair + 1
         if receipt is None:
             owner = native_session._workers._owner
@@ -1722,8 +1774,9 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
             new_session = recovered.native_metadata["persistent_session"]
             assert new_session["reused"] is False and new_session["request_count"] == 1
             assert len(set(new_session["worker_pids"])) == 2
+            assert publications[-1] == (Path(recovered.native_metadata["run_dir"]), True)
     assert misleading_commands
-    assert len(budgets) == (2 if receipt == "valid" else 3)
+    assert len(budgets) == (4 if receipt is None else 3)
     assert all(budget["native_forward_depth_limit"] == 3
                and budget["effective_touch_bfs_radius"] == 2 for budget in budgets)
 

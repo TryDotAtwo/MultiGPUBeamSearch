@@ -210,6 +210,53 @@ impl SearchSession {
             serde_json::to_string(&result).map_err(error)
         })
     }
+    fn run_configured_deferred(
+        &self,
+        py: Python<'_>,
+        start: Vec<u8>,
+        run_dir: PathBuf,
+        timeout: f64,
+    ) -> PyResult<String> {
+        let timeout = search_timeout(timeout)?;
+        crate::interrupt::run(py, &self.cancel, || {
+            let mut inner = self.inner.try_lock().map_err(|_| {
+                PyRuntimeError::new_err("concurrent native session searches are unsupported")
+            })?;
+            let result = inner
+                .run_configured_deferred(&start, &run_dir, timeout)
+                .map_err(error)?;
+            serde_json::to_string(result).map_err(error)
+        })
+    }
+    #[pyo3(signature=(run_dir, identity=None, metadata=None))]
+    fn publish_configured_outcome(
+        &self,
+        py: Python<'_>,
+        run_dir: PathBuf,
+        identity: Option<&str>,
+        metadata: Option<&str>,
+    ) -> PyResult<()> {
+        let preparation = match (identity, metadata) {
+            (Some(identity), Some(metadata)) => Some((
+                serde_json::from_str(identity).map_err(error)?,
+                serde_json::from_str(metadata).map_err(error)?,
+            )),
+            (None, None) => None,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "identity and metadata must be supplied together",
+                ))
+            }
+        };
+        py.allow_threads(|| {
+            let mut inner = self.inner.try_lock().map_err(|_| {
+                PyRuntimeError::new_err("concurrent native session searches are unsupported")
+            })?;
+            inner
+                .publish_configured_outcome(&run_dir, preparation)
+                .map_err(error)
+        })
+    }
     fn cancel(&self, py: Python<'_>) -> PyResult<()> {
         self.cancel.store(true, Ordering::Release);
         py.allow_threads(|| {

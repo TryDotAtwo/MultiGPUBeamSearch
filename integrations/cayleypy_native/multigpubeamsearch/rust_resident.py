@@ -122,6 +122,7 @@ class RustResidentWorkers:
         self._owner = owner
         configure_resident = getattr(owner, "configure_resident_launch", None)
         self._configured = False
+        self._deferred = False
         self._legacy_launch = None
         if rust_launch and admitted_budget is not None and callable(configure_resident):
             try:
@@ -129,6 +130,10 @@ class RustResidentWorkers:
             except (RuntimeError, ValueError, TypeError, OverflowError) as error:
                 raise NativeBackendError(f'Rust resident configuration failed: {error}') from error
             self._configured = True
+            self._deferred = (
+                callable(getattr(owner, "run_configured_deferred", None))
+                and callable(getattr(owner, "publish_configured_outcome", None))
+            )
         else:
             self._legacy_launch = (identity_json, launch_json, admitted_budget if rust_launch else None)
         self._terminal = None
@@ -195,19 +200,38 @@ class RustResidentWorkers:
 
     def can_finalize_preparation_result(self):
         """Whether this run has a Rust outcome and its owner exposes finalization."""
-        return (self._outcome is not None
-                and callable(getattr(self._owner, 'remember_preparation_result', None)))
+        return (self._outcome is not None and (self._deferred
+                or callable(getattr(self._owner, 'remember_preparation_result', None))))
+
+    @property
+    def defers_publication(self):
+        return self._deferred
+
+    def publish_deferred_outcome(self, directory, identity=None, metadata=None):
+        try:
+            self._owner.publish_configured_outcome(
+                Path(directory).resolve(), identity,
+                None if metadata is None else json.dumps(metadata),
+            )
+        except (RuntimeError, ValueError, TypeError, OSError, OverflowError) as error:
+            raise NativeBackendError(f'Rust resident publication failed: {error}') from error
+        self._metadata_owned = True
+        self._outcome = None
+        self._terminal = None
 
     def submit(self, start, directory, *, timeout):
         self._terminal = None
         self._outcome = None
         self._last_reused = False
         try:
-            if self._configured:
-                wire = self._owner.run_configured(list(start), Path(directory), timeout)
+            directory = Path(directory).resolve()
+            if self._deferred:
+                wire = self._owner.run_configured_deferred(list(start), directory, timeout)
+            elif self._configured:
+                wire = self._owner.run_configured(list(start), directory, timeout)
             else:
                 identity, launch, admitted_budget = self._legacy_launch
-                args = (identity, launch, list(start), Path(directory), timeout, '{}')
+                args = (identity, launch, list(start), directory, timeout, '{}')
                 if admitted_budget is not None:
                     args += (admitted_budget,)
                 wire = self._owner.run(*args)
@@ -234,9 +258,8 @@ class RustResidentWorkers:
             terminal = {name: metadata[name] for name in TERMINAL_FIELDS if name in metadata}
             if "mlp_host_binding" in metadata:
                 terminal["mlp_host_binding"] = metadata["mlp_host_binding"]
-            self._terminal = (Path(directory).resolve(),
-                              (None if path is None else tuple(path), width, terminal))
-            self._outcome = (Path(directory).resolve(), result)
+            self._terminal = (directory, (None if path is None else tuple(path), width, terminal))
+            self._outcome = (directory, result)
             self.sequence = sequence
             self._last_reused = reused
             return elapsed

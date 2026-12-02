@@ -470,6 +470,12 @@ pub fn parse_terminal(
     }
     Ok(parser.finish()?)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutcomePublication {
+    Immediate,
+    Deferred,
+}
+
 pub struct SearchSession {
     workers: Option<ResidentWorkers>,
     identity: Option<SessionIdentity>,
@@ -477,6 +483,7 @@ pub struct SearchSession {
     configured_launch: Option<(SessionIdentity, Launch)>,
     metadata: Option<Value>,
     last_outcome_path: Option<PathBuf>,
+    pending_outcome: Option<(PathBuf, Outcome)>,
     mlp_host_bound: bool,
     cancellation: Arc<AtomicBool>,
     closed: bool,
@@ -496,6 +503,7 @@ impl SearchSession {
             configured_launch: None,
             metadata: None,
             last_outcome_path: None,
+            pending_outcome: None,
             mlp_host_bound: false,
             cancellation: Arc::new(AtomicBool::new(false)),
             closed: false,
@@ -548,6 +556,11 @@ impl SearchSession {
         if self.closed || self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Message("native session cancelled or closed".into()));
         }
+        if self.pending_outcome.is_some() {
+            return Err(Error::Message(
+                "configured resident outcome must be published explicitly".into(),
+            ));
+        }
         if !metadata.is_object() {
             return Err(Error::Message("invalid prepared session metadata".into()));
         }
@@ -564,6 +577,93 @@ impl SearchSession {
         crate::atomic_json(path, &outcome)?;
         Ok(true)
     }
+
+    pub fn publish_configured_outcome(
+        &mut self,
+        run_dir: &Path,
+        preparation: Option<(PreparationIdentity, Value)>,
+    ) -> Result<()> {
+        self.check_owner()?;
+        if self.closed || self.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Message("native session cancelled or closed".into()));
+        }
+        let path = run_dir.join("native-outcome.json");
+        let (expected_path, pending) = self
+            .pending_outcome
+            .as_ref()
+            .ok_or_else(|| Error::Message("no pending configured resident outcome".into()))?;
+        if expected_path != &path {
+            return Err(Error::Message(
+                "pending resident outcome belongs to a different directory".into(),
+            ));
+        }
+        let reused = pending.metadata["persistent_session"]["reused"].as_bool() == Some(true);
+        match &preparation {
+            Some((prepared, metadata)) if !reused && metadata.is_object() => {
+                let active = self.identity.as_ref().ok_or_else(|| {
+                    Error::Message("pending resident outcome lacks its launch identity".into())
+                })?;
+                if prepared.graph_hash.as_ref() != Some(&active.graph_hash)
+                    || prepared.model_artifact_hash != active.model_artifact_hash
+                    || prepared.model_backend != active.model_backend
+                    || prepared.devices != active.devices
+                    || prepared.max_steps != active.max_steps
+                    || matches!(prepared.requested_beam, RequestedBeam::Exact(width) if width != active.beam_width)
+                {
+                    return Err(Error::Message(
+                        "resident preparation identity does not match the pending launch".into(),
+                    ));
+                }
+                for field in [
+                    "graph_hash",
+                    "model_artifact_hash",
+                    "devices",
+                    "requested_beam_width",
+                    "terminal_records",
+                    "persistent_session",
+                    "replay_valid",
+                ] {
+                    if metadata.get(field) != pending.metadata.get(field) {
+                        return Err(Error::Message(format!(
+                            "configured resident outcome metadata changed {field}"
+                        )));
+                    }
+                }
+            }
+            None if reused && self.preparation_identity.is_some() => {}
+            _ => {
+                return Err(Error::Message(
+                    "configured resident outcome has invalid preparation metadata".into(),
+                ))
+            }
+        }
+
+        let cancellation = self.cancellation.clone();
+        let (_, mut outcome) = self
+            .pending_outcome
+            .take()
+            .expect("checked pending outcome");
+        let preparation = preparation.map(|(identity, metadata)| {
+            outcome.metadata = metadata;
+            identity
+        });
+        crate::atomic_json_checked(&path, &outcome, || {
+            if cancellation.load(Ordering::Acquire) {
+                return Err(Error::Message("native session cancelled".into()));
+            }
+            if path.try_exists()? {
+                return Err(Error::Message(
+                    "native outcome already exists in run directory".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        if let Some(identity) = preparation {
+            self.preparation_identity = Some(identity);
+            self.metadata = Some(outcome.metadata);
+        }
+        Ok(())
+    }
     fn check_owner(&self) -> Result<()> {
         if self.owner != std::process::id() {
             return Err(Error::Message(
@@ -578,6 +678,7 @@ impl SearchSession {
         self.configured_launch = None;
         self.metadata.take();
         self.last_outcome_path = None;
+        self.pending_outcome = None;
         self.mlp_host_bound = false;
         if let Some(mut workers) = self.workers.take() {
             workers.close()?;
@@ -624,12 +725,53 @@ impl SearchSession {
         run_dir: &Path,
         timeout: Duration,
     ) -> Result<Outcome> {
+        self.run_configured_with_publication(start, run_dir, timeout, OutcomePublication::Immediate)
+    }
+
+    pub fn run_configured_deferred(
+        &mut self,
+        start: &[u8],
+        run_dir: &Path,
+        timeout: Duration,
+    ) -> Result<&Outcome> {
+        let outcome = self.run_configured_with_publication(
+            start,
+            run_dir,
+            timeout,
+            OutcomePublication::Deferred,
+        )?;
+        Ok(&self
+            .pending_outcome
+            .insert((run_dir.join("native-outcome.json"), outcome))
+            .1)
+    }
+
+    fn run_configured_with_publication(
+        &mut self,
+        start: &[u8],
+        run_dir: &Path,
+        timeout: Duration,
+        publication: OutcomePublication,
+    ) -> Result<Outcome> {
+        if self.pending_outcome.is_some() {
+            return Err(Error::Message(
+                "configured resident outcome is still pending".into(),
+            ));
+        }
         // The first run may release worker state while binding this identity.
         let (identity, launch) = self
             .configured_launch
             .take()
             .ok_or_else(|| Error::Message("no configured resident launch".into()))?;
-        let result = self.run(&identity, &launch, start, run_dir, timeout, &json!({}));
+        let result = self.run_with_publication(
+            &identity,
+            &launch,
+            start,
+            run_dir,
+            timeout,
+            &json!({}),
+            publication,
+        );
         if result.is_ok() {
             self.configured_launch = Some((identity, launch));
         }
@@ -645,6 +787,28 @@ impl SearchSession {
         timeout: Duration,
         metadata: &Value,
     ) -> Result<Outcome> {
+        self.run_with_publication(
+            identity,
+            launch,
+            start,
+            run_dir,
+            timeout,
+            metadata,
+            OutcomePublication::Immediate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_publication(
+        &mut self,
+        identity: &SessionIdentity,
+        launch: &Launch,
+        start: &[u8],
+        run_dir: &Path,
+        timeout: Duration,
+        metadata: &Value,
+        publication: OutcomePublication,
+    ) -> Result<Outcome> {
         self.check_owner()?;
         if self.closed || self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Message("native session cancelled or closed".into()));
@@ -655,12 +819,21 @@ impl SearchSession {
             self.release()?;
         }
         self.last_outcome_path = None;
-        let result = self.run_inner(identity, launch, start, run_dir, timeout, metadata);
+        let result = self.run_inner(
+            identity,
+            launch,
+            start,
+            run_dir,
+            timeout,
+            metadata,
+            publication,
+        );
         if result.is_err() {
             let _ = self.release();
         }
         result
     }
+    #[allow(clippy::too_many_arguments)]
     fn run_inner(
         &mut self,
         identity: &SessionIdentity,
@@ -669,6 +842,7 @@ impl SearchSession {
         run_dir: &Path,
         timeout: Duration,
         metadata: &Value,
+        publication: OutcomePublication,
     ) -> Result<Outcome> {
         let started = Instant::now();
         let deadline = started
@@ -723,6 +897,11 @@ impl SearchSession {
         }
         let route = permutation_route(start == identity.graph.center, identity.max_steps);
         if route != PermutationRoute::Search {
+            if publication == OutcomePublication::Deferred {
+                return Err(Error::Message(
+                    "a deferred resident outcome requires a search".into(),
+                ));
+            }
             let solved = route == PermutationRoute::AlreadyAtGoal;
             return Ok(Outcome {
                 path: solved.then(Vec::new),
@@ -898,7 +1077,7 @@ impl SearchSession {
             );
             profile.insert("calibration_total_wall_seconds".into(), json!(0.0));
         }
-        if !reused {
+        if !reused && publication == OutcomePublication::Immediate {
             self.metadata = Some(output.clone());
         }
         let outcome = Outcome {
@@ -907,9 +1086,16 @@ impl SearchSession {
             effective_beam_width: terminal.effective_beam_width,
             metadata: output,
         };
-        let outcome_path = run_dir.join("native-outcome.json");
-        crate::atomic_json_checked(&outcome_path, &outcome, || remaining().map(|_| ()))?;
-        self.last_outcome_path = Some(outcome_path);
+        match publication {
+            OutcomePublication::Immediate => {
+                let outcome_path = run_dir.join("native-outcome.json");
+                crate::atomic_json_checked(&outcome_path, &outcome, || remaining().map(|_| ()))?;
+                self.last_outcome_path = Some(outcome_path);
+            }
+            OutcomePublication::Deferred => {
+                remaining()?;
+            }
+        }
         Ok(outcome)
     }
 }
