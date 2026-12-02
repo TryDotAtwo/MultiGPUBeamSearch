@@ -1,3 +1,8 @@
+## 2026-12-02 - Keep permutation session cancellation available to Python callers
+
+- Release the GIL while the compiled session's `pids` and `closed` getters wait for the Rust session mutex.
+- Exercise both observers during an active request through the installed public session. Check cancellation, rank cleanup and a fresh search with one and two fixture ranks.
+
 ## 2026-12-02 - Restore the shared hosted CI gates
 
 - Apply the workspace formatting reported by hosted Rust CI.

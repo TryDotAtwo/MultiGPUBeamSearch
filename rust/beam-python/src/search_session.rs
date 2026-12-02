@@ -257,12 +257,12 @@ impl SearchSession {
             .map_err(error)
     }
     #[getter]
-    fn pids(&self) -> PyResult<Vec<u32>> {
-        Ok(self.inner.lock().map_err(error)?.pids())
+    fn pids(&self, py: Python<'_>) -> PyResult<Vec<u32>> {
+        py.allow_threads(|| Ok(self.inner.lock().map_err(error)?.pids()))
     }
     #[getter]
-    fn closed(&self) -> PyResult<bool> {
-        Ok(self.inner.lock().map_err(error)?.is_closed())
+    fn closed(&self, py: Python<'_>) -> PyResult<bool> {
+        py.allow_threads(|| Ok(self.inner.lock().map_err(error)?.is_closed()))
     }
 }
 #[cfg(target_os = "linux")]

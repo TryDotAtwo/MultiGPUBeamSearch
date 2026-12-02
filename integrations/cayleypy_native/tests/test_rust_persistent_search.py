@@ -949,6 +949,7 @@ while not (session / "stop").exists():
     session = NativeSession(engine="rust")
     preparation_callbacks = []
     cancel_thread = None
+    observers = []
 
     def execute(current_contract, current_model, current_options, beam, depth,
                 run_dir, devices, *, runtime):
@@ -1053,9 +1054,30 @@ while not (session / "stop").exists():
             time.sleep(0.01)
         assert all(path.is_file() for path in blocked_paths), "not every rank entered the held request"
         rust_owner = session._workers._owner
+        observations = {}
+
+        def observe_owner(name, started):
+            started.set()
+            observations[name] = getattr(rust_owner, name)
+
+        # Both getters wait for the Rust session mutex. That wait must leave
+        # the GIL available so this thread can cancel the held request.
+        for name in ("pids", "closed"):
+            started = threading.Event()
+            observer = threading.Thread(target=observe_owner, args=(name, started), daemon=True)
+            observers.append(observer)
+            observer.start()
+            assert started.wait(timeout=1.0), f"{name} observer did not start"
+        time.sleep(0.02)
+        assert all(observer.is_alive() for observer in observers), "getter finished before cancellation"
         assert session.cancel() is True
         cancel_thread.join(timeout=8.0)
         assert not cancel_thread.is_alive(), "cancelled resident search did not return"
+        for observer in observers:
+            observer.join(timeout=1.0)
+            assert not observer.is_alive(), "session observer did not return after cancellation"
+        assert isinstance(observations.get("pids"), list)
+        assert isinstance(observations.get("closed"), bool)
         assert len(cancellation_outcome) == 1
         assert isinstance(cancellation_outcome[0], NativeBackendError)
         assert "cancel" in str(cancellation_outcome[0]).lower()
@@ -1088,6 +1110,8 @@ while not (session / "stop").exists():
             session.cancel()
             cancel_thread.join(timeout=10.0)
             assert not cancel_thread.is_alive(), "cancellation cleanup left the search thread active"
+        for observer in observers:
+            observer.join(timeout=1.0)
         if not session.closed:
             session.close()
 
