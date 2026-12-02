@@ -1130,11 +1130,13 @@ fn scheduler_attempt(
         .ok_or_else(|| {
             ClusterError::Invalid("supply a unique --run-id shared by all nodes".into())
         })?;
-    let attempt = if request
-        .environment
-        .contains_key("TORCHELASTIC_RESTART_COUNT")
-    {
-        number(&request.environment, "TORCHELASTIC_RESTART_COUNT")?
+    let restart_key = if is_torchrun(&request.environment) {
+        "TORCHELASTIC_RESTART_COUNT"
+    } else {
+        "SLURM_RESTART_COUNT"
+    };
+    let attempt = if request.environment.contains_key(restart_key) {
+        number(&request.environment, restart_key)?
     } else {
         0
     };

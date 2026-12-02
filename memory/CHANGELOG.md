@@ -1,3 +1,8 @@
+## 2026-12-03 - Isolate scheduler retries for prepared permutation jobs
+
+- Isolate Slurm requeues by the exported restart count in Rust and the compatibility supervisor. Cover the same job and step IDs under attempts zero and one.
+- Exercise one automatic fixed-size restart with real two-worker torchrun and an installed wheel. Keep the prepared job, stop both failed-attempt children, and verify the new attempt's placement and shared path.
+
 ## 2026-12-03 - Prepare a pinned scheduler job from staged files
 
 - Add the installed `multigpubeamsearch cluster-prepare` command. Resolve graph and model paths relative to the spec, derive model inventories with the admission rules, and publish a new job atomically.

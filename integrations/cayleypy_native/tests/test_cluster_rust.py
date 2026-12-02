@@ -400,14 +400,14 @@ def test_slurm_step_rank_cli(tmp_path, engine, layout, task_ids, expected_error)
                SLURM_STEP_NUM_TASKS=str(world), SLURM_STEP_TASKS_PER_NODE=counts,
                SLURM_JOB_ID="99", SLURM_STEP_ID="2", CUDA_VISIBLE_DEVICES="GPU-four")
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID",
-                 "TORCHELASTIC_RESTART_COUNT", "SLURM_GTIDS"):
+                 "TORCHELASTIC_RESTART_COUNT", "SLURM_RESTART_COUNT", "SLURM_GTIDS"):
         env.pop(name, None)
     if task_ids is not None:
         env["SLURM_GTIDS"] = task_ids
     probe = "import json,os;print(json.dumps([os.environ[k] for k in ('RANK','GROUP_RANK','LOCAL_RANK','LOCAL_WORLD_SIZE','CUDA_VISIBLE_DEVICES')]))"
-    worker = subprocess.run([*rank_cli_args(engine),
-        "--shared-dir", str(tmp_path), "--", sys.executable, "-c", probe],
-        env=env, capture_output=True, text=True, timeout=20)
+    command = [*rank_cli_args(engine), "--shared-dir", str(tmp_path),
+               "--", sys.executable, "-c", probe]
+    worker = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
     if expected_error:
         assert worker.returncode != 0 and expected_error in worker.stderr
         if engine == "python":
@@ -425,9 +425,19 @@ def test_slurm_step_rank_cli(tmp_path, engine, layout, task_ids, expected_error)
     if engine == "python":
         assert cluster._scheduler_rank_python(env) == worker_placement
     rank_dir = tmp_path / f"slurm-99-2/attempt-0/rank-{rank}"
-    assert json.loads((rank_dir / "native.log").read_text()) == [
-        str(rank), "1", str(local), str(local_size), "GPU-four",
-    ]
+    first_log = (rank_dir / "native.log").read_text()
+    assert json.loads(first_log) == [str(rank), "1", str(local), str(local_size), "GPU-four"]
+    if layout == "block":
+        # Requeue can reuse both the job ID and its first step ID.
+        retried = subprocess.run(
+            command, env=dict(env, SLURM_RESTART_COUNT="1"),
+            capture_output=True, text=True, timeout=20,
+        )
+        assert retried.returncode == 0, retried
+        retry_dir = tmp_path / "slurm-99-2" / "attempt-1" / f"rank-{rank}"
+        assert Path(retried.stdout.strip()) == retry_dir
+        assert (retry_dir / "native.log").read_text() == first_log
+        assert (rank_dir / "native.log").read_text() == first_log
 
 
 @pytest.mark.parametrize("engine", RANK_CLI_ENGINES)
@@ -1260,3 +1270,92 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
             "3", "17", "7", "4096", str(rank), "2", "0", str(rank),
             "1234", str(start), "1 0 2", str(weights), str(blend), "base", "head",
         ]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduled permutation job")
+def test_installed_torchrun_restarts_prepared_permutation_job(tmp_path):
+    runner = tmp_path / "rank-probe"
+    runner.write_text(f"#!{sys.executable}\n" + """\
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+rank = int(os.environ["RANK"])
+attempt = int(os.environ["TORCHELASTIC_RESTART_COUNT"])
+rendezvous = Path(os.environ["BEAM_NCCL_ID_FILE"])
+started = {
+    "rank": rank, "attempt": attempt, "pid": os.getpid(),
+    "argv": sys.argv[1:], "rendezvous": str(rendezvous),
+}
+Path("starting.json").write_text(json.dumps(started))
+Path("starting.json").rename("started.json")
+if attempt == 0:
+    if rank == 1:
+        peer = rendezvous.parent / "rank-0" / "started.json"
+        deadline = time.monotonic() + 8
+        while not peer.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        sys.exit(37 if peer.exists() else 38)
+    # Wait for the Rust supervisor to terminate this peer.
+    time.sleep(30)
+Path("completed").touch()
+""", encoding="utf-8")
+    runner.chmod(0o755)
+    (tmp_path / "weights").mkdir()
+    (tmp_path / "weights" / "fixture").write_bytes(b"weights")
+    (tmp_path / "graph").write_text("permutation probe input")
+    spec = {
+        "version": 1, "world_size": 2, "puzzle_id": 17, "forward_depth": 7, "beam_width": 19,
+        "runner": "rank-probe", "weights": "weights",
+        "inputs": dict.fromkeys((
+            "BEAM_PUZZLE_INFO_JSON", "BEAM_TEST_CSV", "BEAM_GENERATOR_PATH",
+        ), "graph"),
+    }
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    cli = Path(sys.executable).with_name("multigpubeamsearch")
+    prepared = subprocess.run(
+        [str(cli), "cluster-prepare", "--spec", "spec.json", "--output", "job.json"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=15,
+    )
+    assert prepared.returncode == 0, prepared
+    launched = subprocess.run([
+        sys.executable, "-m", "torch.distributed.run", "--nnodes=1", "--nproc-per-node=2",
+        "--rdzv-backend=c10d", "--rdzv-endpoint=localhost:0", "--rdzv-id=permutation-probe",
+        "--max-restarts=1", "--monitor-interval=0.1",
+        "--module", "multigpubeamsearch.cluster_worker", "--shared-dir", "shared",
+        "--timeout", "12", "--job", "job.json",
+    ], cwd=tmp_path, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""),
+        capture_output=True, text=True, timeout=60)
+    assert launched.returncode == 0, launched
+    root = tmp_path / "shared" / "permutation-probe"
+    assert sorted(path.name for path in root.iterdir()) == ["attempt-0", "attempt-1"]
+    assert "native rank 1 exited 37" in (root / "attempt-0" / "FAILED").read_text()
+    assert not (root / "attempt-1" / "FAILED").exists()
+    digests = set()
+    for attempt in (0, 1):
+        attempt_dir = root / f"attempt-{attempt}"
+        digest = json.loads((attempt_dir / "ADMITTED.json").read_text())
+        digests.add(digest)
+        pids = set()
+        for rank in (0, 1):
+            rank_dir = attempt_dir / f"rank-{rank}"
+            launch = json.loads((rank_dir / "launch.json").read_text())
+            assert (
+                launch["rank"], launch["node"], launch["local_rank"],
+                launch["world_size"], launch["local_world_size"],
+            ) == (rank, 0, rank, 2, 2)
+            assert launch["scheduled_job_sha256"] == digest
+            started = json.loads((rank_dir / "started.json").read_text())
+            pids.add(started.pop("pid"))
+            assert started == {
+                "rank": rank, "attempt": attempt, "argv": ["17", "7", "19"],
+                "rendezvous": str(attempt_dir / "nccl-id.bin"),
+            }
+            assert (rank_dir / "completed").exists() == (attempt == 1)
+        assert len(pids) == 2
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+    assert len(digests) == 1

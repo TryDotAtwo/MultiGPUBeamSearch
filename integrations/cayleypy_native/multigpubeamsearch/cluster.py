@@ -135,13 +135,17 @@ def _slurm_counts(text):
     return counts
 
 
+def _is_torchrun(env):
+    return "TORCHELASTIC_RUN_ID" in env or "SLURM_PROCID" not in env
+
+
 def _scheduler_rank_python(environ=None):
     """Read the actual torchrun or Slurm step assignment, including task masks."""
     env = os.environ if environ is None else environ
     rank_offset = None
     # A torchrun agent can itself occupy a single Slurm task. Conversely, a
     # direct srun child inherits normalized RANK variables from this launcher.
-    if "TORCHELASTIC_RUN_ID" in env or "SLURM_PROCID" not in env:
+    if _is_torchrun(env):
         world, rank, local_size, local, node = (
             _number(env, key) for key in ("WORLD_SIZE", "RANK", "LOCAL_WORLD_SIZE", "LOCAL_RANK", "GROUP_RANK"))
         if not local_size or world % local_size or node >= world // local_size:
@@ -213,7 +217,8 @@ def run_cluster_rank(command, *, shared_dir, run_id=None, timeout=3600, environ=
             run_id = f"slurm-{env['SLURM_JOB_ID']}-{env['SLURM_STEP_ID']}"
     if not isinstance(run_id, str) or run_id == "none" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id):
         raise ValueError("supply a unique --run-id shared by all nodes")
-    attempt = _number(env, "TORCHELASTIC_RESTART_COUNT") if "TORCHELASTIC_RESTART_COUNT" in env else 0
+    restart_key = "TORCHELASTIC_RESTART_COUNT" if _is_torchrun(env) else "SLURM_RESTART_COUNT"
+    attempt = _number(env, restart_key) if restart_key in env else 0
     root = Path(shared_dir).resolve() / run_id / f"attempt-{attempt}"
     root.mkdir(parents=True, exist_ok=True)
     directory = root / f"rank-{rank.global_rank}"

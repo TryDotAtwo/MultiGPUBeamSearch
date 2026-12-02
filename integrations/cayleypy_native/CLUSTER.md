@@ -132,7 +132,11 @@ uses one common runner digest.
 
 Rust checks each local copy and waits for all declared ranks to agree before
 starting any native process. Admission and the search share the same timeout.
-Run files stay in the existing attempt and rank directories.
+The attempt directory uses the scheduler's restart count when present.
+For Slurm requeue, export `SLURM_RESTART_COUNT` into the step environment.
+The prepared job fixes the world size. For a changed torchrun membership,
+submit a new job with a fresh rendezvous ID on all nodes; its agent-local
+restart count cannot identify a regrouped set of workers.
 
 ## Inputs, placement, and results
 
