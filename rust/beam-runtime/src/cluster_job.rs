@@ -1,7 +1,7 @@
 //! Common job agreement before a scheduler-managed CUDA child is started.
 use crate::{
     artifacts::{create_json, sha256_bytes, Artifact},
-    cluster::{ClusterError, Request, ScheduledRank},
+    cluster::{resolve_scheduler_path, ClusterError, Request, ScheduledRank, MAX_WORLD_SIZE},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,20 +28,83 @@ fn is_input(key: &str) -> bool {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Job {
+#[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>, M: Deserialize<'de>"))]
+struct Job<A, M> {
     version: u32,
     world_size: u64,
     puzzle_id: u64,
     forward_depth: u32,
     beam_width: u64,
-    runner: Artifact,
-    weights: ModelDirectory,
-    blend: Option<ModelDirectory>,
+    runner: A,
+    weights: M,
+    blend: Option<M>,
     #[serde(default)]
     environment: BTreeMap<String, String>,
     #[serde(default)]
-    inputs: BTreeMap<String, Artifact>,
+    inputs: BTreeMap<String, A>,
+}
+
+impl<A, M> Job<A, M> {
+    fn validate(&self) -> Result<()> {
+        if self.version != 1 {
+            return Err(ClusterError::Invalid(format!(
+                "unsupported scheduled job version {}",
+                self.version
+            )));
+        }
+        if !(1..=MAX_WORLD_SIZE).contains(&self.world_size) {
+            return Err(ClusterError::Invalid(
+                "invalid scheduled job world size".into(),
+            ));
+        }
+        if self.beam_width == 0 || self.beam_width.div_ceil(self.world_size) > u64::from(u32::MAX) {
+            return Err(ClusterError::Invalid(
+                "scheduled beam must fit a positive per-rank uint32 capacity".into(),
+            ));
+        }
+        for (key, value) in &self.environment {
+            if !key.starts_with("BEAM_")
+                || key.contains(['=', '\0'])
+                || value.contains('\0')
+                || key.starts_with("BEAM_NCCL_")
+                || key.starts_with("BEAM_REPAIR_")
+                || key.starts_with("BEAM_BENCHMARK_")
+                || key.starts_with("BEAM_STOP_AFTER_TRACKED_")
+                || (key == "BEAM_STREAM1_MODE" && value != "model")
+                || is_input(key)
+                || matches!(
+                    key.as_str(),
+                    "BEAM_CLUSTER_LAUNCH"
+                        | "BEAM_SESSION_DIR"
+                        | "BEAM_WEIGHT_DIR"
+                        | "BEAM_BLEND_DIR"
+                        | "BEAM_START_STATE_TEXT"
+                        | "BEAM_TARGET_STATE_TEXT"
+                        | "BEAM_CALIBRATION_PLAN_SESSION"
+                        | "BEAM_CALIBRATION_COMPONENT_ONLY"
+                )
+            {
+                return Err(ClusterError::Invalid(format!(
+                    "scheduled job cannot set environment variable {key}"
+                )));
+            }
+        }
+        for &key in REQUIRED_INPUT_KEYS {
+            if !self.inputs.contains_key(key) {
+                return Err(ClusterError::Invalid(format!(
+                    "scheduled job requires pinned input {key}"
+                )));
+            }
+        }
+        for key in self.inputs.keys() {
+            if !is_input(key) {
+                return Err(ClusterError::Invalid(format!(
+                    "unsupported scheduled job input {key}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -71,12 +134,18 @@ fn verify_ensemble(pin: &Artifact, path: &Path) -> Result<()> {
             path.display()
         )));
     }
+    validate_ensemble(&bytes, path)
+}
+
+fn validate_ensemble(bytes: &[u8], path: &Path) -> Result<()> {
     let root = path.parent().ok_or_else(|| {
         ClusterError::Invalid("scheduled ensemble manifest needs a parent directory".into())
     })?;
-    let ensemble: EnsembleModels = serde_json::from_slice(&bytes)?;
+    let ensemble: EnsembleModels = serde_json::from_slice(bytes)?;
     if ensemble.models.is_empty() {
-        return Err(ClusterError::Invalid("scheduled ensemble has no members".into()));
+        return Err(ClusterError::Invalid(
+            "scheduled ensemble has no members".into(),
+        ));
     }
     for member in ensemble.models {
         // The CUDA loader also accepts absolute paths; scheduled members must
@@ -150,38 +219,21 @@ impl ModelDirectory {
             .iter()
             .map(|file| (file.path.as_path(), file))
             .collect();
-        let mut directories = vec![PathBuf::new()];
-        while let Some(directory) = directories.pop() {
-            check()?;
-            for entry in fs::read_dir(root.join(&directory))? {
-                check()?;
-                let entry = entry?;
-                let relative = directory.join(entry.file_name());
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    directories.push(relative);
-                } else if kind.is_file() {
-                    let pin = remaining.remove(relative.as_path()).ok_or_else(|| {
-                        ClusterError::Invalid(format!(
-                            "unlisted scheduled model file: {}",
-                            relative.display()
-                        ))
-                    })?;
-                    if ensemble == Some(relative.as_path()) {
-                        verify_ensemble(pin, &entry.path())?;
-                    } else {
-                        pin.verify_at(&entry.path()).map_err(|error| {
-                            ClusterError::Runtime(format!("scheduled model artifact: {error}"))
-                        })?;
-                    }
-                } else {
-                    return Err(ClusterError::Invalid(format!(
-                        "scheduled model entry is not a regular file or directory: {}",
-                        relative.display()
-                    )));
-                }
+        walk_model(root, check, |relative, path| {
+            let pin = remaining.remove(relative.as_path()).ok_or_else(|| {
+                ClusterError::Invalid(format!(
+                    "unlisted scheduled model file: {}",
+                    relative.display()
+                ))
+            })?;
+            if ensemble == Some(relative.as_path()) {
+                verify_ensemble(pin, &path)
+            } else {
+                pin.verify_at(&path).map_err(|error| {
+                    ClusterError::Runtime(format!("scheduled model artifact: {error}"))
+                })
             }
-        }
+        })?;
         if let Some((path, _)) = remaining.first_key_value() {
             return Err(ClusterError::Invalid(format!(
                 "missing scheduled model file: {}",
@@ -190,6 +242,186 @@ impl ModelDirectory {
         }
         Ok(())
     }
+}
+
+fn walk_model(
+    root: &Path,
+    check: &impl Fn() -> Result<()>,
+    mut visit: impl FnMut(PathBuf, PathBuf) -> Result<()>,
+) -> Result<()> {
+    let mut directories = vec![PathBuf::new()];
+    while let Some(directory) = directories.pop() {
+        check()?;
+        for entry in fs::read_dir(root.join(&directory))? {
+            check()?;
+            let entry = entry?;
+            let relative = directory.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(relative);
+            } else if kind.is_file() {
+                visit(relative, entry.path())?;
+            } else {
+                return Err(ClusterError::Invalid(format!(
+                    "scheduled model entry is not a regular file or directory: {}",
+                    relative.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn capture(path: PathBuf) -> Result<Artifact> {
+    if !fs::metadata(&path)?.is_file() {
+        return Err(ClusterError::Invalid(format!(
+            "scheduled artifact is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Artifact::capture(path)
+        .map_err(|error| ClusterError::Runtime(format!("scheduled job artifact: {error}")))
+}
+
+fn capture_model(root: &Path, ensemble: Option<&Path>) -> Result<ModelDirectory> {
+    let mut files = Vec::new();
+    let mut found_ensemble = false;
+    walk_model(
+        root,
+        &|| Ok(()),
+        |relative, path| {
+            let artifact = if ensemble == Some(relative.as_path()) {
+                let bytes = fs::read(&path)?;
+                validate_ensemble(&bytes, &path)?;
+                found_ensemble = true;
+                Artifact {
+                    path: relative,
+                    sha256: sha256_bytes(&bytes),
+                    bytes: Some(bytes.len() as u64),
+                }
+            } else {
+                Artifact {
+                    path: relative,
+                    ..capture(path)?
+                }
+            };
+            files.push(artifact);
+            Ok(())
+        },
+    )?;
+    if let Some(path) = ensemble.filter(|_| !found_ensemble) {
+        return Err(ClusterError::Invalid(format!(
+            "missing scheduled ensemble manifest: {}",
+            root.join(path).display()
+        )));
+    }
+    model_with_files(root, files)
+}
+
+fn model_with_files(root: &Path, mut files: Vec<Artifact>) -> Result<ModelDirectory> {
+    if files.is_empty() {
+        return Err(ClusterError::Invalid(format!(
+            "scheduled model directory has no files: {}",
+            root.display()
+        )));
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(ModelDirectory {
+        directory: root.to_path_buf(),
+        files,
+    })
+}
+
+fn capture_subtree(outer: &ModelDirectory, root: &Path, prefix: &Path) -> Result<ModelDirectory> {
+    let files = outer
+        .files
+        .iter()
+        .filter_map(|artifact| {
+            let path = artifact.path.strip_prefix(prefix).ok()?.to_path_buf();
+            Some(Artifact {
+                path,
+                ..artifact.clone()
+            })
+        })
+        .collect();
+    model_with_files(root, files)
+}
+
+fn capture_models(
+    weights: &Path,
+    blend: Option<&Path>,
+) -> Result<(ModelDirectory, Option<ModelDirectory>)> {
+    let Some(blend) = blend else {
+        return Ok((capture_model(weights, None)?, None));
+    };
+    let ensemble = Path::new("ensemble.json");
+    if let Ok(prefix) = weights.strip_prefix(blend) {
+        let model = capture_model(blend, Some(ensemble))?;
+        Ok((capture_subtree(&model, weights, prefix)?, Some(model)))
+    } else if let Ok(prefix) = blend.strip_prefix(weights) {
+        let model = capture_model(weights, Some(&prefix.join(ensemble)))?;
+        let nested = capture_subtree(&model, blend, prefix)?;
+        Ok((model, Some(nested)))
+    } else {
+        Ok((
+            capture_model(weights, None)?,
+            Some(capture_model(blend, Some(ensemble))?),
+        ))
+    }
+}
+
+/// Bind staged artifacts and publish a new version-1 scheduler job.
+pub fn prepare(spec: &Path, output: &Path, caller_dir: &Path) -> Result<()> {
+    use rustix::fs::{access, Access};
+
+    let spec = caller_dir.join(spec).canonicalize()?;
+    let spec_dir = spec.parent().ok_or_else(|| {
+        ClusterError::Invalid("scheduled job spec needs a parent directory".into())
+    })?;
+    let source: Job<PathBuf, PathBuf> = serde_json::from_reader(File::open(&spec)?)?;
+    source.validate()?;
+    let output = resolve_scheduler_path(caller_dir, output)?;
+    let weights = spec_dir.join(source.weights).canonicalize()?;
+    let blend = source
+        .blend
+        .map(|path| spec_dir.join(path).canonicalize())
+        .transpose()?;
+    if output.starts_with(&weights)
+        || blend.as_ref().is_some_and(|path| output.starts_with(path))
+    {
+        return Err(ClusterError::Invalid(
+            "scheduled job output must be outside the model directories".into(),
+        ));
+    }
+    if output.try_exists()? {
+        return Err(ClusterError::Invalid(format!(
+            "scheduled job output already exists: {}",
+            output.display()
+        )));
+    }
+    let runner = spec_dir.join(source.runner).canonicalize()?;
+    access(&runner, Access::EXEC_OK).map_err(io::Error::from)?;
+    let runner = capture(runner)?;
+    let inputs = source
+        .inputs
+        .into_iter()
+        .map(|(key, path)| Ok((key, capture(spec_dir.join(path).canonicalize()?)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let (weights, blend) = capture_models(&weights, blend.as_deref())?;
+    let job = Job {
+        version: source.version,
+        world_size: source.world_size,
+        puzzle_id: source.puzzle_id,
+        forward_depth: source.forward_depth,
+        beam_width: source.beam_width,
+        runner,
+        weights,
+        blend,
+        environment: source.environment,
+        inputs,
+    };
+    create_json(&output, &job)
+        .map_err(|error| ClusterError::Runtime(format!("write scheduled job: {error}")))
 }
 
 fn verify(artifact: &Artifact) -> Result<()> {
@@ -210,64 +442,15 @@ pub(super) fn bind(
     request: &mut Request,
     check: impl Fn() -> Result<()>,
 ) -> Result<String> {
-    let mut job: Job = serde_json::from_reader(File::open(path)?)?;
-    if job.version != 1 {
-        return Err(ClusterError::Invalid(format!(
-            "unsupported scheduled job version {}",
-            job.version
-        )));
-    }
+    let mut job: Job<Artifact, ModelDirectory> = serde_json::from_reader(File::open(path)?)?;
+    job.validate()?;
     if job.world_size != rank.world_size {
         return Err(ClusterError::Invalid(format!(
             "scheduled job world size {} disagrees with scheduler world size {}",
             job.world_size, rank.world_size
         )));
     }
-    if job.beam_width == 0 || job.beam_width.div_ceil(rank.world_size) > u64::from(u32::MAX) {
-        return Err(ClusterError::Invalid(
-            "scheduled beam must fit a positive per-rank uint32 capacity".into(),
-        ));
-    }
-    for (key, value) in &job.environment {
-        if !key.starts_with("BEAM_")
-            || key.contains(['=', '\0'])
-            || value.contains('\0')
-            || key.starts_with("BEAM_NCCL_")
-            || key.starts_with("BEAM_REPAIR_")
-            || key.starts_with("BEAM_BENCHMARK_")
-            || key.starts_with("BEAM_STOP_AFTER_TRACKED_")
-            || (key == "BEAM_STREAM1_MODE" && value != "model")
-            || is_input(key)
-            || matches!(
-                key.as_str(),
-                "BEAM_CLUSTER_LAUNCH"
-                    | "BEAM_SESSION_DIR"
-                    | "BEAM_WEIGHT_DIR"
-                    | "BEAM_BLEND_DIR"
-                    | "BEAM_START_STATE_TEXT"
-                    | "BEAM_TARGET_STATE_TEXT"
-                    | "BEAM_CALIBRATION_PLAN_SESSION"
-                    | "BEAM_CALIBRATION_COMPONENT_ONLY"
-            )
-        {
-            return Err(ClusterError::Invalid(format!(
-                "scheduled job cannot set environment variable {key}"
-            )));
-        }
-    }
-    for &key in REQUIRED_INPUT_KEYS {
-        if !job.inputs.contains_key(key) {
-            return Err(ClusterError::Invalid(format!(
-                "scheduled job requires pinned input {key}"
-            )));
-        }
-    }
-    for (key, artifact) in &job.inputs {
-        if !is_input(key) {
-            return Err(ClusterError::Invalid(format!(
-                "unsupported scheduled job input {key}"
-            )));
-        }
+    for artifact in job.inputs.values() {
         check()?;
         verify(artifact)?;
     }

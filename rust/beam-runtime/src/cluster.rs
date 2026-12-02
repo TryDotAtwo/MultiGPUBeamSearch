@@ -1,4 +1,7 @@
 //! Externally scheduled rank supervision. CUDA and NCCL remain in the child.
+#[cfg(target_os = "linux")]
+pub use crate::cluster_job::prepare as prepare_cluster_job;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -892,7 +895,7 @@ pub struct Request {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_scheduler_path(base: &Path, path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn resolve_scheduler_path(base: &Path, path: &Path) -> io::Result<PathBuf> {
     use std::path::Component;
 
     let absolute = base.join(path);

@@ -702,6 +702,13 @@ Python-supervisor остаётся режимом по умолчанию. Пе�
 beam-runner cluster-rank --shared-dir DIR [--run-id ID] [--timeout SECONDS] -- NATIVE_COMMAND [ARGS...]
 ```
 
+Для общего задания `cluster-rank --job JOB.json` Rust проверяет условие допуска
+и согласует SHA задания между рангами до запуска CUDA/NCCL.
+`multigpubeamsearch cluster-prepare` создаёт этот JSON из уже размещённых файлов
+графа, весов и runner. Команда использует общий контракт допуска и перечисляет
+модельные деревья без копирования их содержимого.
+См. [руководство для планировщиков](integrations/cayleypy_native/CLUSTER.md).
+
 Ранг и размер группы берутся из окружения планировщика. SIGTERM и SIGINT
 отменяют работу ранга через общий супервизор, который записывает `FAILED`
 и освобождает дочерний процесс.

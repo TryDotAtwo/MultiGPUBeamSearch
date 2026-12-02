@@ -13,6 +13,10 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 pub fn sha256_file(path: &Path) -> Result<String> {
+    hash_file(path).map(|(_, digest)| digest)
+}
+
+fn hash_file(path: &Path) -> Result<(u64, String)> {
     let mut file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::Message(format!(
@@ -22,14 +26,16 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     }
     let mut buffer = vec![0u8; 64 << 10];
     let mut hash = Sha256::new();
+    let mut size = 0;
     loop {
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
         }
         hash.update(&buffer[..n]);
+        size += n as u64;
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok((size, format!("{:x}", hash.finalize())))
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +45,16 @@ pub struct Artifact {
     pub bytes: Option<u64>,
 }
 impl Artifact {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture(path: PathBuf) -> Result<Self> {
+        let (bytes, sha256) = hash_file(&path)?;
+        Ok(Self {
+            path,
+            sha256,
+            bytes: Some(bytes),
+        })
+    }
+
     pub fn verify(&self) -> Result<()> {
         self.verify_at(&self.path)
     }

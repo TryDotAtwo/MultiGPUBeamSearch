@@ -1134,10 +1134,12 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
     ]
     shared = tmp_path / "shared"
 
-    def launch(attempt, override):
-        for rank, path in enumerate(rank_jobs):
-            payload = job if rank == 0 else dict(job, **override)
-            path.write_text(json.dumps(payload), encoding="utf-8")
+    def launch(attempt, override, prepared=None):
+        paths = [prepared, prepared] if prepared else rank_jobs
+        if prepared is None:
+            for rank, path in enumerate(paths):
+                payload = job if rank == 0 else dict(job, **override)
+                path.write_text(json.dumps(payload), encoding="utf-8")
 
         def invoke(rank):
             env = dict(torch_env(rank, local_world=1),
@@ -1146,13 +1148,14 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
                        BEAM_WEIGHT_DIR="ambient-weights", BEAM_BLEND_DIR="ambient-blend")
             return subprocess.run(
                 [*launchers[rank], "--shared-dir", str(shared), "--timeout", "10",
-                 "--job", str(rank_jobs[rank])],
+                 "--job", str(paths[rank])],
                 cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
             )
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             return list(pool.map(invoke, range(2)))
 
+    prepared = None
     if mismatch == "beam":
         override, message = {"beam_width": 4100}, "scheduled jobs disagree"
     elif mismatch == "input":
@@ -1166,6 +1169,37 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
         override = {"inputs": {key: pin for key, pin in inputs.items() if key != "BEAM_GENERATOR_PATH"}}
         message = "scheduled job requires pinned input BEAM_GENERATOR_PATH"
     elif mismatch == "weights-bytes":
+        spec = tmp_path / "paths.json"
+        spec.write_text(json.dumps(dict(
+            job,
+            runner=runner.name,
+            weights=weights.relative_to(tmp_path).as_posix(),
+            blend=blend.name,
+            inputs={key: Path(pin["path"]).name for key, pin in inputs.items()},
+        )), encoding="utf-8")
+        cwd = tmp_path / "prepare-cwd"
+        cwd.mkdir()
+        prepared = cwd / "prepared.json"
+        cli = Path(sys.executable).with_name("multigpubeamsearch")
+        args = [str(cli), "cluster-prepare", "--spec", "../paths.json", "--output"]
+
+        def prepare(output):
+            return subprocess.run(
+                [*args, str(output)], cwd=cwd, capture_output=True, text=True, timeout=20,
+            )
+
+        written = prepare(prepared.name)
+        assert written.returncode == 0, written
+        original_job = prepared.read_bytes()
+        existing = prepare(prepared.name)
+        assert existing.returncode != 0 and "already exists" in existing.stderr, existing
+        assert prepared.read_bytes() == original_job
+
+        model_alias = cwd / "model"
+        model_alias.symlink_to(weights, target_is_directory=True)
+        inside_model = prepare("model/other.json")
+        assert inside_model.returncode != 0 and "outside the model directories" in inside_model.stderr
+        assert not (weights / "other.json").exists()
         weight.write_bytes(b"swap\n")
         override, message = {}, "scheduled model artifact: artifact changed"
     elif mismatch == "weights-override":
@@ -1189,7 +1223,7 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
         good_blend = job["blend"]
         job["blend"] = model_directory(blend, blend_weight, ensemble, weight)
         override, message = {}, "scheduled ensemble member must be a directory inside its pinned blend"
-    rejected = launch(0, override)
+    rejected = launch(0, override, prepared)
     rejected_root = shared / "cluster-test" / "attempt-0"
     assert all(row.returncode != 0 for row in rejected), rejected
     assert message in (rejected_root / "FAILED").read_text(encoding="utf-8")
@@ -1204,7 +1238,7 @@ cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16"
         ensemble.write_bytes(good_ensemble)
         job["blend"] = good_blend
 
-    accepted = launch(1, {})
+    accepted = launch(1, {}, prepared)
     accepted_root = shared / "cluster-test" / "attempt-1"
     assert all(row.returncode == 0 for row in accepted), accepted
     assert not (accepted_root / "FAILED").exists()

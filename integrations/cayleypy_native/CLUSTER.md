@@ -78,7 +78,38 @@ either scheduler command. The installed Python module replaces itself with
 the Rust `beam-runner cluster-rank` entry for this mode. Both support the same
 `--shared-dir`, `--run-id`, and `--timeout` options.
 
-The JSON job has `version: 1`, `world_size`, `puzzle_id`, `forward_depth`,
+Prepare the job once from the staged runner, graph files and exported weights.
+Save this example as `/shared/search/paths.json` and adjust the paths and job
+parameters for your allocation.
+
+```json
+{
+  "version": 1,
+  "world_size": 16,
+  "puzzle_id": 0,
+  "forward_depth": 20,
+  "beam_width": 1000003,
+  "runner": "bin/production_runner",
+  "weights": "weights",
+  "inputs": {
+    "BEAM_PUZZLE_INFO_JSON": "inputs/puzzle_info.json",
+    "BEAM_TEST_CSV": "inputs/test.csv",
+    "BEAM_GENERATOR_PATH": "inputs/puzzle_info.json"
+  }
+}
+```
+
+```bash
+multigpubeamsearch cluster-prepare --spec /shared/search/paths.json --output /shared/search/job.json
+```
+
+The spec may also provide a `blend` directory and the optional inputs and
+environment below. Paths inside the spec are absolute or relative to the
+spec's location. `--output` is relative to the current shell directory when
+given as a relative path. It must be new and outside the model trees. The
+command records file sizes and SHA-256 digests without staging any copies.
+
+The emitted JSON job has `version: 1`, `world_size`, `puzzle_id`, `forward_depth`,
 `beam_width` (global), and `runner`. An artifact such as `runner` has
 `path` (absolute), lowercase `sha256`, and optional `bytes`.
 The `inputs` object maps `BEAM_PUZZLE_INFO_JSON`, `BEAM_TEST_CSV` and

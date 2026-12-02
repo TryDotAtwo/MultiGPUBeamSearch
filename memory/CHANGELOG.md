@@ -1,3 +1,8 @@
+## 2026-12-03 - Prepare a pinned scheduler job from staged files
+
+- Add the installed `multigpubeamsearch cluster-prepare` command. Resolve graph and model paths relative to the spec, derive model inventories with the admission rules, and publish a new job atomically.
+- Exercise the output through both installed rank entry points. Reject changed model bytes before either child starts, then use the same job after restoring the original model.
+
 ## 2026-12-03 - Bind actual model files for prepared scheduler jobs
 
 - Require a complete pinned weight tree and support an optional pinned blend tree. Derive native loader paths from the verified local copies, bind ensemble members to their staged tree, and preserve raw-command compatibility.

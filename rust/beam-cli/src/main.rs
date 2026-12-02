@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 #[cfg(target_os = "linux")]
+mod cluster_prepare;
+#[cfg(target_os = "linux")]
 mod cluster_rank;
 #[cfg(target_os = "linux")]
 mod prepared_search;
@@ -8,6 +10,10 @@ use std::{env, path::PathBuf};
 
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("cluster-prepare") {
+        return cluster_prepare::run(&args[2..]);
+    }
     #[cfg(target_os = "linux")]
     if args.get(1).map(String::as_str) == Some("cluster-rank") {
         return cluster_rank::run(&args[2..]);
