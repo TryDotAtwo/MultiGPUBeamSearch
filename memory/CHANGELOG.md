@@ -1,7 +1,7 @@
 ## 2026-12-03 - Move public permutation capacity discovery to Rust
 
 - Use the existing Rust capacity loop and all-rank planner for symbolic beam width and explicit fixed-width diagnostics. Keep the public flush rule, probe accounting and report schema, with the Python path available for older wheels.
-- Exercise the public fixed-width diagnostic on two CPU fixture ranks with distinct shard limits. Compare the installed Rust route and legacy fallback against the same search probes and outcome.
+- Exercise the public fixed-width diagnostic on two CPU fixture ranks with distinct shard limits. Compare the installed Rust route and legacy fallback against the same exact search probes and working flush selection. Reuse the Rust signal bridge for interruption during rank planning.
 
 ## 2026-12-03 - Verify prepared permutation model files before CLI launch
 

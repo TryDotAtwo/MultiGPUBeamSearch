@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -44,7 +48,11 @@ pub struct PublicRequest {
     pub working: bool,
 }
 
-pub fn discover_public(request: PublicRequest, timeout: Duration) -> Result<Discovery> {
+pub fn discover_public(
+    request: PublicRequest,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+) -> Result<Discovery> {
     let world = u32::try_from(request.gpu_memory_bytes.len())
         .map_err(|_| Error::Message("invalid capacity cohort".into()))?;
     let outer = request
@@ -71,15 +79,19 @@ pub fn discover_public(request: PublicRequest, timeout: Duration) -> Result<Disc
         .checked_add(timeout)
         .ok_or_else(|| Error::Message("capacity deadline overflow".into()))?;
     let command = [request.runner, "0".into(), "1".into(), "1024".into()];
-    let mut planner = PlanningSession::launch(
+    let mut planner = PlanningSession::launch_cancellable(
         &command,
         &request.environment,
         world,
         &request.cwd,
         &request.directory,
         deadline.saturating_duration_since(Instant::now()),
+        cancel.clone(),
     )?;
     let result = discover_with_policy(&config, request.working, deadline, true, |beam, profile| {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Message("capacity discovery cancelled".into()));
+        }
         planner.admit(beam, profile)
     });
     let cleanup = planner.close();

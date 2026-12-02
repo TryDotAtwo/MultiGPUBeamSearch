@@ -226,7 +226,14 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
                 pytest.fail("installed Rust capacity discovery fell back to Python")
             monkeypatch.setattr(maximum_beam, "_discover_capacity_python", unexpected_capacity_fallback)
         monkeypatch.setenv("MGBS_TEST_CAPACITY_SEARCH", "1")
-        monkeypatch.setenv("BEAM_STREAM4_BATCH_ALIGNMENT", "2")
+        child_environment = backend.child_environment
+
+        def capacity_child_environment(*args, **kwargs):
+            env = child_environment(*args, **kwargs)
+            env["BEAM_STREAM4_BATCH_ALIGNMENT"] = "2"
+            return env
+
+        monkeypatch.setattr(backend, "child_environment", capacity_child_environment)
         monkeypatch.setattr(
             torch.cuda, "get_device_properties",
             lambda device: SimpleNamespace(total_memory=(136, 200)[device]),
@@ -340,17 +347,21 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "                request = json.loads(line)\n"
             "                beam, env = request['beam'], request['environment']\n"
             "                shards = int(env['BEAM_SHARD_COUNT'])\n"
+            "                flush = int(env['BEAM_STREAM4_BATCH_CANDIDATES'])\n"
+            "                assert flush in (16, 20)\n"
             "                assert env == dict(BEAM_SHARD_COUNT=str(shards), BEAM_B_MICRO='3',\n"
             "                    BEAM_STREAM3_RING_SLOTS='2', BEAM_STREAM4_ACTIVE_SORT_SLOTS='1',\n"
-            "                    BEAM_STREAM4_BATCH_CANDIDATES='16')\n"
+            "                    BEAM_STREAM4_BATCH_CANDIDATES=str(flush))\n"
             "                assert beam % (4 * shards) == 0\n"
             "                print(json.dumps([shards, beam]), file=queries)\n"
-            "                if rank == 1 and beam > {1: 8, 2: 16, 3: 12, 4: 0}[shards]:\n"
+            "                limits = {1: 8, 2: 16, 3: 12, 4: 0} if flush == 16 else {1: 4, 2: 8, 3: 12, 4: 0}\n"
+            "                if rank == 1 and beam > limits[shards]:\n"
             "                    row = dict(capacity_rejected=True, reason='fixture exact memory limit')\n"
             "                else:\n"
             "                    row = dict(admitted=True, plan=dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=beam,\n"
             "                        BEAM_WIDTH_ALIGNMENT=4*shards, WORLD_SIZE=2, LOCAL_RANK=rank, B_MICRO=3,\n"
             "                        SHARD_COUNT=shards, STREAM4_BATCH_ALIGNMENT=2,\n"
+            "                        SHARD_CAPACITY_CANDIDATES=15+rank*4,\n"
             "                        estimated_required_device_bytes=beam, gpu_budget_bytes=17))\n"
             "                print(json.dumps(row), flush=True)\n"
             "        sys.exit(0)\n"
@@ -726,6 +737,8 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
                 assert capacity["effective_beam"] == (16 if real_capacity else 23)
                 assert capacity["requested_execution_beam"] == 11
                 if real_capacity:
+                    assert isinstance(capacity["plans"], tuple)
+                    assert isinstance(capacity["memory_ceiling"]["plans"], tuple)
                     report = json.loads((run_directory / "maximum-beam.json").read_text())
                     assert report["effective_beam"] == report["memory_ceiling"]["effective_beam"] == 16
                     assert report["profile"]["BEAM_SHARD_COUNT"] == "2"
@@ -745,6 +758,27 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             assert microbatch["derived_parent_batch"] == expected_rows // contract.move_count
             assert microbatch["derived_candidates_per_slot"] == (9 if selected else 6)
             assert result.native_metadata["execution_parameters"]["BEAM_B_MICRO"] == expected_rows
+
+    if real_capacity:
+        working_dir = tmp_path / "working"
+        working_dir.mkdir()
+        bundle_dir = result_logs[0].parent
+        working_env = backend.child_environment((0, 1), working_dir)
+        working_env.update(
+            BEAM_B_MICRO="3", BEAM_ENSEMBLE_INFERENCE_MICRO="1", BEAM_STREAM4_BATCH_CANDIDATES="64",
+            LD_LIBRARY_PATH=f"{bundle_dir / 'runtime-libs'}:{inherited_loader}",
+        )
+        working = maximum_beam.discover_capacity(
+            contract, SimpleNamespace(build_metadata=metadata), (0, 1), working_env,
+            bundle_dir / "production_runner", working_dir, seconds=10, working=True,
+        )
+        assert working["effective_beam"] == 12
+        assert working["memory_ceiling"]["effective_beam"] == 16
+        assert working["profile"]["BEAM_SHARD_COUNT"] == "3"
+        assert working["profile"]["BEAM_STREAM4_BATCH_CANDIDATES"] == "20"
+        assert working["probes"] == 10
+        assert working["search_complete"] is True
+        assert working["flush_policy"] == "at least one admitted survivor slab per flush"
 
     if pipeline_phase == "component_calibrated":
         if legacy_batch:

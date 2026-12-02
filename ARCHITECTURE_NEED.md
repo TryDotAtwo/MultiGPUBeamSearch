@@ -1,3 +1,14 @@
+## Rust-owned permutation capacity discovery — 2026-12-03
+
+For symbolic beam width and explicit fixed-width diagnostics, the installed
+wheel passes the admitted graph, GPU memory totals and prepared runner to Rust.
+Rust computes the ceiling and searches each frozen shard profile using the same
+all-rank planning protocol and one deadline. Only explicit capacity rejection
+narrows the search. Fixed-width diagnostics leave the requested solve width
+intact, and the working-width stage uses the existing survivor-slab flush rule.
+Python supplies the device observations and writes the existing report.
+Older wheels can still use the Python discovery loop.
+
 ## Prepared permutation jobs under an external scheduler — 2026-12-03
 
 The installed scheduler entry can pass a versioned prepared job directly to

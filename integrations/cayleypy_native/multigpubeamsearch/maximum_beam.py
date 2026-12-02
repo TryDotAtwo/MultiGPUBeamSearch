@@ -81,6 +81,8 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,seco
             data = json.loads(discover(json.dumps(request, allow_nan=False), seconds))
         except native.CapacityRejected as error:
             raise CapacityRejected(str(error)) from error
+        data["plans"] = tuple(data["plans"])
+        data["memory_ceiling"]["plans"] = tuple(data["memory_ceiling"]["plans"])
     else:
         ceiling = min(gpu_memory_bytes) * len(devices) // storage
         data = _discover_capacity_python(

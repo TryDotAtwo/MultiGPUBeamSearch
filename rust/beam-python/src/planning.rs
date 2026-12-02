@@ -5,6 +5,7 @@ use beam_core::{
 use beam_runtime::frontier_job::{
     self, InferenceFootprint, MaximumMeasurement, MaximumRefinementError,
 };
+use beam_runtime::maximum_beam;
 use pyo3::{
     exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
@@ -320,8 +321,10 @@ fn discover_public_capacity(py: Python<'_>, request: &str, seconds: f64) -> PyRe
     let request =
         serde_json::from_str(request).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let timeout = duration(seconds)?;
-    py.allow_threads(move || {
-        let result = beam_runtime::maximum_beam::discover_public(request, timeout).map_err(error)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    crate::interrupt::run(py, &cancel, || {
+        let result =
+            maximum_beam::discover_public(request, timeout, cancel.clone()).map_err(error)?;
         serde_json::to_string(&result).map_err(|e| PyRuntimeError::new_err(e.to_string()))
     })
 }
