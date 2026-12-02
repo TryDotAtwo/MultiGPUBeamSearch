@@ -81,12 +81,13 @@ the Rust `beam-runner cluster-rank` entry for this mode. Both support the same
 The JSON job has `version: 1`, `world_size`, `puzzle_id`, `forward_depth`,
 `beam_width` (global), and `runner`. An artifact such as `runner` has
 `path` (absolute), lowercase `sha256`, and optional `bytes`.
-The optional `inputs` object maps `BEAM_PUZZLE_INFO_JSON`, `BEAM_TEST_CSV`,
-`BEAM_GENERATOR_PATH`, `BEAM_START_STATE_FILE`, or
-`BEAM_TARGET_STATE_FILE` to artifacts. The optional `environment` object
-sets common string-valued `BEAM_*` search controls. The scheduler still owns
-device placement and NCCL transport. Include the consumed graph and state files
-in `inputs`, and stage the same immutable runner and model paths on every node.
+The `inputs` object maps `BEAM_PUZZLE_INFO_JSON`, `BEAM_TEST_CSV` and
+`BEAM_GENERATOR_PATH` to artifacts. It also accepts optional artifacts for
+`BEAM_START_STATE_FILE` and `BEAM_TARGET_STATE_FILE`. The optional
+`environment` object sets common string-valued `BEAM_*` controls for a solve.
+Pass start and target overrides as files. For the native repair and benchmark
+modes, use the raw command interface. Stage the same immutable runner and model
+paths on every node. The scheduler owns device placement and NCCL transport.
 This job version verifies the declared files. It currently uses one common
 runner digest and does not enumerate or hash all files inside a weight directory.
 

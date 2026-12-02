@@ -1067,7 +1067,7 @@ def test_installed_rust_local_rank_launcher_preserves_rank_contract_and_reaps_fa
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduled permutation job")
-@pytest.mark.parametrize("mismatch", ["beam", "input"])
+@pytest.mark.parametrize("mismatch", ["beam", "input", "inline-start", "missing-input"])
 def test_installed_scheduled_permutation_checks_agreement_before_launch(tmp_path, mismatch):
     from hashlib import sha256
 
@@ -1086,7 +1086,15 @@ cat "$BEAM_START_STATE_FILE" >> started
     runner.chmod(0o755)
     start = tmp_path / "start.txt"
     start.write_text("1 0 2\n", encoding="utf-8")
-    pinned_start = artifact(start)
+    inputs = {"BEAM_START_STATE_FILE": artifact(start)}
+    for key, name in (
+        ("BEAM_PUZZLE_INFO_JSON", "center.json"),
+        ("BEAM_TEST_CSV", "puzzles.csv"),
+        ("BEAM_GENERATOR_PATH", "generators.json"),
+    ):
+        fixture = tmp_path / name
+        fixture.write_text("scheduler input fixture\n", encoding="utf-8")
+        inputs[key] = artifact(fixture)
     job = {
         "version": 1,
         "world_size": 2,
@@ -1095,7 +1103,7 @@ cat "$BEAM_START_STATE_FILE" >> started
         "beam_width": 4096,
         "runner": artifact(runner),
         "environment": {"BEAM_B_MICRO": "1234"},
-        "inputs": {"BEAM_START_STATE_FILE": pinned_start},
+        "inputs": inputs,
     }
     rank_jobs = [tmp_path / f"job-rank-{rank}.json" for rank in range(2)]
     launchers = [
@@ -1124,9 +1132,16 @@ cat "$BEAM_START_STATE_FILE" >> started
 
     if mismatch == "beam":
         override, message = {"beam_width": 4100}, "scheduled jobs disagree"
-    else:
-        override = {"inputs": {"BEAM_START_STATE_FILE": dict(pinned_start, sha256="0" * 64)}}
+    elif mismatch == "input":
+        changed = dict(inputs["BEAM_START_STATE_FILE"], sha256="0" * 64)
+        override = {"inputs": dict(inputs, BEAM_START_STATE_FILE=changed)}
         message = "artifact changed"
+    elif mismatch == "inline-start":
+        override = {"environment": dict(job["environment"], BEAM_START_STATE_TEXT="0 1 2")}
+        message = "scheduled job cannot set environment variable BEAM_START_STATE_TEXT"
+    else:
+        override = {"inputs": {key: pin for key, pin in inputs.items() if key != "BEAM_GENERATOR_PATH"}}
+        message = "scheduled job requires pinned input BEAM_GENERATOR_PATH"
     rejected = launch(0, override)
     rejected_root = shared / "cluster-test" / "attempt-0"
     assert all(row.returncode != 0 for row in rejected), rejected

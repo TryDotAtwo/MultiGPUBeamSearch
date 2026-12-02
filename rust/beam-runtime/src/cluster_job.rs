@@ -16,13 +16,16 @@ use std::{
 
 type Result<T> = std::result::Result<T, ClusterError>;
 
-const INPUT_KEYS: &[&str] = &[
+const REQUIRED_INPUT_KEYS: &[&str] = &[
     "BEAM_PUZZLE_INFO_JSON",
     "BEAM_TEST_CSV",
     "BEAM_GENERATOR_PATH",
-    "BEAM_START_STATE_FILE",
-    "BEAM_TARGET_STATE_FILE",
 ];
+const OPTIONAL_INPUT_KEYS: &[&str] = &["BEAM_START_STATE_FILE", "BEAM_TARGET_STATE_FILE"];
+
+fn is_input(key: &str) -> bool {
+    REQUIRED_INPUT_KEYS.contains(&key) || OPTIONAL_INPUT_KEYS.contains(&key)
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -75,16 +78,34 @@ pub(super) fn bind(path: &Path, rank: &ScheduledRank, request: &mut Request) -> 
             || key.contains(['=', '\0'])
             || value.contains('\0')
             || key.starts_with("BEAM_NCCL_")
-            || INPUT_KEYS.contains(&key.as_str())
-            || matches!(key.as_str(), "BEAM_CLUSTER_LAUNCH" | "BEAM_SESSION_DIR")
+            || key.starts_with("BEAM_REPAIR_")
+            || key.starts_with("BEAM_BENCHMARK_")
+            || key.starts_with("BEAM_STOP_AFTER_TRACKED_")
+            || is_input(key)
+            || matches!(
+                key.as_str(),
+                "BEAM_CLUSTER_LAUNCH"
+                    | "BEAM_SESSION_DIR"
+                    | "BEAM_START_STATE_TEXT"
+                    | "BEAM_TARGET_STATE_TEXT"
+                    | "BEAM_CALIBRATION_PLAN_SESSION"
+                    | "BEAM_CALIBRATION_COMPONENT_ONLY"
+            )
         {
             return Err(ClusterError::Invalid(format!(
                 "scheduled job cannot set environment variable {key}"
             )));
         }
     }
+    for &key in REQUIRED_INPUT_KEYS {
+        if !job.inputs.contains_key(key) {
+            return Err(ClusterError::Invalid(format!(
+                "scheduled job requires pinned input {key}"
+            )));
+        }
+    }
     for (key, artifact) in &job.inputs {
-        if !INPUT_KEYS.contains(&key.as_str()) {
+        if !is_input(key) {
             return Err(ClusterError::Invalid(format!(
                 "unsupported scheduled job input {key}"
             )));
