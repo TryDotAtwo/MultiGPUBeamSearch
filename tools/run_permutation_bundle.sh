@@ -36,6 +36,8 @@ collect_results() {
     "$run_dir"/permutation-cache/runs/*/{cmake-configure.log,cmake-build.log,native-library-configure.log,native-library-build.log,native.log,resident-protocol.log,adapter-error.json} \
     "$run_dir"/permutation-cache/runs/*/native-library-abi-*/{stdout.json,stderr.log} \
     "$run_dir"/permutation-cache/runs/*/resident-session/bootstrap-*.log \
+    "$run_dir"/permutation-cache/runs/*/acceptance_frontier_call_*_rank_*.bin \
+    "$run_dir"/permutation-cache/prepared-cli/*/saturated/output/acceptance_frontier_call_*_rank_*.bin \
     "$run_dir"/permutation-cache/prepared-cli/*/*/cli-stderr.log \
     "$run_dir"/permutation-cache/prepared-cli/*/*/output/{native.log,native-outcome.json,resident-rank-*.log} \
     "$run_dir"/permutation-cache/prepared-cli/*/*/output/resident-session/bootstrap-*.log \
@@ -48,6 +50,9 @@ collect_results() {
     mkdir -p -- "$(dirname -- "$target")" || return
     if [[ "$path" == *.log ]]; then
       tail -c 262144 -- "$path" > "$target" || return
+    elif [[ "$path" == *.bin && "$(stat -c %s -- "$path")" -gt 4096 ]]; then
+      echo "unexpectedly large permutation acceptance snapshot: $relative" >&2
+      return 1
     else
       cp -- "$path" "$target" || return
     fi

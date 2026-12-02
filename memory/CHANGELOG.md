@@ -1,3 +1,9 @@
+## 2026-12-02 - Preserve Slurm task ranks and the legacy resident contract
+
+- Use the task identities reported by Slurm when the step exports `SLURM_GTIDS`. Keep the block-position check for environments without the list. Test cyclic placement and reject conflicting or malformed lists before launching a rank.
+- Retain the small native frontier snapshots alongside the rank logs so the accepted global cutoff can be checked after the instance is gone.
+- Exercise legacy resident result transfer through the real worker adapter constructor. Keep the five source checks for matching job, one-shot consumption and malformed or failed completions.
+
 ## 2026-12-02 - Include the public Rust CLI in permutation GPU acceptance
 
 - Launch the installed command from a job emitted by the public preparation API on each physical topology. Independently replay the solved LRX(4) path and check the LRX(5) B=3 frontier against the same independent cutoff oracle used by the persistent Python API.
