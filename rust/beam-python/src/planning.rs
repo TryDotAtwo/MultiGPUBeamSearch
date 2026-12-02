@@ -2,7 +2,9 @@ use beam_core::{
     calibration::{Estimate, Measurement},
     inference::{estimate_calibration_compatible, select_calibration_compatible},
 };
-use beam_runtime::frontier_job::{self, InferenceFootprint, MaximumMeasurement, MaximumRefinementError};
+use beam_runtime::frontier_job::{
+    self, InferenceFootprint, MaximumMeasurement, MaximumRefinementError,
+};
 use pyo3::{
     exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
@@ -257,9 +259,19 @@ fn choose_working_frontier<'py>(
         max_rounds,
         |beam, pipeline| {
             let evidence = inspect.call1((beam, pipeline))?.downcast_into::<PyDict>()?;
-            let cached = if evidence.as_any().get_item("efficiency_verified")?.is_truthy()? {
-                let retention = evidence.as_any().get_item("throughput_retention")?.extract()?;
-                Some(Comparison { retention, evidence })
+            let cached = if evidence
+                .as_any()
+                .get_item("efficiency_verified")?
+                .is_truthy()?
+            {
+                let retention = evidence
+                    .as_any()
+                    .get_item("throughput_retention")?
+                    .extract()?;
+                Some(Comparison {
+                    retention,
+                    evidence,
+                })
             } else {
                 None
             };
@@ -269,8 +281,17 @@ fn choose_working_frontier<'py>(
         |beam, width, pipeline, ()| {
             let (reference, evidence): (Bound<'py, PyDict>, Bound<'py, PyDict>) =
                 compare.call1((beam, width, pipeline))?.extract()?;
-            let retention = evidence.as_any().get_item("throughput_retention")?.extract()?;
-            Ok((reference, Comparison { retention, evidence }))
+            let retention = evidence
+                .as_any()
+                .get_item("throughput_retention")?
+                .extract()?;
+            Ok((
+                reference,
+                Comparison {
+                    retention,
+                    evidence,
+                },
+            ))
         },
     )
     .map_err(|error| match error {
@@ -284,7 +305,11 @@ fn choose_working_frontier<'py>(
     })?;
     let accepted = match choice.cached.as_ref().or_else(|| choice.comparisons.last()) {
         Some(accepted) => accepted.copy()?,
-        None => return Err(PyRuntimeError::new_err("Rust working frontier missing accepted evidence")),
+        None => {
+            return Err(PyRuntimeError::new_err(
+                "Rust working frontier missing accepted evidence",
+            ))
+        }
     };
     accepted.set_item("comparisons", choice.comparisons)?;
     Ok((choice.beam, choice.pipeline, accepted))
@@ -352,21 +377,37 @@ type ProfileRejections = Vec<(String, String)>;
 
 fn profile_measurements(rows: Vec<InputMeasurement>) -> Vec<Measurement> {
     rows.into_iter()
-        .map(|(profile, parents, seconds_by_rank, correctness_passed, memory_admitted, throttled)| {
-            Measurement {
+        .map(
+            |(
                 profile,
                 parents,
                 seconds_by_rank,
                 correctness_passed,
                 memory_admitted,
                 throttled,
-            }
-        })
+            )| {
+                Measurement {
+                    profile,
+                    parents,
+                    seconds_by_rank,
+                    correctness_passed,
+                    memory_admitted,
+                    throttled,
+                }
+            },
+        )
         .collect()
 }
 
 fn profile_estimate(row: Estimate) -> ProfileEstimate {
-    (row.profile, row.median, row.low, row.high, row.relative_mad, row.repeats)
+    (
+        row.profile,
+        row.median,
+        row.low,
+        row.high,
+        row.relative_mad,
+        row.repeats,
+    )
 }
 
 #[pyfunction]
@@ -390,9 +431,12 @@ fn select_public_profile(
     min_improvement: f64,
 ) -> PyResult<(ProfileEstimate, ProfileRejections)> {
     py.allow_threads(|| {
-        let (estimate, rejected) =
-            select_calibration_compatible(&profile_measurements(samples), baseline, min_improvement)
-                .map_err(PyValueError::new_err)?;
+        let (estimate, rejected) = select_calibration_compatible(
+            &profile_measurements(samples),
+            baseline,
+            min_improvement,
+        )
+        .map_err(PyValueError::new_err)?;
         Ok((profile_estimate(estimate), rejected))
     })
 }
