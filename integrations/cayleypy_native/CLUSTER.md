@@ -86,10 +86,17 @@ The `inputs` object maps `BEAM_PUZZLE_INFO_JSON`, `BEAM_TEST_CSV` and
 `BEAM_START_STATE_FILE` and `BEAM_TARGET_STATE_FILE`. The optional
 `environment` object sets common string-valued `BEAM_*` controls for a solve.
 Pass start and target overrides as files. For the native repair and benchmark
-modes, use the raw command interface. Stage the same immutable runner and model
-paths on every node. The scheduler owns device placement and NCCL transport.
-This job version verifies the declared files. It currently uses one common
-runner digest and does not enumerate or hash all files inside a weight directory.
+modes, use the raw command interface. The scheduler owns device placement and
+NCCL transport.
+
+Provide `weights` and, when used, `blend` model bindings. Each has an absolute
+`directory` and a `files` array of artifact descriptors with relative paths.
+The list covers every file in that staged directory. Use regular files and
+directories inside the tree. Ensemble members use paths relative to their blend
+directory. Rust validates the local files and sets the native weight and blend
+paths from the verified directories. Stage all bindings at the same paths on
+each node and keep the files immutable through native loading. This job version
+uses one common runner digest.
 
 Rust checks each local copy and waits for all declared ranks to agree before
 starting any native process. Admission and the search share the same timeout.

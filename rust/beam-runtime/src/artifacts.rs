@@ -31,7 +31,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Artifact {
     pub path: PathBuf,
@@ -40,6 +40,10 @@ pub struct Artifact {
 }
 impl Artifact {
     pub fn verify(&self) -> Result<()> {
+        self.verify_at(&self.path)
+    }
+
+    pub(crate) fn verify_at(&self, path: &Path) -> Result<()> {
         if self.sha256.len() != 64
             || !self
                 .sha256
@@ -48,14 +52,14 @@ impl Artifact {
         {
             return Err(Error::Message("invalid artifact SHA256".into()));
         }
-        let metadata = fs::metadata(&self.path)?;
+        let metadata = fs::metadata(path)?;
         if !metadata.is_file()
             || self.bytes.is_some_and(|size| size != metadata.len())
-            || sha256_file(&self.path)? != self.sha256
+            || sha256_file(path)? != self.sha256
         {
             return Err(Error::Message(format!(
                 "artifact changed: {}",
-                self.path.display()
+                path.display()
             )));
         }
         Ok(())

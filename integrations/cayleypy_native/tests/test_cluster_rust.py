@@ -1067,7 +1067,10 @@ def test_installed_rust_local_rank_launcher_preserves_rank_contract_and_reaps_fa
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux scheduled permutation job")
-@pytest.mark.parametrize("mismatch", ["beam", "input", "inline-start", "missing-input"])
+@pytest.mark.parametrize("mismatch", [
+    "beam", "input", "inline-start", "missing-input",
+    "weights-bytes", "weights-override", "unlisted-model", "ensemble-escape",
+])
 def test_installed_scheduled_permutation_checks_agreement_before_launch(tmp_path, mismatch):
     from hashlib import sha256
 
@@ -1082,6 +1085,8 @@ set -eu
 printf '%s\n' "$#" "$1" "$2" "$3" "$RANK" "$WORLD_SIZE" "$LOCAL_RANK" \
     "$CUDA_VISIBLE_DEVICES" "$BEAM_B_MICRO" "$BEAM_START_STATE_FILE" >> started
 cat "$BEAM_START_STATE_FILE" >> started
+printf '%s\n' "$BEAM_WEIGHT_DIR" "$BEAM_BLEND_DIR" >> started
+cat "$BEAM_WEIGHT_DIR/input_bias.fp16" "$BEAM_BLEND_DIR/member/output_bias.fp16" >> started
 """, encoding="utf-8")
     runner.chmod(0o755)
     start = tmp_path / "start.txt"
@@ -1095,6 +1100,23 @@ cat "$BEAM_START_STATE_FILE" >> started
         fixture = tmp_path / name
         fixture.write_text("scheduler input fixture\n", encoding="utf-8")
         inputs[key] = artifact(fixture)
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    weight = weights / "input_bias.fp16"
+    weight.write_bytes(b"base\n")
+    blend = tmp_path / "blend"
+    member = blend / "member"
+    member.mkdir(parents=True)
+    blend_weight = member / "output_bias.fp16"
+    blend_weight.write_bytes(b"head\n")
+    ensemble = blend / "ensemble.json"
+    ensemble.write_text(json.dumps({"models": [{"weights_dir": "member"}]}), encoding="utf-8")
+
+    def model_directory(directory, *paths):
+        return {"directory": str(directory), "files": [
+            dict(artifact(path), path=path.relative_to(directory).as_posix()) for path in paths
+        ]}
+
     job = {
         "version": 1,
         "world_size": 2,
@@ -1102,6 +1124,8 @@ cat "$BEAM_START_STATE_FILE" >> started
         "forward_depth": 7,
         "beam_width": 4096,
         "runner": artifact(runner),
+        "weights": model_directory(weights, weight),
+        "blend": model_directory(blend, blend_weight, ensemble),
         "environment": {"BEAM_B_MICRO": "1234"},
         "inputs": inputs,
     }
@@ -1120,7 +1144,8 @@ cat "$BEAM_START_STATE_FILE" >> started
         def invoke(rank):
             env = dict(torch_env(rank, local_world=1),
                        TORCHELASTIC_RESTART_COUNT=str(attempt), CUDA_VISIBLE_DEVICES=str(rank),
-                       BEAM_B_MICRO="777", BEAM_START_STATE_FILE="ambient-start.txt")
+                       BEAM_B_MICRO="777", BEAM_START_STATE_FILE="ambient-start.txt",
+                       BEAM_WEIGHT_DIR="ambient-weights", BEAM_BLEND_DIR="ambient-blend")
             return subprocess.run(
                 [*launchers[rank], "--shared-dir", str(shared), "--timeout", "10",
                  "--job", str(rank_jobs[rank])],
@@ -1139,15 +1164,41 @@ cat "$BEAM_START_STATE_FILE" >> started
     elif mismatch == "inline-start":
         override = {"environment": dict(job["environment"], BEAM_START_STATE_TEXT="0 1 2")}
         message = "scheduled job cannot set environment variable BEAM_START_STATE_TEXT"
-    else:
+    elif mismatch == "missing-input":
         override = {"inputs": {key: pin for key, pin in inputs.items() if key != "BEAM_GENERATOR_PATH"}}
         message = "scheduled job requires pinned input BEAM_GENERATOR_PATH"
+    elif mismatch == "weights-bytes":
+        weight.write_bytes(b"swap\n")
+        override, message = {}, "scheduled model artifact: artifact changed"
+    elif mismatch == "weights-override":
+        override = {"environment": dict(job["environment"], BEAM_WEIGHT_DIR=str(blend))}
+        message = "scheduled job cannot set environment variable BEAM_WEIGHT_DIR"
+    elif mismatch == "unlisted-model":
+        extra = blend / "member" / "unlisted.fp16"
+        extra.write_bytes(b"unbound")
+        override, message = {}, "unlisted scheduled model file: member/unlisted.fp16"
+    else:
+        # Both manifests bind exactly the bytes on disk. The model reference,
+        # rather than the bytes or world agreement, must be rejected.
+        good_ensemble = ensemble.read_bytes()
+        ensemble.write_text(json.dumps({"models": [{"weights_dir": str(weights)}]}), encoding="utf-8")
+        good_blend = job["blend"]
+        job["blend"] = model_directory(blend, blend_weight, ensemble)
+        override, message = {}, "scheduled ensemble member must be a directory inside its pinned blend"
     rejected = launch(0, override)
     rejected_root = shared / "cluster-test" / "attempt-0"
     assert all(row.returncode != 0 for row in rejected), rejected
     assert message in (rejected_root / "FAILED").read_text(encoding="utf-8")
     assert not (rejected_root / "ADMITTED.json").exists()
     assert not list(rejected_root.glob("rank-*/started"))
+
+    if mismatch == "weights-bytes":
+        weight.write_bytes(b"base\n")
+    elif mismatch == "unlisted-model":
+        extra.unlink()
+    elif mismatch == "ensemble-escape":
+        ensemble.write_bytes(good_ensemble)
+        job["blend"] = good_blend
 
     accepted = launch(1, {})
     accepted_root = shared / "cluster-test" / "attempt-1"
@@ -1161,5 +1212,5 @@ cat "$BEAM_START_STATE_FILE" >> started
         assert settings["scheduled_job_sha256"] == digest
         assert (directory / "started").read_text(encoding="utf-8").splitlines() == [
             "3", "17", "7", "4096", str(rank), "2", "0", str(rank),
-            "1234", str(start), "1 0 2",
+            "1234", str(start), "1 0 2", str(weights), str(blend), "base", "head",
         ]

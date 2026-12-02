@@ -2,8 +2,10 @@
 
 The installed scheduler entry can pass a versioned prepared job directly to
 the Rust rank supervisor. Rust owns validation of the scheduler world size,
-the runner SHA-256, declared input files, and the common search options. Each
-rank publishes its verified job digest in its owned attempt directory. Rank
+the runner SHA-256, declared graph inputs, complete local weight and optional
+blend trees, and the common search options. The typed job supplies native
+loader paths after verification, including relative member paths for ensembles.
+Each rank publishes its verified job digest in its owned attempt directory. Rank
 zero approves only after receiving the same digest from every scheduled rank.
 Admission uses the existing error marker, cancellation signal and timeout.
 The existing one-shot CUDA runner performs the search and initializes NCCL.

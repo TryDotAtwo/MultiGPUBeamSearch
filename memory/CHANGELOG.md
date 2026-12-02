@@ -1,3 +1,8 @@
+## 2026-12-03 - Bind actual model files for prepared scheduler jobs
+
+- Require a complete pinned weight tree and support an optional pinned blend tree. Derive native loader paths from the verified local copies, bind ensemble members to their staged tree, and preserve raw-command compatibility.
+- Check same-size weight changes, unlisted model files, overrides, and an externally referenced ensemble member before either rank can launch. The retry confirms that the installed entry points pass the pinned base and blend files to the native command.
+
 ## 2026-12-03 - Agree on a prepared scheduler job before native launch
 
 - Add `cluster-rank --job` and route the installed Python scheduler entry to the Rust branch for this mode. Verify the pinned runner and declared inputs, agree on the job at rank zero, then launch the existing standalone CUDA runner.

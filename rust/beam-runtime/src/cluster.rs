@@ -1196,10 +1196,13 @@ fn run_rank(
         #[cfg(target_os = "linux")]
         let job_sha = prepared_job
             .map(|job| {
+                let timeout = request.timeout;
                 crate::cluster_job::bind(
                     &caller_dir.unwrap_or(Path::new(".")).join(job),
                     &rank,
                     &mut request,
+                    || crate::cluster_job::check_wait(&root, admission_started, timeout, cancel)
+                        .map(|_| ()),
                 )
             })
             .transpose()?;
