@@ -265,6 +265,28 @@ impl SearchSession {
         Ok(self.inner.lock().map_err(error)?.is_closed())
     }
 }
+#[cfg(target_os = "linux")]
+#[pyfunction]
+fn write_prepared_search_job(
+    py: Python<'_>,
+    path: PathBuf,
+    identity: &str,
+    launch: &str,
+    start: Vec<u8>,
+    timeout: f64,
+) -> PyResult<()> {
+    let timeout_ms = u64::try_from(search_timeout(timeout)?.as_nanos().div_ceil(1_000_000).max(1))
+        .map_err(error)?;
+    py.allow_threads(|| {
+        let identity = serde_json::from_str(identity).map_err(error)?;
+        let launch = serde_json::from_str(launch).map_err(error)?;
+        beam_runtime::prepared_job::PreparedJob::write_from_launch(
+            &path, identity, launch, start, timeout_ms,
+        )
+        .map_err(error)
+    })
+}
+
 #[pyfunction]
 #[pyo3(signature=(path,graph,start,max_steps=None))]
 fn parse_terminal(
@@ -306,5 +328,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(build_session_identity, module)?)?;
     module.add_class::<SearchSession>()?;
     module.add_function(wrap_pyfunction!(parse_terminal, module)?)?;
+    #[cfg(target_os = "linux")]
+    module.add_function(wrap_pyfunction!(write_prepared_search_job, module)?)?;
     Ok(())
 }

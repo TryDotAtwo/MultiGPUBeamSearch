@@ -205,7 +205,7 @@ def _rust_resident_available():
     return available()
 
 
-def _search_impl(original, graph, kwargs, options, mode):
+def _search_impl(original, graph, kwargs, options, mode, *, prepared_job=None):
     mode = _mode(mode)
     if 'reflect_mode' in kwargs or 'reflection_source' in kwargs:
         from .reflection import reflected_search
@@ -234,6 +234,8 @@ def _search_impl(original, graph, kwargs, options, mode):
         route, admitted_budget = resolve_permutation_admission(
             contract, options, params["max_steps"], at_goal=contract.start == contract.center
         )
+        if prepared_job is not None and route != "search":
+            raise NativeUnavailable("prepared search jobs require a noncentral start and positive max_steps")
         devices, model, runtime = (), None, None
         if route == "search":
             devices = runtime_devices(graph, options)
@@ -278,6 +280,13 @@ def _search_impl(original, graph, kwargs, options, mode):
     try:
         if session is not None:
             session._cancel_if_requested()
+        if prepared_job is not None:
+            from .backend import _run_native_once
+
+            return _run_native_once(
+                contract, model, options, params["beam_width"], params["max_steps"], run_dir, devices,
+                runtime=runtime, admitted_budget=admitted_budget, prepared_job=prepared_job,
+            )
         if route == "already_at_goal":
             outcome = NativeOutcome((), 0.0, None, run_dir, {"execution": route})
         elif route == "zero_depth_budget":
@@ -327,6 +336,38 @@ def beam_search(graph, *, backend="native", native_options=None, **kwargs):
     if not isinstance(options, NativeOptions):
         raise TypeError("native_options must be NativeOptions")
     return _search(original, graph, kwargs, options, backend)
+
+
+def prepare_search_job(graph, *, start_state, beam_width, max_steps, job_path, output_dir,
+                       predictor=None, native_options=None, use_child_scores=False):
+    """Prepare one managed local permutation search for the installed Rust CLI."""
+    from .persistent import current_session
+    from .rust_control import extension
+
+    with _LOCK:
+        options = _OPTIONS if native_options is None else native_options
+    if not isinstance(options, NativeOptions):
+        raise TypeError("native_options must be NativeOptions")
+    if current_session() is not None or options.runner_path is not None:
+        raise NativeUnavailable("prepared jobs use managed native runners outside an active NativeSession")
+    if not callable(getattr(extension(), "write_prepared_search_job", None)):
+        raise NativeUnavailable("the installed Rust runtime cannot write prepared search jobs")
+
+    job_path = Path(job_path).expanduser()
+    output_dir = Path(output_dir).expanduser()
+    for path in (job_path, output_dir):
+        if path.is_symlink() or path.exists():
+            raise FileExistsError(path)
+    job_path, output_dir = job_path.resolve(), output_dir.resolve()
+    if job_path.is_relative_to(output_dir):
+        raise ValueError("job_path must be outside the fresh output_dir")
+    if not output_dir.parent.is_dir():
+        raise FileNotFoundError(output_dir.parent)
+    return _search_impl(
+        None, graph, dict(start_state=start_state, beam_width=beam_width, max_steps=max_steps,
+                         predictor=predictor, use_child_scores=use_child_scores),
+        options, "native", prepared_job=(job_path, output_dir),
+    )
 
 
 def _make_installed_search(original, session):

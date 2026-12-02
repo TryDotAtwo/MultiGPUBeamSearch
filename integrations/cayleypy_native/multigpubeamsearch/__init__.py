@@ -14,6 +14,7 @@ _LAZY_EXPORTS = {
     "beam_search": "dispatch", "disable_native": "dispatch", "enable_native": "dispatch",
     "NativeModel": "models", "NativeEnsemble": "models",
     "PreparedNative": "preparation", "prepare_native": "preparation",
+    "prepare_search_job": "dispatch",
     "NativeBeamSearchResult": "results", "replay_path": "results",
     "resolve_move_path": "results", "save_result": "results",
     "PancakeGNN": "pancake_gnn", "NeighborConfig": "pancake_gnn",
@@ -36,7 +37,7 @@ __all__ = ["beam_search", "enable_native", "disable_native", "NativeOptions", "N
            "download_bundle", "load_graph", "read_paths", "read_states", "select_ids",
            "publish_result",
            "NativeUnavailable", "NativeBackendError", "NativeFallbackWarning",
-           "PreparedNative", "prepare_native", "setup_sources", "plan_cluster", "ClusterPlan",
+           "PreparedNative", "prepare_native", "prepare_search_job", "setup_sources", "plan_cluster", "ClusterPlan",
            "PancakeGNN", "NeighborConfig", "run_cluster_rank", "scheduler_rank"]
 
 from .persistent import NativeSession

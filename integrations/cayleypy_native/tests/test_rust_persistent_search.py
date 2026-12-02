@@ -1705,7 +1705,109 @@ def test_installed_public_managed_solve_uses_prepared_rust_job(tmp_path, monkeyp
 
 
 
+def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    import cayleypy_native
+    from multigpubeamsearch import (
+        backend, bootstrap, dispatch, local_launcher, native_library, prepare_search_job, rust_control,
+    )
+    from multigpubeamsearch.build import file_sha256, shape_contract
+
+    fixture = os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY")
+    if not fixture:
+        pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
+    assert cayleypy_native.prepare_search_job is prepare_search_job
+    entry = shutil.which("multigpubeamsearch")
+    assert entry is not None, "installed wheel must expose its public CLI"
+    library = Path(fixture).resolve()
+    worker = rust_control.worker_executable()
+    center = list(range(96))
+    start = [1, 0, *center[2:]]
+    graph = SimpleNamespace(definition=SimpleNamespace(
+        is_permutation_group=lambda: True, state_size=96, central_state=center,
+        generators_permutations=[start], generator_names=["swap"],
+    ))
+    runner = tmp_path / "standalone"
+    runner.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+    nccl = tmp_path / "libnccl.so"
+    nccl.write_bytes(b"unused NCCL fixture")
+
+    def runtime(contract, model, *args, **kwargs):
+        return backend.PreparedRuntime(
+            runner, {
+                "shape": shape_contract(contract), "backend": model.backend,
+                "inference_backend": "libtorch", "binary_sha256": file_sha256(runner),
+                "nccl": {"library": str(nccl), "library_sha256": file_sha256(nccl)},
+            }, (86,),
+        )
+
+    monkeypatch.setattr(bootstrap, "prepare_sources", lambda options: options)
+    monkeypatch.setattr(dispatch, "runtime_devices", lambda *args: (0, 1))
+    monkeypatch.setattr(dispatch, "prepare_runtime", runtime)
+    monkeypatch.setattr(native_library, "ensure_native_library", lambda *args: (
+        library, {
+            "library_sha256": file_sha256(library),
+            "specification": {"worker_sha256": file_sha256(worker)},
+        },
+    ))
+    monkeypatch.setattr(local_launcher, "run_local_ranks", lambda *args, **kwargs: pytest.fail(
+        "job preparation must not run the final search"
+    ))
+    monkeypatch.setenv("PRIVATE_TOKEN_FIXTURE", "ambient-secret")
+    monkeypatch.setenv("BEAM_PRIVATE_TOKEN_FIXTURE", "ambient-control-secret")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-second,GPU-first")
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "relative-libs")
+    options = NativeOptions(
+        cache_dir=tmp_path / "cache", autotune=False, timeout_seconds=8,
+        touch_bfs_radius=2, touch_bfs_max_entries=20, solution_mode="collect",
+        collect_extra_depths=2, max_collected_solutions=4,
+    )
+    job_path, output_dir = tmp_path / "emitted-job.json", tmp_path / "result"
+    request = dict(start_state=start, beam_width=64, max_steps=5, native_options=options,
+                   job_path=job_path, output_dir=output_dir)
+    assert prepare_search_job(graph, **request) == job_path
+    assert not output_dir.exists()
+    encoded = job_path.read_text(encoding="utf-8")
+    job = json.loads(encoded)
+    assert job["version"] == 1 and job["requested_beam"] == 64
+    assert job["identity"]["beam_width"] == 64 and job["identity"]["max_steps"] == 5
+    assert job["start_state"] == start and job["run_dir"] == str(output_dir)
+    assert "ambient-secret" not in encoded and "ambient-control-secret" not in encoded
+    environment = job["environment"]
+    puzzle = Path(environment["BEAM_PUZZLE_INFO_JSON"])
+    assert puzzle.is_file() and Path(environment["BEAM_TEST_CSV"]).is_file()
+    assert (Path(environment["BEAM_WEIGHT_DIR"]) / "manifest.json").is_file()
+    assert str(puzzle.parent / "relative-libs") in environment["LD_LIBRARY_PATH"].split(os.pathsep)
+    with pytest.raises(FileExistsError):
+        prepare_search_job(graph, **request)
+    assert job_path.read_text(encoding="utf-8") == encoded
+
+    command = [entry, "search", "--job", str(job_path)]
+    completed = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    assert completed.returncode == 0, completed.stderr
+    outcome = json.loads(completed.stdout)
+    assert outcome["path"] == [0]
+    assert [start[i] for i in job["identity"]["graph"]["generators"][0]] == center
+    assert outcome["effective_beam_width"] == 64
+    metadata = outcome["metadata"]
+    assert metadata["replay_valid"] and metadata["devices"] == [0, 1]
+    pids = metadata["persistent_session"]["worker_pids"]
+    assert len(pids) == len(set(pids)) == 2
+    assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
+    _assert_prepared_rank_environment(output_dir, output_dir, "GPU-second,GPU-first", "PCI_BUS_ID")
+    durable_path = output_dir / "native-outcome.json"
+    durable = durable_path.read_text(encoding="utf-8")
+    assert json.loads(durable) == outcome
+    repeated = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    assert repeated.returncode != 0
+    assert durable_path.read_text(encoding="utf-8") == durable
+
+
 def test_installed_prepared_search_cli(tmp_path, monkeypatch):
+    import shutil
     import signal
     import subprocess
     import time
@@ -1782,7 +1884,9 @@ def test_installed_prepared_search_cli(tmp_path, monkeypatch):
         "start_state": start,
         "timeout_ms": 8_000,
     }
-    command = [str(worker), "search", "--job", str(job_path)]
+    entry = shutil.which("multigpubeamsearch")
+    assert entry is not None
+    command = [entry, "search", "--job", str(job_path)]
 
     def invoke(request):
         job_path.write_text(json.dumps(request), encoding="utf-8")

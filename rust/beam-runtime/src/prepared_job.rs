@@ -7,7 +7,7 @@ use crate::{
     },
     Error, Result,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::BufReader,
@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedJob {
     version: u32,
@@ -33,7 +33,30 @@ impl PreparedJob {
         Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
     }
 
-    pub fn run(self, session: &mut SearchSession, worker: &Path) -> Result<Outcome> {
+    pub fn write_from_launch(
+        path: &Path,
+        identity: SessionIdentity,
+        launch: PreparedLaunch,
+        start_state: Vec<u8>,
+        timeout_ms: u64,
+    ) -> Result<()> {
+        let job = Self {
+            version: 1,
+            identity,
+            native_library: PathBuf::from(launch.native_library),
+            environment: launch.environment,
+            requested_beam: launch.requested_beam,
+            run_dir: launch.cwd,
+            start_state,
+            timeout_ms,
+        };
+        job.validate_limits()?;
+        job.identity.validate()?;
+        job.identity.graph.validate_start(&job.start_state)?;
+        crate::artifacts::create_json(path, &job)
+    }
+
+    fn validate_limits(&self) -> Result<()> {
         if self.version != 1 {
             return Err(Error::Message(format!(
                 "unsupported prepared search job version {}",
@@ -56,6 +79,11 @@ impl PreparedJob {
                 "prepared search needs a positive timeout and an absolute new run directory".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub fn run(self, session: &mut SearchSession, worker: &Path) -> Result<Outcome> {
+        self.validate_limits()?;
         fn executable_path(path: &Path) -> Result<String> {
             if !path.is_absolute() {
                 return Err(Error::Message(format!(

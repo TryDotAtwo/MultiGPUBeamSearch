@@ -134,8 +134,14 @@ int run_production_runner(int argc, char** argv) {
         return 7;
     }
     const char* prepared_fixture = std::getenv("MGBS_TEST_PREPARED_RESIDENT");
-    if (argc == 4 && (std::string(argv[1]) == "resident-image-fixture" || prepared_fixture)) {
-        if (prepared_fixture) {
+    const char* puzzle = std::getenv("BEAM_PUZZLE_INFO_JSON");
+    const char* input = std::getenv("BEAM_TEST_CSV");
+    const bool is_prepared = prepared_fixture || (puzzle && input);
+    if (argc == 4 && (std::string(argv[1]) == "resident-image-fixture" || is_prepared)) {
+        if (is_prepared) {
+            if (!prepared_fixture &&
+                (!std::filesystem::is_regular_file(puzzle) || !std::filesystem::is_regular_file(input)))
+                throw std::runtime_error("prepared search inputs are missing");
             if (std::string(argv[1]) != "0" || std::string(argv[2]) != "3" ||
                 std::string(argv[3]) != "64")
                 throw std::runtime_error("incorrect prepared solve command");
@@ -181,7 +187,7 @@ int run_production_runner(int argc, char** argv) {
                 control->throw_if_cancelled();
             }
             std::ofstream log(std::filesystem::path(job.directory) / ("resident-rank-" + rank + ".log"));
-            if (prepared_fixture) {
+            if (is_prepared) {
                 for (const auto* name : {"CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
                                          "BEAM_NCCL_ID_FILE"}) {
                     const char* value = std::getenv(name);

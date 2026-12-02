@@ -70,6 +70,23 @@ pub fn verify_all(artifacts: &[Artifact]) -> Result<()> {
 /// Linux rename replaces the old cache atomically. On unsupported filesystems an
 /// error leaves the previous entry intact. Temporary files have unique owners.
 pub fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    publish_json(path, value, |temp, path| fs::rename(temp, path))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn create_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    publish_json(path, value, |temp, path| {
+        fs::hard_link(temp, path)?;
+        let _ = fs::remove_file(temp);
+        Ok(())
+    })
+}
+
+fn publish_json(
+    path: &Path,
+    value: &impl Serialize,
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
@@ -89,7 +106,7 @@ pub fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
         file.write_all(b"\n")?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)?;
+        publish(&temp, path)?;
         Ok(())
     })();
     if result.is_err() {

@@ -23,6 +23,7 @@ from .options import NativeOutcome
 _RANK_KEYS = {"RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_RANK", "ROLE_RANK",
               "ROLE_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "NODE_RANK", "OMP_NUM_THREADS"}
 _NCCL_LOADER_NAME = "libnccl.so.2"
+_PREPARED_LOADER_ENV = {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LD_LIBRARY_PATH"}
 
 
 @dataclass(frozen=True)
@@ -977,7 +978,8 @@ def _fixed_solve_launch(runner, forward_depth, beam_width, pipeline=None):
 
 
 def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, devices, *,
-                     runtime=None, admitted_budget=None) -> NativeOutcome:
+                     runtime=None, admitted_budget=None, prepared_job=None) -> NativeOutcome | Path:
+    requested_beam = beam_width
     maximum_requested=type(beam_width) is str and beam_width=='max'
     if (not maximum_requested and (type(beam_width) is not int or beam_width <= 0)) or type(max_steps) is not int or max_steps < 0:
         raise NativeUnavailable("native beam_width must be positive and max_steps nonnegative integers")
@@ -1031,6 +1033,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     for acceptance_name in tuple(env):
         if acceptance_name.startswith("MGBS_ACCEPTANCE_"):
             env.pop(acceptance_name, None)
+    ambient = dict(env) if prepared_job is not None else None
     env.update(runtime_search_environment(
         puzzle, inputs, model.weights_dir, run_dir,
         effective_touch_bfs_radius, search_budget["touch_bfs_max_entries"]
@@ -1068,6 +1071,12 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         {"mode": "auto", "profile": runtime.profile, "microbatch": microbatch_metadata, "search_budget": search_budget}, indent=2
     ) + "\n", encoding="utf-8")
     inherited_ld = env.get("LD_LIBRARY_PATH", "")
+    if prepared_job is not None and inherited_ld:
+        # Startup cwd changes when the CLI claims its output directory.
+        inherited_ld = os.pathsep.join(
+            item if Path(item).is_absolute() or "$" in item else str(run_dir / item)
+            for item in inherited_ld.split(os.pathsep)
+        )
     bundle = rust_control.prepare_runtime_bundle(runtime, run_dir, inherited_ld)
     if bundle is None:
         nccl_library = snapshot_runtime_nccl(runtime, run_dir)
@@ -1291,6 +1300,21 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     # Apply search policy only after calibration: probes must not collect solutions.
     env.update(search_policy_environment(options))
     if calibrate:env['BEAM_RUNTIME_DEPTH_TIMING']='1'
+    if prepared_job is not None:
+        from .rust_resident import write_prepared_resident_job
+
+        job_path, output_dir = prepared_job
+        job_environment = {
+            name: value for name, value in env.items()
+            if name in _PREPARED_LOADER_ENV or name not in ambient
+        }
+        verify_prepared_model(model, contract)
+        return write_prepared_resident_job(
+            job_path, output_dir, args, contract=contract, model=model, options=options,
+            max_steps=max_steps, devices=devices, runtime=runtime, run_dir=run_dir,
+            env=job_environment, world=len(devices), solve_width=beam_width,
+            requested_beam=requested_beam,
+        )
     log = run_dir / "native.log"
     process_log = log
     log_metadata = {}

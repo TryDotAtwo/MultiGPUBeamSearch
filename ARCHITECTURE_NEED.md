@@ -1,3 +1,7 @@
+## Installed Rust permutation search command — 2026-12-02
+
+The strict Python preparation entry uses the ordinary graph admission, model and native build, calibration, and final solve settings. At the launch boundary it gives Rust the same resident identity and settings used by a Python session. Rust atomically publishes the existing prepared job v1. The installed console entry executes the bundled Rust binary, which reads the file, claims the fresh output directory and supervises the ranks. The preparation cache contains the inputs and calibration diagnostics. The file carries generated controls and the ambient loader settings used for the job. It targets one host and its managed CUDA runner.
+
 ## Rust-retained permutation rank launch — 2026-12-02
 
 The matching public permutation wheel sends the session identity, launch settings and admitted budget to Rust at configuration. Rust stores the prepared command and environment with the rank group. Compatible submissions supply the start state, output directory and timeout. Replacing or invalidating a configuration releases its rank group. A failed replacement leaves the session unconfigured. The legacy per-request adapter and prepared file format stay available.

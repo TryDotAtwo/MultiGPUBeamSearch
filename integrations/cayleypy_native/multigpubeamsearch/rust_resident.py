@@ -20,6 +20,79 @@ TERMINAL_FIELDS = (
 )
 
 
+def _resident_launch(
+    command, *, contract, model, options, max_steps, devices, runtime, run_dir,
+    env, world, session_identity=None, solve_width=None, requested_beam=None, output_dir=None,
+):
+    if runtime is None or len(command) != 4 or world != len(devices):
+        raise NativeBackendError("Rust resident launch has incomplete prepared inputs")
+    from .native_library import ensure_native_library
+    from .rust_control import build_session_identity, extension, options_descriptor, worker_executable
+
+    module = extension()
+    if (not hasattr(module, 'SearchSession')
+            or getattr(module, 'SEARCH_TERMINAL_RESULT_VERSION', None) != 1):
+        raise NativeUnavailable('the matching Rust runtime lacks terminal-result v1; rebuild the PyO3 module')
+    library, receipt = ensure_native_library(contract, model, options, runtime.architectures,
+        run_dir, runtime.runner, runtime.build_metadata)
+    worker = worker_executable()
+    build = dict(runtime.build_metadata, native_library_sha256=receipt['library_sha256'],
+                 rust_worker_sha256=receipt['specification']['worker_sha256'], abi_version=1)
+    rust_launch = (solve_width is not None
+                   and getattr(module, "RESIDENT_PREPARED_LAUNCH_VERSION", None) == 1)
+    effective_width = solve_width if rust_launch else int(command[3])
+    identity_options = options_descriptor(options)
+    if session_identity is not None:
+        identity_options = dict(identity_options)
+        identity_options['python_session_identity'] = session_identity
+    cuda_visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES')
+    cuda_device_order = os.environ.get('CUDA_DEVICE_ORDER')
+    identity_json = build_session_identity(
+        center=contract.center,
+        generators=contract.generators,
+        graph_hash=contract.graph_hash,
+        model_artifact_hash=model.artifact_hash,
+        model_backend=model.backend,
+        devices=devices,
+        beam_width=effective_width,
+        max_steps=max_steps,
+        runtime_build=build,
+        options=identity_options,
+        cuda_visible_devices=cuda_visible_devices,
+        cuda_device_order=cuda_device_order,
+    )
+    if identity_json is None:
+        identity = dict(graph=dict(center=contract.center, generators=contract.generators),
+            graph_hash=contract.graph_hash, model_artifact_hash=model.artifact_hash,
+            model_backend=model.backend, devices=list(devices), beam_width=effective_width,
+            max_steps=max_steps, runtime_build=build, options=identity_options,
+            cuda_visible_devices=cuda_visible_devices, cuda_device_order=cuda_device_order)
+        identity_json = json.dumps(identity)
+    cwd = str(Path(run_dir if output_dir is None else output_dir).resolve())
+    if rust_launch:
+        launch = dict(worker=str(worker), native_library=str(library),
+                      requested_beam=requested_beam, environment=env, cwd=cwd)
+    else:
+        launch = dict(command=[str(worker), *map(str, command[1:])],
+                      protocol_command=[str(worker), '--resident-protocol-info'],
+                      environment=dict(env, BEAM_NATIVE_LIBRARY=str(library)), cwd=cwd)
+    return module, identity_json, json.dumps(launch), rust_launch
+
+
+def write_prepared_resident_job(job_path, output_dir, command, *, contract, options, **prepared):
+    module, identity_json, launch_json, rust_launch = _resident_launch(
+        command, contract=contract, options=options, output_dir=output_dir, **prepared,
+    )
+    emit = getattr(module, "write_prepared_search_job", None)
+    if not rust_launch or not callable(emit):
+        raise NativeUnavailable("the installed Rust runtime cannot write prepared search jobs")
+    try:
+        emit(job_path, identity_json, launch_json, list(contract.start), options.timeout_seconds)
+    except (RuntimeError, ValueError, TypeError, OverflowError) as error:
+        raise NativeBackendError(f"could not write prepared search job: {error}") from error
+    return job_path
+
+
 class RustResidentWorkers:
     """Submit whole searches; CUDA and the rank group live outside Python."""
 
@@ -40,61 +113,13 @@ class RustResidentWorkers:
     def configure(self, command, *, contract, model, options, max_steps, devices,
                   runtime, run_dir, env, world, session_identity=None,
                   solve_width=None, requested_beam=None, admitted_budget=None):
-        if runtime is None or len(command) != 4 or world != len(devices):
-            raise NativeBackendError("Rust resident launch has incomplete prepared inputs")
-        from .native_library import ensure_native_library
-        from .rust_control import build_session_identity, extension, options_descriptor, worker_executable
-
-        module = extension()
-        if (not hasattr(module, 'SearchSession')
-                or getattr(module, 'SEARCH_TERMINAL_RESULT_VERSION', None) != 1):
-            raise NativeUnavailable('the matching Rust runtime lacks terminal-result v1; rebuild the PyO3 module')
-        library, receipt = ensure_native_library(contract, model, options, runtime.architectures,
-            run_dir, runtime.runner, runtime.build_metadata)
-        worker = worker_executable()
-        build = dict(runtime.build_metadata, native_library_sha256=receipt['library_sha256'],
-                     rust_worker_sha256=receipt['specification']['worker_sha256'], abi_version=1)
-        rust_launch = (solve_width is not None
-                       and getattr(module, "RESIDENT_PREPARED_LAUNCH_VERSION", None) == 1)
-        effective_width = solve_width if rust_launch else int(command[3])
-        identity_options = options_descriptor(options)
-        if session_identity is not None:
-            identity_options = dict(identity_options)
-            identity_options['python_session_identity'] = session_identity
-        cuda_visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES')
-        cuda_device_order = os.environ.get('CUDA_DEVICE_ORDER')
-        identity_json = build_session_identity(
-            center=contract.center,
-            generators=contract.generators,
-            graph_hash=contract.graph_hash,
-            model_artifact_hash=model.artifact_hash,
-            model_backend=model.backend,
-            devices=devices,
-            beam_width=effective_width,
-            max_steps=max_steps,
-            runtime_build=build,
-            options=identity_options,
-            cuda_visible_devices=cuda_visible_devices,
-            cuda_device_order=cuda_device_order,
+        module, identity_json, launch_json, rust_launch = _resident_launch(
+            command, contract=contract, model=model, options=options, max_steps=max_steps,
+            devices=devices, runtime=runtime, run_dir=run_dir, env=env, world=world,
+            session_identity=session_identity, solve_width=solve_width, requested_beam=requested_beam,
         )
-        if identity_json is None:
-            identity = dict(graph=dict(center=contract.center, generators=contract.generators),
-                graph_hash=contract.graph_hash, model_artifact_hash=model.artifact_hash,
-                model_backend=model.backend, devices=list(devices), beam_width=effective_width,
-                max_steps=max_steps, runtime_build=build, options=identity_options,
-                cuda_visible_devices=cuda_visible_devices, cuda_device_order=cuda_device_order)
-            identity_json = json.dumps(identity)
-        cwd = str(Path(run_dir).resolve())
-        if rust_launch:
-            launch = dict(worker=str(worker), native_library=str(library),
-                          requested_beam=requested_beam, environment=env, cwd=cwd)
-        else:
-            launch = dict(command=[str(worker), *map(str, command[1:])],
-                          protocol_command=[str(worker), '--resident-protocol-info'],
-                          environment=dict(env, BEAM_NATIVE_LIBRARY=str(library)), cwd=cwd)
         owner = self._owner if self._owner is not None else module.SearchSession()
         self._owner = owner
-        launch_json = json.dumps(launch)
         configure_resident = getattr(owner, "configure_resident_launch", None)
         self._configured = False
         self._legacy_launch = None
