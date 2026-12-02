@@ -1,3 +1,8 @@
+## 2026-12-02 - Restore the shared hosted CI gates
+
+- Apply the workspace formatting reported by hosted Rust CI.
+- Keep the installed build-fixture log in the runner's temporary directory. Save the public SM86 ABI layout before printing it. Preserve the build exit status and the existing failure diagnostics.
+
 ## 2026-12-02 - Preserve Slurm task ranks and the legacy resident contract
 
 - Use the task identities reported by Slurm when the step exports `SLURM_GTIDS`. Keep the block-position check for environments without the list. Test cyclic placement and reject conflicting or malformed lists before launching a rank.

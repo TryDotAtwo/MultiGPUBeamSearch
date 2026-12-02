@@ -275,8 +275,13 @@ fn write_prepared_search_job(
     start: Vec<u8>,
     timeout: f64,
 ) -> PyResult<()> {
-    let timeout_ms = u64::try_from(search_timeout(timeout)?.as_nanos().div_ceil(1_000_000).max(1))
-        .map_err(error)?;
+    let timeout_ms = u64::try_from(
+        search_timeout(timeout)?
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .max(1),
+    )
+    .map_err(error)?;
     py.allow_threads(|| {
         let identity = serde_json::from_str(identity).map_err(error)?;
         let launch = serde_json::from_str(launch).map_err(error)?;

@@ -268,14 +268,19 @@ jobs:
         env:
           REQUIRE_RUST_BUILD_SUPERVISOR: "1"
         run: |
-          set -o pipefail
+          set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/test_results/refactor_20261121/vast-source-archive"
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          log="$RUNNER_TEMP/mgbs-private-fingerprint-test.log"
           env -u PYTHONPATH python -m pytest -vv \
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_build.py" \
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_public_index_sort_build.py" \
             -k 'vendored_headers or native_source_bundle or native_resident_library_rebuilds_legacy_acceptance_trace or installed_rust_supervises_native_build or index_sort or index_mode' \
-            2>&1 | tee "${RUNNER_TEMP}/mgbs-private-fingerprint-test.log"
+            > "$log" 2>&1 || {
+              status=$?
+              grep -oE '^FAILED [A-Za-z0-9_./:-]+' "$log" || true
+              exit "$status"
+            }
       - name: Check Rust serde output against the shared CNOT event fixture
         if: inputs.suite != 'permutation'
         id: event_serde
@@ -784,7 +789,7 @@ jobs:
           export MGBS_ACCEPTANCE_RUN_ID="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           export MGBS_ACCEPTANCE_WHEEL_SHA256="$MGBS_WHEEL_SHA"
           python "$GITHUB_WORKSPACE/tools/verify_permutation_cuda.py" --compile-sm86 \
-            --cache-dir "$RUNNER_TEMP/mgbs-sm86-cache" | tee "$results/abi-layout.json" || {
+            --cache-dir "$RUNNER_TEMP/mgbs-sm86-cache" > "$results/abi-layout.json" || {
               status=$?
               for log in "$RUNNER_TEMP"/mgbs-sm86-cache/sm86/*.log; do
                 if [[ -f "$log" ]]; then
@@ -794,6 +799,7 @@ jobs:
               done
               exit "$status"
             }
+          cat "$results/abi-layout.json"
       - name: Upload compilation logs and ABI layout
         if: inputs.suite == 'permutation-sm86-compile' && always()
         uses: actions/upload-artifact@v4

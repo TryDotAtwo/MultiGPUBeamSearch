@@ -111,7 +111,12 @@ fn run_logged_command(
     let cancel = Arc::new(AtomicBool::new(false));
     crate::interrupt::run(py, &cancel, || {
         beam_runtime::cluster::run_logged_command(
-            &command, &cwd, &environment, timeout, &log_path, &cancel,
+            &command,
+            &cwd,
+            &environment,
+            timeout,
+            &log_path,
+            &cancel,
         )
         .map_err(cluster_error)
     })
@@ -193,7 +198,10 @@ fn run_cluster_rank_from_cwd(
     crate::interrupt::run_with_interrupted_success(
         py,
         &cancel,
-        || beam_runtime::cluster::run_from_cwd(request, &caller_dir, &cancel).map_err(cluster_error),
+        || {
+            beam_runtime::cluster::run_from_cwd(request, &caller_dir, &cancel)
+                .map_err(cluster_error)
+        },
         beam_runtime::cluster::publish_cancelled_completion,
     )
 }

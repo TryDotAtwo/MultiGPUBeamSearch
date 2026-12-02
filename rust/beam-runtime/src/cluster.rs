@@ -133,9 +133,11 @@ fn decimal(value: &str) -> Option<u64> {
 }
 
 fn number(env: &BTreeMap<String, String>, name: &str) -> Result<u64> {
-    env.get(name).and_then(|value| decimal(value)).ok_or_else(|| {
-        ClusterError::Invalid(format!("missing or invalid scheduler variable {name}"))
-    })
+    env.get(name)
+        .and_then(|value| decimal(value))
+        .ok_or_else(|| {
+            ClusterError::Invalid(format!("missing or invalid scheduler variable {name}"))
+        })
 }
 
 fn slurm_task_rank(value: &str, world: u64, local: u64, local_size: u64) -> Result<u64> {
@@ -649,7 +651,15 @@ pub fn run_logged_command(
     log_path: &Path,
     cancel: &AtomicBool,
 ) -> Result<f64> {
-    run_command_output(command, cwd, environment, timeout_seconds, log_path, None, cancel)
+    run_command_output(
+        command,
+        cwd,
+        environment,
+        timeout_seconds,
+        log_path,
+        None,
+        cancel,
+    )
 }
 
 pub(crate) fn run_command_output(
@@ -721,11 +731,13 @@ pub(crate) fn run_command_output(
                     -1
                 });
                 Err(ClusterError::Runtime(format!(
-                    "native process failed rc={code}; log={}", log_path.display()
+                    "native process failed rc={code}; log={}",
+                    log_path.display()
                 )))
             }
             None => Err(ClusterError::Runtime(format!(
-                "native process timed out after {timeout_seconds}s; log={}", log_path.display()
+                "native process timed out after {timeout_seconds}s; log={}",
+                log_path.display()
             ))),
         });
     match result {
@@ -737,10 +749,12 @@ pub(crate) fn run_command_output(
             // Keep a reaper for the group if its leader does not exit after
             // SIGKILL, for example while blocked in uninterruptible I/O.
             let (done, finished) = std::sync::mpsc::sync_channel(1);
-            let reaper = thread::Builder::new().name("beam-build-reaper".into()).spawn(move || {
-                drop(child);
-                let _ = done.send(());
-            });
+            let reaper = thread::Builder::new()
+                .name("beam-build-reaper".into())
+                .spawn(move || {
+                    drop(child);
+                    let _ = done.send(());
+                });
             if reaper.is_ok() {
                 let _ = finished.recv_timeout(Duration::from_secs(7));
             }

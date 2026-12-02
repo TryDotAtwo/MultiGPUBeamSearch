@@ -295,7 +295,12 @@ impl AdmittedSearchBudget {
         &self.budget
     }
 
-    fn check_request(&self, max_steps: u32, moves: u32, policy: &PreparedSolveOptions) -> Result<()> {
+    fn check_request(
+        &self,
+        max_steps: u32,
+        moves: u32,
+        policy: &PreparedSolveOptions,
+    ) -> Result<()> {
         if self.budget.requested_max_steps != max_steps
             || self.moves != moves
             || self.budget.configured_touch_bfs_radius != policy.touch_bfs_radius
@@ -337,7 +342,8 @@ impl PreparedLaunch {
         start: &[u8],
         admitted: Option<&AdmittedSearchBudget>,
     ) -> Result<Launch> {
-        if matches!(self.requested_beam, RequestedBeam::Exact(width) if width != identity.beam_width) {
+        if matches!(self.requested_beam, RequestedBeam::Exact(width) if width != identity.beam_width)
+        {
             return Err(Error::Message(
                 "resident final beam width differs from the requested width".into(),
             ));
@@ -598,8 +604,11 @@ impl SearchSession {
         }
         self.release()?;
         let identity = serde_json::from_str(identity)?;
-        let launch = serde_json::from_str::<PreparedLaunch>(launch)?
-            .into_launch(&identity, start, Some(admitted))?;
+        let launch = serde_json::from_str::<PreparedLaunch>(launch)?.into_launch(
+            &identity,
+            start,
+            Some(admitted),
+        )?;
         if launch.command.is_empty() {
             return Err(Error::Message(
                 "cannot retain a resident launch for an early search result".into(),
@@ -680,8 +689,8 @@ impl SearchSession {
             .environment
             .get("MGBS_ACCEPTANCE_RANK_TRACE")
             .is_some_and(|value| value == "1"))
-            .then(|| ImageDigests::from_build(&identity.runtime_build))
-            .transpose()?;
+        .then(|| ImageDigests::from_build(&identity.runtime_build))
+        .transpose()?;
         let bind_mlp_host = match (
             launch.environment.get("BEAM_MLP_GRAPH_HASH"),
             launch.environment.get("BEAM_MLP_ARTIFACT_HASH"),
