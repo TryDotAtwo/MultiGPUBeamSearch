@@ -666,6 +666,14 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
                 ],
             }
             write_report(report)
+            legacy = subprocess.run(command, cwd=root, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(legacy.stdout)["external_torchrun"], report["external_torchrun"])
+            missing_job = subprocess.run(strict, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(missing_job.returncode, 0)
+            self.assertIn("missing a valid Rust job admission digest", missing_job.stderr)
+
+            report["external_torchrun"]["scheduled_job_sha256"] = "e" * 64
+            write_report(report)
             accepted = subprocess.run(strict, cwd=root, capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(accepted.stdout)["external_torchrun"], report["external_torchrun"])
 
@@ -723,6 +731,7 @@ class VerifyCnotGpuPairTests(unittest.TestCase):
             for target, field, value, error in (
                 (None, "acceptance_run_id", "foreign", "belongs to another source"),
                 (None, "binary_sha256", "e" * 64, "differs from the prepared two-GPU runner"),
+                (None, "scheduled_job_sha256", "not-a-digest", "missing a valid Rust job admission digest"),
                 (None, "replay_valid", False, "replayed recovery evidence is invalid"),
                 (None, "rank_devices", None, "no two-rank CUDA device evidence"),
                 (1, "attempt", "foreign.common-start", "belongs to another rank or attempt"),

@@ -1,3 +1,8 @@
+## 2026-12-03 - Exercise the prepared Rust scheduler path in permutation acceptance
+
+- Keep the loaded-state mismatch in the raw command test so native admission can reject it. Route the healthy torchrun search and replay through the installed Rust job publisher and supervisor.
+- Check that both ranks report the same admitted job and launch its pinned binary. Require the admission digest when validating a new standalone external torchrun report.
+
 ## 2026-12-03 - Isolate scheduler retries for prepared permutation jobs
 
 - Isolate Slurm requeues by the exported restart count in Rust and the compatibility supervisor. Cover the same job and step IDs under attempts zero and one.

@@ -395,6 +395,10 @@ def validate_permutation_report(report, source_sha, wheel_sha, run_id, *,
         require(isinstance(runner, str) and SHA64.fullmatch(runner)
                 and runner == smoke_runs[1].get("binary_sha256"),
                 "external torchrun runner differs from the prepared two-GPU runner")
+        if require_external_torchrun or "scheduled_job_sha256" in external:
+            job_sha = external.get("scheduled_job_sha256")
+            require(isinstance(job_sha, str) and SHA64.fullmatch(job_sha),
+                    "external torchrun is missing a valid Rust job admission digest")
         path = external.get("recovered_path")
         require(
             _is_int(external.get("world_size")) and external["world_size"] == 2

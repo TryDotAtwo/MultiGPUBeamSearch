@@ -359,12 +359,14 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"
           env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_permutation_acceptance.py" -v
+          verifier_tests=(VerifyCnotGpuPairTests.test_standalone_permutation_report_cli)
           if [[ "$SUITE" == permutation ]]; then
-            env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_verify_cnot_gpu_pair.py" \
-              VerifyCnotGpuPairTests.test_receipt_binds_saturated_permutation_report_and_parity \
-              VerifyCnotGpuPairTests.test_rejects_foreign_or_incomplete_saturated_permutation_evidence \
-              VerifyCnotGpuPairTests.test_standalone_permutation_report_cli
+            verifier_tests+=(
+              VerifyCnotGpuPairTests.test_receipt_binds_saturated_permutation_report_and_parity
+              VerifyCnotGpuPairTests.test_rejects_foreign_or_incomplete_saturated_permutation_evidence
+            )
           fi
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_verify_cnot_gpu_pair.py" "${verifier_tests[@]}"
           if [[ "$SUITE" == permutation ]]; then
             bundle="$RUNNER_TEMP/mgbs-permutation-wheel-bundle"
             mkdir "$bundle"
@@ -376,7 +378,7 @@ jobs:
               "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --fixture-only
           else
             env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/verify_permutation_cuda.py" --fixture-only \
-              --cache-dir "$RUNNER_TEMP/mgbs-permutation-fixtures"
+              --external-torchrun --cache-dir "$RUNNER_TEMP/mgbs-permutation-fixtures"
           fi
       - name: Upload the tested standalone permutation wheel
         if: inputs.suite == 'permutation' && steps.permutation_acceptance_cpu.outcome == 'success'

@@ -7,7 +7,6 @@ import subprocess
 import sys
 
 from multigpubeamsearch.backend import child_environment, runtime_search_environment
-from multigpubeamsearch.build import file_sha256
 from multigpubeamsearch.rust_control import parse_search_terminal
 from permutation_acceptance import read_torchrun_device, validate_torchrun_devices
 
@@ -27,7 +26,7 @@ os.execv(command[0], command)
 """
 
 
-def _launch(root, name, runner, environment, exact_distance, alternate_start):
+def _launch(root, name, environment, worker_args, *, prepared_runner=None):
     shared = root / "runs"
     status_dir = root / (name + "-status")
     attempt = shared / name / "attempt-0"
@@ -35,18 +34,24 @@ def _launch(root, name, runner, environment, exact_distance, alternate_start):
         "timeout", "--signal=TERM", "--kill-after=10s", "100s",
         sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
         "--nproc-per-node=2", "--max-restarts=0", "-m", "multigpubeamsearch.cluster_worker",
-        "--engine", "rust", "--shared-dir", str(shared), "--run-id", name,
-        "--timeout", "65", "--", sys.executable, "-c", _START_SHIM,
-        "" if alternate_start is None else json.dumps(alternate_start),
-        *runner, "0", str(exact_distance), str(_BEAM),
+        "--shared-dir", str(shared), "--run-id", name, "--timeout", "65", *worker_args,
     ]
-    env = dict(environment, BEAM_RANK_STATUS_DIR=str(status_dir))
     launcher_log = root / (name + "-torchrun.log")
     with launcher_log.open("wb") as output:
-        result = subprocess.run(launch, cwd=root, env=env, stdout=output,
+        result = subprocess.run(launch, cwd=root, env=environment, stdout=output,
                                 stderr=subprocess.STDOUT, check=False)
     if result.returncode in (124, 137):
-        raise AssertionError(f"{name}: deadline expired; logs: {root}")
+        raise AssertionError(f"{name}: deadline expired; logs: {launcher_log}")
+    admitted = attempt / "ADMITTED.json"
+    job_sha = None
+    if prepared_runner is not None:
+        if result.returncode or (attempt / "FAILED").exists():
+            raise AssertionError(f"{name}: prepared torchrun recovery failed; logs: {launcher_log}")
+        job_sha = json.loads(admitted.read_text())
+        if not isinstance(job_sha, str) or len(job_sha) != 64:
+            raise AssertionError(f"{name}: invalid Rust job admission: {admitted}")
+    elif admitted.exists():
+        raise AssertionError(f"{name}: the native rejection must use the raw command path")
     logs = []
     for rank in range(_WORLD):
         directory = attempt / f"rank-{rank}"
@@ -55,15 +60,42 @@ def _launch(root, name, runner, environment, exact_distance, alternate_start):
                      manifest.get("local_rank"), manifest.get("local_world_size"))
         if placement != (rank, _WORLD, rank, _WORLD):
             raise AssertionError(f"{name}: wrong placement for rank {rank}: {placement}")
+        if prepared_runner is not None and (
+            manifest.get("scheduled_job_sha256") != job_sha
+            or manifest["argv"][0] != prepared_runner
+        ):
+            raise AssertionError(f"{name}: rank {rank} did not launch the admitted runner")
         path = directory / "native.log"
         logs.append((path, path.read_text(encoding="utf-8", errors="replace").splitlines()))
-    return result.returncode, attempt / "FAILED", status_dir, logs
+    return result.returncode, attempt / "FAILED", status_dir, logs, job_sha
 
 
-def verify_torchrun(root, runner, environment, contract, exact_distance, *, device_attempt=None):
-    """Reject rank 1's different start, then finish the same search in a new world."""
+def _prepare_job(root, spec, expected_binary):
+    spec_path = root / "search-paths.json"
+    job = root / "search-job.json"
+    spec_path.write_text(json.dumps(spec))
+    cli = Path(sys.executable).with_name("multigpubeamsearch")
+    result = subprocess.run(
+        [str(cli), "cluster-prepare", "--spec", str(spec_path), "--output", str(job)],
+        cwd=root, capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode:
+        raise AssertionError(f"could not prepare the installed torchrun job: {result.stderr}")
+    runner = json.loads(job.read_text())["runner"]
+    if expected_binary is not None and runner["sha256"] != expected_binary:
+        raise AssertionError("external torchrun runner does not match the prepared build")
+    return job, runner["path"]
+
+
+def verify_torchrun(root, spec, environment, contract, *,
+                    device_attempt=None, expected_binary=None):
+    """Reject rank 1's different start, then use the prepared job and replay."""
     root = root.resolve()
     root.mkdir()
+    job, runner = _prepare_job(root, dict(spec, environment=dict(
+        spec["environment"], BEAM_RANK_STATUS_DIR=str(root / "common-start-status"),
+    )), expected_binary)
+    exact_distance = spec["forward_depth"]
     alternate = next(
         child for generator in contract.generators
         if (child := tuple(contract.start[source] for source in generator))
@@ -71,8 +103,14 @@ def verify_torchrun(root, runner, environment, contract, exact_distance, *, devi
     )
     if sorted(alternate) != sorted(contract.start):
         raise AssertionError("the mismatched start is not a legal state")
-    rejected, failed, status, logs = _launch(
-        root, "mismatched-start", runner, environment, exact_distance, alternate)
+    raw_env = dict(environment)
+    raw_env.update(spec["environment"])
+    raw_env.update(spec["inputs"], BEAM_WEIGHT_DIR=spec["weights"],
+                   BEAM_RANK_STATUS_DIR=str(root / "mismatched-start-status"))
+    rejected, failed, status, logs, _ = _launch(root, "mismatched-start", raw_env, [
+        "--engine", "rust", "--", sys.executable, "-c", _START_SHIM,
+        json.dumps(alternate), runner, str(spec["puzzle_id"]), str(exact_distance), str(_BEAM),
+    ])
     rejected_lines = [line for _, lines in logs for line in lines]
     if (rejected == 0 or not failed.is_file() or not failed.read_text().strip()
             or _REJECT not in rejected_lines or list(status.glob("rank-*.json"))
@@ -82,10 +120,9 @@ def verify_torchrun(root, runner, environment, contract, exact_distance, *, devi
     healthy_env = dict(environment)
     if device_attempt is not None:
         healthy_env["MGBS_ACCEPTANCE_CLUSTER_ATTEMPT"] = device_attempt
-    recovered, failed, status, logs = _launch(
-        root, "common-start", runner, healthy_env, exact_distance, None)
-    if recovered != 0 or failed.exists():
-        raise AssertionError(f"healthy torchrun recovery failed; logs: {root}")
+    _, _, status, logs, job_sha = _launch(
+        root, "common-start", healthy_env, ["--job", str(job)], prepared_runner=runner,
+    )
     terminals, rank_devices = [], []
     for rank, (path, lines) in enumerate(logs):
         communicator = (
@@ -121,6 +158,7 @@ def verify_torchrun(root, runner, environment, contract, exact_distance, *, devi
         "rejected_stage": "cluster_admission",
         "different_start_rank": 1,
         "recovered_ranks": [0, 1],
+        "scheduled_job_sha256": job_sha,
         "effective_beam_width": beam,
         "recovered_path": list(path),
         "replay_valid": True,
@@ -133,31 +171,38 @@ def verify_torchrun(root, runner, environment, contract, exact_distance, *, devi
 
 def physical_torchrun(root, prepared, contract, exact_distance, *, identity=None):
     """Reuse the first two-device public launch's verified files."""
-    source = Path(prepared["run_dir"])
+    source = Path(prepared["run_dir"]).resolve()
     env = child_environment((0, 1), root)
-    env.update(runtime_search_environment(
+    runtime = runtime_search_environment(
         source / "puzzle_info.json", source / "test.csv", source / "weights", root,
         0, 1048576,
-    ))
+    )
+    inputs = {key: runtime.pop(key) for key in (
+        "BEAM_GENERATOR_PATH", "BEAM_PUZZLE_INFO_JSON", "BEAM_TEST_CSV",
+    )}
+    weights = runtime.pop("BEAM_WEIGHT_DIR")
     for key in ("BEAM_HISTORY_DIR", "BEAM_HISTORY_DISK_PATH"):
-        env.pop(key)
+        runtime.pop(key)
     profile = json.loads((source / "runtime-config.json").read_text())
-    env["BEAM_B_MICRO"] = str(profile["microbatch"]["configured_row_budget"])
+    runtime["BEAM_B_MICRO"] = str(profile["microbatch"]["configured_row_budget"])
+    if prepared["build"]["inference_backend"] == "libtorch":
+        runtime["BEAM_STREAM1_EXECUTOR"] = "libtorch_eager"
+
     inherited = env.get("LD_LIBRARY_PATH")
     env["LD_LIBRARY_PATH"] = str(source / "runtime-libs") + (
         os.pathsep + inherited if inherited else "")
-    if prepared["build"]["inference_backend"] == "libtorch":
-        env["BEAM_STREAM1_EXECUTOR"] = "libtorch_eager"
-    runner = source / "production_runner"
     env.pop("MGBS_ACCEPTANCE_CLUSTER_ATTEMPT", None)
+    spec = {
+        "version": 1, "world_size": _WORLD, "puzzle_id": 0, "forward_depth": exact_distance,
+        "beam_width": _BEAM, "runner": str(source / "production_runner"), "weights": weights,
+        "inputs": inputs, "environment": runtime,
+    }
     if identity is None:
-        return verify_torchrun(root, [str(runner)], env, contract, exact_distance)
+        return verify_torchrun(root, spec, env, contract)
 
-    digest = file_sha256(runner)
-    if digest != prepared["build"]["binary_sha256"]:
-        raise AssertionError("external torchrun runner does not match the prepared build")
+    digest = prepared["build"]["binary_sha256"]
     proof = verify_torchrun(
-        root, [str(runner)], env, contract, exact_distance,
+        root, spec, env, contract, expected_binary=digest,
         device_attempt=identity["acceptance_run_id"] + ".common-start",
     )
     return dict(proof, **identity, binary_sha256=digest)
@@ -179,6 +224,7 @@ assert puzzle == 0 and os.environ["BEAM_CLUSTER_LAUNCH"] == "1"
 assert os.environ["WORLD_SIZE"] == os.environ["LOCAL_WORLD_SIZE"] == "2"
 assert os.environ["LOCAL_RANK"] == str(rank)
 assert Path(os.environ["BEAM_GENERATOR_PATH"]).is_file()
+assert os.environ["BEAM_B_MICRO"] == "12"
 assert (Path(os.environ["BEAM_WEIGHT_DIR"]) / "manifest.json").is_file()
 assert Path(os.environ["LD_LIBRARY_PATH"].split(os.pathsep)[0]).name == "runtime-libs"
 with open(os.environ["BEAM_TEST_CSV"], newline="") as stream:
