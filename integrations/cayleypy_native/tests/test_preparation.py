@@ -81,7 +81,7 @@ def test_prepare_creates_owned_pinned_snapshot_without_search_or_patch(configure
 
 @pytest.mark.parametrize("pipeline_phase", [
     None, "component_calibrated", "calibrated_batch_legacy", "calibrated_batch_error",
-    "diagnostic_only", "downstream_failure", "fatal_admission",
+    "diagnostic_only", "capacity_rust", "capacity_legacy", "downstream_failure", "fatal_admission",
     "maximum", "maximum_cached", "maximum_cached_legacy", "maximum_working_failure",
     "bundle_legacy", "bundle_nccl_mismatch", "bundle_runner_mismatch", "bundle_results_link",
     "bundle_runner_collision", "terminal_legacy",
@@ -210,6 +210,27 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
     }
     rust_admissions = []
     diagnostic_runs = []
+    real_capacity = pipeline_phase in ("capacity_rust", "capacity_legacy")
+    if real_capacity:
+        import torch
+
+        discover = getattr(runtime_extension, "discover_public_capacity", None)
+        if not callable(discover):
+            if os.environ.get("REQUIRE_RUST_FIXED_PREPARATION") == "1":
+                pytest.fail("installed wheel lacks Rust capacity discovery")
+            pytest.skip("installed Rust capacity discovery required")
+        if pipeline_phase == "capacity_legacy":
+            monkeypatch.delattr(runtime_extension, "discover_public_capacity")
+        else:
+            def unexpected_capacity_fallback(*args):
+                pytest.fail("installed Rust capacity discovery fell back to Python")
+            monkeypatch.setattr(maximum_beam, "_discover_capacity_python", unexpected_capacity_fallback)
+        monkeypatch.setenv("MGBS_TEST_CAPACITY_SEARCH", "1")
+        monkeypatch.setenv("BEAM_STREAM4_BATCH_ALIGNMENT", "2")
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties",
+            lambda device: SimpleNamespace(total_memory=(136, 200)[device]),
+        )
     if actual_admission:
         native_admit = getattr(runtime_extension, 'admit_public_inference', None)
         if not callable(native_admit):
@@ -309,8 +330,30 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
             "    assert sys.argv[1:] == ['0', '1', '1024', '2', str(rank)]\n"
             "    batch = int(os.environ['BEAM_ENSEMBLE_INFERENCE_MICRO'])\n"
             "    assert int(os.environ['BEAM_B_MICRO']) == 3 * batch\n"
-            "    assert int(os.environ['BEAM_ENSEMBLE_RESERVE_BYTES']) == (512 << 20) + batch\n"
+            "    capacity = os.environ.get('MGBS_TEST_CAPACITY_SEARCH') == '1'\n"
+            "    if not capacity:\n"
+            "        assert int(os.environ['BEAM_ENSEMBLE_RESERVE_BYTES']) == (512 << 20) + batch\n"
             "    print(json.dumps(dict(ready=True, rank=rank, component_protocol='persistent-exact-capacity-v1')), flush=True)\n"
+            "    if capacity:\n"
+            "        with (root / f'queries-{rank}.jsonl').open('w') as queries:\n"
+            "            for line in sys.stdin:\n"
+            "                request = json.loads(line)\n"
+            "                beam, env = request['beam'], request['environment']\n"
+            "                shards = int(env['BEAM_SHARD_COUNT'])\n"
+            "                assert env == dict(BEAM_SHARD_COUNT=str(shards), BEAM_B_MICRO='3',\n"
+            "                    BEAM_STREAM3_RING_SLOTS='2', BEAM_STREAM4_ACTIVE_SORT_SLOTS='1',\n"
+            "                    BEAM_STREAM4_BATCH_CANDIDATES='16')\n"
+            "                assert beam % (4 * shards) == 0\n"
+            "                print(json.dumps([shards, beam]), file=queries)\n"
+            "                if rank == 1 and beam > {1: 8, 2: 16, 3: 12, 4: 0}[shards]:\n"
+            "                    row = dict(capacity_rejected=True, reason='fixture exact memory limit')\n"
+            "                else:\n"
+            "                    row = dict(admitted=True, plan=dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=beam,\n"
+            "                        BEAM_WIDTH_ALIGNMENT=4*shards, WORLD_SIZE=2, LOCAL_RANK=rank, B_MICRO=3,\n"
+            "                        SHARD_COUNT=shards, STREAM4_BATCH_ALIGNMENT=2,\n"
+            "                        estimated_required_device_bytes=beam, gpu_budget_bytes=17))\n"
+            "                print(json.dumps(row), flush=True)\n"
+            "        sys.exit(0)\n"
             "    for line in sys.stdin:\n"
             "        request = json.loads(line)\n"
             "        assert request['beam'] == 11\n"
@@ -423,6 +466,8 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
         search_options = replace(search_options, autotune=True, calibration_discover_capacity=not maximum,
                                  report_calibration=False)
         metadata["calibration_binary_name"] = "stream1_native_mlp_benchmark"
+        if real_capacity:
+            metadata["plan_calibration_protocol"] = "json-session-v1"
         identity = dict.fromkeys((
             "graph", "models", "inference_backend", "runner", "probe", "gpu_uuids", "torch",
             "cuda", "precision", "topology_sha256", "hardware_sha256",
@@ -511,7 +556,8 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
 
         monkeypatch.setattr(autotune, "tune_inference", measure)
         monkeypatch.setattr(maximum_beam, "capacity_seed", lambda data: data)
-        monkeypatch.setattr(maximum_beam, "discover_capacity", probe_capacity)
+        if not real_capacity:
+            monkeypatch.setattr(maximum_beam, "discover_capacity", probe_capacity)
         if not actual_admission:
             monkeypatch.setattr(inference_admission, "admit_inference", admit)
         monkeypatch.setattr(pipeline_autotune, "tune_downstream", pipeline)
@@ -677,8 +723,24 @@ def test_installed_public_prepared_runner_uses_rust_local_supervisor(
                 ]
             else:
                 assert capacity["execution_width_changed"] is False
-                assert capacity["effective_beam"] == 23
+                assert capacity["effective_beam"] == (16 if real_capacity else 23)
                 assert capacity["requested_execution_beam"] == 11
+                if real_capacity:
+                    report = json.loads((run_directory / "maximum-beam.json").read_text())
+                    assert report["effective_beam"] == report["memory_ceiling"]["effective_beam"] == 16
+                    assert report["profile"]["BEAM_SHARD_COUNT"] == "2"
+                    assert report["search_complete"] is True
+                    assert report["full_step_verified"] is False
+                    assert report["probes"] == 5
+                    assert report["rejected"] == [{
+                        "shards": 4, "reason": "no frontier admitted within the search budget",
+                    }]
+                    assert [plan["LOCAL_RANK"] for plan in report["plans"]] == [0, 1]
+                    for rank in range(2):
+                        trace = run_directory / "capacity-session" / f"queries-{rank}.jsonl"
+                        assert [json.loads(line) for line in trace.read_text().splitlines()] == [
+                            [1, 8], [1, 12], [2, 8], [2, 16], [3, 12], [4, 16],
+                        ]
             assert microbatch["configured_row_budget"] == expected_rows
             assert microbatch["derived_parent_batch"] == expected_rows // contract.move_count
             assert microbatch["derived_candidates_per_slot"] == (9 if selected else 6)

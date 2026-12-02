@@ -315,7 +315,19 @@ fn choose_working_frontier<'py>(
     Ok((choice.beam, choice.pipeline, accepted))
 }
 
+#[pyfunction]
+fn discover_public_capacity(py: Python<'_>, request: &str, seconds: f64) -> PyResult<String> {
+    let request =
+        serde_json::from_str(request).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let timeout = duration(seconds)?;
+    py.allow_threads(move || {
+        let result = beam_runtime::maximum_beam::discover_public(request, timeout).map_err(error)?;
+        serde_json::to_string(&result).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(discover_public_capacity, module)?)?;
     module.add("WORKING_FRONTIER_VERSION", 1)?;
     module.add_function(wrap_pyfunction!(choose_working_frontier, module)?)?;
     module.add("MAXIMUM_REFINEMENT_VERSION", 1)?;
