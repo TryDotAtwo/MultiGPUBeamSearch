@@ -87,6 +87,7 @@ struct CpuCandidateHistory {
         std::filesystem::path path;
         HistoryStorageLocation location = HistoryStorageLocation::None;
         std::uint64_t offset_entries = 0;
+        cudaEvent_t copy_start = nullptr;
         cudaEvent_t copy_done = nullptr;
         bool copy_pending = false;
         bool free = true;
@@ -172,7 +173,8 @@ struct CpuCandidateHistory {
         std::uint64_t history_ram_budget_bytes = 0,
         std::uint64_t history_disk_budget_bytes = 0,
         const std::filesystem::path& history_disk_path = {},
-        bool request_compact_gpu_history = false) {
+        bool request_compact_gpu_history = false,
+        bool profile_copy = false) {
         if (copy_stream != nullptr) {
             throw std::runtime_error("candidate history already initialized");
         }
@@ -332,7 +334,9 @@ struct CpuCandidateHistory {
                 BEAM_CUDA_CHECK(cudaHostAlloc(
                     &slot.host, host_bytes, cudaHostAllocPortable));
             }
-            BEAM_CUDA_CHECK(cudaEventCreateWithFlags(&slot.copy_done, cudaEventDisableTiming));
+            if (profile_copy) BEAM_CUDA_CHECK(cudaEventCreate(&slot.copy_start));
+            BEAM_CUDA_CHECK(cudaEventCreateWithFlags(
+                &slot.copy_done, profile_copy ? cudaEventDefault : cudaEventDisableTiming));
         }
     }
 
@@ -619,6 +623,13 @@ struct CpuCandidateHistory {
                     const cudaError_t status = wait_all ? cudaEventSynchronize(slot.copy_done) : cudaEventQuery(slot.copy_done);
                     if (status == cudaSuccess) {
                         slot.copy_pending = false;
+                        if (slot.copy_start != nullptr) {
+                            float elapsed_ms = 0.0F;
+                            BEAM_CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, slot.copy_start, slot.copy_done));
+                            std::cout << "history_d2h depth=" << slot.depth_index
+                                      << " bytes=" << static_cast<std::uint64_t>(slot.count) * gpu_entry_bytes()
+                                      << " ms=" << elapsed_ms << '\n';
+                        }
                         const CandidateHistoryMode selected_mode = mode;
                         const std::filesystem::path path = slot.path;
                         const HistoryInput host{
@@ -786,6 +797,10 @@ struct CpuCandidateHistory {
         for(auto& slot : slots) if(slot.writer.valid()) slot.writer.wait();
         for(auto& job : prune_jobs) if(job.worker.valid()) job.worker.wait();
         for (Slot& slot : slots) {
+            if (slot.copy_start != nullptr) {
+                cudaEventDestroy(slot.copy_start);
+                slot.copy_start = nullptr;
+            }
             if (slot.copy_done != nullptr) {
                 cudaEventDestroy(slot.copy_done);
                 slot.copy_done = nullptr;

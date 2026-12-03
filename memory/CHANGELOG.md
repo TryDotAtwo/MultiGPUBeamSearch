@@ -2,7 +2,7 @@
 
 - Added opt-in `BEAM_COMPACT_HISTORY=1` for the CUDA production runner. At final scatter, it writes one 32-bit backpointer to the child's history slot. The record preserves an 18-bit parent index, 4 bits each for source rank and Stream 3 owner, and 6 bits for the move. Larger profiles, full-candidate diagnostics and the Rust v1 history callback use the wide format.
 - GPU history staging and pinned D2H use 4 instead of 32 bytes per entry. Final history exchange keeps its existing wire ABI. The host writer decodes into the existing 16-byte stored history entries and disk format.
-- The two-/four-rank `history_step` fixture uses the same scorer, stream routing and placement for both variants. It checks every child against an independent replay and measures full depth, finalization and D2H. Physical performance is pending.
+- The two-/four-rank `history_step` fixture uses the same scorer, stream routing and placement for both variants. It checks every child against an independent replay and measures full depth, finalization and D2H. The production runner also emits per-depth finalization wall time and pinned copy duration/bytes under `BEAM_PROFILE_HISTORY_COPY=1`. Physical performance is pending.
 
 ## 2026-11-30 - Optional lossless Stream5 wire records
 

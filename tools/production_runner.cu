@@ -4470,6 +4470,7 @@ int run_production_runner(int argc, char** argv) {
         history_disk_root.empty()
             ? std::filesystem::path{}
             : history_disk_root / ("rank_" + std::to_string(rank) + "_history_static_arena.bin");
+    const bool profile_history = env_u32("BEAM_PROFILE_HISTORY_COPY", 0) != 0;
     bool compact_history = env_u32("BEAM_COMPACT_HISTORY", 0) != 0 &&
         predict_stats.verbose == 0 &&
         HistoryBackpointer32::supports(plan.frontier_states, world_size, MOVE_COUNT);
@@ -4487,7 +4488,8 @@ int run_production_runner(int argc, char** argv) {
         history_ram_budget_per_rank,
         history_disk_budget_per_rank,
         history_disk_path,
-        compact_history);
+        compact_history,
+        profile_history);
     if (world_size > 1U) {
         history.prune_enabled = false;
     }
@@ -5066,10 +5068,12 @@ int run_production_runner(int argc, char** argv) {
 
         CpuCandidateHistory::Slot& history_slot = history.acquire_slot();
         auto* wide_history = history.compact_gpu_history ? nullptr : static_cast<CandidateMeta*>(history_slot.host);
-        FinalHistoryCopyOptions history_options{};
+        FinalHistoryCopyOptions history_options{nullptr, history_slot.copy_start};
         if (history.compact_gpu_history) {
             history_options.compact_host = static_cast<std::uint32_t*>(history_slot.host);
         }
+        const auto final_start = profile_history ? std::chrono::steady_clock::now() :
+                                                   std::chrono::steady_clock::time_point{};
         const FinalizeDepthState final_state = finalize_depth_single_gpu(
             plan,
             memory,
@@ -5091,6 +5095,10 @@ int run_production_runner(int argc, char** argv) {
             state.final_clean_counts.empty() ? nullptr : &state.final_clean_counts,
             history_options);
 #endif
+        if (profile_history) {
+            const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - final_start);
+            std::cout << "history_finalize depth=" << depth << " ms=" << elapsed.count() << '\n';
+        }
 #if BEAM_DEBUG_PATH_TRACE
         if (tracked_solution.enabled) {
             BEAM_CUDA_CHECK(cudaEventSynchronize(history_slot.copy_done));
