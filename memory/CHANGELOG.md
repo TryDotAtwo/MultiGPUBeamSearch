@@ -1,3 +1,8 @@
+## 2026-12-03 - Check cancellation during scheduled model admission
+
+- Check rank cancellation and the existing admission deadline between reads of each pinned model, input, and runner file. Bound shared failure polling to the existing admission cadence during a file read.
+- Keep the original rank failure reason and pin formats. Hash and parse the same ensemble manifest bytes. Exercise cancellation within one multi-block weight, followed by successful verification of the same pin.
+
 ## 2026-12-03 - Admit Pancake GNN backbones in Rust
 
 - Stream the exported TorchScript backbone through the shared Rust file reader and check its checksum and aggregate artifact digest. Preserve graph admission, Torch export, file pin order and compatibility with existing artifacts.

@@ -17,26 +17,42 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 }
 
 fn hash_file(path: &Path) -> Result<(u64, String)> {
-    let mut file = File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(Error::Message(format!(
+    hash_file_checked(path, || Ok(()), std::convert::identity, |_| {})
+}
+
+pub(crate) fn hash_file_checked<E>(
+    path: &Path,
+    mut check: impl FnMut() -> std::result::Result<(), E>,
+    artifact_error: impl Fn(Error) -> E,
+    mut on_chunk: impl FnMut(&[u8]),
+) -> std::result::Result<(u64, String), E> {
+    let io_error = |error| artifact_error(Error::Io(error));
+    let mut file = File::open(path).map_err(&io_error)?;
+    if !file.metadata().map_err(&io_error)?.is_file() {
+        return Err(artifact_error(Error::Message(format!(
             "artifact is not a regular file: {}",
             path.display()
-        )));
+        ))));
     }
     let mut buffer = vec![0u8; 64 << 10];
     let mut hash = Sha256::new();
     let mut size = 0;
     loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-        size += n as u64;
+        check()?;
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_error(error)),
+        };
+        let chunk = &buffer[..count];
+        hash.update(chunk);
+        on_chunk(chunk);
+        size += count as u64;
     }
     Ok((size, format!("{:x}", hash.finalize())))
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Artifact {
@@ -60,23 +76,34 @@ impl Artifact {
     }
 
     pub(crate) fn verify_at(&self, path: &Path) -> Result<()> {
+        self.verify_at_checked(path, || Ok(()), std::convert::identity)
+    }
+
+    pub(crate) fn verify_at_checked<E>(
+        &self,
+        path: &Path,
+        check: impl FnMut() -> std::result::Result<(), E>,
+        artifact_error: impl Fn(Error) -> E,
+    ) -> std::result::Result<(), E> {
         if self.sha256.len() != 64
             || !self
                 .sha256
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         {
-            return Err(Error::Message("invalid artifact SHA256".into()));
+            return Err(artifact_error(Error::Message(
+                "invalid artifact SHA256".into(),
+            )));
         }
-        let metadata = fs::metadata(path)?;
+        let metadata = fs::metadata(path).map_err(|error| artifact_error(Error::Io(error)))?;
         if !metadata.is_file()
             || self.bytes.is_some_and(|size| size != metadata.len())
-            || sha256_file(path)? != self.sha256
+            || hash_file_checked(path, check, &artifact_error, |_| {})?.1 != self.sha256
         {
-            return Err(Error::Message(format!(
+            return Err(artifact_error(Error::Message(format!(
                 "artifact changed: {}",
                 path.display()
-            )));
+            ))));
         }
         Ok(())
     }

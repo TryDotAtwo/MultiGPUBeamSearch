@@ -266,6 +266,11 @@ jobs:
           REQUIRE_RUST_CLUSTER: "1"
         run: |
           set -euo pipefail
+          log="$GITHUB_WORKSPACE/test_results/refactor_20261122/rust-session/scheduled-model-cancellation.log"
+          mkdir -p "$(dirname "$log")"
+          cargo test --locked -p beam-runtime --lib \
+            cluster_job::tests::scheduled_weight_verification_can_cancel_between_reads -- --exact \
+            2>&1 | tee "$log"
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"
           env -u PYTHONPATH REQUIRE_RUST_CLUSTER=1 python -m pytest -q \
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_cluster_worker.py" \
@@ -631,6 +636,7 @@ jobs:
           name: rust-session-plan-reuse-${{ github.run_id }}
           path: |
             ${{ github.workspace }}/test_results/refactor_20261122/rust-session/installed-plan-reuse.log
+            ${{ github.workspace }}/test_results/refactor_20261122/rust-session/scheduled-model-cancellation.log
             ${{ runner.temp }}/mgbs-permutation-fixtures/permutation-cache/torchrun-fixture/*-torchrun.log
             ${{ runner.temp }}/mgbs-permutation-fixtures/permutation-cache/torchrun-fixture/runs/*/attempt-0/FAILED
             ${{ runner.temp }}/mgbs-permutation-fixtures/permutation-cache/torchrun-fixture/runs/*/attempt-0/rank-*/native.log

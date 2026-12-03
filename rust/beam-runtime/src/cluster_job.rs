@@ -1,10 +1,11 @@
 //! Common job agreement before a scheduler-managed CUDA child is started.
 use crate::{
-    artifacts::{create_json, sha256_bytes, Artifact},
+    artifacts::{create_json, hash_file_checked, sha256_bytes, Artifact},
     cluster::{resolve_scheduler_path, ClusterError, Request, ScheduledRank, MAX_WORLD_SIZE},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs::{self, File},
     io,
@@ -124,11 +125,22 @@ fn relative_model_path(path: &Path) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
-fn verify_ensemble(pin: &Artifact, path: &Path) -> Result<()> {
-    let bytes = fs::read(path)?;
-    if pin.bytes.is_some_and(|size| size != bytes.len() as u64)
-        || sha256_bytes(&bytes) != pin.sha256
-    {
+fn verify_ensemble(
+    pin: &Artifact,
+    path: &Path,
+    read_check: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    let mut bytes = Vec::new();
+    let (size, hash) = hash_file_checked(
+        path,
+        read_check,
+        |error| match error {
+            crate::Error::Io(error) => ClusterError::Io(error),
+            error => ClusterError::Runtime(error.to_string()),
+        },
+        |chunk| bytes.extend_from_slice(chunk),
+    )?;
+    if pin.bytes.is_some_and(|expected| expected != size) || hash != pin.sha256 {
         return Err(ClusterError::Runtime(format!(
             "scheduled model artifact changed: {}",
             path.display()
@@ -213,6 +225,7 @@ impl ModelDirectory {
         root: &Path,
         ensemble: Option<&Path>,
         check: &impl Fn() -> Result<()>,
+        read_check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
         let mut remaining: BTreeMap<_, _> = self
             .files
@@ -227,9 +240,9 @@ impl ModelDirectory {
                 ))
             })?;
             if ensemble == Some(relative.as_path()) {
-                verify_ensemble(pin, &path)
+                verify_ensemble(pin, &path, read_check)
             } else {
-                pin.verify_at(&path).map_err(|error| {
+                pin.verify_at_checked(&path, read_check, |error| {
                     ClusterError::Runtime(format!("scheduled model artifact: {error}"))
                 })
             }
@@ -445,24 +458,26 @@ pub fn prepare(spec: &Path, output: &Path, caller_dir: &Path) -> Result<()> {
         .map_err(|error| ClusterError::Runtime(format!("write scheduled job: {error}")))
 }
 
-fn verify(artifact: &Artifact) -> Result<()> {
+fn verify(artifact: &Artifact, read_check: &impl Fn() -> Result<()>) -> Result<()> {
     if !artifact.path.is_absolute() {
         return Err(ClusterError::Invalid(format!(
             "scheduled job needs an absolute artifact path: {}",
             artifact.path.display()
         )));
     }
-    artifact
-        .verify()
-        .map_err(|error| ClusterError::Runtime(format!("scheduled job artifact: {error}")))
+    artifact.verify_at_checked(&artifact.path, read_check, |error| {
+        ClusterError::Runtime(format!("scheduled job artifact: {error}"))
+    })
 }
 
 pub(super) fn bind(
     path: &Path,
     rank: &ScheduledRank,
     request: &mut Request,
-    check: impl Fn() -> Result<()>,
+    admission: &AdmissionCheckpoint<'_>,
 ) -> Result<String> {
+    let check = || admission.check();
+    let read_check = || admission.check_during_read();
     check()?;
     let mut job: Job<Artifact, ModelDirectory> = serde_json::from_reader(open_job(path)?)?;
     job.validate()?;
@@ -474,7 +489,7 @@ pub(super) fn bind(
     }
     for artifact in job.inputs.values() {
         check()?;
-        verify(artifact)?;
+        verify(artifact, &read_check)?;
     }
     let weights = job.weights.prepare()?;
     let blend = job.blend.as_mut().map(ModelDirectory::prepare).transpose()?;
@@ -482,20 +497,25 @@ pub(super) fn bind(
         let ensemble = Path::new("ensemble.json");
         if let Ok(nested) = weights.strip_prefix(path) {
             model.require_subtree(nested, &job.weights)?;
-            model.verify(path, Some(ensemble), &check)?;
+            model.verify(path, Some(ensemble), &check, &read_check)?;
         } else if let Ok(nested) = path.strip_prefix(&weights) {
             job.weights.require_subtree(nested, model)?;
-            job.weights
-                .verify(&weights, Some(&nested.join(ensemble)), &check)?;
+            job.weights.verify(
+                &weights,
+                Some(&nested.join(ensemble)),
+                &check,
+                &read_check,
+            )?;
         } else {
-            job.weights.verify(&weights, None, &check)?;
-            model.verify(path, Some(ensemble), &check)?;
+            job.weights.verify(&weights, None, &check, &read_check)?;
+            model.verify(path, Some(ensemble), &check, &read_check)?;
         }
     } else {
-        job.weights.verify(&weights, None, &check)?;
+        job.weights.verify(&weights, None, &check, &read_check)?;
     }
     check()?;
-    verify(&job.runner)?;
+    verify(&job.runner, &read_check)?;
+    check()?;
     let digest = sha256_bytes(&serde_json::to_vec(&job)?);
     // The scheduler owns placement, loader and transport variables. A typed
     // job must not pick up different ambient search controls on each node.
@@ -531,7 +551,50 @@ pub(super) fn bind(
     Ok(digest)
 }
 
-pub(super) fn check_wait(
+pub(super) struct AdmissionCheckpoint<'a> {
+    root: &'a Path,
+    started: Instant,
+    timeout: f64,
+    cancel: &'a AtomicBool,
+    last_peer_check: Cell<Instant>,
+}
+
+impl<'a> AdmissionCheckpoint<'a> {
+    pub(super) fn new(
+        root: &'a Path,
+        started: Instant,
+        timeout: f64,
+        cancel: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            root,
+            started,
+            timeout,
+            cancel,
+            last_peer_check: Cell::new(started),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        self.last_peer_check.set(Instant::now());
+        check_wait(self.root, self.started, self.timeout, self.cancel).map(|_| ())
+    }
+
+    fn check_during_read(&self) -> Result<()> {
+        // Inspect FAILED on the same cadence as admission waits. Local
+        // cancellation and deadline can interrupt the next block immediately.
+        let now = Instant::now();
+        if self.cancel.load(Ordering::Acquire)
+            || now.duration_since(self.started).as_secs_f64() >= self.timeout
+            || now.duration_since(self.last_peer_check.get()) >= Duration::from_millis(20)
+        {
+            self.check()?;
+        }
+        Ok(())
+    }
+}
+
+fn check_wait(
     root: &Path,
     started: Instant,
     timeout: f64,
@@ -609,4 +672,75 @@ pub(super) fn admit(
     }
     check_wait(root, started, timeout, cancel)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_weight_verification_can_cancel_between_reads() {
+        struct TestDirectory(PathBuf);
+
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "beam-scheduled-weight-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let directory = TestDirectory(root);
+        let relative = Path::new("weight.fp16");
+        let path = directory.0.join(relative);
+        fs::write(&path, vec![42_u8; 256 << 10]).unwrap();
+        let mut pin = Artifact::capture(path).unwrap();
+        pin.path = relative.to_path_buf();
+        let model = ModelDirectory {
+            directory: directory.0.clone(),
+            files: vec![pin],
+        };
+
+        let cancelled = AtomicBool::new(false);
+        let checkpoint = AdmissionCheckpoint::new(&directory.0, Instant::now(), 60.0, &cancelled);
+        let read_checks = Cell::new(0);
+        let error = model
+            .verify(
+                &directory.0,
+                None,
+                &|| checkpoint.check(),
+                &|| {
+                    read_checks.set(read_checks.get() + 1);
+                    if read_checks.get() == 2 {
+                        // The first chunk was hashed. A second check occurs
+                        // inside this file before any more bytes are read.
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    checkpoint.check_during_read()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClusterError::Runtime(ref message) if message == "native rank cancelled"
+        ));
+        assert_eq!(read_checks.get(), 2);
+
+        cancelled.store(false, Ordering::Release);
+        model
+            .verify(
+                &directory.0,
+                None,
+                &|| checkpoint.check(),
+                &|| checkpoint.check_during_read(),
+            )
+            .unwrap();
+    }
 }
