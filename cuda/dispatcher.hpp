@@ -90,7 +90,7 @@ struct DispatcherCollective {
     // Present only for the permutation birth-placement mode. Owned by the
     // rank runner and shared by the finalization control collectives.
     std::uint32_t* final_placement_control = nullptr;
-    std::vector<std::uint32_t> final_node_ids;
+    std::vector<std::uint32_t> final_node_ids{};
 };
 
 enum class DepthDispatchStopStage : std::uint8_t {
