@@ -348,7 +348,10 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(qualify_public_inference, module)?)?;
     module.add_function(wrap_pyfunction!(estimate_public_profile, module)?)?;
     module.add_function(wrap_pyfunction!(select_public_profile, module)?)?;
-    module.add_function(wrap_pyfunction!(select_public_component_candidates, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        select_public_component_candidates,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(refine_public_full_frontier, module)?)?;
     module.add_function(wrap_pyfunction!(select_profile, module)?)?;
     module.add_function(wrap_pyfunction!(rank_frontier_counts, module)?)?;
@@ -601,7 +604,12 @@ fn select_profile(
     })
 }
 
-type ComponentShortlist = (Vec<usize>, Vec<(usize, &'static str)>, &'static str, Option<f64>);
+type ComponentShortlist = (
+    Vec<usize>,
+    Vec<(usize, &'static str)>,
+    &'static str,
+    Option<f64>,
+);
 
 #[pyfunction]
 fn select_public_component_candidates(
@@ -612,7 +620,11 @@ fn select_public_component_candidates(
     sort: f64,
 ) -> ComponentShortlist {
     let shortlist = beam_core::profile_policy::select_public_component_candidates(
-        &candidates, baseline_flush, inference, downstream, sort,
+        &candidates,
+        baseline_flush,
+        inference,
+        downstream,
+        sort,
     );
     (
         shortlist.selected,
@@ -622,9 +634,13 @@ fn select_public_component_candidates(
     )
 }
 
-
 type FrontierRound = (Vec<InputMeasurement>, usize, usize, usize, bool);
-type FrontierSelection = (ProfileEstimate, ProfileRejections, Vec<String>, &'static str);
+type FrontierSelection = (
+    ProfileEstimate,
+    ProfileRejections,
+    Vec<String>,
+    &'static str,
+);
 
 #[pyfunction]
 #[pyo3(signature = (samples, prior_stop, max_rounds, round))]

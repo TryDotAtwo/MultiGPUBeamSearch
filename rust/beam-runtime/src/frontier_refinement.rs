@@ -49,7 +49,7 @@ pub fn refine<E>(
     mut round: impl FnMut(usize, &str) -> Result<Round, E>,
     error: impl Fn(String) -> E,
 ) -> Result<Selection, E> {
-    let select = |samples: &[Measurement], baseline| {
+    let select = |samples: &[Measurement], baseline: &str| {
         select_calibration_compatible(samples, baseline, 0.02).map_err(&error)
     };
     let (mut winner, mut rejected) = select(&samples, "baseline")?;
