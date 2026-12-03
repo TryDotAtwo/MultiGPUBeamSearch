@@ -96,8 +96,15 @@ export CUDA_HOME=/usr/local/cuda-12.8 CUDACXX=/usr/local/cuda-12.8/bin/nvcc
 export PYTHONPATH="$PWD/source/integrations/cayleypy_native:$PWD/source"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=4
 export NCCL_SOCKET_IFNAME=lo NCCL_DEBUG=WARN
-python -m pip install --disable-pip-version-check torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
-python -m pip install --disable-pip-version-check cayleypy
+for attempt in 1 2 3; do
+  if python -m pip --timeout 150 --retries 6 install --disable-pip-version-check torch==2.7.1 \
+      --index-url https://download.pytorch.org/whl/cu128; then
+    break
+  fi
+  test "$attempt" != 3
+  sleep 15
+done
+python -m pip --timeout 120 --retries 6 install --disable-pip-version-check cayleypy==0.2.0
 if ! python -u source/tools/benchmark_history_cube555.py "$PWD"; then
   find cache/runs -type f \( -name 'cmake-build.log' -o -name 'cmake-configure.log' -o -name 'stderr.log' \) \
     -exec grep -iEH 'error:|undefined reference|cannot find|exception|NCCL warn|fault|failed|killed' {} + \

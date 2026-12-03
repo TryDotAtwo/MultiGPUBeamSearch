@@ -34,12 +34,11 @@ jobs:
       VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
       GH_TOKEN: ${{ github.token }}
       VAST_HISTORY_REAL_ONLY: '1'
-      PREVIOUS_BUILD_DIAGNOSIS_RUN: '47108510788'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compare the trained Cube555 scorer on eight GPUs
+      - name: Compare trained Cube555 history formats with download retries
         run: python3 tools/benchmark_history_vast.py
       - name: Verify the temporary lease was released
         if: always()
