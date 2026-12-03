@@ -16,6 +16,7 @@ pub mod device_selection;
 mod downstream_full;
 pub mod downstream_job;
 pub mod frontier_job;
+pub mod frontier_refinement;
 mod frontier_native;
 pub mod history;
 pub mod inference;

@@ -1,3 +1,8 @@
+## 2026-12-03 - Drive full-frontier refinement rounds in Rust
+
+- Select the next measured center and stop in Rust for the public full-frontier option. Preserve the global and per-round comparisons, exact frontier widths and existing reports.
+- Exercise two refinement rounds through the installed wheel and compare the selected profile, tested cohort and stop reason with the compatibility path.
+
 ## 2026-12-03 - Deliver the staged permutation wheel over SSH
 
 - Send the tested archive to a fresh guest directory, verify its digest before execution and keep bounded diagnostics on success and failure. Validate physical results with the existing source, wheel, rank and run checks.

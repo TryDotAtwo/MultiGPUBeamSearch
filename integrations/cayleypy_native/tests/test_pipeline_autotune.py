@@ -489,7 +489,22 @@ def test_native_scalar_inference_parent_batch_maps_to_child_row_budget(tmp_path,
 
 def test_full_refinement_uses_measured_winner_and_stops(tmp_path,monkeypatch):
     from multigpubeamsearch import component_autotune,adaptive_profiles,pipeline_cache
+    from multigpubeamsearch.calibration_session import _rust_probe_runtime
     from multigpubeamsearch.calibration_stats import Measurement
+
+    native = _rust_probe_runtime()
+    refine = getattr(native, 'refine_public_full_frontier', None)
+    if os.environ.get('REQUIRE_RUST_PUBLIC_CALIBRATION_STATS'):
+        assert callable(refine), 'installed wheel lacks the Rust full-frontier controller'
+    dispatched = []
+    if callable(refine):
+        def observe(samples, prior_stop, max_rounds, round):
+            def observed_round(index, winner):
+                dispatched.append((index, winner))
+                return round(index, winner)
+            return refine(samples, prior_stop, max_rounds, observed_round)
+        monkeypatch.setattr(native, 'refine_public_full_frontier', observe)
+
     centers=[];measured=[]
     plan=dict(frontier_state_capacity=4097,GLOBAL_BEAM_WIDTH_EFFECTIVE=4097,
         SHARD_COUNT=4,STREAM3_RING_SLOTS=2,STREAM4_ACTIVE_SORT_SLOTS=1,
@@ -501,7 +516,7 @@ def test_full_refinement_uses_measured_winner_and_stops(tmp_path,monkeypatch):
         def measure_components(self,*a,**kw):return [{}]
         def measure(self,env,plans):
             batch=int(env['BEAM_STREAM4_BATCH_CANDIDATES']);measured.append(batch)
-            return [Measurement('x',4097,({1024:10,2048:8,3072:6,4096:6.01}[batch],),True,True)]*5
+            return [Measurement('x',4097,({1024:10.0,2048:8.0,3072:6.0,4096:6.01}[batch],),True,True)]*5
     def components(probe,session,plans,baseline,candidates,**kw):
         env=dict(baseline,BEAM_STREAM4_BATCH_CANDIDATES='2048')
         rows=[dict(name='baseline',environment=baseline,plans=plans,estimate={'downstream_service_work_seconds':2}),
@@ -519,16 +534,30 @@ def test_full_refinement_uses_measured_winner_and_stops(tmp_path,monkeypatch):
     monkeypatch.setattr(adaptive_profiles,'context',lambda *a:{})
     monkeypatch.setattr(adaptive_profiles,'proposals',neighbors)
     monkeypatch.setattr(pipeline_cache,'cache_identity',lambda *a,**kw:None)
-    result=module.tune_downstream(SimpleNamespace(move_count=3),SimpleNamespace(backend='ensemble'),
-        SimpleNamespace(build_metadata={'shape':{'storage_len':32},'component_calibration_protocol':'exact-capacity-v1'}),
-        SimpleNamespace(calibration_pipeline_seconds=600,calibration_full_frontier=True,
-            calibration_frontier_max_states=None,calibration_max_batch=256),[0],4097,tmp_path,{},'runner',
-        {'parent_batch':256,'phase':'inference_verified','estimate':{'low':.001,'median':.001}})
-    assert centers==[2048,3072]
-    assert measured==[1024,2048,3072,4096]
-    assert result['environment']['BEAM_STREAM4_BATCH_CANDIDATES']=='3072'
-    assert result['adaptive_search']['stop_reason']=='no_statistically_separated_gain'
-    assert len(result['full_tested'])==4
+    def execute(path):
+        centers.clear()
+        measured.clear()
+        path.mkdir()
+        result=module.tune_downstream(SimpleNamespace(move_count=3),SimpleNamespace(backend='ensemble'),
+            SimpleNamespace(build_metadata={'shape':{'storage_len':32},'component_calibration_protocol':'exact-capacity-v1'}),
+            SimpleNamespace(calibration_pipeline_seconds=600,calibration_full_frontier=True,
+                calibration_frontier_max_states=None,calibration_max_batch=256),[0],4097,path,{},'runner',
+            {'parent_batch':256,'phase':'inference_verified','estimate':{'low':.001,'median':.001}})
+        assert centers==[2048,3072]
+        assert measured==[1024,2048,3072,4096]
+        assert result['environment']['BEAM_STREAM4_BATCH_CANDIDATES']=='3072'
+        assert result['adaptive_search']['stop_reason']=='no_statistically_separated_gain'
+        assert len(result['full_tested'])==4
+        return result
+
+    result = execute(tmp_path / 'installed')
+    if callable(refine):
+        assert dispatched == [(0, 'coarse'), (1, 'fine-1-batch')]
+        with monkeypatch.context() as legacy:
+            legacy.delattr(native, 'refine_public_full_frontier')
+            compared = execute(tmp_path / 'older-wheel')
+        assert result == compared
+        assert dispatched == [(0, 'coarse'), (1, 'fine-1-batch')]
 
 
 def test_cached_full_profile_is_reused_before_expensive_verification_budget(tmp_path,monkeypatch):

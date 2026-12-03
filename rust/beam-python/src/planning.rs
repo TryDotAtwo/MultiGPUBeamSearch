@@ -349,6 +349,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(estimate_public_profile, module)?)?;
     module.add_function(wrap_pyfunction!(select_public_profile, module)?)?;
     module.add_function(wrap_pyfunction!(select_public_component_candidates, module)?)?;
+    module.add_function(wrap_pyfunction!(refine_public_full_frontier, module)?)?;
     module.add_function(wrap_pyfunction!(select_profile, module)?)?;
     module.add_function(wrap_pyfunction!(rank_frontier_counts, module)?)?;
     module.add_function(wrap_pyfunction!(validate_rank_plans_json, module)?)?;
@@ -619,6 +620,51 @@ fn select_public_component_candidates(
         shortlist.regime,
         shortlist.pressure_ratio,
     )
+}
+
+
+type FrontierRound = (Vec<InputMeasurement>, usize, usize, usize, bool);
+type FrontierSelection = (ProfileEstimate, ProfileRejections, Vec<String>, &'static str);
+
+#[pyfunction]
+#[pyo3(signature = (samples, prior_stop, max_rounds, round))]
+fn refine_public_full_frontier(
+    samples: Vec<InputMeasurement>,
+    prior_stop: Option<&str>,
+    max_rounds: usize,
+    round: &Bound<'_, PyAny>,
+) -> PyResult<FrontierSelection> {
+    use beam_runtime::frontier_refinement::{self, Round, Stop};
+
+    let prior_stop = match prior_stop {
+        None => None,
+        Some("time_budget") => Some(Stop::TimeBudget),
+        Some("coarse_measurement_failed") => Some(Stop::CoarseMeasurementFailed),
+        Some(_) => return Err(PyValueError::new_err("invalid full-frontier coarse stop")),
+    };
+    let result = frontier_refinement::refine(
+        profile_measurements(samples),
+        prior_stop,
+        max_rounds,
+        |index, profile| {
+            let (rows, proposed, admitted, measured, out_of_time): FrontierRound =
+                round.call1((index, profile))?.extract()?;
+            Ok(Round {
+                samples: profile_measurements(rows),
+                proposed,
+                admitted,
+                measured,
+                out_of_time,
+            })
+        },
+        PyValueError::new_err,
+    )?;
+    Ok((
+        profile_estimate(result.winner),
+        result.rejected,
+        result.round_winners,
+        result.stop.as_str(),
+    ))
 }
 
 #[pyfunction]

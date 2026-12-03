@@ -11,6 +11,48 @@ from .pipeline_profiles import tune_pipeline, rank_frontier_counts
 from .errors import NativeBackendError
 
 
+def _refine_full_frontier(samples, prior_stop, max_rounds, measure_round):
+    from .calibration_session import _rust_probe_runtime
+    from .calibration_stats import Estimate, _native_measurements, select
+
+    driver = getattr(_rust_probe_runtime(), 'refine_public_full_frontier', None)
+    if callable(driver):
+        coarse = _native_measurements(samples)
+        if coarse is not None:
+            def observe_round(index, center):
+                measured, proposed, admitted, full_tested, out_of_time = measure_round(index, center)
+                rows = _native_measurements(measured)
+                if rows is None:
+                    raise NativeBackendError('invalid native full-frontier measurements')
+                return rows, proposed, admitted, full_tested, out_of_time
+
+            winner, rejected, round_winners, reason = driver(coarse, prior_stop, max_rounds, observe_round)
+            return Estimate(*winner), dict(rejected), round_winners, reason
+
+    # Compatibility wheels keep the existing refinement rules.
+    winner, rejected = select(samples, baseline='baseline', min_improvement=.02)
+    stop = prior_stop
+    if winner.profile == 'baseline' and stop is None:
+        stop = 'no_statistically_separated_gain'
+    round_winners = []
+    for index in range(max_rounds):
+        if stop is not None:
+            break
+        previous = winner.profile
+        _, proposed, admitted, full_tested, out_of_time = measure_round(index, previous)
+        winner, rejected = select(samples, baseline='baseline', min_improvement=.02)
+        round_winners.append(winner.profile)
+        if out_of_time:
+            stop = 'time_budget'
+        elif admitted and not full_tested:
+            stop = 'no_valid_neighbor_measurements'
+        elif not proposed or not admitted:
+            stop = 'no_new_admissible_neighbors'
+        elif select(samples, baseline=previous, min_improvement=.02)[0].profile == previous:
+            stop = 'no_statistically_separated_gain'
+    return winner, rejected, round_winners, stop or 'round_limit'
+
+
 def tune_downstream(contract, model, runtime, options, devices, beam_width,
                     run_dir, environment, runner, inference, *, planning_session=None):
     if planning_session is not None:
@@ -164,7 +206,6 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         (directory/'selection.json').write_text(json.dumps(data,indent=2))
         if options.calibration_full_frontier:
             from dataclasses import replace
-            from .calibration_stats import select
             # Component timings propose the finite grid. Only full-depth times
             # select its winner, at every width (including widths above 1M).
             from .profile_heuristics import full_challengers
@@ -197,22 +238,22 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 samples.extend(measured);completed.append(row)
                 search_trace['coarse_full_tested'].append(row['name'])
             eligible=completed
-            winner,rejections=select(samples,baseline='baseline',min_improvement=.02)
-            if winner.profile=='baseline' and search_trace['stop_reason'] is None:
-                search_trace['stop_reason']='no_statistically_separated_gain'
             seen={adaptive.key(r['environment']) for r in data['tested'] if 'environment' in r}
             from .component_autotune import service_envelope
-            for round_index in range(adaptive.MAX_ROUNDS):
-                if search_trace['stop_reason'] is not None:break
-                center=next(r for r in eligible if r['name']==winner.profile)
+
+            def measure_round(round_index, profile):
+                center=next(r for r in eligible if r['name']==profile)
                 proposed,trace=adaptive.proposals(shape,center['environment'],adaptive_context,
                     fine=True,round_index=round_index,ring_limit=ring_pool_limit(environment),seen=seen)
-                trace.update(center=winner.profile,tested=[],full_tested=[])
+                trace.update(center=profile,tested=[],full_tested=[])
                 search_trace['rounds'].append(trace)
-                fine_rows=[]
+                fine_rows = []
+                out_of_time = False
+                measurements = []
                 for name,env in proposed:
                     if time.monotonic()>=deadline:
-                        search_trace['stop_reason']='time_budget';break
+                        out_of_time = True
+                        break
                     name=f'fine-{round_index+1}-'+name
                     seen.add(adaptive.key(env))
                     try:
@@ -227,27 +268,27 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                         fine_rows.append(row);data['tested'].append(row);trace['tested'].append(name)
                     except ValueError as error:
                         data['tested'].append(dict(name=name,rejected=str(error)))
-                previous=winner.profile
                 for row in adaptive.shortlist(fine_rows,baseline=False,count=adaptive.FULL_PER_ROUND):
                     if time.monotonic()>=deadline:
-                        search_trace['stop_reason']='time_budget';break
+                        out_of_time = True
+                        break
                     try:
                         measured=[replace(r,profile=row['name']) for r in actual.measure(row['environment'],row['plans'])]
                     except ValueError as error:
                         trace.setdefault('full_rejected',[]).append(dict(name=row['name'],reason=str(error)))
                         continue
-                    samples.extend(measured);eligible.append(row);trace['full_tested'].append(row['name'])
-                winner,rejections=select(samples,baseline='baseline',min_improvement=.02)
-                trace['winner']=winner.profile
-                if search_trace['stop_reason']=='time_budget':break
-                if fine_rows and not trace['full_tested']:
-                    search_trace['stop_reason']='no_valid_neighbor_measurements';break
-                if not proposed or not fine_rows:
-                    search_trace['stop_reason']='no_new_admissible_neighbors';break
-                local_winner,_=select(samples,baseline=previous,min_improvement=.02)
-                if local_winner.profile==previous:
-                    search_trace['stop_reason']='no_statistically_separated_gain';break
-            if search_trace['stop_reason'] is None:search_trace['stop_reason']='round_limit'
+                    measurements.extend(measured)
+                    eligible.append(row)
+                    trace['full_tested'].append(row['name'])
+
+                samples.extend(measurements)
+                return measurements, len(proposed), len(fine_rows), len(trace['full_tested']), out_of_time
+
+            winner, rejections, round_winners, reason = _refine_full_frontier(
+                samples, search_trace['stop_reason'], adaptive.MAX_ROUNDS, measure_round)
+            search_trace['stop_reason'] = reason
+            for trace, profile in zip(search_trace['rounds'], round_winners, strict=True):
+                trace['winner'] = profile
             search_trace['search_complete']=search_trace['stop_reason'] in {
                 'round_limit','no_new_admissible_neighbors','no_statistically_separated_gain'}
             search_trace['scope']='best statistically separated measured profile in bounded hardware-derived domain'
