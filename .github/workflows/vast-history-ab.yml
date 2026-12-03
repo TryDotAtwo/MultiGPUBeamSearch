@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compare trained Cube555 history formats with download retries
+      - name: Compare trained Cube555 using the launcher-reported rank logs
         run: python3 tools/benchmark_history_vast.py
       - name: Verify the temporary lease was released
         if: always()

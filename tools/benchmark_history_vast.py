@@ -310,6 +310,8 @@ def run():
             if record["real_exit"]:
                 print("\n".join(model_lines[-30:]), flush=True)
             for line in model_lines:
+                if line.startswith(("CUBE555_SEARCH ", "CUBE555_TRIAL ")):
+                    print(line, flush=True)
                 if line.startswith("CUBE555_AB_SUMMARY "):
                     save(OUT / "cube555-ab.json", json.loads(line.split(" ", 1)[1]))
                     print(line, flush=True)

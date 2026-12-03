@@ -17,10 +17,18 @@ PUZZLE = 1020
 DEPTH = 14
 
 
-def read_depths(run, expected_width):
+def read_depths(metadata, expected_width, trial):
+    streams = {int(path.parent.name): path for item in metadata["worker_streams"]
+               if (path := Path(item)).name == "stdout.log"}
+    if not metadata["worker_logs_complete"] or set(streams) != set(range(WORLD)):
+        raise RuntimeError("Native launcher did not report one stdout stream per GPU")
     samples = []
-    for rank in range(WORLD):
-        output = (run / "worker-logs" / str(rank) / "stdout.log").read_text(errors="replace")
+    for rank, path in sorted(streams.items()):
+        output = path.read_text(errors="replace")
+        for line in output.splitlines():
+            if line.startswith(("runtime_depth_", "history_finalize ", "history_d2h ",
+                                "candidate_history_gpu_record_bytes=")):
+                print("CUBE555_RANK", trial, expected_width, rank, line)
         frontiers = {int(depth): int(size) for depth, size in re.findall(
             r"^runtime_depth_start=(\d+) frontier_size=(\d+)", output, re.M)}
         depth_ms = {int(depth): 1000 * float(seconds) for depth, seconds in re.findall(
@@ -72,13 +80,16 @@ def main(root):
     backend.child_environment = experiment_env
     trials = {0: [], 1: []}
     identity = set()
-    for history_mode in (0, 1, 1, 0):
+    for trial, history_mode in enumerate((0, 1, 1, 0), start=1):
         result = beam.beam_search(graph, native_options=options, start_state=start, predictor=predictor,
                                   beam_width=WIDTH, max_steps=DEPTH, beam_mode="simple",
                                   use_child_scores=True, return_path=True)
         meta = result.native_metadata
         identity.add((meta["graph_hash"], meta["model_hash"], meta["effective_beam_width"], tuple(meta["devices"])))
-        sample = read_depths(Path(meta["run_dir"]), 4 if history_mode else 32)
+        print("CUBE555_SEARCH", json.dumps({"trial": trial, "compact": history_mode,
+                                             "wall_seconds": meta["elapsed_seconds"],
+                                             "status": meta["status"], "replay_valid": meta["replay_valid"]}), flush=True)
+        sample = read_depths(meta, 4 if history_mode else 32, trial)
         trials[history_mode].append(sample)
         print("CUBE555_TRIAL", json.dumps({"compact": history_mode, "wall_seconds": meta["elapsed_seconds"],
                                            "status": meta["status"], "replay_valid": meta["replay_valid"],
