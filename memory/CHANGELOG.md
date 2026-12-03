@@ -1,3 +1,8 @@
+## 2026-12-03 - Admit Pancake GNN backbones in Rust
+
+- Stream the exported TorchScript backbone through the shared Rust file reader and check its checksum and aggregate artifact digest. Preserve graph admission, Torch export, file pin order and compatibility with existing artifacts.
+- Exercise the installed public exporter and preparation path. Keep TorchScript output parity and prove matching legacy pins and rejection of a modified backbone.
+
 ## 2026-12-03 - Admit shared Cube444 weight files in Rust
 
 - Verify the existing Cube444 bundle's checked file bytes, FP32 range and integer index rules through the same streaming Rust reader as Cube555. Preserve the ordered TSV and two logical ensemble heads that share one snapshot.

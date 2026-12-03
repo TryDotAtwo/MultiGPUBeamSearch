@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import pytest
 import torch
@@ -19,7 +20,21 @@ def contract(n=4):
 def model():
     return PancakeGNN(4,16,1,0.,NeighborConfig(num_hops=2)).eval()
 
-def test_gnn_export_snapshot_and_tamper_detection(tmp_path):
+def test_gnn_export_snapshot_and_tamper_detection(tmp_path, monkeypatch):
+    from multigpubeamsearch.calibration_session import _rust_probe_runtime
+
+    runtime = _rust_probe_runtime()
+    admit = getattr(runtime, 'admit_gnn_artifact', None)
+    if os.environ.get('REQUIRE_RUST_GNN_ARTIFACT') == '1':
+        assert callable(admit)
+        assert not Path(runtime.__file__).resolve().is_relative_to(Path(os.environ['GITHUB_WORKSPACE']))
+    scans = []
+    if callable(admit):
+        def observe_admission(path, *args):
+            scans.append(path)
+            return admit(path, *args)
+        monkeypatch.setattr(runtime, 'admit_gnn_artifact', observe_admission)
+
     original=model()
     prepared=prepare_model(original,contract(),NativeOptions(),tmp_path/'run')
     assert prepared.backend=='ensemble'
@@ -31,7 +46,12 @@ def test_gnn_export_snapshot_and_tamper_detection(tmp_path):
     states=torch.tensor([[3,2,1,0],[1,0,2,3]])
     with torch.inference_mode():
         torch.testing.assert_close(saved(states),original.half()(states),rtol=0,atol=0)
-    verify_prepared_model(prepared,contract())
+    pins = verify_prepared_model(prepared, contract(), record_pins=True)
+    if callable(admit):
+        assert path in scans
+        with monkeypatch.context() as legacy:
+            legacy.setattr(runtime, 'admit_gnn_artifact', None)
+            assert pins == verify_prepared_model(prepared, contract(), record_pins=True)
     with (path/'backbone.pt').open('ab') as f:f.write(b'tamper')
     with pytest.raises(NativeBackendError,match='checksum'):
         verify_prepared_model(prepared,contract())

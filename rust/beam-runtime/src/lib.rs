@@ -21,6 +21,7 @@ pub mod downstream_job;
 pub mod frontier_job;
 pub mod frontier_refinement;
 mod frontier_native;
+pub mod gnn_admission;
 pub mod history;
 pub mod inference;
 pub mod inference_admission;

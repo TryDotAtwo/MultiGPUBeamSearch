@@ -47,7 +47,22 @@ def export_gnn(model, contract, run_dir):
     (directory/'gnn.json').write_text(json.dumps(metadata,indent=2)+'\n',encoding='utf-8')
     return validate_gnn(directory,contract)
 
+def _legacy_gnn_admission(directory, manifest_raw, raw, graph_hash, expected, record_pins):
+    payload=(directory/'backbone.pt').read_bytes()
+    payload_hash = hashlib.sha256(payload).hexdigest()
+    if payload_hash != expected:
+        return None
+    digest=hashlib.sha256(raw+manifest_raw+payload+graph_hash.encode('ascii')).hexdigest()
+    pins = (
+        ('manifest.json', len(manifest_raw), hashlib.sha256(manifest_raw).hexdigest()),
+        ('gnn.json', len(raw), hashlib.sha256(raw).hexdigest()),
+        ('backbone.pt', len(payload), payload_hash),
+    ) if record_pins else ()
+    return digest, pins
+
+
 def validate_gnn(directory, contract, *, record_pins=False):
+    from .calibration_session import _rust_probe_runtime
     from .models import PreparedModel, _load_unambiguous_manifest
     directory=Path(directory).resolve()
     try:
@@ -66,17 +81,18 @@ def validate_gnn(directory, contract, *, record_pins=False):
         _check_graph(contract,n)
         if set(metadata['files'])!={'backbone.pt'}:
             raise NativeBackendError('unexpected GNN artifact files')
-        payload=(directory/'backbone.pt').read_bytes()
-        payload_hash = hashlib.sha256(payload).hexdigest()
-        if payload_hash != metadata['files']['backbone.pt']:
+        expected = metadata['files']['backbone.pt']
+        admit = getattr(_rust_probe_runtime(), 'admit_gnn_artifact', None)
+        if callable(admit):
+            result = admit(directory, manifest_raw, raw, contract.graph_hash,
+                           expected if isinstance(expected, str) else '', record_pins)
+        else:
+            result = _legacy_gnn_admission(
+                directory, manifest_raw, raw, contract.graph_hash, expected, record_pins)
+        if result is None:
             raise NativeBackendError('GNN backbone checksum mismatch')
-        digest=hashlib.sha256(raw+manifest_raw+payload+contract.graph_hash.encode('ascii')).hexdigest()
-        pins = (
-            ('manifest.json', len(manifest_raw), hashlib.sha256(manifest_raw).hexdigest()),
-            ('gnn.json', len(raw), hashlib.sha256(raw).hexdigest()),
-            ('backbone.pt', len(payload), payload_hash),
-        ) if record_pins else ()
+        digest, pins = result
         return PreparedModel(directory, dict(manifest, gnn=metadata), 'pancake_gnn', digest,
-                             ('manifest.json', 'gnn.json', 'backbone.pt'), artifact_pins=pins)
+                             ('manifest.json', 'gnn.json', 'backbone.pt'), artifact_pins=tuple(pins))
     except (OSError,KeyError,TypeError,ValueError) as error:
         raise NativeBackendError(f'invalid GNN artifact: {error}') from error

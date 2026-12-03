@@ -18,6 +18,7 @@ mod cnot_stream5;
 mod configuration;
 mod cube444;
 mod cube555;
+mod gnn;
 mod inference;
 mod inference_backend;
 mod interrupt;
@@ -160,6 +161,7 @@ fn _beam_runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
     mlp_snapshot::register(module)?;
     cube444::register(module)?;
     cube555::register(module)?;
+    gnn::register(module)?;
     module.add("ABI_VERSION", 1)?;
     Ok(())
 }
