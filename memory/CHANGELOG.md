@@ -1,3 +1,8 @@
+## 2026-12-03 - Admit standard MLP tensor files in Rust
+
+- Compute the native MLP tensor listing, check sizes and finite FP16/BF16 values, and derive the exact artifact digest and optional file pins in one bounded Rust operation. Keep the existing manifest and Torch export adapters.
+- Exercise the installed preparation entry with built-in MLP and ensemble artifacts and compare the admitted files, sizes, pins, digest and malformed-weight errors with the old-wheel scanner.
+
 ## 2026-12-03 - Drive full-frontier refinement rounds in Rust
 
 - Select the next measured center and stop in Rust for the public full-frontier option. Preserve the global and per-round comparisons, exact frontier widths and existing reports.

@@ -1901,7 +1901,7 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch, en
 
     import cayleypy_native
     from multigpubeamsearch import (
-        NativeEnsemble, NativeModel, backend, bootstrap, dispatch, local_launcher, native_library,
+        NativeEnsemble, NativeModel, backend, bootstrap, dispatch, local_launcher, models, native_library,
         prepare_search_job, rust_control,
     )
     from multigpubeamsearch.build import file_sha256, shape_contract
@@ -1911,6 +1911,15 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch, en
     fixture = os.environ.get("MGBS_TEST_RESIDENT_IMAGE_LIBRARY")
     if not fixture:
         pytest.skip("CPU resident ABI fixture is only built by the installed-wheel check")
+    native = rust_control.extension()
+    admit = native.admit_mlp_artifact
+    admissions = []
+
+    def observe_admission(path, manifest, graph_hash, dimensions, dtype, record_pins):
+        admissions.append((path, record_pins))
+        return admit(path, manifest, graph_hash, dimensions, dtype, record_pins)
+
+    monkeypatch.setattr(native, "admit_mlp_artifact", observe_admission)
     assert cayleypy_native.prepare_search_job is prepare_search_job
     entry = shutil.which("multigpubeamsearch")
     assert entry is not None, "installed wheel must expose its public CLI"
@@ -1963,8 +1972,8 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch, en
     job_path, output_dir = tmp_path / "emitted-job.json", tmp_path / "result"
     request = dict(start_state=start, beam_width=64, max_steps=5, native_options=options,
                    job_path=job_path, output_dir=output_dir)
+    contract = GraphContract.from_graph(graph, start)
     if ensemble:
-        contract = GraphContract.from_graph(graph, start)
         members = tuple(NativeModel(write_hamming_artifact(contract, tmp_path / f"model-{rank}"),
                                     contract.graph_hash)
                         for rank in range(2))
@@ -2004,6 +2013,29 @@ def test_installed_prepared_search_cli_public_producer(tmp_path, monkeypatch, en
     by_name = {file["path"]: file for file in binding["files"]}
     pin = by_name[changed_weights.relative_to(root).as_posix()]
     assert (pin["bytes"], pin["sha256"]) == (2, file_sha256(changed_weights))
+    assert admissions and any(record_pins for _, record_pins in admissions)
+    model_root = changed_weights.parent
+    rust_model = models._validate_artifact(model_root, contract, "mlp", record_pins=True)
+    with monkeypatch.context() as legacy:
+        legacy.delattr(native, "admit_mlp_artifact")
+        python_model = models._validate_artifact(model_root, contract, "mlp", record_pins=True)
+    assert rust_model == python_model
+
+    valid_bias = changed_weights.read_bytes()
+    try:
+        for invalid_bias, expected in ((b"\x00", "wrong length"),
+                                       (b"\x00\x7c", "non-finite values")):
+            changed_weights.write_bytes(invalid_bias)
+            with pytest.raises(NativeBackendError, match=expected) as rust_error:
+                models._validate_artifact(model_root, contract, "mlp", record_pins=True)
+            with monkeypatch.context() as legacy:
+                legacy.delattr(native, "admit_mlp_artifact")
+                with pytest.raises(NativeBackendError, match=expected) as python_error:
+                    models._validate_artifact(model_root, contract, "mlp", record_pins=True)
+            assert str(rust_error.value) == str(python_error.value)
+    finally:
+        changed_weights.write_bytes(valid_bias)
+
     assert str(puzzle.parent / "relative-libs") in environment["LD_LIBRARY_PATH"].split(os.pathsep)
     with pytest.raises(FileExistsError):
         prepare_search_job(graph, **request)

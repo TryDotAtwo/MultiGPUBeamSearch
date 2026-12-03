@@ -28,6 +28,7 @@ pub mod managed_library;
 pub mod managed_runner;
 pub mod maximum_beam;
 pub mod microbatch;
+pub mod mlp_admission;
 pub mod mlp_snapshot;
 pub mod native_layout;
 pub mod pipeline;

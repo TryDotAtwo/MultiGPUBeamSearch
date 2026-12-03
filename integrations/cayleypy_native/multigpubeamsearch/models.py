@@ -277,6 +277,19 @@ def _validate_artifact(path: Path, contract: GraphContract, backend: str, *,
             raise NativeBackendError("native normalization must be none, batchnorm_folded, or layernorm")
         if manifest.get("graph_hash", contract.graph_hash) != contract.graph_hash:
             raise NativeBackendError("native manifest graph_hash does not match declared graph")
+        if _finite_chunk is None and sys.byteorder == "little":
+            from .calibration_session import _rust_probe_runtime
+
+            admit = getattr(_rust_probe_runtime(), "admit_mlp_artifact", None)
+            if callable(admit):
+                try:
+                    digest, files, sizes, pins = admit(
+                        path, manifest_bytes, contract.graph_hash,
+                        (size, classes, h1, h2, blocks, outputs, norm == "layernorm"), dtype, record_pins)
+                except ValueError as error:
+                    raise NativeBackendError(str(error)) from error
+                return PreparedModel(path, manifest, backend, digest, tuple(files), tuple(sizes),
+                                     tuple(tuple(pin) for pin in pins))
         counts = {"input_weight_hxk": size * classes * h1, "input_bias": h1,
                   "hidden_weight_hxk": h1 * h2, "hidden_bias": h2,
                   "output_weight_hxk": h2 * outputs, "output_bias": outputs}
