@@ -1,5 +1,4 @@
 """Run both history formats on one bounded, campaign-owned Vast lease."""
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -206,7 +205,6 @@ def run():
     digest = os.environ["FIXTURE_ARTIFACT_DIGEST"].removeprefix("sha256:")
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise RuntimeError("Invalid fixture digest")
-    url = artifact_url()
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(vast.KEY)], check=True)
     directory = f"/root/beam-history8-{RUN}"
     started = None
@@ -238,7 +236,7 @@ def run():
         ssh, live_rate = vast.connect(contract, started + 10 * 60, LABEL)
         record.update(actual_usd_per_hour=live_rate, status="fixture")
         save(RECEIPT, record)
-        stage = "set -- " + shlex.join([directory, digest, url]) + "\n" + STAGE
+        stage = "set -- " + shlex.join([directory, digest, artifact_url()]) + "\n" + STAGE
         if remote(ssh, directory, stage, "stage.log", [], 540):
             raise RuntimeError("Could not stage the digest-pinned binary")
         print("Eight-GPU CUDA/NCCL A/B started", flush=True)
