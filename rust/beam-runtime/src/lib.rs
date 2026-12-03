@@ -11,6 +11,7 @@ pub mod cnot_selection;
 pub mod component_probe;
 pub mod component_trials;
 pub mod component_tuning;
+pub mod cube555_admission;
 pub mod depth_control;
 pub mod device_selection;
 mod downstream_full;

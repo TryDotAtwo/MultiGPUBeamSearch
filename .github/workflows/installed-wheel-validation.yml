@@ -180,6 +180,16 @@ jobs:
           env -u PYTHONPATH python "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_inference_backend_policy.py" \
             > "${RUNNER_TEMP}/mgbs-private-inference-backend-policy.log" 2>&1
           grep -F INSTALLED_RUST_SEARCH_PHASE_PLAN_PASS "${RUNNER_TEMP}/mgbs-private-inference-backend-policy.log"
+      - name: Verify installed Cube555 ensemble artifact admission
+        if: always() && steps.wheel_smoke.outcome == 'success'
+        env:
+          REQUIRE_RUST_CUBE555_ARTIFACT: "1"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python -m pytest -q --import-mode=importlib \
+            -o "pythonpath=$GITHUB_WORKSPACE" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_cube555_artifacts.py::test_two_explicit_members_private_snapshot_and_mutation"
       - name: Verify installed Rust session identity and reuse
         if: always() && steps.wheel_smoke.outcome == 'success'
         id: installed_rust_session_identity

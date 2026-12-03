@@ -1,3 +1,8 @@
+## 2026-12-03 - Admit Cube555 ensemble artifact files in Rust
+
+- Stream and verify the five bound files for each Cube555 MLP and Transformer member. Check readout lengths and finite FP16/FP32 values against the hashed bytes. Preserve the ensemble digest, file pins and ordered graph checks.
+- Exercise the installed public ensemble preparation with both exported member types. Compare the old-wheel result and reject nonfinite or truncated readouts with valid checksums.
+
 ## 2026-12-03 - Admit standard MLP tensor files in Rust
 
 - Compute the native MLP tensor listing, check sizes and finite FP16/BF16 values, and derive the exact artifact digest and optional file pins in one bounded Rust operation. Keep the existing manifest and Torch export adapters.

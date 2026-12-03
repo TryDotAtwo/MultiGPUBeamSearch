@@ -50,18 +50,75 @@ def export(inputs):
                                 path/'puzzle_info.json', path/'export', contract=contract)
 
 
-def test_two_explicit_members_private_snapshot_and_mutation(bundle_inputs):
+def test_two_explicit_members_private_snapshot_and_mutation(bundle_inputs, monkeypatch):
+    from multigpubeamsearch.calibration_session import _rust_probe_runtime
+    from multigpubeamsearch.cube555_artifacts import validate_bundle
+
     path, contract, _, _ = bundle_inputs
     members = export(bundle_inputs)
     assert tuple(m.backend for m in members) == ('cube555_transformer', 'cube555_mlp')
+    runtime = _rust_probe_runtime()
+    admit = getattr(runtime, 'admit_cube555_artifact', None)
+    if os.environ.get('REQUIRE_RUST_CUBE555_ARTIFACT') == '1':
+        import multigpubeamsearch
+        repo = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+        assert callable(admit)
+        assert not Path(multigpubeamsearch.__file__).resolve().is_relative_to(repo)
+        assert not Path(runtime.__file__).resolve().is_relative_to(repo)
+
+    admitted_families = set()
+    if callable(admit):
+        def observe_admission(*args):
+            admitted_families.add(json.loads(args[1])['family'])
+            return admit(*args)
+
+        monkeypatch.setattr(runtime, 'admit_cube555_artifact', observe_admission)
+
     ensemble = NativeEnsemble(members, (.8, .2))
     prepared = prepare_model(ensemble, contract, NativeOptions(), path/'run')
     assert [m['coefficient'] for m in prepared.manifest['ensemble']['models']] == [.8, .2]
     verify_prepared_model(prepared, contract)
+    if callable(admit):
+        assert admitted_families == {m.backend for m in members}
     member = prepared.weights_dir/'member-0'/'weights'/'output_bias.fp32'
     member.write_bytes(bytes(member.stat().st_size))
     with pytest.raises(NativeBackendError, match='checksum'):
         verify_prepared_model(prepared, contract)
+
+    for member in members:
+        def validate():
+            return validate_bundle(member.weights_dir, contract, member.backend, record_pins=True)
+
+        admitted = validate()
+        if callable(admit):
+            with monkeypatch.context() as legacy:
+                legacy.setattr(runtime, 'admit_cube555_artifact', None)
+                expected = validate()
+            assert admitted == expected
+        for name, prefix, error in (
+            ('output_weight.fp16', bytes.fromhex('007c'), 'contains nonfinite values'),
+            ('output_bias.fp32', bytes.fromhex('0000c07f'), 'contains nonfinite values'),
+            ('output_bias.fp32', b'', 'readout size mismatch: output_bias.fp32'),
+        ):
+            blob = member.weights_dir/name
+            manifest_path = member.weights_dir/'manifest.json'
+            original, raw = blob.read_bytes(), manifest_path.read_bytes()
+            bad = prefix + original[len(prefix):] if prefix else original[:-1]
+            manifest = json.loads(raw)
+            manifest['files'][name] = hashlib.sha256(bad).hexdigest()
+            blob.write_bytes(bad)
+            manifest_path.write_text(json.dumps(manifest))
+            try:
+                with pytest.raises(NativeBackendError, match=error):
+                    validate()
+                if callable(admit):
+                    with monkeypatch.context() as legacy:
+                        legacy.setattr(runtime, 'admit_cube555_artifact', None)
+                        with pytest.raises(NativeBackendError, match=error):
+                            validate()
+            finally:
+                blob.write_bytes(original)
+                manifest_path.write_bytes(raw)
 
 
 def test_script_features_and_fp32_readout(bundle_inputs):
