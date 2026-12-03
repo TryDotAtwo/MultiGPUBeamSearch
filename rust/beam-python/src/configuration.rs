@@ -487,7 +487,7 @@ fn prepare_runner_snapshot(
     py.allow_threads(|| {
         beam_runtime::runtime_bundle::prepare_runner_snapshot(&root, &runner, metadata)
     })
-        .map_err(crate::runtime_error)
+    .map_err(crate::runtime_error)
 }
 
 type CalibratedBatchProjection = (u32, BTreeMap<String, String>, BTreeMap<String, u64>);
