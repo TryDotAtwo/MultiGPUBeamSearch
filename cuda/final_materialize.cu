@@ -1,3 +1,4 @@
+#include "history_backpointer.hpp"
 #include "final_materialize.hpp"
 
 #include "config.hpp"
@@ -274,13 +275,19 @@ __global__ void final_build_return_rank_keys_kernel(
 __global__ void final_scatter_history_records_kernel(
     const FinalHistoryRecord* records,
     CandidateMeta* history_candidates,
-    std::uint32_t record_count) {
+    std::uint32_t record_count,
+    std::uint32_t* packed_history) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= record_count) {
         return;
     }
     const FinalHistoryRecord record = records[i];
-    history_candidates[record.target_local_idx] = record.meta;
+    if (packed_history != nullptr) {
+        packed_history[record.target_local_idx] =
+            HistoryBackpointer32::encode(record.meta.parent_idx, record.meta.route_packed);
+    } else {
+        history_candidates[record.target_local_idx] = record.meta;
+    }
 }
 
 __global__ void final_materialize_kernel(
@@ -540,12 +547,14 @@ void final_scatter_history_records_cuda(
     const FinalHistoryRecord* records,
     CandidateMeta* history_candidates,
     std::uint32_t record_count,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    std::uint32_t* packed_history) {
     NvtxRange range("Final_scatter_history_records_launch");
     const dim3 block(128);
     const dim3 grid((record_count + block.x - 1) / block.x);
     if (grid.x != 0U) {
-        final_scatter_history_records_kernel<<<grid, block, 0, stream>>>(records, history_candidates, record_count);
+        final_scatter_history_records_kernel<<<grid, block, 0, stream>>>(
+            records, history_candidates, record_count, packed_history);
     }
 }
 

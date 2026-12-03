@@ -202,7 +202,10 @@ int main(int argc, char** argv) {
         const int world = env("WORLD_SIZE");
         const bool benchmark = argc == 5 && world == 2 && std::string(argv[2]) == "final_bench";
         const bool wire_bench = argc == 5 && world == 2 && std::string(argv[2]) == "wire_step";
-        if ((!benchmark && !wire_bench && argc != 2 && argc != 3) || (world != 1 && world != 2)) throw std::runtime_error("requires one/two ranks and rendezvous path");
+        const bool history_bench = argc == 5 && (world == 2 || world == 4) && std::string(argv[2]) == "history_step";
+        if ((!benchmark && !wire_bench && !history_bench && argc != 2 && argc != 3) ||
+            (!history_bench && world != 1 && world != 2))
+            throw std::runtime_error("requires one/two ranks and rendezvous path, or four for history A/B");
         const bool flipped_owners = argc == 3 && std::string(argv[2]) == "flipped_owners";
         const bool birth_placement = std::getenv("BEAM_TEST_BIRTH_PLACEMENT") != nullptr;
         const bool simulated_nodes = std::getenv("BEAM_TEST_SIMULATE_NODES") != nullptr;
@@ -236,12 +239,13 @@ int main(int argc, char** argv) {
         }
         DispatcherCollective collective{};
         if (world > 1) nc(ncclCommInitRank(&collective.comm, world, id, rank));
-        if (wire_bench) {
+        if (wire_bench || history_bench) {
             const std::string layout = argv[4];
-            if (layout != "balanced" && layout != "empty_peer" && layout != "ties" && layout != "balanced_serial")
+            if ((history_bench && layout == "ties") ||
+                (layout != "balanced" && layout != "empty_peer" && layout != "ties" && layout != "balanced_serial"))
                 throw std::invalid_argument("unknown Stream5 benchmark layout");
             run_stream5_wire_benchmark(rank, std::stoul(argv[3]), layout == "empty_peer",
-                                       layout == "ties", layout == "balanced_serial", collective);
+                                       layout == "ties", layout == "balanced_serial", collective, history_bench, world);
             nc(ncclCommDestroy(collective.comm));
             return 0;
         }

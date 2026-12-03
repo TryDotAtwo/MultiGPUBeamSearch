@@ -1,3 +1,4 @@
+#include "history_backpointer.hpp"
 #include "dispatcher.hpp"
 #include "stream1_transformer_chunk_launch.hpp"
 
@@ -4343,8 +4344,44 @@ FinalizeDepthState finalize_depth_single_gpu(
     cudaEvent_t history_copy_done,
     const Hash128* tracked_prefinal_hash,
     const DispatcherCollective* collective,
-    const std::vector<std::uint32_t>* final_clean_counts) {
+    const std::vector<std::uint32_t>* final_clean_counts,
+    FinalHistoryCopyOptions history_options) {
     NvtxRange range("Dispatcher_finalize_depth_single_gpu");
+    const bool compact_history = history_options.compact_host != nullptr;
+    if (compact_history &&
+        (history_host_buffer != nullptr ||
+         !HistoryBackpointer32::supports(plan.frontier_states, plan.config.world_size, MOVE_COUNT))) {
+        throw std::invalid_argument("compact history requires a supported layout and a single destination");
+    }
+    // Final write and pinned D2H use the same arena prefix. Keep the wide
+    // allocation because diagnostics also borrow it as CandidateMeta scratch.
+    void* history_host = compact_history ? static_cast<void*>(history_options.compact_host) : history_host_buffer;
+    auto* packed_history = compact_history
+        ? reinterpret_cast<std::uint32_t*>(memory.final.final_candidate_buffer) : nullptr;
+    const auto copy_history = [&](std::uint32_t count) {
+        if (history_host == nullptr) return;
+        if (history_stream == nullptr || history_copy_done == nullptr) {
+            throw std::invalid_argument("history copy requires history stream and completion event");
+        }
+        if (count > history_host_capacity) {
+            throw std::runtime_error("history host buffer capacity is smaller than final candidate count");
+        }
+        if (history_options.copy_started != nullptr) {
+            check_cuda(cudaEventRecord(history_options.copy_started, history_stream), "cudaEventRecord history copy start");
+        }
+        // Match startup registration boundaries for pageable-range pinning.
+        constexpr std::uint64_t chunk = 1ULL << 30;
+        const std::uint64_t entry_bytes = compact_history ? sizeof(std::uint32_t) : sizeof(CandidateMeta);
+        const std::uint64_t bytes = count * entry_bytes;
+        for (std::uint64_t offset = 0; offset < bytes; offset += chunk) {
+            check_cuda(cudaMemcpyAsync(
+                static_cast<char*>(history_host) + offset,
+                reinterpret_cast<const char*>(memory.final.final_candidate_buffer) + offset,
+                std::min(chunk, bytes - offset), cudaMemcpyDeviceToHost, history_stream),
+                "cudaMemcpyAsync final candidates to host history");
+        }
+        check_cuda(cudaEventRecord(history_copy_done, history_stream), "cudaEventRecord history copy done");
+    };
     const bool multi_rank = plan.config.world_size > 1U;
     if (!multi_rank && plan.config.local_rank != 0) {
         throw std::invalid_argument("single gpu finalization requires WORLD_SIZE=1 and LOCAL_RANK=0");
@@ -4777,7 +4814,7 @@ FinalizeDepthState finalize_depth_single_gpu(
         if (local_target_count > plan.frontier_states) {
             throw std::runtime_error("final target count exceeds local frontier capacity");
         }
-        if (history_host_buffer != nullptr && local_target_count > history_host_capacity) {
+        if (history_host != nullptr && local_target_count > history_host_capacity) {
             throw std::runtime_error("history host buffer capacity is smaller than local final target count");
         }
 
@@ -4955,7 +4992,8 @@ FinalizeDepthState finalize_depth_single_gpu(
                     history_recv_slot,
                     memory.final.final_candidate_buffer,
                     history_recv_total,
-                    streams.stream3);
+                    streams.stream3,
+                    packed_history);
             }
             if (local_source_count != 0U) {
                 check_cuda(cudaMemcpyAsync(
@@ -5308,25 +5346,7 @@ FinalizeDepthState finalize_depth_single_gpu(
             throw std::runtime_error("response recv count does not match local final target count");
         }
         check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final chunk pipeline before history copy");
-        if (history_host_buffer != nullptr) {
-            if (history_stream == nullptr || history_copy_done == nullptr) {
-                throw std::invalid_argument("history copy requires history stream and completion event");
-            }
-            if (local_target_count != 0U) {
-                // Match the startup history registration granularity. One CUDA
-                // transfer must not straddle independently registered regions.
-                constexpr std::uint64_t chunk = 1ULL << 30;
-                const std::uint64_t bytes = static_cast<std::uint64_t>(local_target_count) * sizeof(CandidateMeta);
-                for (std::uint64_t offset = 0; offset < bytes; offset += chunk) {
-                    check_cuda(cudaMemcpyAsync(
-                        reinterpret_cast<char*>(history_host_buffer) + offset,
-                        reinterpret_cast<const char*>(memory.final.final_candidate_buffer) + offset,
-                        std::min(chunk, bytes - offset), cudaMemcpyDeviceToHost,
-                        history_stream), "cudaMemcpyAsync final candidates to host history");
-                }
-            }
-            check_cuda(cudaEventRecord(history_copy_done, history_stream), "cudaEventRecord history copy done");
-        }
+        copy_history(local_target_count);
         if (local_target_count != 0U) {
             check_cuda(cudaMemcpyAsync(
                 memory.current_frontier_states,
@@ -5337,7 +5357,7 @@ FinalizeDepthState finalize_depth_single_gpu(
         }
         check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize multi final materialize");
         // Stream3's reset writes the overlay used for history staging.
-        if (history_host_buffer != nullptr && local_target_count != 0U) {
+        if (history_host != nullptr && local_target_count != 0U) {
             check_cuda(cudaStreamWaitEvent(streams.stream3, history_copy_done, 0),
                        "cudaStreamWaitEvent multi final history before scratch reuse");
         }
@@ -5466,7 +5486,8 @@ FinalizeDepthState finalize_depth_single_gpu(
         plan.storage_shard_count,
         plan.config.shard_capacity_candidates,
         plan.config.stream4_batch_candidates,
-        streams.stream3);
+        streams.stream3,
+        packed_history);
 #if BEAM_DEBUG_STREAM_TIMING
     record_timing_stop_and_sync(
         streams.stream3,
@@ -5497,26 +5518,7 @@ FinalizeDepthState finalize_depth_single_gpu(
             " requests=" + std::to_string(final_request_count) +
             " capacity=" + std::to_string(plan.frontier_states));
     }
-    if (history_host_buffer != nullptr) {
-        if (history_stream == nullptr || history_copy_done == nullptr) {
-            throw std::invalid_argument("history copy requires history stream and completion event");
-        }
-        if (final_candidate_count > history_host_capacity) {
-            throw std::runtime_error("history host buffer capacity is smaller than final candidate count");
-        }
-        if (final_candidate_count != 0U) {
-            constexpr std::uint64_t chunk = 1ULL << 30;
-            const std::uint64_t bytes = static_cast<std::uint64_t>(final_candidate_count) * sizeof(CandidateMeta);
-            for (std::uint64_t offset = 0; offset < bytes; offset += chunk) {
-                check_cuda(cudaMemcpyAsync(
-                    reinterpret_cast<char*>(history_host_buffer) + offset,
-                    reinterpret_cast<const char*>(memory.final.final_candidate_buffer) + offset,
-                    std::min(chunk, bytes - offset), cudaMemcpyDeviceToHost,
-                    history_stream), "cudaMemcpyAsync final candidates to host history");
-            }
-        }
-        check_cuda(cudaEventRecord(history_copy_done, history_stream), "cudaEventRecord history copy done");
-    }
+    copy_history(final_candidate_count);
 
 #if BEAM_DEBUG_STREAM_TIMING
     record_timing_start(streams.stream3, "cudaEventRecord final materialize timing start");
@@ -5557,7 +5559,7 @@ FinalizeDepthState finalize_depth_single_gpu(
     check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final materialize");
 #endif
     // Stream3's reset can overwrite the history copy's source in the overlay.
-    if (history_host_buffer != nullptr && final_candidate_count != 0U) {
+    if (history_host != nullptr && final_candidate_count != 0U) {
         check_cuda(cudaStreamWaitEvent(streams.stream3, history_copy_done, 0),
                    "cudaStreamWaitEvent final history before scratch reuse");
     }

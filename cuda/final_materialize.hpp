@@ -94,7 +94,8 @@ void final_scatter_history_records_cuda(
     const FinalHistoryRecord* records,
     CandidateMeta* history_candidates,
     std::uint32_t record_count,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    std::uint32_t* packed_history = nullptr);
 
 void validate_final_requests_cuda(
     const FinalRequest* requests,

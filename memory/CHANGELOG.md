@@ -1,3 +1,9 @@
+## 2026-12-03 - Four-byte CUDA history staging
+
+- Added opt-in `BEAM_COMPACT_HISTORY=1` for the CUDA production runner. At final scatter, it writes one 32-bit backpointer to the child's history slot. The record preserves an 18-bit parent index, 4 bits each for source rank and Stream 3 owner, and 6 bits for the move. Larger profiles, full-candidate diagnostics and the Rust v1 history callback use the wide format.
+- GPU history staging and pinned D2H use 4 instead of 32 bytes per entry. Final history exchange keeps its existing wire ABI. The host writer decodes into the existing 16-byte stored history entries and disk format.
+- The two-/four-rank `history_step` fixture uses the same scorer, stream routing and placement for both variants. It checks every child against an independent replay and measures full depth, finalization and D2H. Physical performance is pending.
+
 ## 2026-11-30 - Optional lossless Stream5 wire records
 
 The permutation CUDA dispatcher can use a 24-byte remote Stream5 payload under `BEAM_STREAM5_COMPACT_WIRE=1` on every rank. Stream3 encodes when scattering and decodes when preparing the owner shard input. The wire record keeps both hash words, all native score bits, the move and the rank-local parent index. Source and destination are implicit in the NCCL segment. The 32-byte CandidateMeta storage and final selection/materialization contracts stay unchanged. Both formats allocate only their own bounded exchange buffers.

@@ -1,0 +1,68 @@
+name: Check CUDA compact backpointers
+
+on:
+  push:
+    branches: [codex/cuda-history-backpointer32]
+    paths:
+      - '.github/workflows/cuda-compact-history.yml'
+      - 'cuda/**'
+      - 'src/history_backpointer.hpp'
+      - 'tests/**'
+      - 'tools/history/**'
+      - 'tools/production_runner.cu'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-history-codec:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I src -DBEAM_STATE_LOGICAL_BYTES=150 \
+            -DBEAM_STATE_PHYSICAL_BYTES=160 -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=30 \
+            tests/history_backpointer32_test.cpp -o "$RUNNER_TEMP/history_backpointer32_test"
+          "$RUNNER_TEMP/history_backpointer32_test"
+  build-cuda-history:
+    runs-on: ubuntu-24.04
+    env:
+      CUDA_HOME: /usr/local/cuda-12.8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/cutlass
+          ref: 7107b05535f8977f5ecb9d01ee203205b1fd9bc4
+          path: .cutlass
+          persist-credentials: false
+      - name: Install CUDA 12.8 and NCCL
+        shell: bash
+        run: |
+          keyring="$RUNNER_TEMP/cuda-keyring.deb"
+          curl -fsSL --retry 3 -o "$keyring" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$keyring"
+          sudo apt-get update
+          nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / {print $3; exit}')"
+          test -n "$nccl_version"
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
+            "libnccl2=$nccl_version" "libnccl-dev=$nccl_version" ninja-build nlohmann-json3-dev
+      - name: Build production CUDA caller and history A/B fixture
+        run: |
+          cmake -G Ninja -S . -B "$RUNNER_TEMP/build" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
+            -DBEAM_CUDA_ARCHITECTURES=80\;86 -DBEAM_STATE_LOGICAL_BYTES=150 -DBEAM_MOVE_COUNT=30 \
+            -DCUTLASS_DIR="$PWD/.cutlass"
+          cmake --build "$RUNNER_TEMP/build" --parallel 3 --target final_union_dispatcher_cuda_tests production_runner
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compact-history-cuda-cube555-layout
+          path: |
+            ${{ runner.temp }}/build/final_union_dispatcher_cuda_tests
+            ${{ runner.temp }}/build/production_runner
+          if-no-files-found: error
+          retention-days: 7

@@ -1,3 +1,8 @@
+## 2026-12-03 - Compact CUDA history
+
+- Check whether Cube555 K=1,048,576 on four ranks can write each final backpointer as a uint32 on the GPU. Keep a wide fallback. Verify decoding and replay across ranks after balancing.
+- Compare warmed full-depth, finalization and D2H timing on matched inputs, including actual transferred bytes, within the existing compute authorization.
+
 2026-11-30: Ivan asked whether the current beam pipeline already filters before routing. Implement any exact bounded-memory reduction in traffic, compare complete depth time and communication on retained Vast 63317771, and determine whether birth-local finalization changes Stream5 buffer requirements.
 
 2026-11-30: Ivan requested the final placement performance test on one Vast instance rented for ten hours and retained afterward. He asked what merging chunks accomplishes and pointed out that uniform hash ownership sends a fraction (world size - 1) / world size of entries away from their birth GPU.

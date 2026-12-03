@@ -1,6 +1,7 @@
 #include "cuda_check.hpp"
 #include "../native/depth_control_bridge.hpp"
 #include "../native/history_bridge.hpp"
+#include "../src/history_backpointer.hpp"
 #include "stream1_weight_io.hpp"
 #include "production_score_mode.hpp"
 #include "benchmark_frontier.hpp"
@@ -4469,7 +4470,13 @@ int run_production_runner(int argc, char** argv) {
         history_disk_root.empty()
             ? std::filesystem::path{}
             : history_disk_root / ("rank_" + std::to_string(rank) + "_history_static_arena.bin");
-        history.initialize(
+    bool compact_history = env_u32("BEAM_COMPACT_HISTORY", 0) != 0 &&
+        predict_stats.verbose == 0 &&
+        HistoryBackpointer32::supports(plan.frontier_states, world_size, MOVE_COUNT);
+#if BEAM_DEBUG_PATH_TRACE
+    compact_history = compact_history && !tracked_solution.enabled;
+#endif
+    history.initialize(
         history_mode,
         static_cast<std::uint32_t>(plan.frontier_states),
         history_slot_count,
@@ -4479,7 +4486,8 @@ int run_production_runner(int argc, char** argv) {
         stream2_suffix.radius,
         history_ram_budget_per_rank,
         history_disk_budget_per_rank,
-        history_disk_path);
+        history_disk_path,
+        compact_history);
     if (world_size > 1U) {
         history.prune_enabled = false;
     }
@@ -4493,6 +4501,7 @@ int run_production_runner(int argc, char** argv) {
     std::cout << "candidate_history_disk_budget_total=" << history_disk_budget_total << "\n";
     std::cout << "candidate_history_ram_budget_per_rank=" << history_ram_budget_per_rank << "\n";
     std::cout << "candidate_history_disk_budget_per_rank=" << history_disk_budget_per_rank << "\n";
+    std::cout << "candidate_history_gpu_record_bytes=" << history.gpu_entry_bytes() << "\n";
     std::cout << "candidate_history_pinned_slot_bytes=" << history.bytes_pinned_slots << "\n";
     std::cout << "candidate_history_slot_staging_bytes=" << history.bytes_slot_staging << "\n";
     std::cout << "candidate_history_static_ram_arena_bytes=" << history.bytes_static_ram_arena << "\n";
@@ -5056,24 +5065,31 @@ int run_production_runner(int argc, char** argv) {
         }
 
         CpuCandidateHistory::Slot& history_slot = history.acquire_slot();
+        auto* wide_history = history.compact_gpu_history ? nullptr : static_cast<CandidateMeta*>(history_slot.host);
+        FinalHistoryCopyOptions history_options{};
+        if (history.compact_gpu_history) {
+            history_options.compact_host = static_cast<std::uint32_t*>(history_slot.host);
+        }
         const FinalizeDepthState final_state = finalize_depth_single_gpu(
             plan,
             memory,
             tables,
             streams,
             frontier_size,
-            history_slot.host,
+            wide_history,
             history_slot.capacity,
             history.copy_stream,
             history_slot.copy_done,
 #if BEAM_DEBUG_PATH_TRACE
             tracked_solution.hash_for_depth(depth),
             collective_ptr,
-            state.final_clean_counts.empty() ? nullptr : &state.final_clean_counts);
+            state.final_clean_counts.empty() ? nullptr : &state.final_clean_counts,
+            history_options);
 #else
             nullptr,
             collective_ptr,
-            state.final_clean_counts.empty() ? nullptr : &state.final_clean_counts);
+            state.final_clean_counts.empty() ? nullptr : &state.final_clean_counts,
+            history_options);
 #endif
 #if BEAM_DEBUG_PATH_TRACE
         if (tracked_solution.enabled) {
@@ -5086,7 +5102,7 @@ int run_production_runner(int argc, char** argv) {
             tracked_solution.scan_depth(
                 puzzle_id,
                 depth,
-                history_slot.host,
+                wide_history,
                 final_state.final_candidate_count,
                 final_state.final_threshold,
                 host_move_names,
@@ -5108,7 +5124,7 @@ int run_production_runner(int argc, char** argv) {
                 predict_stats,
                 depth,
                 predict_score_hist,
-                history_slot.host,
+                wide_history,
                 final_state,
                 state.frontier_size * static_cast<std::uint64_t>(MOVE_COUNT));
         }
