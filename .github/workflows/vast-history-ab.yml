@@ -34,6 +34,7 @@ jobs:
       VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
       GH_TOKEN: ${{ github.token }}
       VAST_HISTORY_REAL_ONLY: '1'
+      PREVIOUS_BUILD_DIAGNOSIS_RUN: '47108510788'
     steps:
       - uses: actions/checkout@v4
         with:

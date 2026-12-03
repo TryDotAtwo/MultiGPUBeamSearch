@@ -78,7 +78,7 @@ apt-get -qq update -o Acquire::Retries=3
 nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / {print $3; exit}')"
 test -n "$nccl_version"
 apt-get -qy -o Acquire::Retries=3 install --no-install-recommends build-essential cmake ninja-build nlohmann-json3-dev \
-  cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
+  cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-nvrtc-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
   "libnccl2=$nccl_version" "libnccl-dev=$nccl_version" python3-venv
 mkdir source cutlass
 curl -fsSL --retry 2 --max-time 300 "https://codeload.github.com/TryDotAtwo/MultiGPUBeamSearch/tar.gz/$2" \
@@ -98,7 +98,12 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=4
 export NCCL_SOCKET_IFNAME=lo NCCL_DEBUG=WARN
 python -m pip install --disable-pip-version-check torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install --disable-pip-version-check cayleypy
-python -u source/tools/benchmark_history_cube555.py "$PWD"
+if ! python -u source/tools/benchmark_history_cube555.py "$PWD"; then
+  find cache/runs -type f \( -name 'cmake-build.log' -o -name 'cmake-configure.log' -o -name 'stderr.log' \) \
+    -exec grep -iEH 'error:|undefined reference|cannot find|exception|NCCL warn|fault|failed|killed' {} + \
+    | tail -n 24 || true
+  exit 1
+fi
 """
 
 

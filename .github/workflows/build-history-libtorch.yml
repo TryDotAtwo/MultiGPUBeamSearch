@@ -34,7 +34,7 @@ jobs:
           sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
           sudo apt-get -qq update
           nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / {print $3; exit}')"
-          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 \
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-nvrtc-dev-12-8 \
             cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
             "libnccl2=$nccl_version" "libnccl-dev=$nccl_version" nlohmann-json3-dev
           python3 -m venv "$RUNNER_TEMP/venv"
