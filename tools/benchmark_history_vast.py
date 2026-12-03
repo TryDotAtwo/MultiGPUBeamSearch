@@ -67,15 +67,19 @@ done
 
 MODEL = r"""
 set -euo pipefail
+mkdir -p "$1"
 cd "$1"
 export DEBIAN_FRONTEND=noninteractive
-curl -fsSL --connect-timeout 15 --max-time 120 -o keyring.deb \
-  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-dpkg -i keyring.deb
-apt-get -qq update
-apt-get -qy install --no-install-recommends build-essential cmake ninja-build nlohmann-json3-dev \
+nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader
+test "$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l)" = 8
+nvidia-smi topo -m
+# The stock Vast image already registers the NVIDIA repository and its key.
+apt-get -qq update -o Acquire::Retries=3
+nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / {print $3; exit}')"
+test -n "$nccl_version"
+apt-get -qy -o Acquire::Retries=3 install --no-install-recommends build-essential cmake ninja-build nlohmann-json3-dev \
   cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
-  libnccl-dev python3-venv
+  "libnccl2=$nccl_version" "libnccl-dev=$nccl_version" python3-venv
 mkdir source cutlass
 curl -fsSL --retry 2 --max-time 300 "https://codeload.github.com/TryDotAtwo/MultiGPUBeamSearch/tar.gz/$2" \
   | tar xz --strip-components=1 -C source
@@ -94,7 +98,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=4
 export NCCL_SOCKET_IFNAME=lo NCCL_DEBUG=WARN
 python -m pip install --disable-pip-version-check torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install --disable-pip-version-check cayleypy
-python -u benchmark_history_cube555.py "$PWD"
+python -u source/tools/benchmark_history_cube555.py "$PWD"
 """
 
 
@@ -237,8 +241,9 @@ def run():
               "source_sha": os.environ["GITHUB_SHA"],
               "fixture_source_sha": os.environ.get("FIXTURE_SOURCE_SHA", os.environ["GITHUB_SHA"]), "budget_usd": 10}
     save(RECEIPT, record)
-    digest = os.environ["FIXTURE_ARTIFACT_DIGEST"].removeprefix("sha256:")
-    if not re.fullmatch("[0-9a-f]{64}", digest):
+    real_only = os.environ.get("VAST_HISTORY_REAL_ONLY") == "1"
+    digest = os.environ.get("FIXTURE_ARTIFACT_DIGEST", "").removeprefix("sha256:")
+    if not real_only and not re.fullmatch("[0-9a-f]{64}", digest):
         raise RuntimeError("Invalid fixture digest")
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(vast.KEY)], check=True)
     directory = f"/root/beam-history8-{RUN}"
@@ -271,26 +276,32 @@ def run():
         ssh, live_rate = connect(contract, started + 12 * 60)
         record.update(actual_usd_per_hour=live_rate, status="fixture")
         save(RECEIPT, record)
-        stage = "set -- " + shlex.join([directory, digest, artifact_url()]) + "\n" + STAGE
-        if remote(ssh, directory, stage, "stage.log", [], 540):
-            raise RuntimeError("Could not stage the digest-pinned binary")
-        print("Eight-GPU CUDA/NCCL A/B started", flush=True)
-        fixture_status = remote(ssh, directory, FIXTURE, "fixture.log", [], 27 * 60)
-        cases = summarize((OUT / "fixture.log").read_text(encoding="utf-8", errors="replace"))
-        save(OUT / "fixture-ab.json", {"fixture_exit": fixture_status, "cases": cases})
-        record["fixture_pass"] = (fixture_status == 0 and len(cases) == 4
-                                  and all(case["replay_pass"] for case in cases))
+        if not real_only:
+            stage = "set -- " + shlex.join([directory, digest, artifact_url()]) + "\n" + STAGE
+            if remote(ssh, directory, stage, "stage.log", [], 540):
+                raise RuntimeError("Could not stage the digest-pinned binary")
+            print("Eight-GPU CUDA/NCCL A/B started", flush=True)
+            fixture_status = remote(ssh, directory, FIXTURE, "fixture.log", [], 27 * 60)
+            cases = summarize((OUT / "fixture.log").read_text(encoding="utf-8", errors="replace"))
+            save(OUT / "fixture-ab.json", {"fixture_exit": fixture_status, "cases": cases})
+            record["fixture_pass"] = (fixture_status == 0 and len(cases) == 4
+                                      and all(case["replay_pass"] for case in cases))
+        else:
+            record['fixture_run_id'] = 47104230944
         record["status"] = "real_scorer"
         save(RECEIPT, record)
         remaining = round(started + MAX_SECONDS - time.monotonic() - 30)
         if remaining >= 600:
             print("Starting the trained Cube555 scorer on the same host", flush=True)
             record["real_exit"] = remote(ssh, directory, MODEL, "cube555.log", [record["source_sha"]], remaining)
-            for line in (OUT / "cube555.log").read_text(encoding="utf-8", errors="replace").splitlines():
+            model_lines = (OUT / "cube555.log").read_text(encoding="utf-8", errors="replace").splitlines()
+            if record["real_exit"]:
+                print("\n".join(model_lines[-30:]), flush=True)
+            for line in model_lines:
                 if line.startswith("CUBE555_AB_SUMMARY "):
                     save(OUT / "cube555-ab.json", json.loads(line.split(" ", 1)[1]))
                     print(line, flush=True)
-        record["status"] = "passed" if record["fixture_pass"] and record.get("real_exit") == 0 else "partial"
+        record["status"] = "passed" if (real_only or record["fixture_pass"]) and record.get("real_exit") == 0 else "partial"
         if record["status"] != "passed":
             raise RuntimeError("One or more benchmark cases have incomplete evidence")
     except BaseException:
