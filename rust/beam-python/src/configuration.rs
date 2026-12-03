@@ -475,6 +475,21 @@ fn prepare_runtime_bundle(
     Ok((bundle.runner, bundle.library_path))
 }
 
+#[cfg(target_os = "linux")]
+#[pyfunction]
+fn prepare_runner_snapshot(
+    py: Python<'_>,
+    root: std::path::PathBuf,
+    runner: std::path::PathBuf,
+    metadata: &Bound<'_, pyo3::types::PyBytes>,
+) -> PyResult<std::path::PathBuf> {
+    let metadata = metadata.as_bytes();
+    py.allow_threads(|| {
+        beam_runtime::runtime_bundle::prepare_runner_snapshot(&root, &runner, metadata)
+    })
+        .map_err(crate::runtime_error)
+}
+
 type CalibratedBatchProjection = (u32, BTreeMap<String, String>, BTreeMap<String, u64>);
 
 #[pyfunction]
@@ -535,6 +550,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_search_inputs, module)?)?;
     #[cfg(target_os = "linux")]
     module.add_function(wrap_pyfunction!(prepare_runtime_bundle, module)?)?;
+    #[cfg(target_os = "linux")]
+    module.add_function(wrap_pyfunction!(prepare_runner_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_calibrated_batch, module)?)?;
     module.add_function(wrap_pyfunction!(inference_coarse_batches, module)?)?;
     module.add_function(wrap_pyfunction!(inference_refinement_batches, module)?)?;

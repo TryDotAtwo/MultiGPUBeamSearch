@@ -1033,7 +1033,73 @@ def test_loaded_model_export_runs_once_and_repeated_validation_uses_snapshot(con
     assert prepared.model.fallback is None
 
 
+@pytest.mark.parametrize("tamper", [None, "runner", "calibration executable"])
+def test_installed_prepare_native_runner_snapshot(configured, monkeypatch, tamper):
+    import os
+    import stat
+
+    from multigpubeamsearch.calibration_session import _rust_probe_runtime
+
+    if not callable(getattr(_rust_probe_runtime(), "prepare_runner_snapshot", None)):
+        if os.environ.get("REQUIRE_RUST_PREPARED_RUNNER_SNAPSHOT") == "1":
+            pytest.fail("installed Rust extension has no prepared runner snapshot")
+        pytest.skip("requires the installed Rust extension")
+
+    graph, model, options, _ = configured
+    original_runtime = preparation.prepare_runtime
+    original_copy = preparation.shutil.copy2
+    helper_name = "stream1_native_mlp_benchmark"
+    sources = {}
+
+    def runtime(*args):
+        result = original_runtime(*args)
+        runner = result.runner
+        runner.chmod(0o751)
+        helper = runner.with_name(helper_name)
+        helper.write_bytes(b"calibration fixture")
+        helper.chmod(0o640)
+        result.build_metadata.update(
+            calibration_binary_name=helper.name,
+            calibration_binary_sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),
+        )
+        sources.update(runner=runner, helper=helper, metadata=result.build_metadata)
+        if tamper is not None:
+            changed = runner if tamper == "runner" else helper
+            content = changed.read_bytes()
+            changed.write_bytes(bytes([content[0] ^ 1]) + content[1:])
+        return result
+
+    def copy_weights_only(source, target, *args, **kwargs):
+        if Path(source) in (sources.get("runner"), sources.get("helper")):
+            pytest.fail("prepared executable was copied by Python")
+        return original_copy(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(preparation, "prepare_runtime", runtime)
+    monkeypatch.setattr(preparation.shutil, "copy2", copy_weights_only)
+
+    if tamper is None:
+        prepared = prepare_native(graph, model, native_options=options)
+        runner = prepared.options.runner_path
+        helper = runner.with_name(helper_name)
+        assert runner.name == sources["runner"].name
+        assert stat.S_IMODE(runner.stat().st_mode) == 0o751
+        assert stat.S_IMODE(helper.stat().st_mode) == 0o640
+        assert helper.read_bytes() == sources["helper"].read_bytes()
+        assert prepared.runner_sha256 == sources["metadata"]["binary_sha256"]
+        assert json.loads(runner.with_name("native-build.json").read_text()) == sources["metadata"]
+    else:
+        with pytest.raises(NativeBackendError, match=f"{tamper} changed while"):
+            prepare_native(graph, model, native_options=options)
+        root, = (options.cache_dir / "prepared").iterdir()
+        error = json.loads((root / "native-preparation-error.json").read_text())
+        assert error["type"] == "NativeBackendError"
+        assert not (root / "native-preparation.json").exists()
+        assert not (root / "bin").exists()
+        assert not (root / ".bin.tmp").exists()
+
+
 def test_snapshot_binary_is_checked_after_copy(configured, monkeypatch):
+    monkeypatch.setattr(preparation, "_rust_runner_snapshot", lambda *_: None)
     graph, model, options, _ = configured
     original_copy = preparation.shutil.copy2
     def corrupt_binary(source, destination, *args, **kwargs):

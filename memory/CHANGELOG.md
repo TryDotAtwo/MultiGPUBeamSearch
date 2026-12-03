@@ -1,3 +1,8 @@
+## 2026-12-03 - Snapshot explicit prepared runners in Rust
+
+- Verify and publish the runner, optional calibration executable and existing build sidecar together for the public prepare_native entry. Preserve the basenames, source permissions, metadata and prepared API.
+- Exercise the installed API with both executable pins and with separately changed runner and helper bytes. A failed copy leaves the preparation error record without a published bin directory.
+
 ## 2026-12-03 - Check cancellation during scheduled model admission
 
 - Check rank cancellation and the existing admission deadline between reads of each pinned model, input, and runner file. Bound shared failure polling to the existing admission cadence during a file read.

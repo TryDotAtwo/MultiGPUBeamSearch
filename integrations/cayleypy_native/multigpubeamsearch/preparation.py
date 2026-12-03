@@ -31,6 +31,19 @@ def _write_json(path, data):
     Path(path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def _rust_runner_snapshot(runtime, directory):
+    from .calibration_session import _rust_probe_runtime
+
+    prepare = getattr(_rust_probe_runtime(), "prepare_runner_snapshot", None)
+    if not callable(prepare):
+        return None
+    metadata = (json.dumps(runtime.build_metadata, indent=2) + "\n").encode("utf-8")
+    try:
+        return prepare(directory, runtime.runner, metadata)
+    except RuntimeError as error:
+        raise NativeBackendError(str(error)) from error
+
+
 def prepare_native(graph, predictor=None, *, native_options=None, fallback=None) -> PreparedNative:
     """Export and verify an explicit graph/model/runner snapshot once.
 
@@ -70,14 +83,16 @@ def prepare_native(graph, predictor=None, *, native_options=None, fallback=None)
         model = prepare_model(snapshot, contract, options, directory)
         # Unlike a zero-step search, explicit preparation builds immediately.
         runtime = prepare_runtime(contract, model, options, directory, devices)
-        binary_dir = directory / "bin"
-        binary_dir.mkdir()
-        runner = binary_dir / runtime.runner.name
-        shutil.copy2(runtime.runner, runner)
-        if "calibration_binary_sha256" in runtime.build_metadata:
-            helper=runtime.build_metadata.get('calibration_binary_name','stream1_ensemble_benchmark')
-            shutil.copy2(runtime.runner.parent / helper,binary_dir / helper)
-        _write_json(binary_dir / "native-build.json", runtime.build_metadata)
+        runner = _rust_runner_snapshot(runtime, directory)
+        if runner is None:
+            binary_dir = directory / "bin"
+            binary_dir.mkdir()
+            runner = binary_dir / runtime.runner.name
+            shutil.copy2(runtime.runner, runner)
+            if "calibration_binary_sha256" in runtime.build_metadata:
+                helper = runtime.build_metadata.get("calibration_binary_name", "stream1_ensemble_benchmark")
+                shutil.copy2(runtime.runner.parent / helper, binary_dir / helper)
+            _write_json(binary_dir / "native-build.json", runtime.build_metadata)
         verified = validate_runner(runner, contract, model.backend, runtime.architectures)
         prepared_options = replace(options, runner_path=runner, source_dir=None, cutlass_dir=None,
                                    devices=devices, num_gpus=None,

@@ -3,7 +3,7 @@ use crate::{artifacts::sha256_file, Error, Result};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -61,7 +61,7 @@ pub fn prepare(request: BundleRequest) -> Result<RuntimeBundle> {
             &library,
             &library_dir.join(".libnccl.so.2.tmp"),
             &request.nccl_sha256,
-            0o500,
+            Some(0o500),
             "NCCL library",
         )?;
         library_published = true;
@@ -72,7 +72,7 @@ pub fn prepare(request: BundleRequest) -> Result<RuntimeBundle> {
             &runner,
             &root.join(".production_runner.tmp"),
             &request.runner_sha256,
-            0o700,
+            Some(0o700),
             "runner",
         )?;
         Ok(RuntimeBundle {
@@ -85,6 +85,93 @@ pub fn prepare(request: BundleRequest) -> Result<RuntimeBundle> {
             let _ = fs::remove_file(library);
         }
         let _ = fs::remove_dir(library_dir);
+    }
+    result
+}
+
+pub fn prepare_runner_snapshot(root: &Path, source: &Path, metadata_json: &[u8]) -> Result<PathBuf> {
+    let metadata: serde_json::Value = serde_json::from_slice(metadata_json)?;
+    let runner_name = source
+        .file_name()
+        .ok_or_else(|| Error::Message("prepared native runner needs a file name".into()))?;
+    let runner_digest = metadata
+        .get("binary_sha256")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| valid_sha256(value))
+        .ok_or_else(|| Error::Message("native build metadata has no valid runner SHA256".into()))?;
+    let helper = metadata
+        .get("calibration_binary_sha256")
+        .map(|value| {
+            let name = match metadata.get("calibration_binary_name") {
+                None => Some("stream1_ensemble_benchmark"),
+                Some(value) => value.as_str(),
+            };
+            let name = name
+                .filter(|name| {
+                    matches!(
+                        *name,
+                        "stream1_ensemble_benchmark"
+                            | "stream1_native_mlp_benchmark"
+                            | "stream1_libtorch_mlp_benchmark"
+                    )
+                })
+                .ok_or_else(|| {
+                    Error::Message("native calibration executable name is invalid".into())
+                })?;
+            let digest = value
+                .as_str()
+                .filter(|value| valid_sha256(value))
+                .ok_or_else(|| {
+                    Error::Message("native build metadata has no valid calibration SHA256".into())
+                })?;
+            Ok::<_, Error>((name, digest))
+        })
+        .transpose()?;
+
+    let root = root.canonicalize()?;
+    let bin = root.join("bin");
+    let staging = root.join(".bin.tmp");
+    fs::create_dir(&staging)?;
+    let result = (|| {
+        let runner = staging.join(runner_name);
+        snapshot(
+            source,
+            &runner,
+            &staging.join(".prepared-executable.tmp"),
+            runner_digest,
+            None,
+            "runner",
+        )?;
+        if let Some((name, digest)) = helper {
+            let helper = staging.join(name);
+            if helper == runner {
+                if digest != runner_digest {
+                    return Err(Error::Message(
+                        "native calibration executable changed or is missing".into(),
+                    ));
+                }
+            } else {
+                snapshot(
+                    &source.with_file_name(name),
+                    &helper,
+                    &staging.join(".prepared-executable.tmp"),
+                    digest,
+                    None,
+                    "calibration executable",
+                )?;
+            }
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(staging.join("native-build.json"))?
+            .write_all(metadata_json)?;
+        renameat_with(CWD, &staging, CWD, &bin, RenameFlags::NOREPLACE)
+            .map_err(|error| snapshot_error("runner directory", error.into()))?;
+        Ok(bin.join(runner_name))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
     }
     result
 }
@@ -120,7 +207,7 @@ fn snapshot(
     target: &Path,
     staging: &Path,
     expected: &str,
-    mode: u32,
+    mode: Option<u32>,
     name: &str,
 ) -> Result<()> {
     let mut output = OpenOptions::new()
@@ -143,13 +230,16 @@ fn snapshot(
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(source)?;
-        if !input.metadata()?.is_file() {
+        let source_metadata = input.metadata()?;
+        if !source_metadata.is_file() {
             return Err(Error::Message(format!(
                 "native {name} snapshot source is not a regular file"
             )));
         }
         io::copy(&mut input, &mut output)?;
-        output.set_permissions(fs::Permissions::from_mode(mode))?;
+        let permissions =
+            mode.map_or_else(|| source_metadata.permissions(), fs::Permissions::from_mode);
+        output.set_permissions(permissions)?;
         drop(output);
         if sha256_file(staging)? != expected {
             return Err(Error::Message(format!(
