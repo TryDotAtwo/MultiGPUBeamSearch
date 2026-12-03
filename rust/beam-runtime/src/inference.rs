@@ -1,10 +1,13 @@
 //! Rank-local inference probes. Scoring and numerical oracles stay in C++/CUDA.
-use crate::{calibration::Environment, probes::ProbeSession, Error, Result};
+use crate::{
+    calibration::Environment, cluster::LocalOwnedChild, probes::ProbeSession, Error, Result,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -43,6 +46,69 @@ pub struct Batch {
     pub rows: Vec<Value>,
     pub failures: Vec<RankFailure>,
 }
+pub struct OneshotBatch {
+    pub helper: PathBuf,
+    pub inputs: PathBuf,
+    pub batch: u64,
+    pub parents: u64,
+    pub world: u32,
+    pub environment: Environment,
+    pub directory: PathBuf,
+}
+
+/// Run one public one-shot measurement cohort. Exit codes retain rank order
+/// and a timeout in one rank does not discard other ranks' finished logs.
+pub fn run_oneshot_batch(
+    request: OneshotBatch,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<i32>> {
+    if request.batch == 0
+        || request.parents < request.batch
+        || !(1..=65535).contains(&request.world)
+        || timeout.is_zero()
+    {
+        return Err(Error::Message("invalid one-shot inference request".into()));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| Error::Message("inference deadline overflow".into()))?;
+    let check_cancel = || {
+        if cancel.load(Ordering::Acquire) {
+            Err(Error::Message("one-shot inference cancelled".into()))
+        } else {
+            Ok(())
+        }
+    };
+    let mut ranks = Vec::with_capacity(request.world as usize);
+    for rank in 0..request.world {
+        check_cancel()?;
+        let log = request.directory.join(format!("batch-{}-rank-{rank}.log", request.batch));
+        let mut command = Command::new(&request.helper);
+        command
+            .arg(&request.inputs)
+            .arg(request.batch.to_string())
+            .arg(request.parents.to_string())
+            .arg(rank.to_string())
+            .env_clear()
+            .envs(&request.environment);
+        ranks.push(LocalOwnedChild::launch_to_log(command, &log)?);
+    }
+
+    let mut exits = Vec::with_capacity(ranks.len());
+    for mut rank in ranks {
+        let until = deadline.max(Instant::now() + Duration::from_millis(100));
+        if let Some(status) = rank.wait_before(until, cancel)? {
+            exits.push(status.code().unwrap_or(-1));
+            rank.release_after_exit();
+        } else {
+            // The owned group is stopped and reaped before reading its log.
+            exits.push(-1);
+        }
+    }
+    Ok(exits)
+}
+
 struct RankProcess {
     session: ProbeSession,
     log: PathBuf,
@@ -86,7 +152,18 @@ pub fn validate_receipt(row: &Value, rank: u32, batch: u64, parents: u64) -> Res
     Ok(())
 }
 impl InferencePool {
-    pub fn new(mut config: PoolConfig, timeout: Duration) -> Result<Self> {
+    pub fn new(config: PoolConfig, timeout: Duration) -> Result<Self> {
+        Self::open(config, timeout, false)
+    }
+
+    pub fn for_public_session(config: PoolConfig, timeout: Duration) -> Result<Self> {
+        if config.protocol != Protocol::Session {
+            return Err(Error::Message("public inference pool requires json-session-v1".into()));
+        }
+        Self::open(config, timeout, true)
+    }
+
+    fn open(mut config: PoolConfig, timeout: Duration, existing_directory: bool) -> Result<Self> {
         if config.command.is_empty()
             || config.capacity == 0
             || config.capacity > 65536
@@ -104,7 +181,13 @@ impl InferencePool {
         if !config.directory.is_absolute() {
             config.directory = std::env::current_dir()?.join(&config.directory);
         }
-        fs::create_dir(&config.directory)?;
+        if existing_directory {
+            if !fs::metadata(&config.directory)?.is_dir() {
+                return Err(Error::Message("inference log path is not a directory".into()));
+            }
+        } else {
+            fs::create_dir(&config.directory)?;
+        }
         config.environment.remove("BEAM_ENSEMBLE_INFERENCE_MICRO");
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -152,12 +235,17 @@ impl InferencePool {
     pub(crate) fn log_directory(&self) -> &std::path::Path {
         &self.config.directory
     }
-    fn remaining(&self, deadline: Instant) -> Result<Duration> {
+    fn check_active(&self) -> Result<()> {
         if self.closed || self.cancel.load(Ordering::Acquire) {
             return Err(Error::Message(
                 "inference calibration cancelled or closed".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn remaining(&self, deadline: Instant) -> Result<Duration> {
+        self.check_active()?;
         deadline
             .min(self.deadline)
             .checked_duration_since(Instant::now())
@@ -185,10 +273,12 @@ impl InferencePool {
         self.closed = true;
         self.clear()
     }
-    fn start(&mut self, batch: u64, deadline: Instant) -> Result<Vec<usize>> {
+    fn start(
+        &mut self, batch: u64, deadline: Instant, replace_exited: bool,
+    ) -> Result<Vec<usize>> {
         let mut starting = Vec::new();
         for rank in 0..self.ranks.len() {
-            if self.ranks[rank]
+            if replace_exited && self.ranks[rank]
                 .as_mut()
                 .map(|r| r.session.exit_code())
                 .transpose()?
@@ -305,6 +395,114 @@ impl InferencePool {
             capacity,
         }
     }
+    fn receive_public(&mut self, rank: usize, deadline: Instant) -> Result<Option<Value>> {
+        loop {
+            self.check_active()?;
+            let process = self.ranks[rank]
+                .as_mut()
+                .ok_or_else(|| Error::Message("missing inference rank".into()))?;
+            if let Some(row) = process.session.try_receive_buffered()? {
+                return Ok(Some(row));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    }
+
+    /// The public tuner retains completed rows even if later ranks miss the
+    /// batch deadline. A readiness timeout instead fails the whole attempt.
+    pub fn measure_public_session(
+        &mut self, batch: u64, parents: u64, timeout: Duration,
+    ) -> Result<Option<Batch>> {
+        if self.config.protocol != Protocol::Session
+            || batch == 0
+            || parents < batch
+            || parents > u32::MAX as u64
+            || timeout.is_zero()
+        {
+            return Err(Error::Message("invalid public inference batch or timeout".into()));
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::Message("inference deadline overflow".into()))?
+            .min(self.deadline);
+        let result = self.public_batch(batch, parents, deadline);
+        if !matches!(&result, Ok(Some(_))) {
+            let _ = self.clear();
+        }
+        result
+    }
+
+    fn public_batch(&mut self, batch: u64, parents: u64, deadline: Instant) -> Result<Option<Batch>> {
+        for rank in self.start(batch, deadline, false)? {
+            let reply = self.receive_public(rank, deadline);
+            self.check_active()?;
+            let error = match reply {
+                Ok(Some(row))
+                    if row["ready"] == true && row["device"].as_u64() == Some(rank as u64) =>
+                {
+                    continue
+                }
+                Ok(Some(_)) => Error::Message("inference rank did not acknowledge readiness".into()),
+                Ok(None) => return Ok(None),
+                Err(error) => error,
+            };
+            let log = self.ranks[rank].as_ref().map(|process| process.log.clone());
+            self.clear()?;
+            if log
+                .and_then(|path| fs::read_to_string(path).ok())
+                .is_some_and(|text| cuda_capacity_rejection(&text))
+            {
+                self.config.capacity = self.config.capacity.min(batch);
+                return Ok(Some(Batch {
+                    rows: Vec::new(),
+                    failures: vec![RankFailure {
+                        rank: rank as u32,
+                        error: format!("CUDA capacity rejected before readiness: {error}"),
+                        capacity: true,
+                    }],
+                }));
+            }
+            return Err(error);
+        }
+
+        // No rank receives a batch until all newly started ranks have replied.
+        let request = json!({"batch":batch,"parents":parents});
+        for process in self.ranks.iter_mut().flatten() {
+            process.session.send(&request)?;
+        }
+
+        let mut result = Batch { rows: Vec::new(), failures: Vec::new() };
+        for rank in 0..self.ranks.len() {
+            let reply = self.receive_public(rank, deadline);
+            self.check_active()?;
+            match reply {
+                // The public caller owns the timing/telemetry filters. Preserve
+                // its raw timing rows and judge only the wire identity here.
+                Ok(Some(row)) if row["batch"].as_u64() == Some(batch)
+                    && row["parents"].as_u64() == Some(parents)
+                    && row["device"].as_u64() == Some(rank as u64)
+                    && row["correctness_passed"] == true
+                    && row["numeric_error"].as_u64() == Some(0)
+                    && row["seconds"].as_array().is_some_and(|rows| rows.len() >= 5) =>
+                {
+                    result.rows.push(row);
+                }
+                Ok(Some(_)) => result.failures.push(self.failed_rank(
+                    rank, Error::Message("invalid inference session receipt".into()), false,
+                )),
+                Ok(None) => result.failures.push(self.failed_rank(
+                    rank, Error::Message("persistent inference probe timed out".into()), false,
+                )),
+                Err(error) => result.failures.push(self.failed_rank(rank, error, true)),
+            }
+        }
+        Ok(Some(result))
+    }
+
     pub fn measure(&mut self, batch: u64, parents: u64, timeout: Duration) -> Result<Batch> {
         if batch == 0
             || batch > self.config.capacity
@@ -327,7 +525,7 @@ impl InferencePool {
             .min(self.deadline);
         let result = (|| {
             self.remaining(deadline)?;
-            let starting = self.start(batch, deadline)?;
+            let starting = self.start(batch, deadline, true)?;
             if self.config.protocol == Protocol::Session {
                 if let Some(rejected) = self.readiness(&starting, batch, deadline)? {
                     return Ok(rejected);

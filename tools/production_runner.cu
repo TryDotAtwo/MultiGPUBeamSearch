@@ -245,6 +245,17 @@ std::uint32_t env_or_default_u32(const char* name, std::uint32_t default_value) 
     return env_present(name) ? env_u32(name, default_value) : default_value;
 }
 
+std::string cuda_uuid(int device) {
+    cudaDeviceProp properties{};
+    BEAM_CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+    std::ostringstream text;
+    text << std::hex << std::setfill('0');
+    for (const auto byte : properties.uuid.bytes) {
+        text << std::setw(2) << static_cast<unsigned int>(static_cast<unsigned char>(byte));
+    }
+    return text.str();
+}
+
 bool env_bool(const char* name, bool default_value) {
     const char* value = std::getenv(name);
     if (value == nullptr || value[0] == '\0') {
@@ -3520,10 +3531,12 @@ int run_production_runner(int argc, char** argv) {
     const State128 host_central = load_central_state(puzzle_info_path);
     const auto* control = beam::native::current_control();
     const bool bound_session = control && !control->expected_graph_hash.empty();
-    if (bound_session &&
-        beam::input::loaded_permutation_graph_sha256(host_central, host_generators) !=
-            control->expected_graph_hash)
-        throw std::runtime_error("native loaded graph hash mismatch");
+    std::string loaded_graph_sha256;
+    if (bound_session) {
+        loaded_graph_sha256 = beam::input::loaded_permutation_graph_sha256(host_central, host_generators);
+        if (loaded_graph_sha256 != control->expected_graph_hash)
+            throw std::runtime_error("native loaded graph hash mismatch");
+    }
     const bool repair_resident_mode = env_present("BEAM_REPAIR_SOLUTIONS_CSV");
     if (bound_session && repair_resident_mode)
         throw std::runtime_error("bound session cannot use repair mode");
@@ -3759,7 +3772,7 @@ int run_production_runner(int argc, char** argv) {
     // This is a result contract, including release CLI/torchrun launches.
     std::cout << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << plan.derived.global_beam_width_effective << "\n";
     if (cluster_search) {
-        const std::array<std::uint64_t, 22> protocol{
+        const beam::input::ClusterAdmissionFields geometry{
             cli_puzzle_id, cli_depth_limit, beam, plan.derived.global_beam_width_effective,
             config.shard_count, config.stream4_batch_alignment, config.b_micro, config.ring_count,
             config.stream3_batch_candidates, config.stream4_batch_candidates,
@@ -3768,10 +3781,25 @@ int run_production_runner(int argc, char** argv) {
             plan.final_materialize_chunk_capacity, plan.final_materialize_exchange_capacity,
             static_cast<std::uint64_t>(solve_bucket_mode), static_cast<std::uint64_t>(repair_resident_mode),
             solve_bucket_extra_depths, solve_bucket_stop_depth, solve_bucket_max_solutions};
-        for (const auto& row : gather_cluster_fields(protocol, world_size, nccl_runtime.comm))
-            if (row != protocol) throw std::runtime_error("cluster ranks disagree on search or exchange geometry");
+        if (loaded_graph_sha256.empty())
+            loaded_graph_sha256 = beam::input::loaded_permutation_graph_sha256(host_central, host_generators);
+        // Repair tasks and resident requests supply their actual endpoints later.
+        const bool bind_endpoints = !repair_resident_mode && env_path("BEAM_SESSION_DIR", "").empty();
+        const auto protocol = beam::input::cluster_admission_fields(
+            geometry, loaded_graph_sha256, host_move_names, host_initial, host_target, bind_endpoints);
+        beam::input::require_cluster_admission(gather_cluster_fields(protocol, world_size, nccl_runtime.comm));
         std::cout << "cluster_plan_admitted=1 planning_free_bytes=" << planning_free
                   << " global_beam=" << plan.derived.global_beam_width_effective << '\n';
+#if defined(__linux__)
+        if (const char* attempt = std::getenv("MGBS_ACCEPTANCE_CLUSTER_ATTEMPT")) {
+            int active_device = -1;
+            BEAM_CUDA_CHECK(cudaGetDevice(&active_device));
+            std::cout << "acceptance_cluster_device " << nlohmann::json({
+                {"schema", 1}, {"attempt", attempt}, {"rank", rank}, {"world_size", world_size},
+                {"cuda_ordinal", active_device}, {"pid", ::getpid()}, {"gpu_uuid", cuda_uuid(active_device)},
+            }).dump() << '\n';
+        }
+#endif
     }
 #if BEAM_ENABLE_DEBUG_LOGS
     std::cout << "puzzle_id=" << cli_puzzle_id << "\n";
@@ -5076,13 +5104,56 @@ int run_production_runner(int argc, char** argv) {
 #if BEAM_DEBUG_DEPTH_FLOW_TRACE
         // Opt-in, bounded diagnostic snapshots. Compiled out of release runs;
         // the offline checker compares logical states across all ranks.
+        const char* acceptance_trace_value = std::getenv("MGBS_ACCEPTANCE_RANK_TRACE");
+        const bool acceptance_trace_enabled = acceptance_trace_value != nullptr &&
+            std::strcmp(acceptance_trace_value, "1") == 0;
+        if (acceptance_trace_value != nullptr && std::strcmp(acceptance_trace_value, "0") != 0 &&
+            !acceptance_trace_enabled) {
+            throw std::runtime_error("MGBS_ACCEPTANCE_RANK_TRACE must be exactly 0 or 1");
+        }
+        std::string acceptance_run_id;
+        std::string acceptance_case_id;
+        std::string acceptance_source_sha;
+        std::string acceptance_wheel_sha256;
+        std::string acceptance_build_key;
+        std::string acceptance_binary_sha256;
+        std::string acceptance_gpu_uuid;
+        std::filesystem::path acceptance_snapshot_path;
+        if (acceptance_trace_enabled) {
+            if (world_size > 2U) {
+                throw std::runtime_error("acceptance rank trace supports only one or two ranks");
+            }
+            const auto required_trace_value = [](const char* name) {
+                const auto value = required_env_path(name).string();
+                if (value.find_first_of(" \t\r\n") != std::string::npos) {
+                    throw std::runtime_error(std::string("acceptance trace value contains whitespace: ") + name);
+                }
+                return value;
+            };
+            acceptance_run_id = required_trace_value("MGBS_ACCEPTANCE_RUN_ID");
+            acceptance_case_id = required_trace_value("MGBS_ACCEPTANCE_CASE_ID");
+            acceptance_source_sha = required_trace_value("MGBS_ACCEPTANCE_SOURCE_SHA");
+            acceptance_wheel_sha256 = required_trace_value("MGBS_ACCEPTANCE_WHEEL_SHA256");
+            acceptance_build_key = required_trace_value("MGBS_ACCEPTANCE_BUILD_KEY");
+            acceptance_binary_sha256 = required_trace_value("MGBS_ACCEPTANCE_BINARY_SHA256");
+            int active_cuda_device = -1;
+            BEAM_CUDA_CHECK(cudaGetDevice(&active_cuda_device));
+            acceptance_gpu_uuid = cuda_uuid(active_cuda_device);
+        }
         const auto frontier_dump_dir = env_path("BEAM_DEBUG_FRONTIER_DUMP_DIR", "");
-        if (!frontier_dump_dir.empty()) {
-            if (frontier_size > 1048576ULL || !std::filesystem::is_directory(frontier_dump_dir)) {
+        const bool acceptance_snapshot = acceptance_trace_enabled && depth == 1U;
+        if (!frontier_dump_dir.empty() || acceptance_snapshot) {
+            const auto dump_dir = frontier_dump_dir.empty()
+                ? std::filesystem::current_path()
+                : frontier_dump_dir;
+            if (frontier_size > 1048576ULL || !std::filesystem::is_directory(dump_dir)) {
                 throw std::runtime_error("invalid bounded frontier snapshot request");
             }
-            const auto dump_path = frontier_dump_dir /
-                ("depth_" + std::to_string(depth) + "_rank_" + std::to_string(rank) + ".bin");
+            const auto dump_name = acceptance_snapshot
+                ? "acceptance_frontier_call_" + std::to_string(task_index + 1U) + "_rank_" +
+                    std::to_string(rank) + ".bin"
+                : "depth_" + std::to_string(depth) + "_rank_" + std::to_string(rank) + ".bin";
+            const auto dump_path = dump_dir / dump_name;
             if (std::filesystem::exists(dump_path)) {
                 throw std::runtime_error("frontier snapshot already exists");
             }
@@ -5096,6 +5167,9 @@ int run_production_runner(int argc, char** argv) {
                        static_cast<std::streamsize>(snapshot.size() * sizeof(State128)));
             dump.close();
             if (!dump) throw std::runtime_error("frontier snapshot write failed");
+            if (acceptance_snapshot) {
+                acceptance_snapshot_path = std::filesystem::absolute(dump_path);
+            }
         }
         std::cout << "depth_flow_trace"
                   << " rank=" << rank
@@ -5126,8 +5200,30 @@ int run_production_runner(int argc, char** argv) {
                   << " final_threshold=" << final_state.final_threshold
                   << " final_candidate_count=" << final_state.final_candidate_count
                   << " final_request_count=" << final_state.final_request_count
-                  << " next_frontier_size=" << final_state.next_frontier_size
-                  << "\n";
+                  << " next_frontier_size=" << final_state.next_frontier_size;
+        if (acceptance_trace_enabled) {
+#if defined(__linux__)
+            const auto process_id = static_cast<std::uint64_t>(::getpid());
+#else
+            const std::uint64_t process_id = 0U;
+#endif
+            std::cout << " run_id=" << acceptance_run_id
+                      << " case_id=" << acceptance_case_id
+                      << " call_id=" << (task_index + 1U)
+                      << " world_size=" << world_size
+                      << " source_sha=" << acceptance_source_sha
+                      << " wheel_sha256=" << acceptance_wheel_sha256
+                      << " build_key=" << acceptance_build_key
+                      << " binary_sha256=" << acceptance_binary_sha256
+                      << " pid=" << process_id
+                      << " gpu_uuid=" << acceptance_gpu_uuid
+                      << " shard_count=" << config.shard_count;
+            if (!acceptance_snapshot_path.empty()) {
+                std::cout << " frontier_snapshot=" << acceptance_snapshot_path.string();
+            }
+        }
+        std::cout << "\n";
+        if (acceptance_trace_enabled) std::cout.flush();
 #endif
         const auto depth_end = std::chrono::steady_clock::now();
         const double depth_sec = std::chrono::duration<double>(depth_end - depth_start).count();

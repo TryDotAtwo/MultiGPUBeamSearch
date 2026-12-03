@@ -13,6 +13,9 @@ license = {file = "LICENSE"}
 authors = [{name = "MultiGPUBeamSearch contributors"}]
 dependencies = ["cayleypy>=0.1.0", "torch>=2.6", "cmake>=3.28", "ninja>=1.11"]
 
+[project.scripts]
+multigpubeamsearch = "multigpubeamsearch.cli:main"
+
 [project.optional-dependencies]
 test = ["pytest>=7", "build"]
 
@@ -30,6 +33,7 @@ bindings = "pyo3"
 locked = true
 include = [
   {path = "build_backend.py", format = "sdist"},
+  "multigpubeamsearch/native_source_manifest.json",
   "multigpubeamsearch/_native_source/**/*",
   "multigpubeamsearch/_bin/*",
 ]

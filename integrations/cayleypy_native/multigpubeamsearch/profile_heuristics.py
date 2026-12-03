@@ -35,6 +35,37 @@ def narrow(proposals, baseline, estimate, *, plan=None, moves=None):
     C-sized survivor buffers, so never propose them solely from arrival latency.
     Full-step comparison remains mandatory: service pressure omits interference.
     """
+    from .calibration_session import _rust_probe_runtime
+
+    select = getattr(_rust_probe_runtime(), 'select_public_component_candidates', None)
+    if callable(select):
+        proposals = list(proposals)
+        baseline_flush = int(baseline['BEAM_STREAM4_BATCH_CANDIDATES'])
+        candidates = [
+            (name, int(env['BEAM_STREAM4_BATCH_CANDIDATES'])) for name, env in proposals
+        ]
+        indices, rejected, regime, ratio = select(
+            candidates, baseline_flush, estimate.get('inference_seconds', 0),
+            estimate.get('downstream_service_work_seconds', -1), estimate.get('stream4_seconds', 0))
+        selected = [proposals[index] for index in indices]
+        omitted = [dict(name=proposals[index][0], reason=reason) for index, reason in rejected]
+    else:
+        selected, omitted, regime, ratio = _narrow_python(proposals, baseline, estimate)
+    schedules={}
+    if plan is not None:
+        row_factor=int(baseline['BEAM_B_MICRO'])//plan['B_MICRO']
+        for name,env in [('baseline',baseline)]+selected:
+            schedules[name]=job_counts(plan['frontier_state_capacity'],moves,
+                int(env['BEAM_B_MICRO'])//row_factor,
+                int(env['BEAM_ENSEMBLE_INFERENCE_MICRO']),
+                int(env['BEAM_STREAM3_RING_SLOTS']),int(env['BEAM_SHARD_COUNT']),
+                int(env['BEAM_STREAM4_BATCH_CANDIDATES']))
+    return selected, dict(policy=POLICY, regime=regime, schedule_estimates=schedules,
+        isolated_downstream_to_inference=ratio, selected=[n for n, _ in selected],
+        omitted=omitted, scope='proposal heuristic only; full-step measurement required')
+
+
+def _narrow_python(proposals, baseline, estimate):
     inference = estimate.get('inference_seconds', 0)
     downstream = estimate.get('downstream_service_work_seconds', -1)
     valid = (math.isfinite(inference) and inference > 0
@@ -61,18 +92,7 @@ def narrow(proposals, baseline, estimate, *, plan=None, moves=None):
             omitted.append(dict(name=name, reason='bounded complementary shortlist'))
             continue
         selected.append((name, env)); families.add(family)
-    schedules={}
-    if plan is not None:
-        row_factor=int(baseline['BEAM_B_MICRO'])//plan['B_MICRO']
-        for name,env in [('baseline',baseline)]+selected:
-            schedules[name]=job_counts(plan['frontier_state_capacity'],moves,
-                int(env['BEAM_B_MICRO'])//row_factor,
-                int(env['BEAM_ENSEMBLE_INFERENCE_MICRO']),
-                int(env['BEAM_STREAM3_RING_SLOTS']),int(env['BEAM_SHARD_COUNT']),
-                int(env['BEAM_STREAM4_BATCH_CANDIDATES']))
-    return selected, dict(policy=POLICY, regime=regime, schedule_estimates=schedules,
-        isolated_downstream_to_inference=ratio, selected=[n for n, _ in selected],
-        omitted=omitted, scope='proposal heuristic only; full-step measurement required')
+    return selected, omitted, regime, ratio
 
 
 def full_challengers(trace):

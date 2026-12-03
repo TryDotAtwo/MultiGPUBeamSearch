@@ -4,6 +4,7 @@ Bounds are a finite experimental domain, not a global optimum certificate.
 Inference microbatch is immutable; outer transactions may contain several forwards.
 """
 from dataclasses import replace
+from math import isnan
 from .beam_geometry import geometry, round_up, ceil_div
 from .profile_heuristics import POLICY
 
@@ -122,11 +123,38 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
         pruned=rejected,trial_limit=limit,truncated=len(accepted)>limit)
 
 
+def _shortlist_metrics(row):
+    return (row['estimate']['downstream_service_work_seconds'],
+        max(plan['estimated_required_device_bytes'] for plan in row['plans']))
+
+
 def shortlist(rows, *, baseline=True, count=2):
     """Proxy Pareto pruning only; a full step makes the performance decision."""
-    valid=[r for r in rows if 'estimate' in r and 'plans' in r]
-    def metrics(r):return (r['estimate']['downstream_service_work_seconds'],
-        max(p['estimated_required_device_bytes'] for p in r['plans']))
+    from .calibration_session import _rust_probe_runtime
+
+    valid = [row for row in rows if 'estimate' in row and 'plans' in row]
+    selector = getattr(_rust_probe_runtime(), 'shortlist_profiles', None)
+    if not callable(selector) or type(count) is not int or count < 0:
+        return _python_shortlist(valid, baseline, count)
+
+    # Dict equality, including the plans and measurements, controls duplicate
+    # suppression. Distinct trials with equal proxy metrics remain eligible.
+    distinct = []
+    metrics = []
+    for row in valid:
+        work, memory = _shortlist_metrics(row)
+        if (type(work) is not float or isnan(work)
+                or type(memory) is not int or not 0 <= memory < 2**64):
+            return _python_shortlist(valid, baseline, count)
+        if row not in distinct:
+            distinct.append(row)
+            metrics.append((work, memory))
+    anchor = next(i for i, row in enumerate(distinct) if row['name'] == 'baseline') if baseline else None
+    return [distinct[i] for i in selector(metrics, anchor, min(count, len(distinct)))]
+
+
+def _python_shortlist(valid, baseline, count):
+    metrics = _shortlist_metrics
     ordered=sorted(valid,key=metrics)
     pareto=[r for r in ordered if not any(
         metrics(other)[0]<=metrics(r)[0] and metrics(other)[1]<=metrics(r)[1]

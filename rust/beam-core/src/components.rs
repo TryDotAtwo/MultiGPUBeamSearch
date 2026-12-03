@@ -34,6 +34,12 @@ pub struct ComponentReceipt {
     pub correctness_passed: bool,
     pub full_step_verified: bool,
     pub rank: u32,
+    #[serde(flatten)]
+    pub timing: ComponentTiming,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ComponentTiming {
     pub outer_candidates: u64,
     pub shard_capacity: u64,
     pub sort_jobs_concurrent: u64,
@@ -55,6 +61,7 @@ fn validate_row(
     moves: u32,
     rank: usize,
 ) -> Result<()> {
+    let timing = &row.timing;
     let outer = plan
         .base
         .outer_batch
@@ -72,10 +79,10 @@ fn validate_row(
         || !row.correctness_passed
         || row.full_step_verified
         || row.rank != rank as u32
-        || row.outer_candidates != outer
-        || row.shard_capacity != plan.capacity
-        || row.sort_jobs_concurrent == 0
-        || row.sort_jobs_concurrent
+        || timing.outer_candidates != outer
+        || timing.shard_capacity != plan.capacity
+        || timing.sort_jobs_concurrent == 0
+        || timing.sort_jobs_concurrent
             != plan.sort_slots.min(
                 plan.base
                     .shards
@@ -86,14 +93,14 @@ fn validate_row(
         return Err(invalid());
     }
     for values in [
-        &row.stream3_seconds,
-        &row.stream4_group_seconds,
-        &row.union_seconds,
+        &timing.stream3_seconds,
+        &timing.stream4_group_seconds,
+        &timing.union_seconds,
     ] {
         times(values)?;
     }
     let mut previous = 0;
-    for volume in &row.transport {
+    for volume in &timing.transport {
         if volume.items <= previous || volume.items > outer {
             return Err(invalid());
         }
@@ -101,7 +108,7 @@ fn validate_row(
         times(&volume.seconds)?;
     }
     if (plan.base.world > 1 && previous != outer)
-        || (plan.base.world == 1 && !row.transport.is_empty())
+        || (plan.base.world == 1 && !timing.transport.is_empty())
     {
         return Err(invalid());
     }
@@ -125,15 +132,24 @@ pub fn validate_components(
     }
     Ok(())
 }
-fn sample(values: &[f64], repeat: Option<usize>) -> Result<f64> {
+fn sample(values: &[f64], repeat: Option<usize>, public: bool) -> Result<f64> {
     if let Some(index) = repeat {
         return values.get(index).copied().ok_or_else(invalid);
+    }
+    if values.is_empty() {
+        return Err(invalid());
     }
     let mut ordered = values.to_vec();
     ordered.sort_by(f64::total_cmp);
     let middle = ordered.len() / 2;
     Ok(if ordered.len() % 2 == 0 {
-        ordered[middle - 1] * 0.5 + ordered[middle] * 0.5
+        let lower = ordered[middle - 1];
+        let upper = ordered[middle];
+        if public {
+            (lower + upper) * 0.5
+        } else {
+            lower * 0.5 + upper * 0.5
+        }
     } else {
         ordered[middle]
     })
@@ -150,6 +166,46 @@ pub struct ServiceEnvelope {
     pub union_seconds: f64,
     pub scope: String,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct ServiceGeometry {
+    pub frontier_state_capacity: u64,
+    pub world: u32,
+    pub shards: u64,
+    pub flush: u64,
+}
+
+/// Score observations admitted by the public probes. In particular, NCCL can
+/// measure an equal number of items per rank and report a total below the outer
+/// candidate count. Use the measured volume without applying standalone admission.
+pub fn public_service_costs(
+    rows: &[ComponentTiming],
+    plan: ServiceGeometry,
+    moves: u32,
+    inference_seconds: f64,
+    include_repeats: bool,
+) -> Result<(ServiceEnvelope, Vec<f64>)> {
+    let estimate =
+        calculate_service_costs(rows.iter(), plan, moves, inference_seconds, None, true)?;
+    let repeats = if include_repeats {
+        (0..5)
+            .map(|index| {
+                calculate_service_costs(
+                    rows.iter(),
+                    plan,
+                    moves,
+                    inference_seconds,
+                    Some(index),
+                    true,
+                )
+                .map(|cost| cost.downstream_service_work_seconds)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok((estimate, repeats))
+}
+
 pub fn service_envelope(
     rows: &[ComponentReceipt],
     plan: &ComponentPlan,
@@ -167,32 +223,75 @@ pub fn service_envelope(
     for (rank, row) in rows.iter().enumerate() {
         validate_row(row, plan, moves, rank)?;
     }
+    let geometry = ServiceGeometry {
+        frontier_state_capacity: plan.frontier_state_capacity,
+        world: plan.base.world,
+        shards: plan.base.shards,
+        flush: plan.flush,
+    };
+    calculate_service_costs(
+        rows.iter().map(|row| &row.timing),
+        geometry,
+        moves,
+        inference_seconds,
+        repeat,
+        false,
+    )
+}
+
+fn calculate_service_costs<'a>(
+    rows: impl Iterator<Item = &'a ComponentTiming> + Clone,
+    plan: ServiceGeometry,
+    moves: u32,
+    inference_seconds: f64,
+    repeat: Option<usize>,
+    public: bool,
+) -> Result<ServiceEnvelope> {
+    let first = rows.clone().next().ok_or_else(invalid)?;
+    let flush = plan.flush.min(first.shard_capacity);
+    if flush == 0
+        || plan.shards == 0
+        || first.outer_candidates == 0
+        || first.sort_jobs_concurrent == 0
+    {
+        return Err(invalid());
+    }
     let gross = plan.frontier_state_capacity as u128 * moves as u128;
-    let slow = |get: fn(&ComponentReceipt) -> &[f64]| -> Result<f64> {
-        rows.iter()
-            .map(|r| sample(get(r), repeat))
+    let slow = |get: fn(&ComponentTiming) -> &[f64]| -> Result<f64> {
+        rows.clone()
+            .map(|r| sample(get(r), repeat, public))
             .try_fold(0.0f64, |a, b| Ok(a.max(b?)))
     };
-    let inference =
-        plan.frontier_state_capacity as f64 * plan.base.world as f64 * inference_seconds;
-    let s3 =
-        gross.div_ceil(rows[0].outer_candidates as u128) as f64 * slow(|r| &r.stream3_seconds)?;
-    let jobs = plan.base.shards as u128
-        * gross
-            .div_ceil(plan.base.shards as u128)
-            .div_ceil(plan.flush.min(plan.capacity) as u128);
-    let s4 = jobs.div_ceil(rows[0].sort_jobs_concurrent as u128) as f64
+    let parents = if public {
+        (u128::from(plan.frontier_state_capacity) * u128::from(plan.world)) as f64
+    } else {
+        plan.frontier_state_capacity as f64 * plan.world as f64
+    };
+    let inference = parents * inference_seconds;
+    let s3 = gross.div_ceil(first.outer_candidates as u128) as f64 * slow(|r| &r.stream3_seconds)?;
+    let jobs = plan.shards as u128 * gross.div_ceil(plan.shards as u128).div_ceil(flush as u128);
+    let s4 = jobs.div_ceil(first.sort_jobs_concurrent as u128) as f64
         * slow(|r| &r.stream4_group_seconds)?;
     let mut transport = 0.0f64;
-    for row in rows {
-        if let Some(last) = row.transport.last() {
-            transport = transport
-                .max(gross.div_ceil(last.items as u128) as f64 * sample(&last.seconds, repeat)?);
+    if !first.transport.is_empty() {
+        for row in rows.clone() {
+            let last = row
+                .transport
+                .last()
+                .filter(|last| last.items > 0)
+                .ok_or_else(invalid)?;
+            transport = transport.max(
+                gross.div_ceil(last.items as u128) as f64 * sample(&last.seconds, repeat, public)?,
+            );
         }
     }
-    let union = plan.base.shards as f64 * slow(|r| &r.union_seconds)?;
+    let union = plan.shards as f64 * slow(|r| &r.union_seconds)?;
     let downstream = s3 + s4 + transport + union;
-    let work = inference + downstream;
+    let work = if public {
+        inference + s3 + s4 + transport + union
+    } else {
+        inference + downstream
+    };
     let envelope = inference.max(s3).max(s4).max(transport) + union;
     if !work.is_finite() || !envelope.is_finite() {
         return Err(ContractError::Overflow("service timing proxy"));

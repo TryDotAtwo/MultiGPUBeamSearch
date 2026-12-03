@@ -69,6 +69,8 @@ class PreparedModel:
     artifact_files: tuple[str, ...]
     # Manifest length followed by tensor lengths from the validated geometry.
     artifact_sizes: tuple[int, ...] = ()
+    # Relative path, observed byte count, and digest from preparation verification.
+    artifact_pins: tuple[tuple[str, int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -92,7 +94,7 @@ class NativeEnsemble:
             raise ValueError("ensemble coefficients must be finite FP32 values")
 
 
-def _validate_ensemble(path: Path, contract: GraphContract) -> PreparedModel:
+def _validate_ensemble(path: Path, contract: GraphContract, *, record_pins=False) -> PreparedModel:
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -110,6 +112,7 @@ def _validate_ensemble(path: Path, contract: GraphContract) -> PreparedModel:
         raise NativeBackendError("ensemble graph, shape or score contract mismatch")
     digest = hashlib.sha256(raw)
     files = ["ensemble.json"]
+    pins = {"ensemble.json": (len(raw), digest.hexdigest())} if record_pins else {}
     first = None
     validated_bundles = {}
     for entry in manifest["models"]:
@@ -129,7 +132,7 @@ def _validate_ensemble(path: Path, contract: GraphContract) -> PreparedModel:
         shared_cube=family in ('cube444_transformer','cube444_mlp')
         member=validated_bundles.get(member_path) if shared_cube else None
         if member is None:
-            member = _validate_artifact(member_path, contract, family)
+            member = _validate_artifact(member_path, contract, family, record_pins=record_pins)
             if shared_cube:validated_bundles[member_path]=member
         if member.manifest["dtype"] != "fp16":
             raise NativeUnavailable("native ensemble members must use FP16")
@@ -137,18 +140,26 @@ def _validate_ensemble(path: Path, contract: GraphContract) -> PreparedModel:
             raise NativeBackendError("ensemble member changed after snapshot")
         digest.update(member.artifact_hash.encode("ascii"))
         files.extend(str(relative / name) for name in member.artifact_files)
+        for name, size, sha256 in member.artifact_pins:
+            member_name = (relative / name).as_posix()
+            if pins.setdefault(member_name, (size, sha256)) != (size, sha256):
+                raise NativeBackendError("conflicting ensemble file bindings")
         first = first or member
     return PreparedModel(path, dict(first.manifest, ensemble=manifest), "ensemble",
-                         digest.hexdigest(), tuple(files))
+                         digest.hexdigest(), tuple(files),
+                         artifact_pins=tuple((name, *pin) for name, pin in pins.items()))
 
 
-def verify_prepared_model(model: PreparedModel, contract: GraphContract) -> None:
-    """Fail if any manifest/blob byte changed after preparation."""
-    current = (_validate_ensemble(model.weights_dir, contract) if model.backend == "ensemble"
-               else _validate_artifact(model.weights_dir, contract, model.backend))
+def verify_prepared_model(model: PreparedModel, contract: GraphContract, *, record_pins=False):
+    """Check the existing snapshot and optionally return its per-file pins."""
+    current = (_validate_ensemble(model.weights_dir, contract, record_pins=record_pins)
+               if model.backend == "ensemble"
+               else _validate_artifact(model.weights_dir, contract, model.backend, record_pins=record_pins))
     if (current.artifact_hash != model.artifact_hash or
             (model.artifact_sizes and current.artifact_sizes != model.artifact_sizes)):
         raise NativeBackendError("native model artifact changed before launch")
+    if record_pins:
+        return current.artifact_pins
 
 
 def _manifest_int(manifest: dict, primary: str, alias: str | None = None) -> int:
@@ -228,16 +239,17 @@ def _load_unambiguous_manifest(manifest_path: Path) -> tuple[dict, bytes]:
     return manifest, raw
 
 
-def _validate_artifact(path: Path, contract: GraphContract, backend: str, *, _finite_chunk=None) -> PreparedModel:
+def _validate_artifact(path: Path, contract: GraphContract, backend: str, *,
+                       _finite_chunk=None, record_pins=False) -> PreparedModel:
     if backend in ("cube555_transformer", "cube555_mlp"):
         from .cube555_artifacts import validate_bundle
-        return validate_bundle(path, contract, backend)
+        return validate_bundle(path, contract, backend, record_pins=record_pins)
     if backend == "pancake_gnn":
         from .gnn_artifacts import validate_gnn
-        return validate_gnn(path, contract)
+        return validate_gnn(path, contract, record_pins=record_pins)
     if backend in ("cube444_transformer", "cube444_mlp"):
         from .cube444_artifacts import validate_bundle
-        return validate_bundle(path, contract, backend)
+        return validate_bundle(path, contract, backend, record_pins=record_pins)
     if backend != "mlp":
         raise NativeUnavailable(f"native model backend {backend!r} is not supported by this adapter")
     path = path.resolve()
@@ -265,6 +277,19 @@ def _validate_artifact(path: Path, contract: GraphContract, backend: str, *, _fi
             raise NativeBackendError("native normalization must be none, batchnorm_folded, or layernorm")
         if manifest.get("graph_hash", contract.graph_hash) != contract.graph_hash:
             raise NativeBackendError("native manifest graph_hash does not match declared graph")
+        if _finite_chunk is None and sys.byteorder == "little":
+            from .calibration_session import _rust_probe_runtime
+
+            admit = getattr(_rust_probe_runtime(), "admit_mlp_artifact", None)
+            if callable(admit):
+                try:
+                    digest, files, sizes, pins = admit(
+                        path, manifest_bytes, contract.graph_hash,
+                        (size, classes, h1, h2, blocks, outputs, norm == "layernorm"), dtype, record_pins)
+                except ValueError as error:
+                    raise NativeBackendError(str(error)) from error
+                return PreparedModel(path, manifest, backend, digest, tuple(files), tuple(sizes),
+                                     tuple(tuple(pin) for pin in pins))
         counts = {"input_weight_hxk": size * classes * h1, "input_bias": h1,
                   "hidden_weight_hxk": h1 * h2, "hidden_bias": h2,
                   "output_weight_hxk": h2 * outputs, "output_bias": outputs}
@@ -280,6 +305,7 @@ def _validate_artifact(path: Path, contract: GraphContract, backend: str, *, _fi
                 counts[f"{prefix}_ln_gamma"] = width
                 counts[f"{prefix}_ln_beta"] = width
         digest = hashlib.sha256(manifest_bytes)
+        pins = [("manifest.json", len(manifest_bytes), digest.hexdigest())] if record_pins else []
         digest.update(contract.graph_hash.encode("ascii"))
         if _finite_chunk is None:
             import torch
@@ -294,6 +320,7 @@ def _validate_artifact(path: Path, contract: GraphContract, backend: str, *, _fi
             artifact_files.append(blob.name)
             artifact_sizes.append(expected)
             digest.update(blob.name.encode("ascii"))
+            blob_digest = hashlib.sha256() if record_pins else None
             with blob.open("rb") as source:
                 read_bytes = 0
                 while chunk := source.read(1024 * 1024):
@@ -301,6 +328,8 @@ def _validate_artifact(path: Path, contract: GraphContract, backend: str, *, _fi
                     if read_bytes > expected:
                         raise NativeBackendError(f"native blob {blob.name} changed while being read")
                     digest.update(chunk)
+                    if blob_digest is not None:
+                        blob_digest.update(chunk)
                     if _finite_chunk is None:
                         values = torch.frombuffer(bytearray(chunk), dtype=blob_dtype)
                         finite = bool(torch.isfinite(values).all().item())
@@ -312,8 +341,10 @@ def _validate_artifact(path: Path, contract: GraphContract, backend: str, *, _fi
                         raise NativeBackendError(f"native artifact contains non-finite values in {blob.name}")
                 if read_bytes != expected:
                     raise NativeBackendError(f"native blob {blob.name} changed while being read")
+            if blob_digest is not None:
+                pins.append((blob.name, read_bytes, blob_digest.hexdigest()))
         return PreparedModel(path, manifest, backend, digest.hexdigest(), tuple(artifact_files),
-                             tuple(artifact_sizes))
+                             tuple(artifact_sizes), tuple(pins))
     except NativeBackendError:
         raise
     except (OSError, ValueError, TypeError, OverflowError, RuntimeError) as error:

@@ -9,7 +9,11 @@ Install the package from the same revision on every node. Use a native
 architectures on the participating nodes. Provide the same generators, center,
 input states, and model to every rank. A small directory on a filesystem
 mounted at the **same path on all nodes** carries the NCCL bootstrap ID and
-worker logs. The actual candidate exchange uses NCCL.
+worker logs. The actual candidate exchange uses NCCL. The startup exchange
+checks search and exchange geometry, the loaded center, ordered generators and
+move names. For a one-shot search it also checks the resolved start and target.
+Repair and resident requests select their actual endpoints later in their
+respective protocols.
 
 ## Two nodes with eight GPUs each
 
@@ -29,6 +33,8 @@ export RUNS=/shared/search/runs
 
 Inside a two-node Slurm allocation, run the following once. Slurm binds one
 visible GPU to each task and terminates the step if any task fails.
+The launcher uses Slurm's `SLURM_GTIDS` list when present, including for
+cyclic task placement. With no list it expects the conventional block layout.
 
 ```bash
 srun --nodes=2 --ntasks=16 --ntasks-per-node=8 --gpus-per-task=1 \
@@ -65,6 +71,73 @@ experimental adapter currently requires UTF-8-compatible arguments and
 environment values; the original supervisor continues to support the existing
 Python/OS representation for other values.
 
+## Submit a prepared permutation job
+
+Use `--job /shared/search/job.json` in place of `-- "$RUNNER" 0 20 1000003` in
+either scheduler command. The installed Python module replaces itself with
+the Rust `beam-runner cluster-rank` entry for this mode. Both support the same
+`--shared-dir`, `--run-id`, and `--timeout` options.
+
+Prepare the job once from the staged runner, graph files and exported weights.
+Save this example as `/shared/search/paths.json` and adjust the paths and job
+parameters for your allocation.
+
+```json
+{
+  "version": 1,
+  "world_size": 16,
+  "puzzle_id": 0,
+  "forward_depth": 20,
+  "beam_width": 1000003,
+  "runner": "bin/production_runner",
+  "weights": "weights",
+  "inputs": {
+    "BEAM_PUZZLE_INFO_JSON": "inputs/puzzle_info.json",
+    "BEAM_TEST_CSV": "inputs/test.csv",
+    "BEAM_GENERATOR_PATH": "inputs/puzzle_info.json"
+  }
+}
+```
+
+```bash
+multigpubeamsearch cluster-prepare --spec /shared/search/paths.json --output /shared/search/job.json
+```
+
+The spec may also provide a `blend` directory and the optional inputs and
+environment below. Paths inside the spec are absolute or relative to the
+spec's location. `--output` is relative to the current shell directory when
+given as a relative path. It must be new and outside the model trees. The
+command records file sizes and SHA-256 digests without staging any copies.
+
+The emitted JSON job has `version: 1`, `world_size`, `puzzle_id`, `forward_depth`,
+`beam_width` (global), and `runner`. An artifact such as `runner` has
+`path` (absolute), lowercase `sha256`, and optional `bytes`.
+The `inputs` object maps `BEAM_PUZZLE_INFO_JSON`, `BEAM_TEST_CSV` and
+`BEAM_GENERATOR_PATH` to artifacts. It also accepts optional artifacts for
+`BEAM_START_STATE_FILE` and `BEAM_TARGET_STATE_FILE`. The optional
+`environment` object sets common string-valued `BEAM_*` controls for a solve.
+Pass start and target overrides as files. For the native repair and benchmark
+modes, use the raw command interface. The scheduler owns device placement and
+NCCL transport.
+
+Provide `weights` and, when used, `blend` model bindings. Each has an absolute
+`directory` and a `files` array of artifact descriptors with relative paths.
+The list covers every file in that staged directory. Use regular files and
+directories inside the tree. Ensemble members use paths relative to their blend
+directory. When one model directory contains the other, Rust requires matching
+pins for the common files and verifies the enclosing tree once. It sets the
+native weight and blend paths from the verified directories. Stage all bindings at the same paths on
+each node and keep the files immutable through native loading. This job version
+uses one common runner digest.
+
+Rust checks each local copy and waits for all declared ranks to agree before
+starting any native process. Admission and the search share the same timeout.
+The attempt directory uses the scheduler's restart count when present.
+For Slurm requeue, export `SLURM_RESTART_COUNT` into the step environment.
+The prepared job fixes the world size. For a changed torchrun membership,
+submit a new job with a fresh rendezvous ID on all nodes; its agent-local
+restart count cannot identify a regrouped set of workers.
+
 ## Inputs, placement, and results
 
 - `RANK` identifies the communicator peer. In a conventional 2×8 block
@@ -86,7 +159,9 @@ Python/OS representation for other values.
   `$RUNS/<run-id>/attempt-<restart>/rank-<global-rank>/`. The solving rank's
   native log reports `puzzle_solved=1` and the replayed solution. A failed
   worker writes `FAILED` in the attempt directory. Peers observe that file
-  and terminate their native children. `--timeout` bounds each worker's wall
+  and terminate their native children. The Rust supervisor also reports invalid
+  scheduler placement before launch when the shared attempt and global rank
+  identify an unclaimed rank slot. `--timeout` bounds each worker's wall
   time. `BEAM_NCCL_RENDEZVOUS_TIMEOUT_SECONDS` sets the native wait for
   rank zero's ID (default 60 seconds).
 - Use a fresh ID for every launch. The default is the torchrun rendezvous ID

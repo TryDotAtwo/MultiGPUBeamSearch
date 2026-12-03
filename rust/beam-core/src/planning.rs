@@ -86,3 +86,43 @@ pub fn rank_frontier_counts(plans: &[RankPlan], requested: u64) -> Result<Vec<u6
         })
         .collect())
 }
+
+/// Return profile indices in public full-frontier probe order.
+/// The caller supplies distinct rows in their original order.
+pub fn shortlist_profiles(
+    metrics: &[(f64, u64)],
+    baseline: Option<usize>,
+    challengers: usize,
+) -> Result<Vec<usize>, ContractError> {
+    if metrics.iter().any(|(work, _)| work.is_nan())
+        || baseline.is_some_and(|index| index >= metrics.len())
+    {
+        return Err(ContractError::Invalid("invalid profile shortlist inputs"));
+    }
+
+    let mut ordered: Vec<_> = (0..metrics.len()).collect();
+    ordered.sort_by(|&left, &right| {
+        metrics[left]
+            .partial_cmp(&metrics[right])
+            .expect("NaN metrics rejected")
+    });
+    let pareto = ordered.iter().copied().filter(|&index| {
+        let (work, bytes) = metrics[index];
+        !metrics.iter().any(|&(other_work, other_bytes)| {
+            other_work <= work
+                && other_bytes <= bytes
+                && (other_work < work || other_bytes < bytes)
+        })
+    });
+    let mut selected: Vec<_> = baseline.into_iter().collect();
+    let limit = challengers.saturating_add(selected.len());
+    for index in pareto.chain(ordered.iter().copied()) {
+        if !selected.contains(&index) {
+            selected.push(index);
+        }
+        if selected.len() >= limit {
+            break;
+        }
+    }
+    Ok(selected)
+}

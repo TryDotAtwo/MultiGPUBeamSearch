@@ -61,6 +61,80 @@ std::string loaded_permutation_graph_sha256(const State128& center,
     return picosha2::get_hash_hex_string(hasher);
 }
 
+namespace {
+// The legacy packet stored a boolean repair flag here. Both layouts can
+// reject a mixed group after the same fixed-width AllGather.
+constexpr std::size_t cluster_version_word = 18;
+constexpr std::uint64_t cluster_version = 2;
+constexpr std::size_t digest_words = 4;
+
+void append_u64(picosha2::hash256_one_by_one& hasher, std::uint64_t value) {
+    std::array<std::uint8_t, 8> bytes{};
+    for (auto it = bytes.rbegin(); it != bytes.rend(); ++it) {
+        *it = static_cast<std::uint8_t>(value);
+        value >>= 8;
+    }
+    hasher.process(bytes.begin(), bytes.end());
+}
+
+std::array<std::uint64_t, digest_words> finish_digest(picosha2::hash256_one_by_one& hasher) {
+    std::array<std::uint8_t, 8 * digest_words> bytes{};
+    hasher.finish();
+    hasher.get_hash_bytes(bytes.begin(), bytes.end());
+    std::array<std::uint64_t, digest_words> words{};
+    for (std::size_t i = 0; i < words.size(); ++i)
+        for (std::size_t j = 0; j < 8; ++j)
+            words[i] = (words[i] << 8) | bytes[8 * i + j];
+    return words;
+}
+}  // namespace
+
+ClusterAdmissionFields cluster_admission_fields(
+    const ClusterAdmissionFields& geometry, const std::string& graph_sha256,
+    const std::vector<std::string>& move_names, const State128& initial,
+    const State128& target, bool bind_endpoints) {
+    picosha2::hash256_one_by_one geometry_hasher;
+    for (auto field : geometry) append_u64(geometry_hasher, field);
+    const auto geometry_digest = finish_digest(geometry_hasher);
+
+    picosha2::hash256_one_by_one input_hasher;
+    input_hasher.process(graph_sha256.begin(), graph_sha256.end());
+    append_u64(input_hasher, move_names.size());
+    for (const auto& name : move_names) {
+        append_u64(input_hasher, name.size());
+        input_hasher.process(name.begin(), name.end());
+    }
+    append_u64(input_hasher, bind_endpoints);
+    if (bind_endpoints) {
+        input_hasher.process(initial.v, initial.v + STATE_LEN);
+        input_hasher.process(target.v, target.v + STATE_LEN);
+    }
+    const auto input_digest = finish_digest(input_hasher);
+
+    ClusterAdmissionFields fields{};
+    std::copy(geometry_digest.begin(), geometry_digest.end(), fields.begin());
+    std::copy(input_digest.begin(), input_digest.end(), fields.begin() + digest_words);
+    fields[cluster_version_word] = cluster_version;
+    return fields;
+}
+
+void require_cluster_admission(const std::vector<ClusterAdmissionFields>& rows) {
+    if (rows.empty()) throw std::runtime_error("cluster admission returned no ranks");
+    const auto& first = rows.front();
+    for (const auto& row : rows)
+        if (row[cluster_version_word] != cluster_version)
+            throw std::runtime_error("cluster ranks use different startup protocol versions");
+    for (std::size_t rank = 1; rank < rows.size(); ++rank) {
+        const auto& row = rows[rank];
+        if (!std::equal(first.begin(), first.begin() + digest_words, row.begin()))
+            throw std::runtime_error("cluster ranks disagree on search or exchange geometry: rank " +
+                                     std::to_string(rank));
+        if (row != first)
+            throw std::runtime_error("cluster ranks disagree on the loaded permutation inputs: rank " +
+                                     std::to_string(rank));
+    }
+}
+
 std::string mlp_artifact_sha256(const std::string& manifest, const std::string& graph_hash,
                                 std::vector<NamedHostBytes> tensors) {
     if (!lowercase_sha256(graph_hash))

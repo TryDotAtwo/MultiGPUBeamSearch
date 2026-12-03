@@ -33,6 +33,16 @@ def _rust_resident_available():
         return False
 
 
+def _new_rust_public_operation():
+    from .rust_control import extension
+
+    try:
+        factory = getattr(extension(), "PublicSearchOperation", None)
+    except NativeUnavailable:
+        return None
+    return factory() if callable(factory) else None
+
+
 class NativeSession:
     """Keep compatible native workers alive inside ``with NativeSession():``.
 
@@ -87,6 +97,9 @@ class NativeSession:
         self._operation_lock = threading.Lock()
         self._operation_owner = None
         self._run_owner = None
+        self._cancel_lock = threading.Lock()
+        self._operation_gate = None
+        self._operation_cancellable = False
         self._cancel_requested = threading.Event()
 
     def _check_owner(self):
@@ -137,7 +150,7 @@ class NativeSession:
             return beam_search(graph,**kwargs)
 
     @contextmanager
-    def search_scope(self):
+    def search_scope(self, *, cancellable=True):
         """Reserve the session from public dispatch through result assembly."""
         self._check_owner()
         if not self._operation_lock.acquire(blocking=False):
@@ -147,11 +160,39 @@ class NativeSession:
                 raise RuntimeError('concurrent native session searches are unsupported')
             try:
                 if self.closed:raise RuntimeError('native session is closed')
-                self._operation_owner = threading.get_ident()
+                gate = None
+                if cancellable and self._engine == "rust":
+                    gate = _new_rust_public_operation()
+                with self._cancel_lock:
+                    self._cancel_requested.clear()
+                    self._operation_owner = threading.get_ident()
+                    self._operation_gate = gate
+                    self._operation_cancellable = cancellable and gate is None
             finally:self._lock.release()
-            try:yield
-            finally:self._operation_owner = None
+            try:
+                yield
+            finally:
+                with self._cancel_lock:
+                    self._operation_cancellable = False
+                    cancelled = self._cancellation_requested_locked()
+                    self._operation_gate = None
+                try:
+                    if cancelled and not self.closed:
+                        self._close_owned()
+                finally:
+                    self._operation_owner = None
+            if cancelled:
+                raise NativeBackendError('native session cancelled')
         finally:self._operation_lock.release()
+
+    def commit_torch_fallback(self):
+        """Stop accepting native cancellation before entering the Torch callback."""
+        with self._cancel_lock:
+            if self._operation_gate is not None:
+                self._operation_gate.seal_preparation()
+            else:
+                self._operation_cancellable = False
+        self._cancel_if_requested()
 
     @contextmanager
     def prepare_nccl_identity(self):
@@ -190,29 +231,62 @@ class NativeSession:
     def cancel(self):
         """Request cancellation of the active Rust search; the session then closes."""
         self._check_owner()
-        if self.closed or self._engine != 'rust' or self._run_owner is None:
-            return False
-        workers = self._workers
-        if workers is None:
-            self._cancel_requested.set()
-            return True
-        cancel = getattr(workers, 'cancel', None)
-        if not callable(cancel):
-            return False
-        requested = cancel()
-        if requested is not True:
-            return False
-        self._cancel_requested.set()
+        with self._cancel_lock:
+            if self.closed or self._engine != 'rust':
+                return False
+            gate = self._operation_gate
+            rank_run_active = self._run_owner is not None
+            if gate is None and not self._operation_cancellable and not rank_run_active:
+                return False
+            workers = self._workers if rank_run_active else None
+            notify = getattr(workers, 'cancel', None)
+            if workers is not None and (
+                    not callable(notify) or not getattr(workers, 'can_cancel', True)):
+                return False
+            if gate is not None:
+                if not gate.request_cancel(rank_run_active):
+                    return False
+            else:
+                self._cancel_requested.set()
+        if notify is not None:
+            notify()
         return True
 
+    def _cancellation_requested_locked(self):
+        gate = self._operation_gate
+        if gate is not None:
+            return gate.cancellation_requested()
+        return self._cancel_requested.is_set()
+
     def _cancel_if_requested(self):
-        if not self._cancel_requested.is_set():
-            return
-        workers = self._workers
+        with self._cancel_lock:
+            if not self._cancellation_requested_locked():
+                return
+            workers = self._workers
         cancel = getattr(workers, 'cancel', None) if workers is not None else None
         if callable(cancel):
             cancel()
         raise NativeBackendError('native session cancelled')
+
+    def _accept_native_result(self):
+        # Clear the rank owner in the same critical section that accepts the
+        # result, before publishing it outside the lock.
+        with self._cancel_lock:
+            gate = self._operation_gate
+            if gate is not None:
+                if not gate.accept_result():
+                    raise NativeBackendError('native session cancelled')
+            else:
+                if self._cancel_requested.is_set():
+                    raise NativeBackendError('native session cancelled')
+                self._operation_cancellable = False
+            self._run_owner = None
+
+    def _close_owned(self):
+        self._release()
+        if self.nccl_digest_cache is not None:self.nccl_digest_cache.clear()
+        if self.model_snapshot_cache is not None:self.model_snapshot_cache.clear()
+        self.closed = True
 
     def close(self):
         self._check_owner()
@@ -223,21 +297,20 @@ class NativeSession:
             if not self._lock.acquire(blocking=False):
                 raise RuntimeError('cannot close a native session during a search')
             try:
-                self._release()
-                if self.nccl_digest_cache is not None:self.nccl_digest_cache.clear()
-                if self.model_snapshot_cache is not None:self.model_snapshot_cache.clear()
-                self.closed = True
+                self._close_owned()
             finally:self._lock.release()
         finally:self._operation_lock.release()
 
-    def launch(self, command, *, contract, run_dir, env, world, timeout, runtime=None):
+    def launch(self, command, *, contract, run_dir, env, world, timeout, runtime=None,
+               solve_width=None, admitted_budget=None):
         self._check_owner()
         if self._run_owner == threading.get_ident():
             self._cancel_if_requested()
             if self.closed:raise RuntimeError('native session is closed')
             self._check_operation_owner()
             return self._launch(command, contract=contract, run_dir=run_dir, env=env,
-                                world=world, timeout=timeout, runtime=runtime)
+                                world=world, timeout=timeout, runtime=runtime,
+                                solve_width=solve_width, admitted_budget=admitted_budget)
         if not self._operation_lock.acquire(blocking=False):
             raise RuntimeError('concurrent native session searches are unsupported')
         try:
@@ -248,7 +321,8 @@ class NativeSession:
                 previous_workers = self._workers
                 try:
                     return self._launch(command, contract=contract, run_dir=run_dir, env=env,
-                                        world=world, timeout=timeout, runtime=runtime)
+                                        world=world, timeout=timeout, runtime=runtime,
+                                        solve_width=solve_width, admitted_budget=admitted_budget)
                 except BaseException as error:
                     if previous_workers is None and self._workers is not None:
                         try:self._release()
@@ -259,7 +333,8 @@ class NativeSession:
             finally:self._lock.release()
         finally:self._operation_lock.release()
 
-    def _launch(self, command, *, contract, run_dir, env, world, timeout, runtime=None):
+    def _launch(self, command, *, contract, run_dir, env, world, timeout, runtime=None,
+                solve_width=None, admitted_budget=None):
         from .resident_transport import ResidentWorkers
         import subprocess
         if self._engine == 'rust':
@@ -274,6 +349,10 @@ class NativeSession:
                 max_steps=prepared['max_steps'], devices=prepared['devices'],
                 runtime=launch_runtime, run_dir=run_dir, env=env, world=world,
                 session_identity=prepared['session_identity'])
+            if solve_width is not None:
+                launch_inputs.update(solve_width=solve_width, requested_beam=prepared['requested_beam'])
+            if admitted_budget is not None:
+                launch_inputs['admitted_budget'] = admitted_budget
             if self._workers is None:
                 self._workers = RustResidentWorkers(command, **launch_inputs)
             else:
@@ -326,9 +405,13 @@ class NativeSession:
         except BaseException:
             self._lock.release()
             raise
-        self._cancel_requested.clear()
-        self._run_owner = threading.get_ident()
+        with self._cancel_lock:
+            scoped = self._operation_owner is not None
+            if not scoped:
+                self._cancel_requested.clear()
+            self._run_owner = threading.get_ident()
         try:
+            self._cancel_if_requested()
             # Runtime preparation already verifies executable bytes. Start state
             # is intentionally absent; all other search geometry stays fixed.
             binding_scope = requires_mlp_host_binding(self.model_snapshot_cache, model, contract,
@@ -342,22 +425,58 @@ class NativeSession:
             device_order=tuple(devices)
             visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES')
             cuda_device_order=os.environ.get('CUDA_DEVICE_ORDER')
-            options_repr=repr(options)
             runtime_build=runtime.build_metadata if runtime is not None else None
-            runtime_build_key=json.dumps(runtime_build,sort_keys=True) if runtime is not None else None
-            identity=(contract.graph_hash,geometry,graph_content,model.artifact_hash,artifact_sizes,
-                model.backend,device_order,binding_scope,
-                beam_width,max_steps,options_repr,visible_devices,cuda_device_order,
-                runtime_build_key)
-            rust_preparation_identity_supported = True
+            if self._engine == 'rust':
+                from .build import acceptance_rank_trace_identity
+
+                acceptance_identity = acceptance_rank_trace_identity()
+                if acceptance_identity is not None:
+                    runtime_build = {
+                        'build': runtime_build,
+                        'acceptance': acceptance_identity,
+                    }
+            runtime_profile = None if runtime is None else getattr(runtime, 'profile', None)
+            resolved_inference_plan = None
+            if type(runtime_profile) is dict:
+                plan_backend = runtime_profile.get('inference_backend')
+                plan_policy = runtime_profile.get('policy')
+                plan_row_limit = runtime_profile.get('inference_row_limit')
+                if (plan_backend in ('libtorch', 'cutlass')
+                        and type(plan_policy) is str and plan_policy
+                        and type(plan_row_limit) is int and plan_row_limit > 0):
+                    resolved_inference_plan = {
+                        'backend': plan_backend,
+                        'policy': plan_policy,
+                        'inference_row_limit': plan_row_limit,
+                    }
+            identity = None
+
+            def legacy_identity():
+                # Older extensions and Python-owned sessions retain the historical
+                # comparison key. A typed Rust owner compares its PreparationIdentity
+                # directly and must not depend on Python repr/options formatting.
+                options_repr = repr(options)
+                runtime_build_key = (json.dumps(runtime_build, sort_keys=True)
+                                     if runtime_build is not None else None)
+                return (contract.graph_hash, geometry, graph_content, model.artifact_hash, artifact_sizes,
+                        model.backend, device_order, binding_scope, beam_width, max_steps,
+                        options_repr, visible_devices, cuda_device_order, runtime_build_key,
+                        resolved_inference_plan)
+
+            rust_preparation_identity_supported = False
             identity_key = None
             if self._engine == 'rust':
                 from .rust_control import (
                     build_preparation_identity,
+                    options_descriptor,
                     supports_auto_max_preparation_identity,
+                    supports_preparation_identity,
                 )
+                rust_preparation_identity_supported = supports_preparation_identity()
                 if type(beam_width) is str and beam_width == 'max':
-                    rust_preparation_identity_supported = supports_auto_max_preparation_identity()
+                    rust_preparation_identity_supported = (
+                        rust_preparation_identity_supported
+                        and supports_auto_max_preparation_identity())
                 if rust_preparation_identity_supported:
                     identity_key = build_preparation_identity(
                         graph_hash=contract.graph_hash,
@@ -371,32 +490,13 @@ class NativeSession:
                         binding_scope=binding_scope,
                         beam_width=beam_width,
                         max_steps=max_steps,
-                        options_repr=options_repr,
+                        options=options_descriptor(options),
                         cuda_visible_devices=visible_devices,
                         cuda_device_order=cuda_device_order,
                         runtime_build=runtime_build,
+                        resolved_inference_plan=resolved_inference_plan,
                     )
-            if identity_key is None:
-                preparation_identity = {
-                    'graph_hash': contract.graph_hash,
-                    'geometry': [None if value is None else int(value) for value in geometry],
-                    'center': None if center is None else [int(value) for value in center],
-                    'generators': None if generators is None else [
-                        [int(value) for value in move] for move in generators],
-                    'model_artifact_hash': model.artifact_hash,
-                    'artifact_sizes': None if artifact_sizes is None else [
-                        int(size) for size in artifact_sizes],
-                    'model_backend': model.backend,
-                    'devices': [int(device) for device in device_order],
-                    'binding_scope': bool(binding_scope),
-                    'beam_width': beam_width if type(beam_width) is str and beam_width == 'max' else int(beam_width),
-                    'max_steps': int(max_steps),
-                    'options_repr': options_repr,
-                    'cuda_visible_devices': visible_devices,
-                    'cuda_device_order': cuda_device_order,
-                    'runtime_build': runtime_build,
-                }
-                identity_key = json.dumps(preparation_identity, sort_keys=True)
+                    rust_preparation_identity_supported = identity_key is not None
             if (self.model_snapshot_cache is None
                     or not self.model_snapshot_cache.verify_for_launch(model, contract)):
                 verify_prepared_model(model,contract)
@@ -410,8 +510,15 @@ class NativeSession:
                     matcher = getattr(self._workers, 'preparation_matches', None)
                     if callable(matcher):
                         rust_identity_match = matcher(identity_key)
-            identity_changed = (identity != self._identity if rust_identity_match is None
-                                else not rust_identity_match)
+            if rust_identity_match is not None:
+                identity_changed = not rust_identity_match
+            elif self._workers is None:
+                # A new worker group has no prior preparation identity to compare.
+                identity_changed = True
+            else:
+                # Compatibility for old Rust worker extensions and Python owners.
+                identity = legacy_identity()
+                identity_changed = identity != self._identity
             preserve_rust_owner = (identity_changed and self._engine == 'rust'
                 and self._workers is not None
                 and callable(getattr(self._workers, 'configure', None)))
@@ -423,17 +530,20 @@ class NativeSession:
                         and self.model_snapshot_cache.needs_fresh_worker_snapshot(model, contract)):
                     model = self.model_snapshot_cache.refresh_for_worker(model, contract, run_dir)
                 artifact_sizes = getattr(model, 'artifact_sizes', ())
+                from .rust_control import options_descriptor
                 session_identity = {
                     'geometry': [getattr(contract, name, None)
                                  for name in ('state_len', 'num_classes', 'move_count')],
                     'artifact_sizes': None if artifact_sizes is None else list(artifact_sizes),
                     'binding_scope': binding_scope,
-                    'options_repr': repr(options),
+                    'options': options_descriptor(options),
+                    'resolved_inference_plan': resolved_inference_plan,
                 }
                 self._pending = {
                     'model': model,
                     'options': options,
                     'max_steps': max_steps,
+                    'requested_beam': beam_width,
                     'devices': devices,
                     'runtime': runtime,
                     'session_identity': session_identity,
@@ -453,6 +563,7 @@ class NativeSession:
                 reused=bool(self._workers is not None
                     and getattr(self._workers, '_last_reused', False))
             else:
+                self._cancel_if_requested()
                 directory=Path(run_dir)
                 elapsed=self._workers.submit(contract.start,directory,timeout=options.timeout_seconds)
                 rust_outcome_owned = self._engine == 'rust' and self._rust_metadata_owned
@@ -492,18 +603,28 @@ class NativeSession:
                 request_count=0 if self._workers is None else self._workers.sequence)
             if not rust_outcome_owned:
                 outcome.metadata['persistent_session'] = persistent_metadata
+            deferred_publication = (
+                getattr(self._workers, 'defers_publication', False) is True
+            )
             if remember_preparation and self._workers is not None:
-                result_recorder = getattr(self._workers, 'remember_preparation_result', None)
-                rust_owns_metadata = (rust_preparation_identity_supported
-                    and self._engine == 'rust'
-                    and callable(result_recorder)
-                    and result_recorder(identity_key, outcome.metadata))
+                if deferred_publication:
+                    if identity_key is None:
+                        raise NativeBackendError('Rust resident publication requires a preparation identity')
+                    rust_owns_metadata = True
+                else:
+                    result_recorder = getattr(self._workers, 'remember_preparation_result', None)
+                    rust_owns_metadata = (rust_preparation_identity_supported
+                        and self._engine == 'rust'
+                        and callable(result_recorder)
+                        and result_recorder(identity_key, outcome.metadata))
                 self._rust_metadata_owned = rust_owns_metadata
                 recorder = getattr(self._workers, 'remember_preparation', None)
                 rust_owns_identity = rust_owns_metadata or (
                     rust_preparation_identity_supported
                     and self._engine == 'rust' and callable(recorder)
                     and recorder(identity_key))
+                if not rust_owns_identity and identity is None:
+                    identity = legacy_identity()
                 self._identity = None if rust_owns_identity else identity
                 self._metadata = (None if rust_owns_metadata
                                   else deepcopy(outcome.metadata))
@@ -515,23 +636,30 @@ class NativeSession:
                         or owner_metadata.get('reused') is not reused
                         or owner_metadata.get('request_count') != persistent_metadata['request_count']):
                     raise NativeBackendError('Rust resident session metadata is inconsistent')
-            else:
+            elif not deferred_publication:
                 Path(run_dir,'native-outcome.json').write_text(json.dumps(dict(path=outcome.path,
                     elapsed_seconds=outcome.elapsed_seconds,effective_beam_width=outcome.effective_beam_width,
                     metadata=outcome.metadata),indent=2),encoding='utf-8')
+            if deferred_publication:
+                self._accept_native_result()
+                if remember_preparation:
+                    self._workers.publish_deferred_outcome(run_dir, identity_key, outcome.metadata)
+                else:
+                    self._workers.publish_deferred_outcome(run_dir)
             self._cancel_if_requested()
-            return outcome
         except BaseException:
             self._release()
             raise
         finally:
-            try:
-                if self._cancel_requested.is_set():
-                    self._release()
-                    if self.nccl_digest_cache is not None:self.nccl_digest_cache.clear()
-                    if self.model_snapshot_cache is not None:self.model_snapshot_cache.clear()
-                    self.closed = True
-            finally:
+            with self._cancel_lock:
                 self._run_owner = None
+                cancelled = self._cancellation_requested_locked()
+            try:
+                if cancelled and not scoped:
+                    self._close_owned()
+            finally:
                 self._lock.release()
+        if cancelled:
+            raise NativeBackendError('native session cancelled')
+        return outcome
 

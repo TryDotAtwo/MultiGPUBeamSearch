@@ -27,12 +27,18 @@ def read_json(path):
     return json.loads(Path(path).read_bytes(), object_pairs_hook=unique_object)
 
 
-def file_hash(path):
+def _file_digest(path):
     digest = hashlib.sha256()
+    size = 0
     with Path(path).open('rb') as stream:
         for block in iter(lambda: stream.read(1 << 20), b''):
             digest.update(block)
-    return digest.hexdigest()
+            size += len(block)
+    return size, digest.hexdigest()
+
+
+def file_hash(path):
+    return _file_digest(path)[1]
 
 
 def validate_definition(layout, info, contract):
@@ -69,8 +75,35 @@ def validate_definition(layout, info, contract):
         raise ValueError('invalid Cube555 feature layout indices')
 
 
-def validate_bundle(path, contract, backend):
+def _legacy_bundle_digest(path, raw, graph_hash, bindings, record_pins):
+    digest = hashlib.sha256(raw)
+    pins = [('manifest.json', len(raw), digest.hexdigest())] if record_pins else []
+    digest.update(graph_hash.encode('ascii'))
+    for name in sorted(FILES):
+        source = (path/name).resolve()
+        if not source.is_relative_to(path):
+            raise ValueError('Cube555 artifact escaped snapshot')
+        size, actual = _file_digest(source)
+        if actual != bindings[name]:
+            raise ValueError('Cube555 checksum mismatch: '+name)
+        if record_pins:
+            pins.append((name, size, actual))
+        digest.update(name.encode('ascii'))
+        digest.update(bytes.fromhex(actual))
+    return digest.hexdigest(), pins
+
+
+def _legacy_validate_readouts(path, width):
     import numpy as np
+    for name, size, dtype in [('output_weight.fp16', width*30, '<f2'), ('output_bias.fp32', 30, '<f4')]:
+        if (path/name).stat().st_size != size*np.dtype(dtype).itemsize:
+            raise ValueError('Cube555 readout size mismatch: '+name)
+        if not np.isfinite(np.fromfile(path/name, dtype=dtype)).all():
+            raise ValueError('Cube555 readout contains nonfinite values')
+
+
+def validate_bundle(path, contract, backend, *, record_pins=False):
+    from .calibration_session import _rust_probe_runtime
     from .models import PreparedModel
     path = Path(path).resolve()
     try:
@@ -105,26 +138,27 @@ def validate_bundle(path, contract, backend):
                 or any(not isinstance(h, str) or re.fullmatch('[0-9a-f]{64}', h) is None
                        for h in bindings.values())):
             raise ValueError('Cube555 bundle requires exact file bindings')
-        digest = hashlib.sha256(raw)
-        digest.update(contract.graph_hash.encode('ascii'))
-        for name in sorted(FILES):
-            source = (path/name).resolve()
-            if not source.is_relative_to(path):
-                raise ValueError('Cube555 artifact escaped snapshot')
-            actual = file_hash(source)
-            if actual != bindings[name]:
-                raise ValueError('Cube555 checksum mismatch: '+name)
-            digest.update(name.encode('ascii'))
-            digest.update(bytes.fromhex(actual))
+        admit = getattr(_rust_probe_runtime(), 'admit_cube555_artifact', None)
+        if callable(admit):
+            digest, pins, layout_bytes, info_bytes, readout_error = admit(
+                path, raw, contract.graph_hash, width, bindings, record_pins)
+        else:
+            digest, pins = _legacy_bundle_digest(path, raw, contract.graph_hash, bindings, record_pins)
         if (bindings['layout.json'] != manifest['layout_sha256']
                 or bindings['puzzle_info.json'] != manifest['puzzle_info_sha256']):
             raise ValueError('Cube555 source hash mismatch')
-        validate_definition(read_json(path/'layout.json'), read_json(path/'puzzle_info.json'), contract)
-        for name, size, dtype in [('output_weight.fp16', width*30, '<f2'), ('output_bias.fp32', 30, '<f4')]:
-            if (path/name).stat().st_size != size*np.dtype(dtype).itemsize:
-                raise ValueError('Cube555 readout size mismatch: '+name)
-            if not np.isfinite(np.fromfile(path/name, dtype=dtype)).all():
-                raise ValueError('Cube555 readout contains nonfinite values')
-        return PreparedModel(path, manifest, backend, digest.hexdigest(), ('manifest.json', *sorted(FILES)))
+        if callable(admit):
+            layout = json.loads(layout_bytes, object_pairs_hook=unique_object)
+            info = json.loads(info_bytes, object_pairs_hook=unique_object)
+        else:
+            layout, info = read_json(path/'layout.json'), read_json(path/'puzzle_info.json')
+        validate_definition(layout, info, contract)
+        if callable(admit):
+            if readout_error is not None:
+                raise ValueError(readout_error)
+        else:
+            _legacy_validate_readouts(path, width)
+        return PreparedModel(path, manifest, backend, digest,
+                             ('manifest.json', *sorted(FILES)), artifact_pins=tuple(pins))
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
         raise NativeBackendError('invalid Cube555 artifact: '+str(error)) from error

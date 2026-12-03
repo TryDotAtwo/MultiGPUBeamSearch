@@ -1,9 +1,11 @@
 """Control-path regression: a non-power batch can beat the coarse winner."""
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
-from multigpubeamsearch import autotune as module
+from multigpubeamsearch import NativeSession, autotune as module, calibration_session, rust_control
+from multigpubeamsearch.errors import NativeUnavailable
 
 
 def test_noisy_baseline_uses_stable_complete_candidate():
@@ -48,7 +50,26 @@ def test_refinement_adds_non_power_neighbors_and_respects_cap():
     assert module.refinement_batches(1,1,{1})==[]
 
 
-def test_real_tuning_control_selects_refined_batch_with_all_rank_evidence(tmp_path,monkeypatch):
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_real_tuning_control_selects_refined_batch_with_all_rank_evidence(tmp_path,monkeypatch,engine):
+    if engine == "rust":
+        try:
+            sweep = getattr(rust_control.extension(), "sweep_public_inference", None)
+        except NativeUnavailable:
+            sweep = None
+        if not callable(sweep):
+            if os.environ.get("REQUIRE_RUST_INFERENCE_POOL") == "1":
+                pytest.fail("installed Rust Stream 1 sweep is missing")
+            pytest.skip("compiled Rust Stream 1 sweep is unavailable")
+
+        def forbidden_sweep(*args):
+            pytest.fail("the installed Rust Stream 1 sweep was bypassed")
+
+        monkeypatch.setattr(module, "_python_inference_sweep", forbidden_sweep)
+        # Test the control loop with deterministic rank measurements. The
+        # installed process lifecycle test separately checks the real Rust provider.
+        monkeypatch.setattr(calibration_session, "oneshot_probe_runner",
+                            lambda: calibration_session._run_python_oneshot_batch)
     helper=tmp_path/'stream1_ensemble_benchmark';helper.write_bytes(b'fake helper')
     runtime=SimpleNamespace(runner=tmp_path/'runner',build_metadata={
         'calibration_binary_name':helper.name,'calibration_binary_sha256':module.file_sha256(helper)})
@@ -79,7 +100,8 @@ def test_real_tuning_control_selects_refined_batch_with_all_rank_evidence(tmp_pa
         def wait(self,timeout):return 0
         def poll(self):return 0
     monkeypatch.setattr(module.subprocess,'Popen',Process)
-    result=module.tune_inference(graph,model,runtime,options,[0,1],8192,tmp_path,{})
+    with NativeSession(engine=engine):
+        result=module.tune_inference(graph,model,runtime,options,[0,1],8192,tmp_path,{})
     assert result['parent_batch']==384
     assert 384 not in result['coarse_candidates'] and 384 in result['refinement_candidates']
     assert {rank for batch,rank in measured if batch==384}=={0,1}

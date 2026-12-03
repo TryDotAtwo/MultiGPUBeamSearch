@@ -27,6 +27,20 @@ class ReplayContract:
         return tuple(path) == (1,)
 
 
+@pytest.fixture
+def two_move_contract():
+    from multigpubeamsearch.contracts import GraphContract
+
+    definition = SimpleNamespace(
+        is_permutation_group=lambda: True,
+        state_size=2,
+        central_state=(0, 1),
+        generators_permutations=((0, 1), (1, 0)),
+        generator_names=("m0", "m1"),
+    )
+    return GraphContract.from_graph(SimpleNamespace(definition=definition), (1, 0))
+
+
 @pytest.mark.parametrize("solved", [False, True])
 def test_direct_trivial_native_result_does_not_create_run_dir(tmp_path, solved):
     blocked_cache = tmp_path / "cache-is-a-file"
@@ -431,6 +445,7 @@ def test_touch_bfs_capability_uses_the_effective_radius_during_preparation(monke
     assert runtime.build_metadata == {"test_only": True}
 
 
+@pytest.mark.skipif(os.name != "posix", reason="the managed CMake fixture uses an executable script")
 def test_runtime_preparation_rechecks_cached_nccl_bytes(monkeypatch, tmp_path):
     import hashlib
     import torch
@@ -442,9 +457,24 @@ def test_runtime_preparation_rechecks_cached_nccl_bytes(monkeypatch, tmp_path):
     (source / "tools").mkdir(parents=True)
     (source / "CMakeLists.txt").write_text("production_runner", encoding="utf-8")
     (source / "tools" / "production_runner.cu").write_text("", encoding="utf-8")
-    build_dir = cache_root / "builds" / "fixture"
-    build_dir.mkdir(parents=True)
-    (build_dir / "native-build.json").write_text("{}", encoding="utf-8")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    cmake = tmp_path / "fixture-cmake"
+    cmake.write_text(f"#!{sys.executable}\n" + """
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+with Path("cmake-calls.txt").open("a") as log:
+    print(args[0], file=log)
+if args[0] == "--build":
+    runner = Path(args[1]) / args[args.index("--target") + 1]
+    runner.write_bytes(b"compiled fixture")
+    runner.chmod(0o700)
+else:
+    assert args[0] == "-S"
+""", encoding="utf-8")
+    cmake.chmod(0o700)
     include, libdir = tmp_path / "include", tmp_path / "lib"
     include.mkdir()
     libdir.mkdir()
@@ -452,23 +482,13 @@ def test_runtime_preparation_rechecks_cached_nccl_bytes(monkeypatch, tmp_path):
     library = libdir / "libnccl.so.2"
     library.write_bytes(b"first nccl bytes")
     monkeypatch.setattr(build, "_nccl_locations", lambda: [(include, libdir)])
-    monkeypatch.setattr(build, "prerequisites", lambda options: {})
+    monkeypatch.setattr(build, "prerequisites", lambda options: {
+        "cmake": str(cmake), "cxx": "fixture-cxx", "nvcc": "fixture-nvcc",
+    })
     monkeypatch.setattr(build, "source_digest", lambda *args, **kwargs: "source")
     monkeypatch.setattr(build, "toolchain_identity", lambda programs: {})
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: (8, 0))
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda d: "mock GPU")
-    specifications = []
-    current_specification = []
-    actual_build_key = build.build_key
-
-    def capture_key(specification):
-        specifications.append((specification["nccl"], actual_build_key(specification)))
-        current_specification[:] = [dict(specification)]
-        return "fixture"
-
-    monkeypatch.setattr(build, "build_key", capture_key)
-    monkeypatch.setattr(build, "validate_runner",
-                        lambda *args: dict(current_specification[0], build_key="fixture"))
     partitions = []
     original_partition = nccl_digest._digest_partition
 
@@ -482,14 +502,22 @@ def test_runtime_preparation_rechecks_cached_nccl_bytes(monkeypatch, tmp_path):
                             inference_backend="cutlass", autotune=False)
     model = SimpleNamespace(backend="mlp", manifest={"dtype": "fp16", "output_dim": 1})
     contract = SimpleNamespace(state_len=8, move_count=2)
-    for _ in range(2):
-        prepare_runtime(contract, model, options, tmp_path / "run", (0,), nccl_digest_cache=digest_cache)
+    def prepare():
+        return prepare_runtime(contract, model, options, run_dir, (0,), nccl_digest_cache=digest_cache)
+
+    first = prepare()
+    second = prepare()
     assert partitions
-    assert specifications[0] == specifications[1]
+    assert (second.runner, second.build_metadata) == (first.runner, first.build_metadata)
+    calls = run_dir / "cmake-calls.txt"
+    assert calls.read_text(encoding="utf-8").splitlines() == ["-S", "--build"]
+
     library.write_bytes(b"other nccl bytes")
-    prepare_runtime(contract, model, options, tmp_path / "run", (0,), nccl_digest_cache=digest_cache)
-    assert specifications[-1][0]["library_sha256"] == hashlib.sha256(library.read_bytes()).hexdigest()
-    assert specifications[-1][1] != specifications[0][1]
+    updated = prepare()
+    assert updated.build_metadata["nccl"]["library_sha256"] == hashlib.sha256(library.read_bytes()).hexdigest()
+    assert updated.build_metadata["build_key"] != first.build_metadata["build_key"]
+    assert updated.runner != first.runner
+    assert calls.read_text(encoding="utf-8").splitlines() == ["-S", "--build", "-S", "--build"]
 
 
 def test_touch_bfs_worst_case_allocation_is_rejected_before_cuda_or_build(monkeypatch, tmp_path):
@@ -560,13 +588,13 @@ def test_timeout_kills_descendant_process(tmp_path):
 
 
 @pytest.mark.parametrize('model_backend,discover', [('mlp',False),('ensemble',False),('ensemble',True)])
-def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(monkeypatch, tmp_path, model_backend,discover):
+def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(
+    monkeypatch, tmp_path, two_move_contract, model_backend, discover,
+):
     import torch
     import cayleypy_native.backend as backend
     import cayleypy_native.build as build
-    contract = SimpleNamespace(state_len=2, move_count=2, start=(1, 0), center=(0, 1), graph_hash="graph",
-        replay=lambda path: tuple(path) == (1,),
-        to_puzzle_info=lambda: {"central_state": [0, 1], "generators": {"m0": [0, 1], "m1": [1, 0]}})
+    contract = two_move_contract
     model = SimpleNamespace(weights_dir=tmp_path / "weights", backend="mlp", artifact_hash="model", manifest={"dtype": "fp16", "output_dim": 1})
     model.backend = model_backend
     if model_backend == 'ensemble':
@@ -586,19 +614,30 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
     monkeypatch.setenv("LD_LIBRARY_PATH", "/unrelated/library/path")
     observed = {}
 
-    def fake_process(command, **kwargs):
+    import multigpubeamsearch.local_launcher as local_launcher
+
+    def fake_supervisor(command, **kwargs):
         assert (kwargs["cwd"] / "test_results").is_dir(), "native solution logging requires private test_results"
+        assert kwargs["world_size"] == 1
+        assert len(command) == 4
         assert Path(command[0]) == kwargs["cwd"] / "production_runner"
         assert Path(command[0]).read_bytes() == b"test-only runner bytes"
         nccl_library.write_bytes(b"replacement after verified NCCL snapshot")
         loader_dirs = kwargs["env"]["LD_LIBRARY_PATH"].split(os.pathsep)
         assert Path(loader_dirs[0]) == kwargs["cwd"] / "runtime-libs"
         assert (Path(loader_dirs[0]) / "libnccl.so.2").read_bytes() == original_nccl
-        observed.update(command=command, **kwargs)
-        kwargs["log_path"].write_text("GLOBAL_BEAM_WIDTH_EFFECTIVE=1000\npuzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m1\n")
+        observed.update(command=[*command, "1", "0"], **kwargs)
+        kwargs["log_path"].write_text("single-rank launcher diagnostic\n")
+        rank_dir = kwargs["worker_logs"] / "native" / "attempt_0" / "0"
+        rank_dir.mkdir(parents=True)
+        (rank_dir / "stdout.log").write_text(
+            "GLOBAL_BEAM_WIDTH_EFFECTIVE=1000\n"
+            "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m1\n"
+        )
+        (rank_dir / "stderr.log").write_text("rank 0 diagnostic\n")
         return 0.1
 
-    monkeypatch.setattr(backend, "run_process", fake_process)
+    monkeypatch.setattr(local_launcher, "run_local_ranks", fake_supervisor)
     # This protocol fixture uses a labelled fake model; real byte rehashing has
     # its own artifact-backed regression test below.
     monkeypatch.setattr(backend, "verify_prepared_model", lambda *args: None)
@@ -666,27 +705,20 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
     assert int(observed["env"]["BEAM_B_MICRO"]) <= 2048
     assert observed["env"]["BEAM_HISTORY_MODE"] == "disk"
     assert observed["env"]["LD_LIBRARY_PATH"] == str(tmp_path / "run/runtime-libs") + os.pathsep + "/unrelated/library/path"
-    monkeypatch.setattr(backend, "run_process", lambda *args, **kwargs: pytest.fail("changed NCCL must prevent launch"))
+    monkeypatch.setattr(local_launcher, "run_local_ranks", lambda *args, **kwargs: pytest.fail("changed NCCL must prevent launch"))
     with pytest.raises(NativeBackendError, match="NCCL library changed"):
         backend.run_native(contract, model, options, 1000, 4, tmp_path / "run-replaced", (0,))
 
 
-def test_worker_uses_private_model_and_runner_snapshots_before_launch(monkeypatch, tmp_path):
+def test_worker_uses_private_model_and_runner_snapshots_before_launch(
+    monkeypatch, tmp_path, two_move_contract,
+):
     import cayleypy_native.backend as backend
     from cayleypy_native.backend import PreparedRuntime
     from cayleypy_native.build import file_sha256, shape_contract
     from cayleypy_native.models import NativeModel, prepare_model
 
-    contract = SimpleNamespace(
-        state_len=2,
-        num_classes=2,
-        move_count=2,
-        start=(1, 0),
-        center=(0, 1),
-        graph_hash="a" * 64,
-        replay=lambda path: tuple(path) == (1,),
-        to_puzzle_info=lambda: {"central_state": [0, 1], "generators": {"m0": [0, 1], "m1": [1, 0]}},
-    )
+    contract = two_move_contract
     weights = tmp_path / "caller-weights"
     weights.mkdir()
     manifest = {
@@ -731,8 +763,12 @@ def test_worker_uses_private_model_and_runner_snapshots_before_launch(monkeypatc
     original_runner = runner.read_bytes()
     (weights / "output_bias.fp16").write_bytes(b"\x01\x00")  # Same-size caller mutation.
 
-    def fake_process(command, **kwargs):
+    import multigpubeamsearch.local_launcher as local_launcher
+
+    def fake_supervisor(command, **kwargs):
         launched_runner = Path(command[0])
+        assert kwargs["world_size"] == 1
+        assert len(command) == 4
         assert launched_runner == kwargs["cwd"] / "production_runner"
         assert launched_runner != runner.resolve()
         assert launched_runner.read_bytes() == original_runner
@@ -742,21 +778,27 @@ def test_worker_uses_private_model_and_runner_snapshots_before_launch(monkeypatc
         assert launched_weights == model.weights_dir
         assert launched_weights != weights.resolve()
         assert (launched_weights / "output_bias.fp16").read_bytes() == b"\x00\x00"
-        kwargs["log_path"].write_text(
+        kwargs["log_path"].write_text("single-rank launcher diagnostic\n")
+        rank_dir = kwargs["worker_logs"] / "native" / "attempt_0" / "0"
+        rank_dir.mkdir(parents=True)
+        (rank_dir / "stdout.log").write_text(
             "GLOBAL_BEAM_WIDTH_EFFECTIVE=16\n"
             "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m1\n"
         )
+        (rank_dir / "stderr.log").write_text("single-rank diagnostic\n")
         return 0.1
 
-    monkeypatch.setattr(backend, "run_process", fake_process)
+    monkeypatch.setattr(local_launcher, "run_local_ranks", fake_supervisor)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     outcome = backend.run_native(contract, model, NativeOptions(cache_dir=tmp_path), 16, 2,
                                  tmp_path / "run", (0,), runtime=runtime)
     assert outcome.path == (1,)
+    assert outcome.metadata["worker_logs_complete"] is True
+    assert "single-rank diagnostic" in (tmp_path / "run/native.log").read_text()
 
     runner.write_bytes(original_runner)
     (model.weights_dir / "output_bias.fp16").write_bytes(b"\x02\x00")
-    monkeypatch.setattr(backend, "run_process",
+    monkeypatch.setattr(local_launcher, "run_local_ranks",
                         lambda *a, **k: pytest.fail("changed private snapshot reached worker launch"))
     with pytest.raises(NativeBackendError, match="model artifact changed before launch"):
         backend.run_native(contract, model, NativeOptions(cache_dir=tmp_path), 16, 2,
@@ -774,14 +816,12 @@ def _rank_stream_fixture(root, rank, *, terminal=False, beam=8192):
 
 
 @pytest.mark.parametrize("mode", ["success", "failed_partial", "successful_missing_rank"])
-def test_multirank_redirects_merge_even_on_failure(monkeypatch, tmp_path, mode):
+def test_multirank_redirects_merge_even_on_failure(monkeypatch, tmp_path, two_move_contract, mode):
     import torch
     import multigpubeamsearch.local_launcher as local_launcher
     import cayleypy_native.backend as backend
     import cayleypy_native.build as build
-    contract = SimpleNamespace(state_len=2, move_count=2, start=(1, 0), center=(0, 1), graph_hash="graph",
-        replay=lambda path: tuple(path) == (1,),
-        to_puzzle_info=lambda: {"central_state": [0, 1], "generators": {"m0": [0, 1], "m1": [1, 0]}})
+    contract = two_move_contract
     model = SimpleNamespace(weights_dir=tmp_path / "weights", backend="mlp", artifact_hash="model",
                             manifest={"dtype": "fp16", "output_dim": 1})
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: (7, 5))

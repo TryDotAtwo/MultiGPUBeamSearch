@@ -113,6 +113,106 @@ fn probe_allowance(records: &[Value]) -> f64 {
         .filter_map(Value::as_f64)
         .fold(12., |limit, seconds| limit.max(10. * seconds + 3.))
 }
+/// Control for the public wheel's calibration protocol. The adapter supplies
+/// rank cohorts and writes their existing telemetry and receipt formats.
+pub struct PublicSweep {
+    pub candidates: Vec<u64>,
+    pub baseline: u64,
+    pub shared_batch: Option<u64>,
+    pub capacity_bootstrap: bool,
+    pub deadline: f64,
+    pub coarse_deadline: f64,
+}
+
+pub struct PublicProbeOutcome {
+    pub complete: bool,
+    pub has_samples: bool,
+    pub stable: bool,
+    pub capacity_failures: Vec<bool>,
+}
+
+pub struct PublicSweepOutcome {
+    pub coarse: Vec<u64>,
+    pub refined: Vec<u64>,
+    pub shared_used: bool,
+    pub capacity_limited: bool,
+}
+
+impl PublicSweep {
+    pub fn run<E>(
+        mut self,
+        mut clock: impl FnMut() -> std::result::Result<f64, E>,
+        mut allowance: impl FnMut() -> std::result::Result<f64, E>,
+        mut measure: impl FnMut(u64, f64, bool) -> std::result::Result<PublicProbeOutcome, E>,
+        mut refine: impl FnMut(u64, &[u64]) -> std::result::Result<Vec<u64>, E>,
+    ) -> std::result::Result<Option<PublicSweepOutcome>, E> {
+        let mut outcome = PublicSweepOutcome {
+            coarse: self.candidates.clone(),
+            refined: Vec::new(),
+            shared_used: false,
+            capacity_limited: false,
+        };
+        let mut refinement_queued = self.capacity_bootstrap;
+        let mut has_samples = false;
+        let mut index = 0;
+        while let Some(&batch) = self.candidates.get(index) {
+            let current = index;
+            index += 1;
+            if clock()? >= self.deadline
+                || (current > 0 && self.deadline - clock()? < allowance()?)
+            {
+                break;
+            }
+            if has_samples
+                && current > 0
+                && current < outcome.coarse.len()
+                && clock()? >= self.coarse_deadline
+            {
+                if !refinement_queued {
+                    outcome.refined = refine(self.baseline, &self.candidates)?;
+                    self.candidates.extend(&outcome.refined);
+                    refinement_queued = true;
+                }
+                continue;
+            }
+
+            let shared_first = current == 0 && self.shared_batch == Some(batch);
+            let observation = measure(batch, self.deadline, shared_first || self.capacity_bootstrap)?;
+            has_samples = observation.has_samples;
+            outcome.capacity_limited |= observation.capacity_failures.iter().any(|value| *value);
+            if observation.complete {
+                if observation.stable && (shared_first || self.capacity_bootstrap) {
+                    outcome.shared_used = shared_first;
+                    break;
+                }
+                if self.capacity_bootstrap {
+                    continue;
+                }
+            } else if batch == self.baseline && !shared_first {
+                let failures = &observation.capacity_failures;
+                if failures.is_empty() || !failures.iter().all(|value| *value) {
+                    return Ok(None);
+                }
+                let smaller: BTreeSet<_> = self.candidates[index..]
+                    .iter()
+                    .copied()
+                    .filter(|value| *value < batch)
+                    .collect();
+                self.candidates.truncate(index);
+                self.candidates.extend(smaller.into_iter().rev());
+                outcome.coarse.clone_from(&self.candidates);
+            }
+
+            if index == outcome.coarse.len() && !refinement_queued && clock()? < self.deadline {
+                outcome.refined = refine(self.baseline, &self.candidates)?;
+                self.candidates.extend(&outcome.refined);
+                refinement_queued = true;
+            }
+        }
+        Ok(Some(outcome))
+    }
+}
+
 pub fn tune_inference(
     evaluator: &mut impl InferenceEvaluator,
     config: &TuneConfig,

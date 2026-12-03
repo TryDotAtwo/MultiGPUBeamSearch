@@ -15,8 +15,7 @@ from cayleypy import CayleyGraph
 import cayleypy
 from cayleypy.algo.beam_search import BeamSearchAlgorithm
 
-from .backend import (native_depth_budget, prepare_runtime, run_native, runtime_devices,
-                      validate_touch_bfs_contract)
+from .backend import prepare_runtime, resolve_permutation_admission, run_native, runtime_devices
 from .contracts import GraphContract
 from .errors import NativeBackendError, NativeFallbackWarning, NativeUnavailable
 from .models import NativeModel, NativeEnsemble, prepare_model
@@ -157,6 +156,29 @@ def _parameters(kwargs):
     return params
 
 
+def _project_public_result(primary_length, return_path, model_output_dim):
+    from .rust_control import extension
+
+    try:
+        project = getattr(extension(), "project_public_permutation_result", None)
+    except NativeUnavailable:
+        project = None
+    if project is not None:
+        return project(primary_length, return_path, model_output_dim)
+
+    found = primary_length is not None
+    return {
+        "path_found": found,
+        "path_length": primary_length if found else 0,
+        "show_path": found and (return_path or primary_length == 0),
+        "replay_valid": True if found else None,
+        "status": "found" if found else "not_found_within_budget",
+        "scoring": "not_evaluated" if model_output_dim is None else (
+            "scalar_children" if model_output_dim == 1 else "parent_q"
+        ),
+    }
+
+
 def _write_metadata(path: Path, metadata):
     path.write_text(json.dumps(metadata, indent=2, default=str) + "\n", encoding="utf-8")
 
@@ -187,14 +209,16 @@ def _search(original, graph, kwargs, options, mode):
     mode = _mode(mode)
     session = current_session()
     if session is None:
-        if mode in ("native", "auto") and _rust_resident_available():
+        # A pinned executable has no resident C ABI. The direct path still uses
+        # Rust rank supervision when the installed wheel supports it.
+        if mode in ("native", "auto") and options.runner_path is None and _rust_resident_available():
             from .persistent import NativeSession
 
             with NativeSession(engine="rust") as rust_session:
                 with rust_session.search_scope():
                     return _search_impl(original, graph, kwargs, options, mode)
         return _search_impl(original, graph, kwargs, options, mode)
-    with session.search_scope():
+    with session.search_scope(cancellable=mode != "torch"):
         return _search_impl(original, graph, kwargs, options, mode)
 
 
@@ -204,7 +228,7 @@ def _rust_resident_available():
     return available()
 
 
-def _search_impl(original, graph, kwargs, options, mode):
+def _search_impl(original, graph, kwargs, options, mode, *, prepared_job=None):
     mode = _mode(mode)
     if 'reflect_mode' in kwargs or 'reflection_source' in kwargs:
         from .reflection import reflected_search
@@ -220,23 +244,27 @@ def _search_impl(original, graph, kwargs, options, mode):
         options = replace(options, **{native_fields[name]: value for name, value in supplied.items()})
     if mode == "torch":
         return _torch_call(original, graph, kwargs)
+    from .persistent import current_session
+    session = current_session()
+    if session is not None:
+        session._cancel_if_requested()
     # NativeUnavailable is recoverable only inside the capability/preparation phase.
     run_dir = None
     model_snapshot_info = None
     try:
         params = _parameters(kwargs)
         contract = GraphContract.from_graph(graph, params["start_state"])
-        trivial = contract.start == contract.center or params["max_steps"] == 0
+        route, admitted_budget = resolve_permutation_admission(
+            contract, options, params["max_steps"], at_goal=contract.start == contract.center
+        )
+        if prepared_job is not None and route != "search":
+            raise NativeUnavailable("prepared search jobs require a noncentral start and positive max_steps")
         devices, model, runtime = (), None, None
-        if not trivial:
-            _, effective_touch_bfs_radius = native_depth_budget(params["max_steps"], options.touch_bfs_radius)
-            validate_touch_bfs_contract(contract, effective_touch_bfs_radius, options.touch_bfs_max_entries)
+        if route == "search":
             devices = runtime_devices(graph, options)
             from .bootstrap import prepare_sources
             options = prepare_sources(options)
             run_dir = _create_run_dir(options)
-            from .persistent import current_session
-            session = current_session()
             if session is not None and session.model_snapshot_cache is not None:
                 session.model_snapshot_cache.last = None
             predictor = params["predictor"]
@@ -250,7 +278,7 @@ def _search_impl(original, graph, kwargs, options, mode):
             if model.manifest["output_dim"] != 1 and not params["use_child_scores"]:
                 raise NativeUnavailable("native Q models require use_child_scores=True")
             digest_cache = None if session is None else session.nccl_digest_cache
-            runtime_kwargs = {"touch_bfs_radius": effective_touch_bfs_radius}
+            runtime_kwargs = {"admitted_budget": admitted_budget}
             if digest_cache is None:
                 runtime = prepare_runtime(contract, model, options, run_dir, devices, **runtime_kwargs)
             else:
@@ -258,30 +286,47 @@ def _search_impl(original, graph, kwargs, options, mode):
                     runtime_kwargs["nccl_digest_cache"] = digest_cache
                     runtime = prepare_runtime(contract, model, options, run_dir, devices, **runtime_kwargs)
     except NativeUnavailable as exc:
+        if session is not None:
+            session._cancel_if_requested()
         if mode == "native":
             raise
         _discard_fallback_run(run_dir)
         predictor = kwargs.get("predictor")
         if isinstance(predictor, (NativeModel, NativeEnsemble)) and predictor.fallback is None:
             raise NativeUnavailable(f"{exc}; NativeModel has no fallback predictor") from exc
+        if session is not None:
+            session.commit_torch_fallback()
         if options.warn_on_fallback:
             warnings.warn(f"CayleyPy native unavailable; using torch search: {exc}", NativeFallbackWarning, stacklevel=3)
         return _torch_call(original, graph, kwargs)
 
     try:
-        if contract.start == contract.center:
-            outcome = NativeOutcome((), 0.0, None, run_dir, {"execution": "already_at_goal"})
-        elif params["max_steps"] == 0:
-            outcome = NativeOutcome(None, 0.0, None, run_dir, {"execution": "zero_depth_budget"})
+        if session is not None:
+            session._cancel_if_requested()
+        if prepared_job is not None:
+            from .backend import _run_native_once
+
+            return _run_native_once(
+                contract, model, options, params["beam_width"], params["max_steps"], run_dir, devices,
+                runtime=runtime, admitted_budget=admitted_budget, prepared_job=prepared_job,
+            )
+        if route == "already_at_goal":
+            outcome = NativeOutcome((), 0.0, None, run_dir, {"execution": route})
+        elif route == "zero_depth_budget":
+            outcome = NativeOutcome(None, 0.0, None, run_dir, {"execution": route})
         else:
             outcome = run_native(contract, model, options, params["beam_width"], params["max_steps"], run_dir, devices,
-                                 runtime=runtime)
-        found = outcome.path is not None
-        if found and not contract.replay(outcome.path):
+                                 runtime=runtime, admitted_budget=admitted_budget)
+        primary = outcome.path
+        if primary is not None and not contract.replay(primary):
             raise NativeBackendError("native solution failed independent graph replay")
         metadata = dict(outcome.metadata)
         if model_snapshot_info is not None:
             metadata["model_snapshot"] = dict(session.model_snapshot_cache.last)
+        projection = _project_public_result(
+            None if primary is None else len(primary), params["return_path"],
+            None if model is None else model.manifest["output_dim"],
+        )
         metadata.update({"backend": "native", "graph_hash": contract.graph_hash,
                          "inference_backend": None if runtime is None else runtime.build_metadata.get("inference_backend"),
                          "heuristic": None if model is None else model.manifest.get("heuristic"),
@@ -289,18 +334,19 @@ def _search_impl(original, graph, kwargs, options, mode):
                          "requested_beam_width": params["beam_width"], "effective_beam_width": outcome.effective_beam_width,
                          "devices": list(devices), "elapsed_seconds": outcome.elapsed_seconds,
                          "run_dir": None if outcome.run_dir is None else str(outcome.run_dir),
-                         "replay_valid": True if found else None,
-                         "scoring": "not_evaluated" if model is None else (
-                             "scalar_children" if model.manifest["output_dim"] == 1 else "parent_q"),
-                         "status": "found" if found else "not_found_within_budget"})
+                         "replay_valid": projection["replay_valid"],
+                         "scoring": projection["scoring"],
+                         "status": projection["status"]})
         if run_dir is not None:
             _write_metadata(run_dir / "adapter-result.json", metadata)
-        path = list(outcome.path) if found and (params["return_path"] or not outcome.path) else None
-        solutions = tuple(tuple(row['path']) for row in metadata.get('collected_solutions', []))
-        if not solutions and found:
-            solutions = (tuple(outcome.path),)
-        return NativeBeamSearchResult(found, len(outcome.path) if found else 0, path, {}, graph.definition,
-                                      native_metadata=metadata, solutions=solutions)
+        path = list(primary) if projection["show_path"] else None
+        solutions = tuple(tuple(row["path"]) for row in metadata.get("collected_solutions", []))
+        if not solutions and projection["path_found"]:
+            solutions = (tuple(primary),)
+        return NativeBeamSearchResult(
+            projection["path_found"], projection["path_length"], path, {}, graph.definition,
+            native_metadata=metadata, solutions=solutions,
+        )
     except BaseException as exc:
         if run_dir is not None:
             try:
@@ -318,6 +364,40 @@ def beam_search(graph, *, backend="native", native_options=None, **kwargs):
     if not isinstance(options, NativeOptions):
         raise TypeError("native_options must be NativeOptions")
     return _search(original, graph, kwargs, options, backend)
+
+
+def prepare_search_job(graph, *, start_state, beam_width, max_steps, job_path, output_dir,
+                       predictor=None, native_options=None, use_child_scores=False):
+    """Prepare one managed local permutation search for the installed Rust CLI."""
+    from .persistent import current_session
+    from .rust_control import extension
+
+    with _LOCK:
+        options = _OPTIONS if native_options is None else native_options
+    if not isinstance(options, NativeOptions):
+        raise TypeError("native_options must be NativeOptions")
+    if current_session() is not None or options.runner_path is not None:
+        raise NativeUnavailable("prepared jobs use managed native runners outside an active NativeSession")
+    if not callable(getattr(extension(), "write_prepared_search_job", None)):
+        raise NativeUnavailable("the installed Rust runtime cannot write prepared search jobs")
+
+    job_path = Path(job_path).expanduser()
+    output_dir = Path(output_dir).expanduser()
+    for path in (job_path, output_dir):
+        if path.is_symlink() or path.exists():
+            raise FileExistsError(path)
+    job_path, output_dir = job_path.resolve(), output_dir.resolve()
+    if job_path.is_relative_to(output_dir):
+        raise ValueError("job_path must be outside the fresh output_dir")
+    if options.cache_dir.is_relative_to(output_dir):
+        raise ValueError("the preparation cache must be outside the fresh output_dir")
+    if not output_dir.parent.is_dir():
+        raise FileNotFoundError(output_dir.parent)
+    return _search_impl(
+        None, graph, dict(start_state=start_state, beam_width=beam_width, max_steps=max_steps,
+                         predictor=predictor, use_child_scores=use_child_scores),
+        options, "native", prepared_job=(job_path, output_dir),
+    )
 
 
 def _make_installed_search(original, session):

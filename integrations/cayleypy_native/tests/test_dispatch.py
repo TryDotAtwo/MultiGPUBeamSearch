@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import threading
 import warnings
 from types import SimpleNamespace
 
@@ -8,8 +11,10 @@ from cayleypy import CayleyGraph, PermutationGroups, Predictor
 from cayleypy.algo.beam_search_result import BeamSearchResult
 
 import cayleypy_native.dispatch as dispatch
+from multigpubeamsearch.rust_control import extension
 from cayleypy_native.errors import NativeBackendError, NativeFallbackWarning, NativeUnavailable
 from cayleypy_native.options import NativeOptions, NativeOutcome
+from cayleypy_native import NativeSession
 
 
 @pytest.fixture(autouse=True)
@@ -46,6 +51,103 @@ def test_auto_fallback_preserves_original_result_and_reason(tmp_path, monkeypatc
     assert isinstance(result, BeamSearchResult)
     assert result.path == [2]
     assert torch.equal(g.apply_path([1, 0, 2, 3, 4], result.path).reshape(-1), g.central_state)
+
+
+@pytest.mark.parametrize("backend", ["native", "auto"])
+@pytest.mark.parametrize("legacy_wheel", [False, True])
+def test_public_rust_session_cancels_preparation(tmp_path, monkeypatch, backend, legacy_wheel):
+    try:
+        native = extension()
+    except NativeUnavailable:
+        native = None
+    operation_type = getattr(native, "PublicSearchOperation", None)
+    if os.environ.get("REQUIRE_RUST_PREPARATION_IDENTITY") == "1":
+        assert operation_type is not None
+    if legacy_wheel and operation_type is not None:
+        monkeypatch.delattr(native, "PublicSearchOperation")
+        operation_type = None
+
+    preparing = threading.Event()
+    resume = threading.Event()
+
+    def prepare(*args, **kwargs):
+        preparing.set()
+        assert resume.wait(8), "test did not release runtime preparation"
+        if backend == "auto":
+            raise NativeUnavailable("test: preparation finished without a native runtime")
+        return SimpleNamespace(build_metadata={})
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("cancellation must prevent native launch and Torch fallback")
+
+    monkeypatch.setattr(dispatch, "runtime_devices", lambda *args: (0,))
+    monkeypatch.setattr(dispatch, "prepare_model", lambda *args: SimpleNamespace(
+        artifact_hash="test-model", manifest={"output_dim": 1}))
+    monkeypatch.setattr(dispatch, "prepare_runtime", prepare)
+    monkeypatch.setattr(dispatch, "run_native", unexpected)
+    monkeypatch.setattr(dispatch, "_torch_call", unexpected)
+
+    session = NativeSession(engine="rust")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        search = pool.submit(session.beam_search, graph(), backend=backend,
+                             native_options=NativeOptions(cache_dir=tmp_path),
+                             start_state=[1, 0, 2, 3, 4], max_steps=2)
+        try:
+            assert preparing.wait(8)
+            assert session._workers is None
+            gate = session._operation_gate
+            if operation_type is None:
+                assert gate is None
+            else:
+                assert isinstance(gate, operation_type)
+                assert gate.cancellation_requested() is False
+            assert session.cancel() is True
+            if gate is None:
+                assert session._cancel_requested.is_set()
+            else:
+                assert gate.cancellation_requested() is True
+                assert not session._cancel_requested.is_set()
+        finally:
+            resume.set()
+        with pytest.raises(NativeBackendError, match="native session cancelled"):
+            search.result(timeout=8)
+    assert session._operation_gate is None
+    assert session.closed
+    assert session.cancel() is False
+
+
+@pytest.mark.parametrize("backend", ["torch", "auto"])
+def test_public_rust_session_torch_handoff_cannot_be_cancelled(tmp_path, monkeypatch, backend):
+    entered = threading.Event()
+    resume = threading.Event()
+    expected = object()
+
+    def unavailable(*args):
+        raise NativeUnavailable("test: no native runtime")
+
+    def torch_search(*args, **kwargs):
+        entered.set()
+        assert resume.wait(8), "test did not release the Torch callback"
+        return expected
+
+    monkeypatch.setattr(dispatch, "runtime_devices", unavailable)
+    monkeypatch.setattr(dispatch, "_torch_call", torch_search)
+    options = NativeOptions(cache_dir=tmp_path, warn_on_fallback=False)
+    session = NativeSession(engine="rust")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            search = pool.submit(session.beam_search, graph(), backend=backend,
+                                 native_options=options,
+                                 start_state=[1, 0, 2, 3, 4], max_steps=2)
+            try:
+                assert entered.wait(8)
+                assert session.cancel() is False
+            finally:
+                resume.set()
+            assert search.result(timeout=8) is expected
+        assert not session.closed
+    finally:
+        session.close()
 
 
 def test_auto_cpu_fallback_does_not_touch_unavailable_cache(tmp_path, monkeypatch):
@@ -105,7 +207,7 @@ def fake_native(monkeypatch, tmp_path, path=(2,)):
     monkeypatch.setattr(dispatch, "prepare_model", lambda *args: SimpleNamespace(artifact_hash="model-sha", manifest={"output_dim": 1}))
     monkeypatch.setattr(dispatch, "prepare_runtime", lambda *args, **kwargs: SimpleNamespace(build_metadata={}))
     calls = []
-    def run(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime=None):
+    def run(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime=None, admitted_budget=None):
         calls.append((contract, beam_width, max_steps, devices))
         return NativeOutcome(path, 0.01, 1024, run_dir, {"fixture": True})
     monkeypatch.setattr(dispatch, "run_native", run)
@@ -165,8 +267,8 @@ def test_dispatch_clamps_touch_bfs_to_the_requested_step_budget(tmp_path, monkey
     fake_native(monkeypatch, tmp_path)
     observed = []
 
-    def prepare(*args, touch_bfs_radius=None):
-        observed.append(touch_bfs_radius)
+    def prepare(*args, admitted_budget):
+        observed.append(admitted_budget.fields["effective_touch_bfs_radius"])
         return SimpleNamespace(build_metadata={})
 
     monkeypatch.setattr(dispatch, "prepare_runtime", prepare)
@@ -292,7 +394,7 @@ def test_prepared_session_reuses_worker_then_rejects_changed_nccl(tmp_path, monk
 
     monkeypatch.setattr(resident_transport, "ResidentWorkers", FixtureWorkers)
 
-    def execute(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime):
+    def execute(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime, admitted_budget=None):
         session = current_session()
         elapsed = session.launch([str(runner)], contract=contract, run_dir=run_dir, env={},
                                  world=len(devices), timeout=5, runtime=runtime)
@@ -440,6 +542,22 @@ def test_trivial_native_result_needs_no_gpu_model_or_cache(
 ):
     from cayleypy_native import NativeModel
 
+    try:
+        native = extension()
+    except NativeUnavailable:
+        native = None
+    project = getattr(native, "project_public_permutation_result", None)
+    if os.environ.get("REQUIRE_RUST_PREPARATION_IDENTITY") == "1":
+        assert project is not None
+
+    arguments = []
+    if project is not None:
+        def observe(*args):
+            arguments.append(args)
+            return project(*args)
+
+        monkeypatch.setattr(native, "project_public_permutation_result", observe)
+
     def forbidden(*args, **kwargs):
         pytest.fail("trivial native result must not probe CUDA, prepare a model, build, or launch")
 
@@ -449,22 +567,38 @@ def test_trivial_native_result_needs_no_gpu_model_or_cache(
     model = NativeModel.for_graph(g, tmp_path / "missing-weights")
     blocked_cache = tmp_path / "cache-is-a-file"
     blocked_cache.write_text("must remain untouched")
-    result = dispatch.beam_search(
-        g,
-        backend=backend,
-        native_options=NativeOptions(cache_dir=blocked_cache),
-        start_state=[0, 1, 2, 3, 4] if solved else [1, 0, 2, 3, 4],
-        predictor=model,
-        max_steps=4 if solved else 0,
-        return_path=True,
-    )
+    def search():
+        return dispatch.beam_search(
+            g,
+            backend=backend,
+            native_options=NativeOptions(cache_dir=blocked_cache),
+            start_state=[0, 1, 2, 3, 4] if solved else [1, 0, 2, 3, 4],
+            predictor=model,
+            max_steps=4 if solved else 0,
+            return_path=False,
+        )
+
+    result = search()
     assert result.path_found is solved
     assert result.path == ([] if solved else None)
+    assert result.path_length == 0
+    assert result.solutions == (((),) if solved else ())
+    assert result.native_metadata["replay_valid"] is (True if solved else None)
+    assert result.native_metadata["status"] == ("found" if solved else "not_found_within_budget")
     assert result.native_metadata["devices"] == []
     assert result.native_metadata["model_hash"] is None
     assert result.native_metadata["scoring"] == "not_evaluated"
     assert result.native_metadata["run_dir"] is None
     assert blocked_cache.read_text() == "must remain untouched"
+    if project is not None:
+        assert arguments == [(0 if solved else None, False, None)]
+        with monkeypatch.context() as legacy:
+            legacy.delattr(native, "project_public_permutation_result")
+            reference = search()
+        assert reference.path == result.path
+        assert reference.path_found is result.path_found
+        assert reference.solutions == result.solutions
+        assert reference.native_metadata == result.native_metadata
 
 
 def test_auto_preserves_unsupported_upstream_kwargs_and_predictor(tmp_path, monkeypatch):

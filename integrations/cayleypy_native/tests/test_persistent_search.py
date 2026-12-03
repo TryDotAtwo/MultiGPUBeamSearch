@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,10 +87,22 @@ while not (root/'stop').exists():
     assert all(p.poll() is not None for p in workers.processes)
 
 
-def test_rust_resident_transfers_one_verified_result_per_matching_job(tmp_path):
+def _legacy_rust_workers(monkeypatch, owner, directory):
+    from multigpubeamsearch import rust_resident
+
+    runtime = SimpleNamespace(SearchSession=lambda: owner)
+    monkeypatch.setattr(rust_resident, "_resident_launch", lambda *args, **kwargs: (
+        runtime, "{}", "{}", False,
+    ))
+    return rust_resident.RustResidentWorkers(
+        [], contract=None, model=None, options=None, max_steps=1,
+        devices=(0,), runtime=None, run_dir=directory, env={}, world=1,
+    )
+
+
+def test_rust_resident_transfers_one_verified_result_per_matching_job(tmp_path, monkeypatch):
     import json
     from multigpubeamsearch.errors import NativeBackendError
-    from multigpubeamsearch.rust_resident import RustResidentWorkers
 
     class Owner:
         def __init__(self):
@@ -103,11 +116,7 @@ def test_rust_resident_transfers_one_verified_result_per_matching_job(tmp_path):
                                                       request_count=self.count))))
         def close(self):pass
 
-    worker = RustResidentWorkers.__new__(RustResidentWorkers)
-    worker._owner = Owner()
-    worker._identity = '{}'
-    worker._launch = '{}'
-    worker.sequence = 0
+    worker = _legacy_rust_workers(monkeypatch, Owner(), tmp_path)
     first, second = tmp_path / 'first', tmp_path / 'second'
     first.mkdir(); second.mkdir()
     assert worker.submit((1, 0), first, timeout=5) == .2
@@ -144,10 +153,9 @@ def test_rust_session_uses_worker_result_without_reparsing_log(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize('failure', ['owner', 'sequence', 'invalid_path', 'nan_time'])
-def test_rust_resident_rejects_failure_without_exposing_an_earlier_result(tmp_path, failure):
+def test_rust_resident_rejects_failure_without_exposing_an_earlier_result(tmp_path, monkeypatch, failure):
     import json
     from multigpubeamsearch.errors import NativeBackendError
-    from multigpubeamsearch.rust_resident import RustResidentWorkers
 
     class Owner:
         count = 0
@@ -166,8 +174,7 @@ def test_rust_resident_rejects_failure_without_exposing_an_earlier_result(tmp_pa
             return json.dumps(result)
         def close(self): pass
 
-    worker = RustResidentWorkers.__new__(RustResidentWorkers)
-    worker._owner, worker._identity, worker._launch, worker.sequence = Owner(), '{}', '{}', 0
+    worker = _legacy_rust_workers(monkeypatch, Owner(), tmp_path)
     worker.submit((1, 0), tmp_path, timeout=5)
     with pytest.raises(NativeBackendError):
         worker.submit((1, 0), tmp_path, timeout=5)

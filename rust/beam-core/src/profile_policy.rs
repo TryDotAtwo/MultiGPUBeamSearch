@@ -250,3 +250,76 @@ pub fn proposals(
         policy: POLICY.into(),
     })
 }
+
+pub struct PublicComponentShortlist {
+    pub selected: Vec<usize>,
+    pub omitted: Vec<(usize, &'static str)>,
+    pub regime: &'static str,
+    pub pressure_ratio: Option<f64>,
+}
+
+/// Rank the existing public proposal families using measured service pressure.
+pub fn select_public_component_candidates(
+    candidates: &[(String, i64)],
+    baseline_flush: i64,
+    inference: f64,
+    downstream: f64,
+    sort: f64,
+) -> PublicComponentShortlist {
+    let pressure_ratio = (inference.is_finite()
+        && inference > 0.0
+        && downstream.is_finite()
+        && downstream >= 0.0)
+        .then(|| downstream / inference);
+    let (regime, priority) = if pressure_ratio.is_some_and(|ratio| ratio <= 0.05) {
+        (
+            "inference_dominated",
+            ["outer-", "staging-", "lanes-", "bulk", "shards-", "service"],
+        )
+    } else if pressure_ratio.is_some() && sort >= downstream / 2.0 {
+        (
+            "sort_pressure",
+            ["bulk", "shards-", "lanes-", "outer-", "staging-", "service"],
+        )
+    } else {
+        (
+            if pressure_ratio.is_some() {
+                "transport_or_mixed"
+            } else {
+                "unknown"
+            },
+            ["outer-", "staging-", "bulk", "shards-", "lanes-", "service"],
+        )
+    };
+    let mut ranked: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, (name, flush))| {
+            let priority_rank = priority
+                .iter()
+                .position(|prefix| name.starts_with(prefix))
+                .unwrap_or(priority.len());
+            let family = priority.get(priority_rank).copied().unwrap_or(name);
+            (priority_rank, index, family, *flush)
+        })
+        .collect();
+    ranked.sort_by_key(|row| row.0);
+    let mut selected = Vec::new();
+    let mut omitted = Vec::new();
+    let mut families = BTreeSet::new();
+    for (_, index, family, flush) in ranked {
+        if flush < baseline_flush {
+            omitted.push((index, "smaller flush repeats survivor sorting"));
+        } else if selected.len() >= 4 || !families.insert(family) {
+            omitted.push((index, "bounded complementary shortlist"));
+        } else {
+            selected.push(index);
+        }
+    }
+    PublicComponentShortlist {
+        selected,
+        omitted,
+        regime,
+        pressure_ratio,
+    }
+}

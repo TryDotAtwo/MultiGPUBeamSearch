@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 import time
 from pathlib import Path
-from .calibration_stats import Measurement, estimate
+from .calibration_stats import Estimate, Measurement, estimate
 from .beam_capacity import CapacityRejected
 from .errors import NativeBackendError
 from .calibration_telemetry import verified_telemetry
@@ -11,6 +11,29 @@ from .calibration_telemetry import verified_telemetry
 
 def measured_candidates(calibration):
     """Discard incomplete cohorts, unsafe readouts and unstable measurements."""
+    from .calibration_session import _rust_probe_runtime
+
+    qualify = getattr(_rust_probe_runtime(), "qualify_public_inference", None)
+    if callable(qualify):
+        signature = calibration["signature"]
+        controls = (signature["world_size"], calibration["parent_batch"],
+                    signature.get("max_batch", 65536), signature.get("schema", 0))
+        if all(type(value) is int and 0 <= value < 2**64 for value in controls):
+            def telemetry_allowed(batch, full_check):
+                receipt = calibration.get("gpu_telemetry", {}).get(str(batch))
+                return bool(receipt and receipt.get("throttled") is False
+                            and (not full_check or verified_telemetry(receipt, signature)))
+
+            candidates = qualify(calibration["records"], controls, telemetry_allowed)
+            if candidates is not None:
+                return [
+                    dict(parent_batch=batch, reserve_bytes=reserve, estimate=Estimate(*score).__dict__)
+                    for batch, reserve, score in candidates
+                ]
+    return _measured_candidates_python(calibration)
+
+
+def _measured_candidates_python(calibration):
     world=calibration["signature"]["world_size"]
     groups=defaultdict(list)
     for row in calibration["records"]:
@@ -49,21 +72,37 @@ def measured_candidates(calibration):
     return candidates
 
 
+def _admit_python(candidates, admit):
+    rejected = []
+    for candidate in candidates:
+        try:
+            plans = admit(candidate)
+        except CapacityRejected as error:
+            rejected.append((candidate, str(error)))
+            continue
+        return candidate, plans, rejected
+    return None
+
+
 def select_admitted(calibration, admit):
     """A rejection changes the measured batch, never the requested beam."""
-    attempts=[]
-    for candidate in measured_candidates(calibration):
-        try:
-            plans=admit(candidate)
-        except CapacityRejected as error:
-            attempts.append(dict(candidate,admitted=False,reason=str(error)))
-            continue
-        attempts.append(dict(candidate,admitted=True))
-        result=dict(calibration,**candidate,
-            inference_admission=dict(unconstrained_batch=calibration["parent_batch"],
-                unconstrained_estimate=calibration["estimate"],attempts=attempts))
-        return result,plans
-    raise NativeBackendError("no measured inference batch admits the requested frontier")
+    from .calibration_session import _rust_probe_runtime
+
+    candidates = measured_candidates(calibration)
+    operation = getattr(_rust_probe_runtime(), "admit_public_inference", None)
+    if callable(operation):
+        choice = operation(candidates, admit, CapacityRejected)
+    else:
+        choice = _admit_python(candidates, admit)
+    if choice is None:
+        raise NativeBackendError("no measured inference batch admits the requested frontier")
+    candidate, plans, rejected = choice
+    attempts = [dict(row, admitted=False, reason=reason) for row, reason in rejected]
+    attempts.append(dict(candidate, admitted=True))
+    result = dict(calibration, **candidate, inference_admission=dict(
+        unconstrained_batch=calibration["parent_batch"],
+        unconstrained_estimate=calibration["estimate"], attempts=attempts))
+    return result, plans
 
 
 def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environment,runner,calibration,
@@ -71,16 +110,17 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
     """Fresh native memory snapshots use each batch's own calibrated reserve."""
     from .plan_session import NativePlanSession
     from .models import verify_prepared_model
+    from .rust_control import calibrated_batch_application
     verify_prepared_model(model,contract)
     root=Path(run_dir)/"inference-admission"
     root.mkdir()
     deadline=time.monotonic()+min(60.0,options.calibration_pipeline_seconds*.25)
-    multiplier=contract.move_count if model.backend=="mlp" and model.manifest["output_dim"]==1 else 1
+    admitted_environment = None
     retained=[]
     def admit(candidate):
-        env=dict(environment,BEAM_B_MICRO=str(candidate["parent_batch"]*multiplier),
-            BEAM_ENSEMBLE_INFERENCE_MICRO=str(candidate["parent_batch"]),
-            BEAM_ENSEMBLE_RESERVE_BYTES=str(candidate["reserve_bytes"]))
+        nonlocal admitted_environment
+        _, candidate_environment, _ = calibrated_batch_application(contract, model, candidate)
+        env = dict(environment, **candidate_environment)
         session=NativePlanSession(runner,env,len(devices),root/str(candidate["parent_batch"]),
                                   deadline=deadline)
         try:
@@ -91,6 +131,7 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             raise
         if retain_session:retained.append(session)
         else:session.close()
+        admitted_environment = candidate_environment
         return plans
     try:
         chosen,plans=select_admitted(calibration,admit)
@@ -98,9 +139,7 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         chosen["inference_admission"]["requested_beam"]=beam
         chosen["inference_admission"]["plans"]=plans
         calibration.clear();calibration.update(chosen)
-        environment.update(BEAM_B_MICRO=str(chosen["parent_batch"]*multiplier),
-            BEAM_ENSEMBLE_INFERENCE_MICRO=str(chosen["parent_batch"]),
-            BEAM_ENSEMBLE_RESERVE_BYTES=str(chosen["reserve_bytes"]))
+        environment.update(admitted_environment)
         if options.report_calibration and chosen['parent_batch']!=chosen['inference_admission']['unconstrained_batch']:
             original=chosen['inference_admission']
             print(f"[MultiGPUBeamSearch] fastest isolated batch {original['unconstrained_batch']} "

@@ -106,7 +106,7 @@ def test_shared_inference_is_measured_once_then_local_cache_wins(tmp_path, monke
     monkeypatch.setattr(a,'graph_samples',lambda *args:[])
     monkeypatch.setattr(a,'CalibrationTelemetry',Telemetry)
     monkeypatch.setattr(a,'verified_telemetry',lambda *args:True)
-    monkeypatch.setattr(calibration_session,'EnsembleProbePool',Pool)
+    monkeypatch.setattr(calibration_session,'open_ensemble_probe_pool',Pool)
     monkeypatch.setattr(shared_profiles,'lookup',lambda *args:{'inference':{'parent_batch':512},'registry_sha256':'a'*64})
     runtime=NS(runner=tmp_path/'runner',build_metadata={
         'calibration_binary_sha256':'hash','calibration_protocol':'json-session-v1'})

@@ -1,5 +1,10 @@
-use crate::{atomic_json, Error, Receipt, Request, Result};
-use beam_core::{Domain, Rank, SearchConfig};
+use crate::{
+    atomic_json,
+    native_layout::{Geometry, PermutationLayout, EXPECTED_GEOMETRY_ENV},
+    resident_image::{ImageDigests, LoadedImage},
+    Error, Receipt, Request, Result,
+};
+use beam_core::{Rank, SearchConfig};
 use beam_native_sys::NativeLibrary;
 use std::{env, fs, path::Path, thread, time::Duration};
 
@@ -12,6 +17,24 @@ fn number(name: &str, default: u32) -> Result<u32> {
 /// Coarse bridge used by a single isolated rank process. All mailbox polling
 /// and process supervision live in Rust; native C++ owns the GPU search loop.
 pub fn run_native_worker(library: &NativeLibrary, args: &[String], root: &Path) -> Result<()> {
+    run_worker(library, args, root, None)
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_attested_native_worker(
+    library: &crate::resident_image::VerifiedLibrary,
+    args: &[String],
+    root: &Path,
+) -> Result<()> {
+    run_worker(&library.library, args, root, Some(library.digests()))
+}
+
+fn run_worker(
+    library: &NativeLibrary,
+    args: &[String],
+    root: &Path,
+    digests: Option<&ImageDigests>,
+) -> Result<()> {
     if args.len() != 4 && args.len() != 6 {
         return Err(Error::Message(
             "worker requires puzzle/depth/beam [world/rank]".into(),
@@ -25,13 +48,21 @@ pub fn run_native_worker(library: &NativeLibrary, args: &[String], root: &Path) 
     };
     let world = number("WORLD_SIZE", positional(4, 1)?)?;
     let rank = number("RANK", positional(5, 0)?)?;
-    let layout = library.layout()?;
+    let layout = PermutationLayout::from(library.layout()?);
+    let domain = match env::var(EXPECTED_GEOMETRY_ENV) {
+        Ok(value) => {
+            let expected: Geometry = serde_json::from_str(&value)?;
+            layout.checked_domain(
+                expected.state_len,
+                expected.move_count,
+                expected.state_alignment.unwrap_or(layout.state_alignment),
+            )?
+        }
+        Err(env::VarError::NotPresent) => layout.domain()?,
+        Err(error) => return Err(Error::Message(format!("invalid native geometry: {error}"))),
+    };
     let config = SearchConfig {
-        domain: Domain::permutation(
-            layout.state_len as u64,
-            layout.move_count,
-            layout.state_alignment,
-        )?,
+        domain,
         beam_width: args[3]
             .parse()
             .map_err(|_| Error::Message("invalid beam width".into()))?,
@@ -46,18 +77,6 @@ pub fn run_native_worker(library: &NativeLibrary, args: &[String], root: &Path) 
         )?,
     };
     config.validate()?;
-    if config.domain.state_bytes()? != layout.storage_len as u64
-        || (
-            layout.candidate_bytes,
-            layout.candidate_alignment,
-            layout.hash_bytes,
-            layout.hash_alignment,
-        ) != (32, 32, 16, 16)
-    {
-        return Err(Error::Message(
-            "native binary layout does not satisfy Rust contracts".into(),
-        ));
-    }
     let root = root.canonicalize()?;
     let owner = beam_native_sys::parent_process_id();
     let stopped = || root.join("stop").exists() || beam_native_sys::parent_process_id() != owner;
@@ -121,7 +140,14 @@ pub fn run_native_worker(library: &NativeLibrary, args: &[String], root: &Path) 
         }
         atomic_json(
             &root.join(format!("done-{sequence}-{rank}.json")),
-            &Receipt { sequence, rank },
+            &Receipt {
+                sequence,
+                rank,
+                image: digests.cloned().map(|digests| LoadedImage {
+                    pid: std::process::id(),
+                    digests,
+                }),
+            },
         )?;
     }
     Err(Error::Message("request sequence overflow".into()))

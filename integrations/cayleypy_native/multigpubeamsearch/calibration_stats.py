@@ -44,8 +44,41 @@ class Estimate:
     repeats: int
 
 
+def _native_measurements(samples):
+    if type(samples) not in (list, tuple):
+        return None
+    rows = []
+    for row in samples:
+        if (type(row) is not Measurement or type(row.profile) is not str
+                or type(row.parents) is not int or not 0 <= row.parents < 2**64
+                or type(row.seconds_by_rank) not in (list, tuple)
+                or any(type(value) is not float for value in row.seconds_by_rank)
+                or any(type(value) is not bool for value in
+                       (row.correctness_passed, row.memory_admitted, row.throttled))):
+            return None
+        rows.append((row.profile, row.parents, row.seconds_by_rank,
+                     row.correctness_passed, row.memory_admitted, row.throttled))
+    return rows
+
+
 def estimate(profile: str, samples: Sequence[Measurement], *, min_repeats=5,
              bootstrap_repeats=2000, seed=0, max_relative_mad=0.10) -> Estimate:
+    if (type(profile) is str and type(min_repeats) is int and type(bootstrap_repeats) is int
+            and type(seed) is int and (min_repeats, bootstrap_repeats, seed, max_relative_mad)
+            == (5, 2000, 0, 0.10)):
+        from .calibration_session import _rust_probe_runtime
+
+        operation = getattr(_rust_probe_runtime(), 'estimate_public_profile', None)
+        if callable(operation):
+            rows = _native_measurements(samples)
+            if rows is not None:
+                return Estimate(*operation(rows, profile))
+    return _estimate_python(profile, samples, min_repeats=min_repeats,
+        bootstrap_repeats=bootstrap_repeats, seed=seed, max_relative_mad=max_relative_mad)
+
+
+def _estimate_python(profile, samples, *, min_repeats=5, bootstrap_repeats=2000,
+                     seed=0, max_relative_mad=0.10):
     if min_repeats < 3 or bootstrap_repeats < 100:
         raise ValueError("insufficient statistical repeats")
     selected = [x for x in samples if x.profile == profile]
@@ -74,17 +107,31 @@ def select(samples: Sequence[Measurement], *, baseline: str,
     Caller interleaves randomized measurement rounds after warmup; no warmup
     records belong in samples. A failing baseline aborts calibration.
     """
+    if type(baseline) is str and type(min_improvement) is float and not estimate_options:
+        from .calibration_session import _rust_probe_runtime
+
+        operation = getattr(_rust_probe_runtime(), 'select_public_profile', None)
+        if callable(operation):
+            rows = _native_measurements(samples)
+            if rows is not None:
+                estimate_fields, rejected = operation(rows, baseline, min_improvement)
+                return Estimate(*estimate_fields), dict(rejected)
+    return _select_python(samples, baseline=baseline, min_improvement=min_improvement,
+                          **estimate_options)
+
+
+def _select_python(samples, *, baseline, min_improvement=0.02, **estimate_options):
     if not 0 <= min_improvement < 1:
         raise ValueError("invalid improvement threshold")
     cohorts = {(x.parents, len(x.seconds_by_rank)) for x in samples}
     if len(cohorts) != 1:
         raise ValueError("all candidates must share workload and rank cohort")
-    chosen = estimate(baseline, samples, **estimate_options)
+    chosen = _estimate_python(baseline, samples, **estimate_options)
     rejected = {}
     valid = []
     for profile in sorted({x.profile for x in samples} - {baseline}):
         try:
-            valid.append(estimate(profile, samples, **estimate_options))
+            valid.append(_estimate_python(profile, samples, **estimate_options))
         except ValueError as error:
             rejected[profile] = str(error)
     for candidate in sorted(valid, key=lambda x: x.median):

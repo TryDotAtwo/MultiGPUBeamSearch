@@ -5,10 +5,17 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
 
 struct DepthProbe {
     std::uint32_t calls = 0;
@@ -78,7 +85,13 @@ extern "C" int32_t depth_error(void*, char* out, uint64_t capacity, uint64_t* re
 // Exercise the real ABI/control transport with a deterministic CPU engine.
 // The production library supplies this symbol from its CUDA runner instead.
 void beam_engine_layout(beam_layout_v1& layout) {
-    layout = {1, sizeof(layout), 96, 112, 16, 24, 32, 32, 16, 16};
+    layout = {1, sizeof(layout), 96, 112, 16, 1, 32, 32, 16, 16};
+    if (std::getenv("MGBS_TEST_BAD_LAYOUT_HEADER"))
+        layout.struct_size = 0;
+    if (std::getenv("MGBS_TEST_OVERALIGNED_LAYOUT")) {
+        layout.state_alignment = 32;
+        layout.storage_len = 128;
+    }
 }
 int run_production_runner(int argc, char** argv) {
     if(argc == 2 && std::string(argv[1]) == "fail-prepare")
@@ -122,6 +135,93 @@ int run_production_runner(int argc, char** argv) {
             history.close();
         }
         return 7;
+    }
+    const char* prepared_fixture = std::getenv("MGBS_TEST_PREPARED_RESIDENT");
+    const char* puzzle = std::getenv("BEAM_PUZZLE_INFO_JSON");
+    const char* input = std::getenv("BEAM_TEST_CSV");
+    const bool is_prepared = prepared_fixture || (puzzle && input);
+    if (argc == 4 && (std::string(argv[1]) == "resident-image-fixture" || is_prepared)) {
+        if (is_prepared) {
+            if (!prepared_fixture &&
+                (!std::filesystem::is_regular_file(puzzle) || !std::filesystem::is_regular_file(input)))
+                throw std::runtime_error("prepared search inputs are missing");
+            if (std::string(argv[1]) != "0" || std::string(argv[2]) != "3" ||
+                std::string(argv[3]) != "64")
+                throw std::runtime_error("incorrect prepared solve command");
+            for (const auto& [key, expected] : {
+                     std::pair{"BEAM_SOLVED_NEIGHBORHOOD_RADIUS", "2"},
+                     std::pair{"BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES", "20"},
+                     std::pair{"BEAM_SOLVE_BUCKET_MODE", "1"},
+                     std::pair{"BEAM_SOLVE_BUCKET_EXTRA_DEPTHS", "2"},
+                     std::pair{"BEAM_SOLVE_BUCKET_MAX_SOLUTIONS", "4"},
+                     std::pair{"BEAM_SOLVE_BUCKET_RESULT_TSV", "collected-solutions.tsv"},
+                 }) {
+                const char* value = std::getenv(key);
+                if (!value || std::string(value) != expected)
+                    throw std::runtime_error(std::string("incorrect prepared solve control: ") + key);
+            }
+        }
+        if (control->expected_graph_hash.size() != 64)
+            throw std::runtime_error("resident image fixture lacks graph binding");
+        const char* rank_env = std::getenv("RANK");
+        if (!rank_env)
+            throw std::runtime_error("resident image fixture lacks a rank");
+        const std::string rank = rank_env;
+        std::cerr << "RESIDENT_IMAGE_FIXTURE_PREPARED\n";
+        if (const char* setting = std::getenv("MGBS_TEST_MLP_RECEIPT")) {
+            const char* artifact = std::getenv("BEAM_MLP_ARTIFACT_HASH");
+            if (!artifact)
+                throw std::runtime_error("prepared fixture lacks expected MLP artifact");
+            const std::string mode = setting;
+            if (rank != "1" || mode != "missing") {
+                const std::string digest = rank == "1" && mode == "wrong"
+                    ? std::string(64, 'c') : artifact;
+                std::cout << "BEAM_MLP_ARTIFACT_VERIFIED=" << digest << std::endl;
+                if (rank == "1" && mode == "duplicate")
+                    std::cout << "BEAM_MLP_ARTIFACT_VERIFIED=" << digest << std::endl;
+            }
+        }
+        beam::native::Job job;
+        while (control->next(job)) {
+            if (prepared_fixture && std::string(prepared_fixture) == "cancel") {
+                std::ofstream(std::filesystem::path(job.directory) / ("resident-waiting-" + rank)).put('\n');
+                while (!control->cancelled())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                control->throw_if_cancelled();
+            }
+            const auto log_path = std::filesystem::path(job.directory) / ("resident-rank-" + rank + ".log");
+#if defined(__linux__)
+            if (prepared_fixture && std::string(prepared_fixture) == "cancel-during-log-merge" && rank == "1") {
+                if (::mkfifo(log_path.c_str(), 0600) != 0)
+                    throw std::runtime_error("resident image fixture could not create the terminal log FIFO");
+                control->complete(job.sequence);
+                continue;
+            }
+#endif
+            std::ofstream log(log_path);
+            if (is_prepared) {
+                for (const auto* name : {"CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
+                                         "BEAM_NCCL_ID_FILE"}) {
+                    const char* value = std::getenv(name);
+                    log << "fixture_" << name << '=' << (value ? value : "<unset>") << '\n';
+                }
+            }
+            log << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << argv[3] << "\n";
+            if (rank == "0")
+                log << "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m0\n";
+            log.close();
+            if (!log)
+                throw std::runtime_error("resident image fixture could not write the terminal log");
+            control->complete(job.sequence);
+        }
+#if defined(__linux__)
+        if (prepared_fixture && std::string(prepared_fixture) == "signal-after-outcome") {
+            const auto release = std::filesystem::path(job.directory) / "release-rank-cleanup";
+            while (!std::filesystem::exists(release))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+#endif
+        return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "expect-graph")
         assert(control->expected_graph_hash == std::string(64, 'a'));

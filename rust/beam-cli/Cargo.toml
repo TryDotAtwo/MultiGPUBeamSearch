@@ -9,3 +9,7 @@ path = "src/main.rs"
 [dependencies]
 beam-runtime.workspace = true
 beam-native-sys.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+signal-hook = { version = "0.4", default-features = false }

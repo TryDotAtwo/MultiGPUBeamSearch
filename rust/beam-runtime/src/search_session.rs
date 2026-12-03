@@ -1,6 +1,15 @@
 //! Compatible resource lifetime and independently validated search outcomes.
-use crate::{calibration::Environment, probes::ProbeSession, Error, ResidentWorkers, Result};
-use beam_core::search::{permutation_graph_hash, PermutationGraph, TerminalParser, TerminalResult};
+use crate::{
+    calibration::Environment,
+    native_layout::{Geometry, EXPECTED_GEOMETRY_ENV},
+    probes::ProbeSession,
+    resident_image::{ImageDigests, PREPARED_IMAGE_BINDING},
+    Error, ResidentWorkers, Result,
+};
+use beam_core::search::{
+    permutation_graph_hash, permutation_route, search_budget, PermutationGraph, PermutationRoute,
+    SearchBudget, TerminalParser, TerminalResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -59,6 +68,20 @@ impl SessionIdentity {
         }
     }
 
+    fn native_geometry(&self) -> Result<Geometry> {
+        let state_alignment = self
+            .runtime_build
+            .get("shape")
+            .and_then(|shape| shape.get("alignment"))
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()?;
+        Ok(Geometry {
+            state_len: self.graph.center.len() as u32,
+            move_count: self.graph.generators.len() as u32,
+            state_alignment,
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.graph.validate()?;
         let hash = |s: &str| {
@@ -91,10 +114,11 @@ impl SessionIdentity {
                 "graph hash does not match permutation graph".into(),
             ));
         }
+        let geometry = self.native_geometry()?;
         let physical = beam_core::Domain::permutation(
-            self.graph.center.len() as u64,
-            self.graph.generators.len() as u32,
-            16,
+            u64::from(geometry.state_len),
+            geometry.move_count,
+            geometry.state_alignment.unwrap_or(16),
         )?
         .state_bytes()?;
         self.beam_width
@@ -146,6 +170,14 @@ impl<'de> Deserialize<'de> for RequestedBeam {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ResolvedInferencePlanIdentity {
+    pub backend: String,
+    pub policy: String,
+    pub inference_row_limit: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreparationIdentity {
     pub graph_hash: Option<String>,
     pub geometry: [Option<u64>; 3],
@@ -159,7 +191,9 @@ pub struct PreparationIdentity {
     #[serde(rename = "beam_width")]
     pub requested_beam: RequestedBeam,
     pub max_steps: u32,
-    pub options_repr: String,
+    pub options: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_inference_plan: Option<ResolvedInferencePlanIdentity>,
     pub cuda_visible_devices: Option<String>,
     pub cuda_device_order: Option<String>,
     pub runtime_build: Option<Value>,
@@ -178,10 +212,11 @@ impl PreparationIdentity {
         binding_scope: bool,
         requested_beam: RequestedBeam,
         max_steps: u32,
-        options_repr: String,
+        options: Value,
         cuda_visible_devices: Option<String>,
         cuda_device_order: Option<String>,
         runtime_build: Option<Value>,
+        resolved_inference_plan: Option<ResolvedInferencePlanIdentity>,
     ) -> Self {
         Self {
             graph_hash,
@@ -195,7 +230,8 @@ impl PreparationIdentity {
             binding_scope,
             requested_beam,
             max_steps,
-            options_repr,
+            options,
+            resolved_inference_plan,
             cuda_visible_devices,
             cuda_device_order,
             runtime_build,
@@ -210,6 +246,196 @@ pub struct Launch {
     pub environment: Environment,
     pub cwd: PathBuf,
 }
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum LaunchSpec {
+    Prepared(PreparedLaunch),
+    Compatibility(Launch),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedLaunch {
+    pub worker: String,
+    pub native_library: String,
+    pub requested_beam: RequestedBeam,
+    pub environment: Environment,
+    pub cwd: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct PreparedSolveOptions {
+    touch_bfs_radius: u32,
+    touch_bfs_max_entries: u64,
+    solution_mode: String,
+    collect_extra_depths: u32,
+    max_collected_solutions: u64,
+}
+
+/// A budget produced by admission in this process and bound to its move count.
+pub struct AdmittedSearchBudget {
+    budget: SearchBudget,
+    moves: u32,
+}
+
+impl AdmittedSearchBudget {
+    pub fn new(
+        max_steps: u32,
+        radius: u32,
+        moves: u32,
+        max_entries: u64,
+    ) -> std::result::Result<Self, beam_core::ContractError> {
+        Ok(Self {
+            budget: search_budget(max_steps, radius, moves, max_entries)?,
+            moves,
+        })
+    }
+
+    pub fn budget(&self) -> &SearchBudget {
+        &self.budget
+    }
+
+    fn check_request(
+        &self,
+        max_steps: u32,
+        moves: u32,
+        policy: &PreparedSolveOptions,
+    ) -> Result<()> {
+        if self.budget.requested_max_steps != max_steps
+            || self.moves != moves
+            || self.budget.configured_touch_bfs_radius != policy.touch_bfs_radius
+            || self.budget.touch_bfs_max_entries != policy.touch_bfs_max_entries
+        {
+            return Err(Error::Message(
+                "admitted permutation budget does not match the resident request".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl LaunchSpec {
+    pub fn into_launch(self, identity: &SessionIdentity, start: &[u8]) -> Result<Launch> {
+        self.into_launch_with_budget(identity, start, None)
+    }
+
+    pub fn into_launch_with_budget(
+        self,
+        identity: &SessionIdentity,
+        start: &[u8],
+        admitted: Option<&AdmittedSearchBudget>,
+    ) -> Result<Launch> {
+        match self {
+            Self::Prepared(launch) => launch.into_launch(identity, start, admitted),
+            Self::Compatibility(launch) if admitted.is_none() => Ok(launch),
+            Self::Compatibility(_) => Err(Error::Message(
+                "admitted permutation budget requires a prepared resident launch".into(),
+            )),
+        }
+    }
+}
+
+impl PreparedLaunch {
+    fn into_launch(
+        self,
+        identity: &SessionIdentity,
+        start: &[u8],
+        admitted: Option<&AdmittedSearchBudget>,
+    ) -> Result<Launch> {
+        if matches!(self.requested_beam, RequestedBeam::Exact(width) if width != identity.beam_width)
+        {
+            return Err(Error::Message(
+                "resident final beam width differs from the requested width".into(),
+            ));
+        }
+        if self.native_library.is_empty() {
+            return Err(Error::Message("missing resident native library".into()));
+        }
+        if permutation_route(start == identity.graph.center, identity.max_steps)
+            != PermutationRoute::Search
+        {
+            return Ok(Launch {
+                command: Vec::new(),
+                protocol_command: Vec::new(),
+                environment: self.environment,
+                cwd: self.cwd,
+            });
+        }
+        let policy: PreparedSolveOptions = serde_json::from_value(identity.options.clone())?;
+        let moves = u32::try_from(identity.graph.generators.len())
+            .map_err(|_| Error::Message("resident move count exceeds uint32".into()))?;
+        let legacy_budget;
+        let budget = match admitted {
+            Some(admitted) => {
+                admitted.check_request(identity.max_steps, moves, &policy)?;
+                admitted.budget()
+            }
+            None => {
+                legacy_budget = search_budget(
+                    identity.max_steps,
+                    policy.touch_bfs_radius,
+                    moves,
+                    policy.touch_bfs_max_entries,
+                )?;
+                &legacy_budget
+            }
+        };
+        let command = crate::search_plan::resolve_fixed_solve_launch(
+            crate::search_plan::FixedSolveLaunchRequest {
+                runner: self.worker.clone(),
+                forward_depth: u64::from(budget.native_forward_depth_limit),
+                beam_width: identity.beam_width,
+                pipeline: None,
+            },
+        )
+        .map_err(Error::Message)?
+        .command;
+        let mut environment = self.environment;
+        // Bind the rank group to the same visibility snapshot used by the
+        // session identity. The rendezvous belongs to this group's first run.
+        let visible = crate::cluster::cuda_visibility(
+            &identity.devices,
+            identity.cuda_visible_devices.as_deref(),
+        )
+        .map_err(|error| Error::Message(error.to_string()))?;
+        environment.insert("CUDA_VISIBLE_DEVICES".into(), visible);
+        environment.remove("CUDA_DEVICE_ORDER");
+        if let Some(order) = &identity.cuda_device_order {
+            environment.insert("CUDA_DEVICE_ORDER".into(), order.clone());
+        }
+        let rendezvous = self.cwd.join("nccl-id.bin");
+        let rendezvous = rendezvous
+            .to_str()
+            .ok_or_else(|| Error::Message("prepared run directory is not UTF-8".into()))?;
+        environment.insert("BEAM_NCCL_ID_FILE".into(), rendezvous.into());
+        environment.insert("BEAM_NATIVE_LIBRARY".into(), self.native_library);
+        environment.insert(
+            "BEAM_SOLVED_NEIGHBORHOOD_RADIUS".into(),
+            budget.effective_touch_bfs_radius.to_string(),
+        );
+        environment.insert(
+            "BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES".into(),
+            budget.touch_bfs_max_entries.to_string(),
+        );
+        environment.extend(
+            crate::cluster::search_policy_environment(
+                &crate::cluster::SearchPolicyEnvironmentRequest {
+                    solution_mode: policy.solution_mode,
+                    collect_extra_depths: policy.collect_extra_depths,
+                    max_collected_solutions: policy.max_collected_solutions,
+                },
+            )
+            .map_err(|error| Error::Message(error.to_string()))?,
+        );
+        Ok(Launch {
+            command,
+            protocol_command: vec![self.worker, "--resident-protocol-info".into()],
+            environment,
+            cwd: self.cwd,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Outcome {
     pub path: Option<Vec<u32>>,
@@ -217,6 +443,43 @@ pub struct Outcome {
     pub effective_beam_width: Option<u64>,
     pub metadata: Value,
 }
+/// Public result semantics after the caller has replayed the primary path.
+pub struct PublicPermutationResult {
+    pub path_found: bool,
+    pub path_length: usize,
+    pub show_path: bool,
+    pub replay_valid: Option<bool>,
+    pub status: &'static str,
+    pub scoring: &'static str,
+}
+
+impl PublicPermutationResult {
+    pub fn from_replayed_path(
+        primary_length: Option<usize>,
+        return_path: bool,
+        model_output_dim: Option<u32>,
+    ) -> Self {
+        let path_found = primary_length.is_some();
+        let path_length = primary_length.unwrap_or(0);
+        Self {
+            path_found,
+            path_length,
+            show_path: path_found && (return_path || path_length == 0),
+            replay_valid: path_found.then_some(true),
+            status: if path_found {
+                "found"
+            } else {
+                "not_found_within_budget"
+            },
+            scoring: match model_output_dim {
+                None => "not_evaluated",
+                Some(1) => "scalar_children",
+                Some(_) => "parent_q",
+            },
+        }
+    }
+}
+
 pub fn parse_terminal(
     path: &Path,
     graph: &PermutationGraph,
@@ -244,12 +507,55 @@ pub fn parse_terminal(
     }
     Ok(parser.finish()?)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutcomePublication {
+    Immediate,
+    Deferred,
+}
+
+/// Cancellation and publication decisions for one public search, including
+/// preparation before a resident group exists.
+#[derive(Default)]
+pub struct PublicSearchOperation {
+    preparation_sealed: bool,
+    cancelled: bool,
+}
+
+impl PublicSearchOperation {
+    pub fn request_cancel(&mut self, rank_run_active: bool) -> bool {
+        if self.preparation_sealed && !rank_run_active {
+            return false;
+        }
+        self.cancelled = true;
+        true
+    }
+
+    pub fn cancellation_requested(&self) -> bool {
+        self.cancelled
+    }
+
+    pub fn seal_preparation(&mut self) {
+        self.preparation_sealed = true;
+    }
+
+    pub fn accept_result(&mut self) -> bool {
+        if self.cancelled {
+            return false;
+        }
+        self.seal_preparation();
+        true
+    }
+}
+
 pub struct SearchSession {
     workers: Option<ResidentWorkers>,
     identity: Option<SessionIdentity>,
     preparation_identity: Option<PreparationIdentity>,
+    configured_launch: Option<(SessionIdentity, Launch)>,
     metadata: Option<Value>,
     last_outcome_path: Option<PathBuf>,
+    pending_outcome: Option<(PathBuf, Outcome)>,
+    mlp_host_bound: bool,
     cancellation: Arc<AtomicBool>,
     closed: bool,
     owner: u32,
@@ -265,8 +571,11 @@ impl SearchSession {
             workers: None,
             identity: None,
             preparation_identity: None,
+            configured_launch: None,
             metadata: None,
             last_outcome_path: None,
+            pending_outcome: None,
+            mlp_host_bound: false,
             cancellation: Arc::new(AtomicBool::new(false)),
             closed: false,
             owner: std::process::id(),
@@ -318,6 +627,11 @@ impl SearchSession {
         if self.closed || self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Message("native session cancelled or closed".into()));
         }
+        if self.pending_outcome.is_some() {
+            return Err(Error::Message(
+                "configured resident outcome must be published explicitly".into(),
+            ));
+        }
         if !metadata.is_object() {
             return Err(Error::Message("invalid prepared session metadata".into()));
         }
@@ -334,6 +648,93 @@ impl SearchSession {
         crate::atomic_json(path, &outcome)?;
         Ok(true)
     }
+
+    pub fn publish_configured_outcome(
+        &mut self,
+        run_dir: &Path,
+        preparation: Option<(PreparationIdentity, Value)>,
+    ) -> Result<()> {
+        self.check_owner()?;
+        if self.closed || self.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Message("native session cancelled or closed".into()));
+        }
+        let path = run_dir.join("native-outcome.json");
+        let (expected_path, pending) = self
+            .pending_outcome
+            .as_ref()
+            .ok_or_else(|| Error::Message("no pending configured resident outcome".into()))?;
+        if expected_path != &path {
+            return Err(Error::Message(
+                "pending resident outcome belongs to a different directory".into(),
+            ));
+        }
+        let reused = pending.metadata["persistent_session"]["reused"].as_bool() == Some(true);
+        match &preparation {
+            Some((prepared, metadata)) if !reused && metadata.is_object() => {
+                let active = self.identity.as_ref().ok_or_else(|| {
+                    Error::Message("pending resident outcome lacks its launch identity".into())
+                })?;
+                if prepared.graph_hash.as_ref() != Some(&active.graph_hash)
+                    || prepared.model_artifact_hash != active.model_artifact_hash
+                    || prepared.model_backend != active.model_backend
+                    || prepared.devices != active.devices
+                    || prepared.max_steps != active.max_steps
+                    || matches!(prepared.requested_beam, RequestedBeam::Exact(width) if width != active.beam_width)
+                {
+                    return Err(Error::Message(
+                        "resident preparation identity does not match the pending launch".into(),
+                    ));
+                }
+                for field in [
+                    "graph_hash",
+                    "model_artifact_hash",
+                    "devices",
+                    "requested_beam_width",
+                    "terminal_records",
+                    "persistent_session",
+                    "replay_valid",
+                ] {
+                    if metadata.get(field) != pending.metadata.get(field) {
+                        return Err(Error::Message(format!(
+                            "configured resident outcome metadata changed {field}"
+                        )));
+                    }
+                }
+            }
+            None if reused && self.preparation_identity.is_some() => {}
+            _ => {
+                return Err(Error::Message(
+                    "configured resident outcome has invalid preparation metadata".into(),
+                ))
+            }
+        }
+
+        let cancellation = self.cancellation.clone();
+        let (_, mut outcome) = self
+            .pending_outcome
+            .take()
+            .expect("checked pending outcome");
+        let preparation = preparation.map(|(identity, metadata)| {
+            outcome.metadata = metadata;
+            identity
+        });
+        crate::atomic_json_checked(&path, &outcome, || {
+            if cancellation.load(Ordering::Acquire) {
+                return Err(Error::Message("native session cancelled".into()));
+            }
+            if path.try_exists()? {
+                return Err(Error::Message(
+                    "native outcome already exists in run directory".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        if let Some(identity) = preparation {
+            self.preparation_identity = Some(identity);
+            self.metadata = Some(outcome.metadata);
+        }
+        Ok(())
+    }
     fn check_owner(&self) -> Result<()> {
         if self.owner != std::process::id() {
             return Err(Error::Message(
@@ -345,8 +746,11 @@ impl SearchSession {
     fn release(&mut self) -> Result<()> {
         self.identity.take();
         self.preparation_identity = None;
+        self.configured_launch = None;
         self.metadata.take();
         self.last_outcome_path = None;
+        self.pending_outcome = None;
+        self.mlp_host_bound = false;
         if let Some(mut workers) = self.workers.take() {
             workers.close()?;
         }
@@ -358,6 +762,93 @@ impl SearchSession {
         self.cancellation.store(true, Ordering::Release);
         self.release()
     }
+    /// Replace the retained command and its rank group, including after an invalid request.
+    pub fn configure_resident_launch(
+        &mut self,
+        identity: &str,
+        launch: &str,
+        start: &[u8],
+        admitted: &AdmittedSearchBudget,
+    ) -> Result<()> {
+        self.check_owner()?;
+        if self.closed || self.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Message("native session cancelled or closed".into()));
+        }
+        self.release()?;
+        let identity = serde_json::from_str(identity)?;
+        let launch = serde_json::from_str::<PreparedLaunch>(launch)?.into_launch(
+            &identity,
+            start,
+            Some(admitted),
+        )?;
+        if launch.command.is_empty() {
+            return Err(Error::Message(
+                "cannot retain a resident launch for an early search result".into(),
+            ));
+        }
+        self.configured_launch = Some((identity, launch));
+        Ok(())
+    }
+
+    pub fn run_configured(
+        &mut self,
+        start: &[u8],
+        run_dir: &Path,
+        timeout: Duration,
+    ) -> Result<Outcome> {
+        self.run_configured_with_publication(start, run_dir, timeout, OutcomePublication::Immediate)
+    }
+
+    pub fn run_configured_deferred(
+        &mut self,
+        start: &[u8],
+        run_dir: &Path,
+        timeout: Duration,
+    ) -> Result<&Outcome> {
+        let outcome = self.run_configured_with_publication(
+            start,
+            run_dir,
+            timeout,
+            OutcomePublication::Deferred,
+        )?;
+        Ok(&self
+            .pending_outcome
+            .insert((run_dir.join("native-outcome.json"), outcome))
+            .1)
+    }
+
+    fn run_configured_with_publication(
+        &mut self,
+        start: &[u8],
+        run_dir: &Path,
+        timeout: Duration,
+        publication: OutcomePublication,
+    ) -> Result<Outcome> {
+        if self.pending_outcome.is_some() {
+            return Err(Error::Message(
+                "configured resident outcome is still pending".into(),
+            ));
+        }
+        // The first run may release worker state while binding this identity.
+        let (identity, launch) = self
+            .configured_launch
+            .take()
+            .ok_or_else(|| Error::Message("no configured resident launch".into()))?;
+        let result = self.run_with_publication(
+            &identity,
+            &launch,
+            start,
+            run_dir,
+            timeout,
+            &json!({}),
+            publication,
+        );
+        if result.is_ok() {
+            self.configured_launch = Some((identity, launch));
+        }
+        result
+    }
+
     pub fn run(
         &mut self,
         identity: &SessionIdentity,
@@ -367,17 +858,53 @@ impl SearchSession {
         timeout: Duration,
         metadata: &Value,
     ) -> Result<Outcome> {
+        self.run_with_publication(
+            identity,
+            launch,
+            start,
+            run_dir,
+            timeout,
+            metadata,
+            OutcomePublication::Immediate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_publication(
+        &mut self,
+        identity: &SessionIdentity,
+        launch: &Launch,
+        start: &[u8],
+        run_dir: &Path,
+        timeout: Duration,
+        metadata: &Value,
+        publication: OutcomePublication,
+    ) -> Result<Outcome> {
         self.check_owner()?;
         if self.closed || self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Message("native session cancelled or closed".into()));
         }
+        // An explicit launch supersedes any retained command. run_configured
+        // has already taken its command out of this slot.
+        if self.configured_launch.is_some() {
+            self.release()?;
+        }
         self.last_outcome_path = None;
-        let result = self.run_inner(identity, launch, start, run_dir, timeout, metadata);
+        let result = self.run_inner(
+            identity,
+            launch,
+            start,
+            run_dir,
+            timeout,
+            metadata,
+            publication,
+        );
         if result.is_err() {
             let _ = self.release();
         }
         result
     }
+    #[allow(clippy::too_many_arguments)]
     fn run_inner(
         &mut self,
         identity: &SessionIdentity,
@@ -386,12 +913,17 @@ impl SearchSession {
         run_dir: &Path,
         timeout: Duration,
         metadata: &Value,
+        publication: OutcomePublication,
     ) -> Result<Outcome> {
         let started = Instant::now();
         let deadline = started
             .checked_add(timeout)
             .ok_or_else(|| Error::Message("session deadline overflow".into()))?;
+        let cancellation = self.cancellation.clone();
         let remaining = || {
+            if cancellation.load(Ordering::Acquire) {
+                return Err(Error::Message("native session cancelled".into()));
+            }
             deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
@@ -402,11 +934,56 @@ impl SearchSession {
         if !metadata.is_object() || timeout.is_zero() {
             return Err(Error::Message("invalid session metadata/timeout".into()));
         }
-        if self.identity.as_ref() != Some(identity) {
+        let route = permutation_route(start == identity.graph.center, identity.max_steps);
+        let verify_image = match identity.runtime_build.get(PREPARED_IMAGE_BINDING) {
+            None => false,
+            Some(Value::Bool(true)) => route == PermutationRoute::Search,
+            Some(_) => {
+                return Err(Error::Message(
+                    "invalid prepared resident image binding".into(),
+                ));
+            }
+        };
+        let acceptance_trace = launch
+            .environment
+            .get("MGBS_ACCEPTANCE_RANK_TRACE")
+            .is_some_and(|value| value == "1");
+        let expected_image = (verify_image || acceptance_trace)
+            .then(|| ImageDigests::from_build(&identity.runtime_build))
+            .transpose()?;
+        let bind_mlp_host = match (
+            launch.environment.get("BEAM_MLP_GRAPH_HASH"),
+            launch.environment.get("BEAM_MLP_ARTIFACT_HASH"),
+        ) {
+            (None, None) => false,
+            (Some(graph), Some(artifact))
+                if identity.model_backend == "mlp"
+                    && graph == &identity.graph_hash
+                    && artifact == &identity.model_artifact_hash =>
+            {
+                true
+            }
+            _ => {
+                return Err(Error::Message(
+                    "MLP host binding does not match the prepared session identity".into(),
+                ))
+            }
+        };
+        if self.identity.as_ref() != Some(identity)
+            || self.workers.as_ref().is_some_and(|workers| {
+                workers.expected_image() != expected_image.as_ref()
+                    || self.mlp_host_bound != bind_mlp_host
+            })
+        {
             self.release()?;
         }
-        if start == identity.graph.center || identity.max_steps == 0 {
-            let solved = start == identity.graph.center;
+        if route != PermutationRoute::Search {
+            if publication == OutcomePublication::Deferred {
+                return Err(Error::Message(
+                    "a deferred resident outcome requires a search".into(),
+                ));
+            }
+            let solved = route == PermutationRoute::AlreadyAtGoal;
             return Ok(Outcome {
                 path: solved.then(Vec::new),
                 elapsed_seconds: 0.,
@@ -439,6 +1016,10 @@ impl SearchSession {
                 identity.graph_hash.clone(),
             );
             environment.insert("BEAM_REQUIRE_LOADED_GRAPH_BINDING".into(), "1".into());
+            environment.insert(
+                EXPECTED_GEOMETRY_ENV.into(),
+                serde_json::to_string(&identity.native_geometry()?)?,
+            );
             let mut probe = ProbeSession::launch(
                 &launch.protocol_command,
                 &launch.cwd,
@@ -455,12 +1036,13 @@ impl SearchSession {
             }
             probe.finish(remaining()?.min(Duration::from_secs(15)))?;
             remaining()?;
-            let mut workers = ResidentWorkers::launch(
+            let mut workers = ResidentWorkers::launch_for_search(
                 &launch.command,
                 identity.devices.len() as u32,
                 &run_dir.join("resident-session"),
                 &launch.cwd,
                 &environment,
+                expected_image,
             )?;
             workers.bind_parent_cancellation(self.cancellation.clone());
             self.workers = Some(workers);
@@ -471,6 +1053,10 @@ impl SearchSession {
             .as_mut()
             .ok_or_else(|| Error::Message("missing native workers".into()))?;
         workers.submit(start, run_dir, remaining()?)?;
+        if bind_mlp_host && !self.mlp_host_bound {
+            workers.verify_mlp_host_binding(&identity.model_artifact_hash)?;
+            self.mlp_host_bound = true;
+        }
         let terminal = parse_terminal(
             &run_dir.join("native.log"),
             &identity.graph,
@@ -529,6 +1115,8 @@ impl SearchSession {
             "observed_inference_rows_by_rank_values",
             "observed_stream3_batch_candidates",
             "observed_stream3_batch_candidates_by_rank_values",
+            "resident_rank_images",
+            "mlp_host_binding",
         ] {
             fields.remove(key);
         }
@@ -544,6 +1132,15 @@ impl SearchSession {
         fields.insert("requested_beam_width".into(), json!(identity.beam_width));
         fields.insert("replay_valid".into(), json!(terminal.path.is_some()));
         fields.insert("log_path".into(), json!(run_dir.join("native.log")));
+        if !workers.rank_images().is_empty() {
+            fields.insert("resident_rank_images".into(), json!(workers.rank_images()));
+        }
+        if self.mlp_host_bound {
+            fields.insert(
+                "mlp_host_binding".into(),
+                json!({"artifact_hash": identity.model_artifact_hash, "ranks": identity.devices.len()}),
+            );
+        }
         fields.insert("persistent_session".into(),json!({"reused":reused,"worker_pids":workers.pids(),"request_count":workers.sequence()}));
         if reused {
             let profile = fields.entry("profile").or_insert_with(|| json!({}));
@@ -561,7 +1158,7 @@ impl SearchSession {
             );
             profile.insert("calibration_total_wall_seconds".into(), json!(0.0));
         }
-        if !reused {
+        if !reused && publication == OutcomePublication::Immediate {
             self.metadata = Some(output.clone());
         }
         let outcome = Outcome {
@@ -570,15 +1167,47 @@ impl SearchSession {
             effective_beam_width: terminal.effective_beam_width,
             metadata: output,
         };
-        remaining()?;
-        let outcome_path = run_dir.join("native-outcome.json");
-        crate::atomic_json(&outcome_path, &outcome)?;
-        self.last_outcome_path = Some(outcome_path);
+        match publication {
+            OutcomePublication::Immediate => {
+                let outcome_path = run_dir.join("native-outcome.json");
+                crate::atomic_json_checked(&outcome_path, &outcome, || remaining().map(|_| ()))?;
+                self.last_outcome_path = Some(outcome_path);
+            }
+            OutcomePublication::Deferred => {
+                remaining()?;
+            }
+        }
         Ok(outcome)
     }
 }
 impl Drop for SearchSession {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod public_search_operation_tests {
+    use super::PublicSearchOperation;
+
+    #[test]
+    fn committed_result_accepts_cancellation_only_during_another_rank_run() {
+        let mut operation = PublicSearchOperation::default();
+        assert!(operation.accept_result());
+        assert!(!operation.request_cancel(false));
+        assert!(!operation.cancellation_requested());
+        assert!(operation.request_cancel(true));
+        assert!(!operation.accept_result());
+    }
+
+    #[test]
+    fn cancelled_result_does_not_close_preparation_until_handoff() {
+        let mut operation = PublicSearchOperation::default();
+        assert!(operation.request_cancel(false));
+        assert!(!operation.accept_result());
+        assert!(operation.request_cancel(false));
+        operation.seal_preparation();
+        assert!(!operation.request_cancel(false));
+        assert!(operation.cancellation_requested());
     }
 }

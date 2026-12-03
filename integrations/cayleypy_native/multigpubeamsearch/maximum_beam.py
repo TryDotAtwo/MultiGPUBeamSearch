@@ -26,6 +26,13 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
     A changed inference batch/reserve invalidates admission and requires a new
     capacity search. Never label the bootstrap's small-beam cache as exact.
     """
+    from .rust_control import refine_maximum_frontier
+
+    result = refine_maximum_frontier(initial_capacity, initial_inference, tune, discover, max_rounds)
+    if result is not None:
+        return result
+
+    # The previous wheel does not export refinement yet.
     capacity=initial_capacity;previous=initial_inference;history=[]
     for round_index in range(max_rounds):
         beam=capacity['effective_beam'];calibration=tune(beam,round_index)
@@ -49,10 +56,49 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
 
 def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,seconds,working=False):
     import torch
-    if runtime.build_metadata.get('plan_calibration_protocol')!='json-session-v1':
+    from .errors import NativeUnavailable
+    from .rust_control import extension
+
+    if runtime.build_metadata.get('plan_calibration_protocol') != 'json-session-v1':
         raise RuntimeError('maximum beam requires the verified persistent native planner')
-    world=len(devices);storage=runtime.build_metadata['shape']['storage_len']
-    ceiling=min(torch.cuda.get_device_properties(d).total_memory for d in devices)*world//storage
+    storage = runtime.build_metadata['shape']['storage_len']
+    gpu_memory_bytes = [torch.cuda.get_device_properties(d).total_memory for d in devices]
+    alignment = int(environment.get('BEAM_STREAM4_BATCH_ALIGNMENT', '1024'))
+    try:
+        native = extension()
+    except (NativeUnavailable, ImportError):
+        native = None
+    discover = getattr(native, 'discover_public_capacity', None)
+    run_dir = Path(run_dir)
+    if callable(discover):
+        request = dict(
+            graph=dict(center=contract.center, generators=contract.generators),
+            gpu_memory_bytes=gpu_memory_bytes, storage=storage, alignment=alignment,
+            runner=str(runner), cwd=str(Path.cwd()), directory=str(run_dir / 'capacity-session'),
+            environment=environment, working=working,
+        )
+        try:
+            data = json.loads(discover(json.dumps(request, allow_nan=False), seconds))
+        except native.CapacityRejected as error:
+            raise CapacityRejected(str(error)) from error
+        data["plans"] = tuple(data["plans"])
+        data["memory_ceiling"]["plans"] = tuple(data["memory_ceiling"]["plans"])
+    else:
+        ceiling = min(gpu_memory_bytes) * len(devices) // storage
+        data = _discover_capacity_python(
+            contract, environment, runner, run_dir, seconds, working,
+            len(devices), ceiling, alignment,
+        )
+    data.update(
+        profiles='shards 1..128, two staging slots, one active sort slot',
+        upper_bound_source='minimum of smallest GPU VRAM / state storage and multiset permutation bound',
+    )
+    (run_dir / 'maximum-beam.json').write_text(json.dumps(data, indent=2))
+    return data
+
+
+def _discover_capacity_python(contract, environment, runner, run_dir, seconds, working,
+                              world, ceiling, alignment):
     state_bound=math.factorial(contract.state_len)
     for count in Counter(contract.center).values():state_bound//=math.factorial(count)
     # This is a mathematical upper bound, not a claim that the generators reach
@@ -63,7 +109,6 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,seco
         for index,value in enumerate(generator):inverse[value]=index
         excluded.add(tuple(contract.center[index] for index in inverse))
     ceiling=min(ceiling,max(0,state_bound-len(excluded)))
-    alignment=int(environment.get('BEAM_STREAM4_BATCH_ALIGNMENT','1024'))
     deadline=time.monotonic()+seconds;started=time.monotonic()
     best=None;memory_best=None;probes=0;complete=True;rejections=[]
     with NativePlanSession(runner,environment,world,Path(run_dir)/'capacity-session',deadline=deadline) as session:
@@ -101,12 +146,9 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,seco
     if best is None:raise CapacityRejected('no model/GPU frontier was admitted')
     data=asdict(best)
     data.update(probes=probes,search_complete=complete,wall_seconds=time.monotonic()-started,
-        profiles='shards 1..128, two staging slots, one active sort slot',
         flush_policy='at least one admitted survivor slab per flush' if working else 'minimum allocation flush',
         memory_ceiling=None if memory_best is None else asdict(memory_best),
-        upper_bound_source='minimum of smallest GPU VRAM / state storage and multiset permutation bound',
         capacity_scope='native memory admission; full-step verification pending',rejected=rejections)
-    (Path(run_dir)/'maximum-beam.json').write_text(json.dumps(data,indent=2))
     return data
 
 

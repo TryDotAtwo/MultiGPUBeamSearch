@@ -624,6 +624,38 @@ source declaration unless its optional `expected_artifact_hash` is supplied;
 the per-search execution copy is always content-checked and isolated.
 
 
+## Prepared permutation search from the CLI
+
+Use a managed Linux installation to prepare a local job from the same graph,
+predictor and options used by the Python search adapter. Preparation writes a
+v1 job file and keeps the verified inputs and calibration outputs in the
+configured cache. Rust runs the search when the CLI consumes that file.
+
+```python
+from multigpubeamsearch import prepare_search_job
+
+prepare_search_job(
+    graph,
+    start_state=[3, 2, 1, 0],
+    beam_width=4096,
+    max_steps=16,
+    job_path="permutation-job.json",
+    output_dir="permutation-result",
+)
+```
+
+```sh
+multigpubeamsearch search --job permutation-job.json
+```
+
+Use a noncentral start and a positive depth budget. Choose a fresh output
+directory with an existing parent and keep the preparation cache outside it.
+Keep the job and its cache on the same host,
+with its absolute input paths accessible to the matching installed wheel. The
+CLI prints the Rust outcome as JSON and writes the same outcome, rank logs and
+search artifacts under the output directory. The scheduler entry for torchrun
+and Slurm is documented separately.
+
 ## Cube555 explicit blend (local integration candidate)
 
 `tools.cube555.export.export_native_models(transformer_checkpoint, mlp_checkpoint,

@@ -12,7 +12,7 @@ from multigpubeamsearch.errors import NativeBackendError
 @pytest.mark.parametrize('mode', ['cutlass', 'libtorch', 'inactive', 'unrelated'])
 def test_experimental_mlp_session_requires_each_loaded_weight_receipt(monkeypatch, tmp_path, receipt, mode):
     from multigpubeamsearch import backend, persistent
-    from multigpubeamsearch.build import shape_contract
+    from multigpubeamsearch.build import file_sha256, shape_contract
 
     graph_hash, model_hash = 'a' * 64, 'b' * 64
     contract = SimpleNamespace(state_len=2, move_count=2, start=(1, 0), center=(0, 1),
@@ -20,14 +20,26 @@ def test_experimental_mlp_session_requires_each_loaded_weight_receipt(monkeypatc
         to_puzzle_info=lambda: {'central_state': [0, 1], 'generators': {'m0': [0, 1], 'm1': [1, 0]}})
     model = SimpleNamespace(weights_dir=tmp_path/'weights', backend='mlp', artifact_hash=model_hash,
                             manifest={'dtype': 'fp16', 'output_dim': 1})
-    runtime = backend.PreparedRuntime(tmp_path/'runner',
-        {'shape': shape_contract(contract), 'backend': 'mlp',
-         'inference_backend': 'libtorch' if mode == 'libtorch' else 'cutlass'}, (86,))
+    runner = tmp_path / "runner"
+    runner.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+    nccl = tmp_path / "libnccl.so"
+    nccl.write_bytes(b"unused NCCL fixture")
+    runtime = backend.PreparedRuntime(
+        runner,
+        {
+            "shape": shape_contract(contract),
+            "backend": "mlp",
+            "inference_backend": "libtorch" if mode == "libtorch" else "cutlass",
+            "binary_sha256": file_sha256(runner),
+            "nccl": {"library": str(nccl), "library_sha256": file_sha256(nccl)},
+        },
+        architectures=(86,),
+    )
     options = NativeOptions(cache_dir=tmp_path, inference_backend='cutlass', autotune=False,
                             touch_bfs_radius=0, report_calibration=False)
     cache = None if mode == 'inactive' else SimpleNamespace(
         last={'reused': False}, binds=lambda model, contract: mode != 'unrelated')
-    session = SimpleNamespace(model_snapshot_cache=cache)
+    session = SimpleNamespace(model_snapshot_cache=cache, _engine="auto")
 
     def launch(args, *, run_dir, env, world, **kwargs):
         if mode == 'cutlass':
@@ -56,8 +68,6 @@ def test_experimental_mlp_session_requires_each_loaded_weight_receipt(monkeypatc
     session.terminal_result = backend.parse_terminal
     monkeypatch.setattr(persistent, 'current_session', lambda: session)
     monkeypatch.setattr(backend, 'verify_prepared_model', lambda *args: None)
-    monkeypatch.setattr(backend, 'snapshot_runtime_nccl', lambda *args: tmp_path/'libnccl.so.2')
-    monkeypatch.setattr(backend, 'snapshot_runtime_runner', lambda *args: tmp_path/'runner')
     monkeypatch.setenv('BEAM_MLP_GRAPH_HASH', 'unrelated-parent-setting')
     monkeypatch.setenv('BEAM_MLP_ARTIFACT_HASH', 'unrelated-parent-setting')
 

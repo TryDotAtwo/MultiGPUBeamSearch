@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import time
 
+from .errors import NativeUnavailable
+
 
 MAX_WORLD_SIZE = 128  # Fixed host control arrays in the native final exchange.
 
@@ -31,6 +33,16 @@ class ClusterPlan:
     hardware_verified: bool = False
 
 
+def _resolve_cluster_plan_python(counts, beam_width, shard_count, batch_alignment,
+                                alignment, capacity):
+    """Compatibility policy for installed extensions without the Rust planner."""
+    ranks = []
+    for node, count in enumerate(counts):
+        for local in range(count):
+            ranks.append(RankPlacement(len(ranks), node, local))
+    return ClusterPlan(tuple(ranks), beam_width, beam_width, alignment, capacity, shard_count)
+
+
 def plan_cluster(gpus_per_node, beam_width, *, shard_count=16, batch_alignment=1024):
     """Plan a block layout and the native exact top-k before memory admission."""
     counts = tuple(gpus_per_node)
@@ -47,11 +59,41 @@ def plan_cluster(gpus_per_node, beam_width, *, shard_count=16, batch_alignment=1
     capacity = (beam_width + world - 1) // world
     if alignment >= 2**64 or capacity >= 2**32:
         raise ValueError("native alignment or rank-local frontier index overflows")
-    ranks = []
-    for node, count in enumerate(counts):
-        for local in range(count):
-            ranks.append(RankPlacement(len(ranks), node, local))
-    return ClusterPlan(tuple(ranks), beam_width, beam_width, alignment, capacity, shard_count)
+
+    from .rust_control import resolve_cluster_plan
+
+    request = {
+        "gpus_per_node": list(counts),
+        "beam_width": beam_width,
+        "shard_count": shard_count,
+        "batch_alignment": batch_alignment,
+    }
+    plan = resolve_cluster_plan(request)
+    if plan is None:
+        return _resolve_cluster_plan_python(
+            counts, beam_width, shard_count, batch_alignment, alignment, capacity
+        )
+    ranks = tuple(RankPlacement(**rank) for rank in plan["ranks"])
+    return ClusterPlan(
+        ranks,
+        plan["requested_beam"],
+        plan["effective_beam"],
+        plan["alignment"],
+        plan["local_frontier_capacity"],
+        plan["shard_count"],
+        plan["hardware_verified"],
+    )
+
+
+def _cuda_ordinal_python(local_rank, visible_devices):
+    """Compatibility rule for older extensions and nonstandard Python inputs."""
+    if type(visible_devices) is not int or visible_devices <= 0:
+        raise ValueError("no visible CUDA devices")
+    if visible_devices == 1:
+        return 0
+    if local_rank >= visible_devices:
+        raise ValueError("LOCAL_RANK exceeds the visible CUDA devices")
+    return local_rank
 
 
 @dataclass(frozen=True)
@@ -61,13 +103,15 @@ class ScheduledRank(RankPlacement):
 
     def cuda_ordinal(self, visible_devices: int) -> int:
         """Resolve the scheduler rank inside this process's CUDA namespace."""
-        if type(visible_devices) is not int or visible_devices <= 0:
-            raise ValueError("no visible CUDA devices")
-        if visible_devices == 1:
-            return 0
-        if self.local_rank >= visible_devices:
-            raise ValueError("LOCAL_RANK exceeds the visible CUDA devices")
-        return self.local_rank
+        from .rust_control import resolve_cuda_ordinal
+
+        try:
+            ordinal = resolve_cuda_ordinal(self.local_rank, visible_devices)
+        except NativeUnavailable as error:
+            raise ValueError(str(error)) from error
+        if ordinal is None:
+            return _cuda_ordinal_python(self.local_rank, visible_devices)
+        return ordinal
 
 
 def _number(env, name):
@@ -91,12 +135,17 @@ def _slurm_counts(text):
     return counts
 
 
-def scheduler_rank(environ=None):
+def _is_torchrun(env):
+    return "TORCHELASTIC_RUN_ID" in env or "SLURM_PROCID" not in env
+
+
+def _scheduler_rank_python(environ=None):
     """Read the actual torchrun or Slurm step assignment, including task masks."""
     env = os.environ if environ is None else environ
+    rank_offset = None
     # A torchrun agent can itself occupy a single Slurm task. Conversely, a
     # direct srun child inherits normalized RANK variables from this launcher.
-    if "TORCHELASTIC_RUN_ID" in env or "SLURM_PROCID" not in env:
+    if _is_torchrun(env):
         world, rank, local_size, local, node = (
             _number(env, key) for key in ("WORLD_SIZE", "RANK", "LOCAL_WORLD_SIZE", "LOCAL_RANK", "GROUP_RANK"))
         if not local_size or world % local_size or node >= world // local_size:
@@ -108,9 +157,42 @@ def scheduler_rank(environ=None):
         if sum(counts) != world or node >= len(counts):
             raise ValueError("Slurm node counts disagree with the current step")
         local_size = counts[node]
+        rank_offset = sum(counts[:node])
     if not 1 <= world <= MAX_WORLD_SIZE or rank >= world or local >= local_size:
         raise ValueError(f"invalid rank or world size (maximum {MAX_WORLD_SIZE})")
+    if rank_offset is not None:
+        expected_rank = rank_offset + local
+        if "SLURM_GTIDS" in env:
+            # Slurm lists the actual global IDs in node-local task order.
+            ids = env["SLURM_GTIDS"].split(",", local_size)
+            if len(ids) != local_size or not all(re.fullmatch(r"[0-9]{1,10}", value) for value in ids):
+                raise ValueError("invalid Slurm SLURM_GTIDS task list")
+            ranks = list(map(int, ids))
+            if any(value >= world for value in ranks) or len(set(ranks)) != local_size:
+                raise ValueError("invalid Slurm SLURM_GTIDS task list")
+            expected_rank = ranks[local]
+        if rank != expected_rank:
+            raise ValueError("Slurm rank does not match node/local assignment")
     return ScheduledRank(rank, node, local, world, local_size)
+
+
+def scheduler_rank(environ=None):
+    """Resolve the public scheduler placement through Rust, with old-wheel fallback."""
+    env = os.environ if environ is None else environ
+    from .rust_control import resolve_scheduler_rank
+
+    try:
+        rank = resolve_scheduler_rank(dict(env))
+    except NativeUnavailable as error:
+        # Preserve the public helper's ValueError contract for malformed
+        # torchrun/Slurm environments; a Rust error never chooses Python.
+        raise ValueError(str(error)) from error
+    if rank is None:
+        return _scheduler_rank_python(environ)
+    return ScheduledRank(
+        rank["global_rank"], rank["node_rank"], rank["local_rank"],
+        rank["world_size"], rank["local_world_size"],
+    )
 
 
 def run_cluster_rank(command, *, shared_dir, run_id=None, timeout=3600, environ=None, engine="python"):
@@ -135,7 +217,8 @@ def run_cluster_rank(command, *, shared_dir, run_id=None, timeout=3600, environ=
             run_id = f"slurm-{env['SLURM_JOB_ID']}-{env['SLURM_STEP_ID']}"
     if not isinstance(run_id, str) or run_id == "none" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id):
         raise ValueError("supply a unique --run-id shared by all nodes")
-    attempt = _number(env, "TORCHELASTIC_RESTART_COUNT") if "TORCHELASTIC_RESTART_COUNT" in env else 0
+    restart_key = "TORCHELASTIC_RESTART_COUNT" if _is_torchrun(env) else "SLURM_RESTART_COUNT"
+    attempt = _number(env, restart_key) if restart_key in env else 0
     root = Path(shared_dir).resolve() / run_id / f"attempt-{attempt}"
     root.mkdir(parents=True, exist_ok=True)
     directory = root / f"rank-{rank.global_rank}"
@@ -207,7 +290,7 @@ def run_cluster_rank(command, *, shared_dir, run_id=None, timeout=3600, environ=
 
 
 def _run_cluster_rank_rust(command, *, shared_dir, run_id, timeout, environ):
-    """Adapt Python paths to the Rust-owned scheduler and child-process loop."""
+    """Pass scheduler inputs to the Rust-owned rank launcher."""
     from .errors import NativeUnavailable
     from .rust_control import extension
 
@@ -215,11 +298,19 @@ def _run_cluster_rank_rust(command, *, shared_dir, run_id, timeout, environ):
     if getattr(runtime, "CLUSTER_RANK_VERSION", None) != 1:
         raise NativeUnavailable("Rust runtime does not support cluster ranks; rebuild the matching PyO3 module")
     env = dict(os.environ if environ is None else environ)
-    # Preserve the legacy validation order before inspecting argv and paths.
-    runtime.validate_cluster_rank(env)
+    run_from_cwd = getattr(runtime, "run_cluster_rank_from_cwd", None)
+    native_paths = getattr(runtime, "CLUSTER_RANK_PATHS_VERSION", None) == 1 and callable(run_from_cwd)
+    if not native_paths:
+        runtime.validate_cluster_rank(env)
     if not command or isinstance(command, (str, bytes)) or not math.isfinite(timeout) or timeout <= 0:
+        if native_paths:
+            runtime.validate_cluster_rank(env)
         raise ValueError("a native argument vector and a positive finite timeout are required")
-    argv = list(map(os.fspath, command))
+    argv = [os.fsdecode(value) for value in map(os.fspath, command)]
+    if native_paths:
+        return Path(run_from_cwd(argv, Path(shared_dir), run_id, timeout, env))
+
+    # Older extensions expose only the prepared-launch ABI.
     executable = shutil.which(argv[0], path=env.get("PATH"))
     executable = None if executable is None else str(Path(executable).resolve())
     for name, default in (("BEAM_PUZZLE_INFO_JSON", "data/puzzle_info.json"),
@@ -229,5 +320,5 @@ def _run_cluster_rank_rust(command, *, shared_dir, run_id, timeout, environ):
         value = env.get(name, default)
         if value:
             env[name] = str(Path(value).resolve())
-    return Path(runtime.run_cluster_rank([os.fsdecode(value) for value in argv], executable,
+    return Path(runtime.run_cluster_rank(argv, executable,
                                          Path(shared_dir).resolve(), run_id, timeout, env))

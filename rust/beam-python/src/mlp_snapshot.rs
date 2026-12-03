@@ -1,6 +1,9 @@
 use crate::runtime_error;
 use beam_core::precision::{finite_16le, Float16Format};
-use beam_runtime::mlp_snapshot::{MlpSnapshotInput, MlpSnapshotStore};
+use beam_runtime::{
+    mlp_admission::{self, Layout},
+    mlp_snapshot::{MlpSnapshotInput, MlpSnapshotStore},
+};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
@@ -187,18 +190,60 @@ impl PyMlpSnapshotStore {
 /// Borrow immutable Python bytes; the reference stays alive while the GIL is released.
 #[pyfunction]
 fn mlp_finite_16le(py: Python<'_>, data: &Bound<'_, PyBytes>, dtype: &str) -> PyResult<bool> {
-    let format = match dtype {
-        "fp16" => Float16Format::Fp16,
-        "bf16" => Float16Format::Bf16,
-        _ => return Err(PyValueError::new_err("expected fp16 or bf16")),
-    };
+    let format = mlp_format(dtype)?;
     let bytes = data.as_bytes();
     py.allow_threads(|| finite_16le(bytes, format))
         .map_err(runtime_error)
 }
 
+fn mlp_format(dtype: &str) -> PyResult<Float16Format> {
+    match dtype {
+        "fp16" => Ok(Float16Format::Fp16),
+        "bf16" => Ok(Float16Format::Bf16),
+        _ => Err(PyValueError::new_err("expected fp16 or bf16")),
+    }
+}
+
+type MlpDimensions = (u32, u32, u32, u32, u32, u32, bool);
+type MlpAdmission = (String, Vec<String>, Vec<u64>, Vec<(String, u64, String)>);
+
+#[pyfunction]
+fn admit_mlp_artifact(
+    py: Python<'_>,
+    path: PathBuf,
+    manifest: &Bound<'_, PyBytes>,
+    graph_hash: &str,
+    dimensions: MlpDimensions,
+    dtype: &str,
+    record_pins: bool,
+) -> PyResult<MlpAdmission> {
+    let (state_len, classes, hidden1, hidden2, residuals, outputs, layernorm) = dimensions;
+    let layout = Layout {
+        state_len,
+        classes,
+        hidden1,
+        hidden2,
+        residuals,
+        outputs,
+        layernorm,
+        format: mlp_format(dtype)?,
+    };
+    let bytes = manifest.as_bytes();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let admitted = crate::interrupt::run(py, &cancel, || {
+        mlp_admission::admit(&path, bytes, graph_hash, layout, record_pins, &cancel).map_err(
+            |error| match error {
+                beam_runtime::Error::Message(reason) => PyValueError::new_err(reason),
+                error => runtime_error(error),
+            },
+        )
+    })?;
+    Ok((admitted.digest, admitted.files, admitted.sizes, admitted.pins))
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyMlpSnapshotStore>()?;
     module.add_function(wrap_pyfunction!(mlp_finite_16le, module)?)?;
+    module.add_function(wrap_pyfunction!(admit_mlp_artifact, module)?)?;
     Ok(())
 }

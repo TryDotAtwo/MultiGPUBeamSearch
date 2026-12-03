@@ -182,14 +182,21 @@ impl NativeLibrary {
         }
     }
     pub fn layout(&self) -> Result<Layout> {
+        let size = std::mem::size_of::<Layout>() as u32;
         let mut layout = Layout {
             abi_version: ABI_VERSION,
-            struct_size: std::mem::size_of::<Layout>() as u32,
+            struct_size: size,
             ..Layout::default()
         };
         let result = unsafe { (self.0.layout)(&mut layout) };
         if result != OK {
             return Err(Error(format!("native layout query failed: {result}")));
+        }
+        if layout.abi_version != ABI_VERSION || layout.struct_size != size {
+            return Err(Error(format!(
+                "native ABI layout header mismatch: required version={ABI_VERSION} size={size} available version={} size={}",
+                layout.abi_version, layout.struct_size
+            )));
         }
         Ok(layout)
     }
@@ -471,7 +478,58 @@ pub fn terminate_process(pid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Have Linux send SIGKILL to the direct child if the spawning thread dies.
+#[cfg(target_os = "linux")]
+pub fn terminate_child_on_parent_exit(command: &mut std::process::Command) {
+    use std::{io, os::unix::process::CommandExt};
+
+    let parent = std::process::id();
+    // SAFETY: this post-fork hook captures a PID and only performs the Linux
+    // prctl/getppid calls and constructs errors from OS codes.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // The parent may have died before the child installed the signal.
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Process APIs are kept at the same audited FFI boundary as CUDA entry points.
+/// Send SIGTERM to every process in one owned worker process group.
+pub fn terminate_process_group(pid: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let pid = i32::try_from(pid).map_err(|_| std::io::Error::other("pid overflow"))?;
+        if pid <= 1 {
+            return Err(std::io::Error::other("invalid worker pid"));
+        }
+        if unsafe { libc::kill(-pid, libc::SIGTERM) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+    Ok(())
+}
+
 pub fn kill_process_group(pid: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {

@@ -2,14 +2,82 @@ name: Installed Python wheel validation
 
 on:
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Select installed tests, sm86 compilation, or portable wheel staging
+        type: choice
+        options: [all, permutation, permutation-sm86-compile, permutation-stage]
+        default: all
+      wheel_run_id:
+        description: Successful permutation wheel run ID (staging uses its bundled launcher)
+        type: string
+      wheel_source_sha:
+        description: Exact source SHA of that wheel
+        type: string
   push:
     branches:
       - main
       - "codex/beam-*"
     paths:
       - .github/workflows/installed-wheel-validation.yml
+      - .github/workflows/vast-cnot-control-collectives.yml
       - integrations/cayleypy_native/tests/installed_wheel_smoke.py
+      - integrations/cayleypy_native/tests/installed_inference_backend_policy.py
+      - integrations/cayleypy_native/tests/test_rust_persistent_search.py
+      - integrations/cayleypy_native/tests/test_dispatch.py
+      - integrations/cayleypy_native/tests/test_preparation.py
+      - integrations/cayleypy_native/multigpubeamsearch/persistent.py
+      - integrations/cayleypy_native/multigpubeamsearch/rust_control.py
+      - rust/beam-runtime/src/search_session.rs
+      - rust/beam-runtime/tests/session_preparation_identity.rs
+      - rust/beam-python/src/search_session.rs
+      - integrations/cayleypy_native/tests/test_cluster_rust.py
+      - integrations/cayleypy_native/tests/test_cluster_worker.py
+      - integrations/cayleypy_native/tests/installed_cnot_handoff_endpoint.py
+      - integrations/cnot_scorer/handoff.py
+      - integrations/cnot_scorer/test_handoff.py
+      - integrations/cayleypy_native/tests/installed_cnot_dtype_contract.py
+      - integrations/cayleypy_native/tests/installed_cnot_backend_admission.py
+      - integrations/cayleypy_native/tests/installed_cnot_phase_boundaries.py
+      - integrations/cayleypy_native/tests/installed_verify_cnot_gloo_lifecycle.py
+      - integrations/cayleypy_native/tests/installed_cnot_dispatch_consensus.py
+      - tools/cnot_gloo_lifecycle.py
+      - tools/test_cnot_gloo_lifecycle.py
+      - integrations/cayleypy_native/tests/test_build.py
+      - integrations/cayleypy_native/tests/test_public_index_sort_build.py
+      - integrations/cayleypy_native/multigpubeamsearch/native_source_manifest.json
+      - tools/cnot_acceptance_events.py
+      - tools/test_cnot_acceptance_events.py
+      - tools/verify_cnot_gpu_pair.py
+      - tools/test_verify_cnot_gpu_pair.py
+      - CMakeLists.txt
+      - tools/production_runner.cu
+      - tests/native_abi_tests.cpp
+      - tools/verify_permutation_cuda.py
+      - tools/permutation_torchrun.py
+      - tools/verify_permutation_report.py
+      - tools/run_permutation_wheel.sh
+      - tools/vast_cnot_gpu_acceptance.sh
+      - tools/permutation_acceptance.py
+      - tools/test_permutation_acceptance.py
+      - tools/test_cnot_gpu_identity.py
+      - tools/vast_campaign_guard.py
+      - tools/test_vast_campaign_guard.py
+      - tools/vast_campaign_watchdog.py
+      - tools/test_vast_campaign_watchdog.py
+      - tools/test_vast_campaign_workflow.py
+      - .github/workflows/vast-campaign-watchdog.yml
+      - integrations/cayleypy_native/multigpubeamsearch/gpu_identity.py
+      - tools/fixtures/cnot_acceptance_event_v1.jsonl
+      - integrations/cayleypy_native/tests/cnot_device_domain_admission_fixture.c
       - tools/verify_cnot.py
+      - tools/cnot_panel_snapshot.py
+      - tools/test_cnot_panel_snapshot.py
+      - tools/vast_cnot_panel_cli_args.sh
+      - tools/test_vast_cnot_panel_cli_args.py
+      - tools/validate_cnot_handoff.py
+      - tools/test_cnot_reference_order.py
+      - integrations/cayleypy_native/multigpubeamsearch/cnot_acceptance.py
       - integrations/cayleypy_native/pyproject.toml
       - integrations/cayleypy_native/build_backend.py
       - integrations/cayleypy_native/multigpubeamsearch/**
@@ -23,6 +91,7 @@ permissions:
 
 jobs:
   installed-wheel:
+    if: inputs.suite != 'permutation-sm86-compile' && inputs.suite != 'permutation-stage'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -33,46 +102,790 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install Rust toolchain
+        id: rust_toolchain
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Install CPU runtime dependencies
+        id: dependencies
         run: |
           set -o pipefail
           mkdir -p test_results/refactor_20261120/installed-wheel
-          python -m pip install --upgrade pip 2>&1 | tee test_results/refactor_20261120/installed-wheel/dependencies.log
-          python -m pip install numpy cayleypy==0.1.0 cmake ninja 2>&1 | tee -a test_results/refactor_20261120/installed-wheel/dependencies.log
-          python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu 2>&1 | tee -a test_results/refactor_20261120/installed-wheel/dependencies.log
+          python -m pip install --upgrade pip > "${RUNNER_TEMP}/mgbs-private-dependencies.log" 2>&1
+          python -m pip install numpy cayleypy==0.1.0 cmake ninja pytest >> "${RUNNER_TEMP}/mgbs-private-dependencies.log" 2>&1
+          python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu >> "${RUNNER_TEMP}/mgbs-private-dependencies.log" 2>&1
       - name: Build the PEP 517 wheel
+        id: wheel_build
         working-directory: integrations/cayleypy_native
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/mgbs-wheel-dist"
-          python -m pip wheel --verbose --no-deps --wheel-dir "$RUNNER_TEMP/mgbs-wheel-dist" . 2>&1 | tee "$GITHUB_WORKSPACE/test_results/refactor_20261120/installed-wheel/build.log"
+          python -m pip wheel --verbose --no-deps --wheel-dir "$RUNNER_TEMP/mgbs-wheel-dist" . > "${RUNNER_TEMP}/mgbs-private-build.log" 2>&1
       - name: Install wheel and validate from outside the checkout
+        id: wheel_smoke
         run: |
           set -o pipefail
           wheel="$(find "$RUNNER_TEMP/mgbs-wheel-dist" -maxdepth 1 -type f -name 'multigpubeamsearch-*.whl' -print -quit)"
           test -n "$wheel"
-          python -m pip install "$wheel" 2>&1 | tee test_results/refactor_20261120/installed-wheel/install.log
-          python -m pip check 2>&1 | tee test_results/refactor_20261120/installed-wheel/pip-check.log
+          python -m pip install "$wheel" > "${RUNNER_TEMP}/mgbs-private-install.log" 2>&1
+          python -m pip check > "${RUNNER_TEMP}/mgbs-private-pip-check.log" 2>&1
           mkdir -p "$RUNNER_TEMP/mgbs-wheel-smoke"
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"
-          env -u PYTHONPATH python "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_wheel_smoke.py" 2>&1 | tee "$GITHUB_WORKSPACE/test_results/refactor_20261120/installed-wheel/smoke.log"
-      - name: Run public CNOT search through the installed wheel
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_wheel_smoke.py" > "${RUNNER_TEMP}/mgbs-private-smoke.log" 2>&1
+      - name: Validate panel acceptance CLI before process startup
+        if: inputs.suite != 'permutation'
+        id: cnot_panel_cli
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_vast_cnot_panel_cli_args.py" -v
+      - uses: actions/checkout@v4
+        if: inputs.suite != 'permutation'
+        id: cnot_emitter_checkout
+        with:
+          repository: TryDotAtwo/cnot-neural-synth-frontier6
+          ref: 42ed72f587ab70fc74a85cf0a25001efb29cb994
+          path: cnot-emitter
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Count full dataset reads at the CNOT handoff boundary
+        if: inputs.suite != 'permutation' && always()
+        id: cnot_handoff_snapshot_reads
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/tools/test_cnot_panel_snapshot.py"
+      - name: Verify receipt-driven CNOT panel endpoint with the installed CPU wheel
+        if: inputs.suite != 'permutation' && always() && steps.wheel_smoke.outcome == 'success' && steps.cnot_emitter_checkout.outcome == 'success' && steps.cnot_handoff_snapshot_reads.outcome == 'success'
+        id: cnot_handoff_endpoint
+        env:
+          CNOT103_PRODUCER_CHECKOUT: ${{ github.workspace }}/cnot-emitter
+          CNOT103_PRODUCER_SOURCE_SHA: 42ed72f587ab70fc74a85cf0a25001efb29cb994
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          log="$RUNNER_TEMP/mgbs-private-cnot-handoff-endpoint.log"
+          if env -u PYTHONPATH python "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_cnot_handoff_endpoint.py" > "$log" 2>&1; then
+            echo "CNOT_HANDOFF_ENDPOINT=passed"
+          else
+            status=$?
+            echo "CNOT_HANDOFF_ENDPOINT=failed"
+            exit "$status"
+          fi
+      - name: Verify inference backend policy in the installed wheel
+        if: always() && steps.wheel_smoke.outcome == 'success'
+        id: inference_backend_policy
         run: |
           set -o pipefail
-          mkdir -p "$RUNNER_TEMP/mgbs-wheel-smoke"
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_inference_backend_policy.py" \
+            > "${RUNNER_TEMP}/mgbs-private-inference-backend-policy.log" 2>&1
+          grep -F INSTALLED_RUST_SEARCH_PHASE_PLAN_PASS "${RUNNER_TEMP}/mgbs-private-inference-backend-policy.log"
+      - name: Verify installed Cube555 ensemble artifact admission
+        if: always() && steps.wheel_smoke.outcome == 'success'
+        env:
+          REQUIRE_RUST_CUBE555_ARTIFACT: "1"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python -m pytest -q --import-mode=importlib \
+            -o "pythonpath=$GITHUB_WORKSPACE" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_cube555_artifacts.py::test_two_explicit_members_private_snapshot_and_mutation"
+      - name: Verify installed Cube444 shared bundle admission
+        if: always() && steps.wheel_smoke.outcome == 'success'
+        env:
+          REQUIRE_RUST_CUBE444_ARTIFACT: "1"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python -m pytest -q \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_shared_cube_snapshot.py::test_cube_heads_check_real_shared_bundle"
+      - name: Verify installed Pancake GNN artifact admission
+        if: always() && steps.wheel_smoke.outcome == 'success'
+        env:
+          REQUIRE_RUST_GNN_ARTIFACT: "1"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python -m pytest -q \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_pancake_gnn.py::test_gnn_export_snapshot_and_tamper_detection"
+      - name: Verify installed Rust session identity and reuse
+        if: always() && steps.wheel_smoke.outcome == 'success'
+        id: installed_rust_session_identity
+        env:
+          REQUIRE_RUST_PREPARATION_IDENTITY: "1"
+          REQUIRE_RUST_INFERENCE_POOL: "1"
+          REQUIRE_RUST_PIPELINE_PROBE: "1"
+          REQUIRE_RUST_PROFILE_SHORTLIST: "1"
+          REQUIRE_RUST_PUBLIC_CALIBRATION_STATS: "1"
+          REQUIRE_RUST_FIXED_PREPARATION: "1"
+          REQUIRE_RUST_RUNTIME_BUNDLE: "1"
+          REQUIRE_RUST_PREPARED_RUNNER_SNAPSHOT: "1"
+          REQUIRE_RUST_MAXIMUM_PREPARATION: "1"
+          REQUIRE_RUST_PUBLIC_INFERENCE_ADMISSION: "1"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          log="$GITHUB_WORKSPACE/test_results/refactor_20261122/rust-session/installed-plan-reuse.log"
+          export MGBS_TEST_RESIDENT_IMAGE_LIBRARY="$RUNNER_TEMP/libbeam-resident-image-fixture.so"
+          c++ -std=c++17 -O2 -fPIC -shared -pthread -Wl,-z,defs -I "$GITHUB_WORKSPACE/native" \
+            "$GITHUB_WORKSPACE/native/beam_native.cpp" "$GITHUB_WORKSPACE/tests/native_abi_tests.cpp" \
+            -o "$MGBS_TEST_RESIDENT_IMAGE_LIBRARY"
+          env -u PYTHONPATH python -m pytest -v \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_rust_persistent_search.py::test_installed_native_ranks_exit_after_python_owner_is_killed"
+          mkdir -p "$(dirname "$log")"
+          if env -u PYTHONPATH python -m pytest -q \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_rust_persistent_search.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_dispatch.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_preparation.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_mlp_host_binding.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_retained_admission.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_capacity_fallback.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_inference_refinement.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_shared_profiles.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_pipeline_probe.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_pipeline_autotune.py" \
+            -k "test_installed_full_frontier_uses_rust_calibration_statistics or test_full_refinement_uses_measured_winner_and_stops or test_installed_public_component_costs_preserve_retry_and_selection or test_installed_full_frontier_uses_rust_profile_shortlist or test_installed_public_pipeline_probe_rank_lifecycle or test_slow_candidate_has_own_timeout_and_cleans_every_rank or test_natural_growth_launches_bounded_search_without_frontier_file or test_installed_public_stream1_probe_lifecycle or test_initial_batch_capacity_failure_falls_back_even_after_coarse_budget or test_real_tuning_control_selects_refined_batch_with_all_rank_evidence or test_shared_inference_is_measured_once_then_local_cache_wins or installed_public_prepared_runner_uses_rust_local_supervisor or test_installed_prepare_native_runner_snapshot or test_experimental_mlp_session_requires_each_loaded_weight_receipt or test_rejected_owner_closed_winner_transferred_only_after_verification or test_installed_real_resident_worker_binds_loaded_images or test_installed_public_managed_solve_uses_prepared_rust_job or test_installed_prepared_search_cli or test_public_rust_session_cancels_preparation or test_public_rust_session_torch_handoff_cannot_be_cancelled or test_dispatch_clamps_touch_bfs_to_the_requested_step_budget or test_dispatch_rejects_touch_bfs_bound_before_cuda_or_model or test_trivial_native_result_needs_no_gpu_model_or_cache or test_bad_native_replay_is_an_error_even_without_return_path or test_not_found_is_not_error_or_fallback or test_q_model_requires_explicit_child_scoring or compiled_rust_preparation_identity_uses_structured_options or rust_session_reuses_and_releases_rank_owner or installed_public_session_uses_real_rust_owner_for_reuse_invalidation_and_cancellation or installed_public_beam_search_and_cayleypy_method_select_compiled_rust_owner" \
+            > "$log" 2>&1; then
+            cat "$log"
+          else
+            status=$?
+            cat "$log"
+            exit "$status"
+          fi
+      - name: Verify Rust inference and component cost contracts
+        if: always()
+        id: rust_inference_backend_runtime
+        run: |
+          set -o pipefail
+          cargo test --locked -p beam-runtime -p beam-core \
+            --test inference_backend_policy --test inference --test components \
+            > "${RUNNER_TEMP}/mgbs-private-inference-backend-rust.log" 2>&1
+      - name: Verify installed scheduler worker and Rust rank supervisor
+        if: always() && steps.wheel_smoke.outcome == 'success'
+        id: cluster_worker_installed
+        env:
+          REQUIRE_RUST_CLUSTER: "1"
+        run: |
+          set -euo pipefail
+          log="$GITHUB_WORKSPACE/test_results/refactor_20261122/rust-session/scheduled-model-cancellation.log"
+          mkdir -p "$(dirname "$log")"
+          cargo test --locked -p beam-runtime --lib \
+            cluster_job::tests::scheduled_weight_verification_can_cancel_between_reads \
+            -- --exact --color never > "$log" 2>&1
+          grep -E '^test result: ok\. 1 passed; 0 failed;' "$log"
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH REQUIRE_RUST_CLUSTER=1 python -m pytest -q \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_cluster_worker.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_cluster_rust.py"
+      - name: Verify rank-consistent CNOT dispatch on installed wheel
+        if: inputs.suite != 'permutation'
+        id: cnot_dispatch_consensus
+        env:
+          PYTHONWARNINGS: error::DeprecationWarning
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          log="${RUNNER_TEMP}/mgbs-private-cnot-dispatch-consensus.log"
+          if timeout --signal=TERM --kill-after=15s 180s \
+            env -u PYTHONPATH python -m torch.distributed.run --standalone --nproc_per_node=2 \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_cnot_dispatch_consensus.py" \
+            > "$log" 2>&1; then
+            grep -oE 'CNOT_RUST_PUBLIC_DISPATCH_DIGEST_PASS|CNOT_RUST_SELECTOR_SINGLE_PARSE_PASS|INSTALLED_CNOT_DISPATCH_CONSENSUS_PASS' "$log" | sort -u
+          else
+            status=$?
+            marker="$(grep -oE 'CNOT_DISPATCH_CONSENSUS_FAILURE phase=[A-Za-z0-9_]+ type=[A-Za-z0-9_]+' "$log" | tail -n 1 || true)"
+            if [ -n "$marker" ]; then
+              printf '%s\n' "$marker"
+            else
+              printf '%s\n' "CNOT_DISPATCH_CONSENSUS_FAILURE diagnostic=unavailable"
+            fi
+            exit "$status"
+          fi
+      - name: Verify native source and build process contracts
+        id: vendor_source_fingerprint
+        env:
+          REQUIRE_RUST_BUILD_SUPERVISOR: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/test_results/refactor_20261121/vast-source-archive"
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          log="$RUNNER_TEMP/mgbs-private-fingerprint-test.log"
+          env -u PYTHONPATH python -m pytest -vv \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_build.py" \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_public_index_sort_build.py" \
+            -k 'vendored_headers or native_source_bundle or native_resident_library_rebuilds_legacy_acceptance_trace or installed_rust_supervises_native_build or index_sort or index_mode' \
+            > "$log" 2>&1 || {
+              status=$?
+              grep -oE '^FAILED [A-Za-z0-9_./:-]+' "$log" || true
+              exit "$status"
+            }
+      - name: Check Rust serde output against the shared CNOT event fixture
+        if: inputs.suite != 'permutation'
+        id: event_serde
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/test_results/refactor_20261121/rust-cnot-admission"
+          cargo test --locked -p beam-python --no-default-features cnot_acceptance::tests::rust_serde_record_matches_the_shared_jsonl_producer_fixture -- --exact \
+            > "${RUNNER_TEMP}/mgbs-private-cnot-event-serde.log" 2>&1
+      - name: Verify CNOT PyO3 dtype contracts with warnings as errors
+        if: inputs.suite != 'permutation'
+        id: dtype
+        env:
+          PYTHONWARNINGS: error::DeprecationWarning
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_cnot_dtype_contract.py" > "${RUNNER_TEMP}/mgbs-private-cnot-dtype.log" 2>&1
+      - name: Verify strict CNOT backend admission on CPU Gloo
+        if: inputs.suite != 'permutation'
+        id: backend_admission
+        env:
+          PYTHONWARNINGS: error::DeprecationWarning
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_cnot_backend_admission.py" > "${RUNNER_TEMP}/mgbs-private-cnot-backend-admission.log" 2>&1
+      - name: Verify CNOT Gloo phase failures and live-group reuse
+        if: inputs.suite != 'permutation'
+        id: phase_boundaries
+        env:
+          PYTHONWARNINGS: error::DeprecationWarning
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          if timeout --signal=TERM --kill-after=15s 180s \
+            env -u PYTHONPATH python "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_cnot_phase_boundaries.py" \
+            > "${RUNNER_TEMP}/mgbs-private-cnot-phase-boundaries.log" 2>&1; then
+            :
+          else
+            status=$?
+            marker="$(grep -E '^CNOT_PHASE_FAILURE case=[A-Za-z0-9._-]+ type=[A-Za-z0-9_]+' \
+              "${RUNNER_TEMP}/mgbs-private-cnot-phase-boundaries.log" | tail -n 1 || true)"
+            if [ -n "$marker" ]; then
+              printf '%s\n' "$marker"
+            else
+              printf '%s\n' "CNOT_PHASE_FAILURE diagnostic=unavailable"
+            fi
+            exit "$status"
+          fi
+      - name: Verify run-scoped CNOT backend event receipts
+        if: inputs.suite != 'permutation'
+        id: acceptance_events
+        run: |
+          set -o pipefail
+          python "$GITHUB_WORKSPACE/tools/test_cnot_acceptance_events.py" -v > "${RUNNER_TEMP}/mgbs-private-cnot-acceptance-events.log" 2>&1
+      - name: Verify CNOT reference-score ordering and boundary ties
+        if: inputs.suite != 'permutation'
+        id: cnot_reference_order
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/test_results/refactor_20261121/rust-cnot-admission"
+          python -m py_compile "$GITHUB_WORKSPACE/tools/test_cnot_reference_order.py"
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_cnot_reference_order.py" -v > "${RUNNER_TEMP}/mgbs-private-cnot-reference-order.log" 2>&1
+      - name: Verify paired CNOT acceptance result binding on CPU
+        if: inputs.suite != 'permutation'
+        id: cnot_pair_verifier
+        run: |
+          set -o pipefail
+          python "$GITHUB_WORKSPACE/tools/test_verify_cnot_gpu_pair.py" -v > "${RUNNER_TEMP}/mgbs-private-cnot-pair-verifier.log" 2>&1
+      - name: Verify saturated permutation fixtures with the installed wheel on CPU
+        if: always() && steps.wheel_smoke.outcome == 'success'
+        id: permutation_acceptance_cpu
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_permutation_acceptance.py" -v
+          verifier_tests=(VerifyCnotGpuPairTests.test_standalone_permutation_report_cli)
+          if [[ "$SUITE" == permutation ]]; then
+            verifier_tests+=(
+              VerifyCnotGpuPairTests.test_receipt_binds_saturated_permutation_report_and_parity
+              VerifyCnotGpuPairTests.test_rejects_foreign_or_incomplete_saturated_permutation_evidence
+            )
+          fi
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/test_verify_cnot_gpu_pair.py" "${verifier_tests[@]}"
+          if [[ "$SUITE" == permutation ]]; then
+            bundle="$RUNNER_TEMP/mgbs-permutation-wheel-bundle"
+            mkdir "$bundle"
+            cp "$RUNNER_TEMP/mgbs-wheel-dist"/multigpubeamsearch-*.whl "$bundle/"
+            cp "$GITHUB_WORKSPACE"/tools/{run_permutation_wheel.sh,verify_permutation_cuda.py,verify_permutation_report.py,permutation_acceptance.py,permutation_torchrun.py} "$bundle/"
+            printf '%s\n' "$GITHUB_SHA" > "$bundle/source.sha"
+            sha256sum "$bundle"/multigpubeamsearch-*.whl | cut -d' ' -f1 > "$bundle/wheel.sha256"
+            bash "$bundle/run_permutation_wheel.sh" "$RUNNER_TEMP/mgbs-permutation-fixtures" \
+              "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --fixture-only
+          else
+            env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/verify_permutation_cuda.py" --fixture-only \
+              --external-torchrun --cache-dir "$RUNNER_TEMP/mgbs-permutation-fixtures"
+          fi
+      - name: Upload the tested standalone permutation wheel
+        if: inputs.suite == 'permutation' && steps.permutation_acceptance_cpu.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: permutation-wheel-${{ github.sha }}
+          path: ${{ runner.temp }}/mgbs-permutation-wheel-bundle/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify the installed wheel packages CUDA identity helper
+        id: wheel_gpu_identity
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import multigpubeamsearch.gpu_identity as identity
+          assert callable(identity.observe_current_cuda_uuid)
+          print("INSTALLED_GPU_IDENTITY_HELPER=" + identity.__file__)
+          PY
+          python "$GITHUB_WORKSPACE/tools/test_cnot_gpu_identity.py" -v
+      - name: Verify CNOT Gloo receipt contract on hosted CPU
+        if: inputs.suite != 'permutation'
+        id: gloo_receipt_contract
+        run: |
+          set -o pipefail
+          python "$GITHUB_WORKSPACE/tools/test_cnot_gloo_lifecycle.py" -v \
+            > "${RUNNER_TEMP}/mgbs-private-cnot-gloo-receipt-contract.log" 2>&1
+      - name: Exercise verify_cnot World lifecycle with two Gloo ranks
+        if: inputs.suite != 'permutation'
+        id: verify_cnot_lifecycle
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          timeout --signal=TERM --kill-after=15s 180s \
+            env -u PYTHONPATH python -m torch.distributed.run --standalone --nproc_per_node=2 \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/installed_verify_cnot_gloo_lifecycle.py" \
+            > "${RUNNER_TEMP}/mgbs-private-verify-cnot-gloo-lifecycle.log" 2>&1
+          python "$GITHUB_WORKSPACE/tools/cnot_gloo_lifecycle.py" "$RUNNER_TEMP" \
+            >> "${RUNNER_TEMP}/mgbs-private-verify-cnot-gloo-lifecycle.log" 2>&1
+      - name: Summarize synthetic CNOT Gloo lifecycle diagnostic
+        if: inputs.suite != 'permutation' && always()
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python - "${RUNNER_TEMP}" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+          found = False
+          for rank in (0, 1):
+              path = root / f"verify-cnot-gloo-diagnostic-rank-{rank}.json"
+              if not path.is_file():
+                  print(f"CNOT_GLOO_LIFECYCLE_DIAGNOSTIC missing-rank={rank}")
+                  continue
+              try:
+                  events = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, json.JSONDecodeError):
+                  print(f"CNOT_GLOO_LIFECYCLE_DIAGNOSTIC invalid-rank={rank}")
+                  continue
+              if not isinstance(events, list):
+                  print(f"CNOT_GLOO_LIFECYCLE_DIAGNOSTIC invalid-rank={rank}")
+                  continue
+              for event in events:
+                  if not isinstance(event, dict) or event.get("rank") != rank or not isinstance(event.get("phase"), str):
+                      print(f"CNOT_GLOO_LIFECYCLE_DIAGNOSTIC invalid-event-rank={rank}")
+                      continue
+                  print("CNOT_GLOO_LIFECYCLE_DIAGNOSTIC " + json.dumps(event, sort_keys=True))
+                  found = True
+          if not found:
+              print("CNOT_GLOO_LIFECYCLE_DIAGNOSTIC no-events")
+          PY
+      - name: Compare wide CNOT search on one and two Gloo ranks
+        if: inputs.suite != 'permutation'
+        id: cnot_gloo_wide_one_vs_two_rank
+        run: |
+          set -euo pipefail
           cd "$RUNNER_TEMP/mgbs-wheel-smoke"
           env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/verify_cnot.py" \
-            --case wide --backend gloo --engine rust \
-            --output "$GITHUB_WORKSPACE/test_results/refactor_20261120/installed-wheel/cnot-wide-rust.json" \
-            2>&1 | tee "$GITHUB_WORKSPACE/test_results/refactor_20261120/installed-wheel/cnot-wide-rust.log"
-      - name: Upload wheel validation logs
+            --case wide --backend gloo --engine rust --width 2 \
+            --output "$RUNNER_TEMP/cnot-gloo-wide-world-1.json" \
+            > "$RUNNER_TEMP/mgbs-private-cnot-gloo-wide-world-1.log" 2>&1
+          timeout --signal=TERM --kill-after=15s 180s \
+            env -u PYTHONPATH python -m torch.distributed.run --standalone --nproc_per_node=2 \
+            "$GITHUB_WORKSPACE/tools/verify_cnot.py" \
+            --case wide --backend gloo --engine rust --width 2 \
+            --output "$RUNNER_TEMP/cnot-gloo-wide-world-2.json" \
+            > "$RUNNER_TEMP/mgbs-private-cnot-gloo-wide-world-2.log" 2>&1
+          python - "$RUNNER_TEMP/cnot-gloo-wide-world-1.json" "$RUNNER_TEMP/cnot-gloo-wide-world-2.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              one = json.load(stream)
+          with open(sys.argv[2], encoding="utf-8") as stream:
+              two = json.load(stream)
+          core = (
+              "n", "width", "shortlist", "mode", "engine", "status", "length",
+              "root_sha256", "physical_ids", "directed_gates", "bitwise_replay",
+          )
+          if any(one.get(key) != two.get(key) for key in core):
+              raise SystemExit("one-rank and two-rank public CNOT results differ")
+          if one.get("world") != 1 or two.get("world") != 2:
+              raise SystemExit("public Gloo runs did not use one and two ranks")
+          if one.get("n") != 144 or one.get("width") != 2 or one.get("shortlist") != 3:
+              raise SystemExit("wide public CNOT parity fixture used the wrong geometry")
+          if one.get("scorer") != "WireFixture" or one.get("status") != "solved" or not one.get("bitwise_replay"):
+              raise SystemExit("wide public CNOT parity fixture did not replay")
+          if not any(
+              layer["distinct"] > one["width"] and layer["retained"] == one["width"]
+              for layer in one["layers"]
+          ):
+              raise SystemExit("wide public CNOT fixture missed the saturated global cutoff")
+          print("cnot_gloo_wide_one_vs_two_rank=passed")
+          PY
+      - name: Compare CNOT topology deduplication and ties on one and two Gloo ranks
+        if: inputs.suite != 'permutation'
+        id: cnot_gloo_topology_one_vs_two_rank
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python "$GITHUB_WORKSPACE/tools/verify_cnot.py" \
+            --case topology --backend gloo --engine rust \
+            --output "$RUNNER_TEMP/cnot-gloo-topology-world-1.json" \
+            > "$RUNNER_TEMP/mgbs-private-cnot-gloo-topology-world-1.log" 2>&1
+          timeout --signal=TERM --kill-after=15s 180s \
+            env -u PYTHONPATH python -m torch.distributed.run --standalone --nproc_per_node=2 \
+            "$GITHUB_WORKSPACE/tools/verify_cnot.py" \
+            --case topology --backend gloo --engine rust \
+            --output "$RUNNER_TEMP/cnot-gloo-topology-world-2.json" \
+            > "$RUNNER_TEMP/mgbs-private-cnot-gloo-topology-world-2.log" 2>&1
+          python - "$RUNNER_TEMP/cnot-gloo-topology-world-1.json" "$RUNNER_TEMP/cnot-gloo-topology-world-2.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              one = json.load(stream)
+          with open(sys.argv[2], encoding="utf-8") as stream:
+              two = json.load(stream)
+          core = ("n", "width", "shortlist", "mode", "engine", "status")
+          if any(one.get(key) != two.get(key) for key in core):
+              raise SystemExit("one-rank and two-rank topology results differ")
+          if one.get("world") != 1 or two.get("world") != 2:
+              raise SystemExit("topology Gloo runs did not use one and two ranks")
+          if (one.get("n"), one.get("width"), one.get("shortlist")) != (6, 17, 25):
+              raise SystemExit("topology fixture used the wrong search geometry")
+          fields = (
+              "depth", "distinct", "retained", "raw_legal_candidates", "duplicate_children",
+              "winners_sha256", "selection_oracle", "reference_order_status",
+              "reference_boundary_gap", "reference_ordered_winners_sha256",
+          )
+          if len(one.get("layers", [])) != len(two.get("layers", [])) or not one.get("layers"):
+              raise SystemExit("one-rank and two-rank topology layer counts differ")
+          observed_duplicate = False
+          observed_tie = False
+          for left, right in zip(one["layers"], two["layers"]):
+              if any(left.get(key) != right.get(key) for key in fields):
+                  raise SystemExit("one-rank and two-rank topology selections differ")
+              if left["duplicate_children"] > 0:
+                  observed_duplicate = True
+              if left["reference_order_status"] == "exact_tie_full_word":
+                  observed_tie = True
+          if not observed_duplicate:
+              raise SystemExit("topology fixture missed a cross-parent duplicate")
+          if not observed_tie:
+              raise SystemExit("topology fixture missed an exact full-word cutoff tie")
+          print("cnot_gloo_topology_dedup_ties_one_vs_two_rank=passed")
+          PY
+      - name: Lint the new-host acceptance workflow
+        id: vast_workflow_lint
+        if: inputs.suite != 'permutation' && always()
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/test_results/refactor_20261121/rust-cnot-admission"
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 \
+            .github/workflows/vast-cnot-control-collectives.yml \
+            .github/workflows/vast-campaign-watchdog.yml \
+            > "${RUNNER_TEMP}/mgbs-private-vast-workflow-actionlint.log" 2>&1
+      - name: Write redacted hosted validation status
+        if: inputs.suite != 'permutation' && always()
+        env:
+          SOURCE_OUTCOME: ${{ job.status }}
+        shell: bash
+        run: |
+          python3 tools/vast_public_status.py \
+            --source-outcome "$SOURCE_OUTCOME" \
+            --inventory-query not_run \
+            --preflight-outcome skipped \
+            --gpu-outcome skipped \
+            --cleanup-outcome skipped \
+            --watchdog-outcome skipped \
+            --output "${RUNNER_TEMP}/cnot-public-status.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload redacted hosted validation status
+        if: inputs.suite != 'permutation' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnot-installed-wheel-status-${{ github.run_id }}
+          path: ${{ runner.temp }}/cnot-public-status.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Print permutation wheel setup errors
+        if: failure() && inputs.suite == 'permutation'
+        run: |
+          for stage in dependencies build install pip-check smoke inference-backend-policy inference-backend-rust; do
+            log="$RUNNER_TEMP/mgbs-private-${stage}.log"
+            if [[ -s "$log" ]]; then
+              printf '\n--- %s ---\n' "$stage"
+              tail -n 25 "$log"
+            fi
+          done
+      - name: Upload installed Rust session diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: installed-python-wheel-validation
-          path: test_results/refactor_20261120/installed-wheel
+          name: rust-session-plan-reuse-${{ github.run_id }}
+          path: |
+            ${{ github.workspace }}/test_results/refactor_20261122/rust-session/installed-plan-reuse.log
+            ${{ github.workspace }}/test_results/refactor_20261122/rust-session/scheduled-model-cancellation.log
+            ${{ runner.temp }}/mgbs-permutation-fixtures/permutation-cache/torchrun-fixture/*-torchrun.log
+            ${{ runner.temp }}/mgbs-permutation-fixtures/permutation-cache/torchrun-fixture/runs/*/attempt-0/FAILED
+            ${{ runner.temp }}/mgbs-permutation-fixtures/permutation-cache/torchrun-fixture/runs/*/attempt-0/rank-*/native.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload synthetic panel endpoint diagnostics
+        if: inputs.suite != 'permutation' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnot-panel-v2-endpoint-test-${{ github.run_id }}
+          path: ${{ runner.temp }}/mgbs-private-cnot-handoff-endpoint.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  use-installed-permutation-wheel:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'permutation-sm86-compile' || inputs.suite == 'permutation-stage')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    env:
+      WHEEL_RUN_ID: ${{ inputs.wheel_run_id }}
+      WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha }}
+      CMAKE_GENERATOR: Ninja
+      PIP_NO_CACHE_DIR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Identify the successful wheel producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$WHEEL_RUN_ID" =~ ^[1-9][0-9]*$ && "$WHEEL_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$WHEEL_RUN_ID" | jq -e \
+            --arg sha "$WHEEL_SOURCE_SHA" --arg repo "$GITHUB_REPOSITORY" \
+            '.head_sha == $sha and .head_repository.full_name == $repo
+             and .conclusion == "success" and .path == ".github/workflows/installed-wheel-validation.yml"'
+      - uses: actions/download-artifact@v4
+        with:
+          name: permutation-wheel-${{ inputs.wheel_source_sha }}
+          path: ${{ runner.temp }}/mgbs-permutation-wheel
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.wheel_run_id }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install and verify the selected wheel
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/mgbs-permutation-wheel"
+          [[ "$(<"$bundle/source.sha")" == "$WHEEL_SOURCE_SHA" ]]
+          shopt -s nullglob
+          wheels=("$bundle"/multigpubeamsearch-*.whl)
+          [[ "${#wheels[@]}" == 1 ]]
+          wheel_sha="$(sha256sum -- "${wheels[0]}" | cut -d' ' -f1)"
+          [[ "$wheel_sha" == "$(<"$bundle/wheel.sha256")" ]]
+          python -m pip install --no-index --no-deps "${wheels[0]}"
+          printf 'MGBS_WHEEL_SHA=%s\n' "$wheel_sha" >> "$GITHUB_ENV"
+      - name: Stage pinned CUTLASS with the tested wheel
+        if: inputs.suite == 'permutation-stage'
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/mgbs-permutation-wheel"
+          cd "$RUNNER_TEMP"
+          unset PYTHONPATH PYTHONHOME
+          python -m pip install numpy cayleypy==0.1.0
+          python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+          python - "$bundle/cutlass.tar.gz" <<'PY'
+          from pathlib import Path
+          import sys
+          from multigpubeamsearch.sources import CUTLASS_SOURCE, _download
+
+          _download(CUTLASS_SOURCE, Path(sys.argv[1]))
+          PY
+      - name: Rehearse the staged guest payload
+        if: inputs.suite == 'permutation-stage'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          umask 077
+          bundle="$RUNNER_TEMP/mgbs-permutation-wheel"
+          cp "$GITHUB_WORKSPACE/tools/run_permutation_bundle.sh" "$bundle/"
+          tar -C "$bundle" -czf permutation-payload.tar.gz .
+          guest="$RUNNER_TEMP/permutation-guest"
+          mkdir -p "$guest"/{source,validation/{fixture,physical-without-gpu},test_results/{already-used,corrupt}}
+          tar -C "$guest/source" -xzf permutation-payload.tar.gz
+          cd "$guest"
+          unset PYTHONPATH PYTHONHOME
+          run_id="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+          # Execute the production transport commands in an isolated hosted
+          # shell. The installed fixture and the no-GPU failure use one bundle.
+          python - "$PWD" "$RUNNER_TEMP/permutation-payload.tar.gz" "$run_id" "$WHEEL_SOURCE_SHA" <<'PY'
+          from pathlib import Path
+          import os
+          import sys
+          import time
+
+          sys.path.insert(0, str(Path(os.environ["GITHUB_WORKSPACE"]) / "tools"))
+          from run_staged_permutation_ssh import transfer_bundle
+
+          guest = Path(sys.argv[1])
+          archive = Path(sys.argv[2])
+          run_id, source_sha = sys.argv[3:]
+          wheel_sha = (guest / "source" / "wheel.sha256").read_text().strip()
+          ssh = ("bash", "-c")
+          remote_parent = guest / "remote"
+          remote_parent.mkdir()
+          common = (run_id, source_sha, wheel_sha)
+          fixture = guest / "test_results" / "transport-fixture"
+          assert transfer_bundle(ssh, archive, fixture, *common,
+                                 time.time() + 180, 5, fixture=True,
+                                 remote_parent=str(remote_parent)) is None
+          physical = guest / "test_results" / "transport-physical-without-gpu"
+          try:
+              transfer_bundle(ssh, archive, physical, *common,
+                              time.time() + 180, 5, remote_parent=str(remote_parent))
+          except RuntimeError as error:
+              assert "launcher exited 2" in str(error), error
+          else:
+              raise AssertionError("an unconfigured CPU host must not pass physical acceptance")
+          before = list(remote_parent.iterdir())
+          try:
+              transfer_bundle(ssh, archive, guest / "test_results" / "transport-expired",
+                              *common, time.time() - 1, 5, remote_parent=str(remote_parent))
+          except ValueError as error:
+              assert str(error).startswith("bundle upload cannot start:"), error
+          else:
+              raise AssertionError("an expired budget must not reach the guest")
+          assert sorted(before) == sorted(remote_parent.iterdir())
+          PY
+          tar -C validation/fixture -xzf test_results/transport-fixture/remote-results.tar.gz
+          tar -C validation/physical-without-gpu -xzf \
+            test_results/transport-physical-without-gpu/remote-results.tar.gz
+          fixture="$PWD/validation/fixture/installed-permutation"
+          grep -Fx '0' "$fixture/launcher.exit"
+          grep -F 'PERMUTATION_TORCHRUN_CPU_FIXTURE ' "$fixture/launcher.log"
+          diagnostics="$fixture/diagnostics/torchrun-fixture"
+          test -f "$diagnostics/runs/mismatched-start/attempt-0/FAILED"
+          for rank in 0 1; do
+            test -s "$diagnostics/runs/common-start/attempt-0/rank-$rank/native.log"
+            test -s "$diagnostics/common-start-status/rank-$rank.json"
+          done
+          test ! -e "$fixture/permutation-1-and-2-gpu.json"
+
+          mkdir -p fixture-work/run/test_results
+          printf '%s\n' '{"status":"from a previous attempt"}' > fixture-work/run/test_results/permutation-1-and-2-gpu.json
+          status=0
+          bash source/run_permutation_bundle.sh "$PWD/fixture-work" "$PWD/test_results/already-used" \
+            "$run_id" "$WHEEL_SOURCE_SHA" --bundle-fixture || status=$?
+          test "$status" -eq 1
+          used="$PWD/test_results/already-used/installed-permutation"
+          grep -Fx "$status" "$used/launcher.exit"
+          test ! -e "$used/permutation-1-and-2-gpu.json"
+          test ! -e "$used/diagnostics"
+
+          physical="$PWD/validation/physical-without-gpu/installed-permutation"
+          grep -Fx '2' "$physical/launcher.exit"
+          grep -F 'the acceptance fixture requires the existing two-GPU CUDA instance' "$physical/launcher.log"
+
+          printf '%s\n' "corrupted CUTLASS" > source/cutlass.tar.gz
+          status=0
+          bash source/run_permutation_bundle.sh "$PWD/rejected-work" "$PWD/test_results/corrupt" \
+            "$run_id" "$WHEEL_SOURCE_SHA" --bundle-fixture || status=$?
+          test "$status" -eq 1
+          corrupt="$PWD/test_results/corrupt/installed-permutation"
+          grep -Fx "$status" "$corrupt/launcher.exit"
+          grep -Fx 'staged CUTLASS archive SHA-256 mismatch' "$corrupt/launcher.log"
+          test ! -e "$PWD/rejected-work/run/cutlass"
+      - name: Upload the guest launch and rank diagnostics
+        if: always() && inputs.suite == 'permutation-stage'
+        uses: actions/upload-artifact@v4
+        with:
+          name: permutation-guest-diagnostics-${{ github.run_id }}
+          path: ${{ runner.temp }}/permutation-guest/test_results/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload the staged permutation acceptance inputs
+        if: inputs.suite == 'permutation-stage'
+        uses: actions/upload-artifact@v4
+        with:
+          name: permutation-staged-${{ inputs.wheel_source_sha }}
+          path: ${{ runner.temp }}/mgbs-permutation-wheel/
           if-no-files-found: error
-          retention-days: 30
+          compression-level: 0
+          retention-days: 14
+      - name: Prepare hosted CUDA compiler and Linux runtime dependencies
+        if: inputs.suite == 'permutation-sm86-compile'
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb \
+            -o "$RUNNER_TEMP/cuda-keyring.deb"
+          sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 \
+            cuda-driver-dev-12-8 cuda-nvrtc-dev-12-8 libnvjitlink-dev-12-8 libcublas-dev-12-8 libcufft-dev-12-8 \
+            libcurand-dev-12-8 libcusparse-dev-12-8 libcusolver-dev-12-8 libcufile-dev-12-8 ninja-build
+          sudo apt-get clean
+          python -m pip install torch==2.9.0+cu128 --index-url https://download.pytorch.org/whl/cu128
+          python -m pip install numpy cayleypy==0.1.0
+      - name: Compile the saturated permutation runner, calibration helper and Rust ABI
+        if: inputs.suite == 'permutation-sm86-compile'
+        env:
+          CUDACXX: /usr/local/cuda-12.8/bin/nvcc
+          CUDA_HOME: /usr/local/cuda-12.8
+          CUDA_PATH: /usr/local/cuda-12.8
+          CUDAToolkit_ROOT: /usr/local/cuda-12.8
+          MGBS_ACCEPTANCE_RANK_TRACE: '1'
+          MGBS_ACCEPTANCE_CASE_ID: permutation-sm86-compile
+          MGBS_ACCEPTANCE_SOURCE_SHA: ${{ inputs.wheel_source_sha }}
+        run: |
+          set -euo pipefail
+          results="$GITHUB_WORKSPACE/test_results/permutation-sm86-compile"
+          mkdir -p "$results" "$RUNNER_TEMP/mgbs-sm86-work"
+          cd "$RUNNER_TEMP/mgbs-sm86-work"
+          unset PYTHONPATH PYTHONHOME
+          export PATH="$CUDA_HOME/bin:$PATH"
+          # LibTorch's CMake link also passes toolkit cuSPARSE, which depends
+          # on the matching toolkit nvJitLink in a separate Ubuntu package.
+          test -f "$CUDA_HOME/lib64/libnvJitLink.so.12"
+          export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export MGBS_ACCEPTANCE_RUN_ID="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export MGBS_ACCEPTANCE_WHEEL_SHA256="$MGBS_WHEEL_SHA"
+          python "$GITHUB_WORKSPACE/tools/verify_permutation_cuda.py" --compile-sm86 \
+            --cache-dir "$RUNNER_TEMP/mgbs-sm86-cache" > "$results/abi-layout.json" || {
+              status=$?
+              for log in "$RUNNER_TEMP"/mgbs-sm86-cache/sm86/*.log; do
+                if [[ -f "$log" ]]; then
+                  printf '\n%s\n' "${log##*/}"
+                  tail -n 30 "$log"
+                fi
+              done
+              exit "$status"
+            }
+          cat "$results/abi-layout.json"
+      - name: Upload compilation logs and ABI layout
+        if: inputs.suite == 'permutation-sm86-compile' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-permutation-sm86-compile
+          path: |
+            test_results/permutation-sm86-compile/
+            ${{ runner.temp }}/mgbs-sm86-cache/sm86/*.log
+          if-no-files-found: ignore
+          retention-days: 7
