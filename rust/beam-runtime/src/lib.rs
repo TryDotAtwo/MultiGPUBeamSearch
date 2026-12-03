@@ -1,6 +1,7 @@
 //! Persistent session, rank process and history ownership.
 #![forbid(unsafe_code)]
 pub mod artifacts;
+mod bound_model_file;
 pub mod calibration;
 pub mod cluster;
 #[cfg(target_os = "linux")]
@@ -11,6 +12,7 @@ pub mod cnot_selection;
 pub mod component_probe;
 pub mod component_trials;
 pub mod component_tuning;
+pub mod cube444_admission;
 pub mod cube555_admission;
 pub mod depth_control;
 pub mod device_selection;

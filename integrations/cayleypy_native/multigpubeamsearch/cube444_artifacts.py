@@ -38,8 +38,60 @@ def tensor_shapes():
     return shapes
 
 
-def validate_bundle(path, contract, backend, *, record_pins=False):
+INDEX_ENCODINGS = {
+    's3/piece_positions': 'positions',
+    's3/piece_types': 'piece_types',
+    'mlp/position_offsets': 'offsets',
+}
+
+
+def _blob_name(key):
+    return hashlib.sha256(key.encode()).hexdigest()+'.bin'
+
+
+def _legacy_bundle_digest(path, raw, graph_hash, bindings, record_pins):
+    digest = hashlib.sha256(raw)
+    pins = [('blend.json', len(raw), digest.hexdigest())] if record_pins else []
+    digest.update(graph_hash.encode())
+    for name, expected in sorted(bindings.items()):
+        if (name != 'tensors.tsv' and re.fullmatch(r'[0-9a-f]{64}\.bin', name) is None
+                or not isinstance(expected,str) or re.fullmatch(r'[0-9a-f]{64}',expected) is None):
+            raise ValueError('unsafe bundle binding')
+        source = (path/name).resolve()
+        if not source.is_relative_to(path): raise ValueError('bundle file escaped snapshot')
+        sha = hashlib.sha256()
+        size = 0
+        with source.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b''):
+                sha.update(chunk)
+                size += len(chunk)
+        if sha.hexdigest() != expected: raise ValueError('bundle checksum mismatch: '+name)
+        if record_pins:
+            pins.append((name, size, expected))
+        digest.update(name.encode())
+        digest.update(sha.digest())
+    return digest.hexdigest(), pins
+
+
+def _legacy_tensor_valid(path, key, expected_bytes, encoding):
     import numpy as np
+    if path.stat().st_size != expected_bytes:
+        raise ValueError('Cube444 tensor size mismatch: '+key)
+    values = np.memmap(path, dtype='<f4' if encoding == 'float32' else '<i4', mode='r')
+    if encoding == 'offsets':
+        return bool(np.array_equal(values, np.arange(96)*6))
+    if encoding in ('positions', 'piece_types'):
+        bound = 96 if encoding == 'positions' else 3
+        return bool(((values >= 0) & (values < bound)).all())
+    for offset in range(0, values.size, 1 << 20):
+        chunk = values[offset:offset+(1 << 20)]
+        if not np.isfinite(chunk).all() or (np.abs(chunk) > 65504).any():
+            return False
+    return True
+
+
+def validate_bundle(path, contract, backend, *, record_pins=False):
+    from .calibration_session import _rust_probe_runtime
     from .models import PreparedModel
     def unique(pairs):
         result = {}
@@ -60,53 +112,51 @@ def validate_bundle(path, contract, backend, *, record_pins=False):
             raise ValueError('Cube444 graph or bundle contract mismatch')
         bindings = manifest['files']
         if not isinstance(bindings, dict): raise ValueError('invalid bundle bindings')
-        digest = hashlib.sha256(raw)
-        pins = [('blend.json', len(raw), digest.hexdigest())] if record_pins else []
-        digest.update(contract.graph_hash.encode())
-        files = ['blend.json']
-        for name, expected in sorted(bindings.items()):
-            if (name != 'tensors.tsv' and re.fullmatch(r'[0-9a-f]{64}\.bin', name) is None
-                    or not isinstance(expected,str) or re.fullmatch(r'[0-9a-f]{64}',expected) is None):
-                raise ValueError('unsafe bundle binding')
-            source = (path/name).resolve()
-            if not source.is_relative_to(path): raise ValueError('bundle file escaped snapshot')
-            sha = hashlib.sha256()
-            size = 0
-            with source.open('rb') as stream:
-                for chunk in iter(lambda: stream.read(1 << 20), b''):
-                    sha.update(chunk)
-                    size += len(chunk)
-            if sha.hexdigest() != expected: raise ValueError('bundle checksum mismatch: '+name)
-            if record_pins:
-                pins.append((name, size, expected))
-            digest.update(name.encode()); digest.update(sha.digest()); files.append(name)
-        expected_shapes = tensor_shapes(); seen = set(); used = {'tensors.tsv'}
-        for line in (path/'tensors.tsv').read_text().splitlines():
+        expected_shapes = tensor_shapes()
+        admit = getattr(_rust_probe_runtime(), 'admit_cube444_artifact', None)
+        reports = None
+        if callable(admit):
+            encodings = {_blob_name(key): INDEX_ENCODINGS.get(key, 'float32')
+                         for key in expected_shapes}
+            file_hashes = {name: value if isinstance(value, str) else ''
+                           for name, value in bindings.items()}
+            digest, pins, reports, tsv = admit(
+                path, raw, contract.graph_hash, file_hashes, encodings, record_pins)
+        else:
+            digest, pins = _legacy_bundle_digest(
+                path, raw, contract.graph_hash, bindings, record_pins)
+            tsv = None
+        # An unbound index still fails the final used-files check.
+        text = (path/'tensors.tsv').read_text() if tsv is None else tsv.decode()
+        lines = text.splitlines()
+        seen = set()
+        used = {'tensors.tsv'}
+        for line in lines:
             key, name, dtype, dimensions = line.split('\t')
             shape = tuple(int(x) for x in dimensions.split(','))
-            integer = key in ('s3/piece_positions','s3/piece_types','mlp/position_offsets')
+            encoding = INDEX_ENCODINGS.get(key, 'float32')
+            integer = encoding != 'float32'
             if (key in seen or key not in expected_shapes or shape != expected_shapes[key]
                     or dtype != ('int32' if integer else 'float32') or name not in bindings
-                    or name in used or name != hashlib.sha256(key.encode()).hexdigest()+'.bin'):
+                    or name in used or name != _blob_name(key)):
                 raise ValueError('invalid Cube444 tensor schema: '+key)
-            seen.add(key); used.add(name)
-            if (path/name).stat().st_size != math.prod(shape)*4:
-                raise ValueError('Cube444 tensor size mismatch: '+key)
-            values = np.memmap(path/name, dtype='<i4' if integer else '<f4', mode='r')
-            if integer:
-                if key == 'mlp/position_offsets': valid = np.array_equal(values,np.arange(96)*6)
-                else: valid = bool(((values >= 0) & (values < (96 if key.endswith('positions') else 3))).all())
-                if not valid: raise ValueError('invalid Cube444 index tensor: '+key)
+            seen.add(key)
+            used.add(name)
+            expected_bytes = math.prod(shape)*4
+            if reports is None:
+                valid = _legacy_tensor_valid(path/name, key, expected_bytes, encoding)
             else:
-                for offset in range(0,values.size,1 << 20):
-                    chunk = values[offset:offset+(1 << 20)]
-                    if not np.isfinite(chunk).all() or (np.abs(chunk)>65504).any():
-                        raise ValueError('Cube444 tensor overflows FP16: '+key)
-            del values
+                observed_bytes, valid = reports[name]
+                if observed_bytes != expected_bytes:
+                    raise ValueError('Cube444 tensor size mismatch: '+key)
+            if not valid:
+                if integer:
+                    raise ValueError('invalid Cube444 index tensor: '+key)
+                raise ValueError('Cube444 tensor overflows FP16: '+key)
         if seen != set(expected_shapes) or used != set(bindings):
             raise ValueError('missing or unbound Cube444 tensors')
         execution = dict(manifest, dtype='fp16', source_dtype='fp32', graph_hash=contract.graph_hash)
-        return PreparedModel(path, execution, backend, digest.hexdigest(), tuple(files),
+        return PreparedModel(path, execution, backend, digest, ('blend.json', *sorted(bindings)),
                              artifact_pins=tuple(pins))
     except (OSError,ValueError,KeyError,TypeError) as error:
         raise NativeBackendError('invalid Cube444 native artifact: '+str(error)) from error

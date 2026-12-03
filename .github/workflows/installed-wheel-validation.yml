@@ -190,6 +190,15 @@ jobs:
           env -u PYTHONPATH python -m pytest -q --import-mode=importlib \
             -o "pythonpath=$GITHUB_WORKSPACE" \
             "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_cube555_artifacts.py::test_two_explicit_members_private_snapshot_and_mutation"
+      - name: Verify installed Cube444 shared bundle admission
+        if: always() && steps.wheel_smoke.outcome == 'success'
+        env:
+          REQUIRE_RUST_CUBE444_ARTIFACT: "1"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mgbs-wheel-smoke"
+          env -u PYTHONPATH python -m pytest -q \
+            "$GITHUB_WORKSPACE/integrations/cayleypy_native/tests/test_shared_cube_snapshot.py::test_cube_heads_check_real_shared_bundle"
       - name: Verify installed Rust session identity and reuse
         if: always() && steps.wheel_smoke.outcome == 'success'
         id: installed_rust_session_identity

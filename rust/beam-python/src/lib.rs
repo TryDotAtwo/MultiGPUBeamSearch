@@ -16,6 +16,7 @@ mod cnot_scorer_dispatch;
 mod cnot_tqp_scorer;
 mod cnot_stream5;
 mod configuration;
+mod cube444;
 mod cube555;
 mod inference;
 mod inference_backend;
@@ -157,6 +158,7 @@ fn _beam_runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
     shared_profiles::register(module)?;
     configuration::register(module)?;
     mlp_snapshot::register(module)?;
+    cube444::register(module)?;
     cube555::register(module)?;
     module.add("ABI_VERSION", 1)?;
     Ok(())

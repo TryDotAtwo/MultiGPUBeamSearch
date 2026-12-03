@@ -1,3 +1,8 @@
+## 2026-12-03 - Admit shared Cube444 weight files in Rust
+
+- Verify the existing Cube444 bundle's checked file bytes, FP32 range and integer index rules through the same streaming Rust reader as Cube555. Preserve the ordered TSV and two logical ensemble heads that share one snapshot.
+- Exercise the public installed path with bound files, match the legacy digest and pins, and reject wrong indices, overflowing values and truncated weights even with updated SHA-256.
+
 ## 2026-12-03 - Admit Cube555 ensemble artifact files in Rust
 
 - Stream and verify the five bound files for each Cube555 MLP and Transformer member. Check readout lengths and finite FP16/FP32 values against the hashed bytes. Preserve the ensemble digest, file pins and ordered graph checks.
