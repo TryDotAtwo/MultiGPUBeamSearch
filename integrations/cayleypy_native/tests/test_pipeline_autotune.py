@@ -159,8 +159,8 @@ def test_installed_full_frontier_uses_rust_calibration_statistics(tmp_path, monk
     assert str(native_failure.value) == str(python_failure.value)
 
 
-def test_installed_public_component_costs_preserve_retry_and_selection(monkeypatch):
-    from multigpubeamsearch import component_autotune
+def test_installed_public_component_costs_preserve_retry_and_selection(monkeypatch, tmp_path):
+    from multigpubeamsearch import component_autotune, plan_session
     from multigpubeamsearch.errors import NativeUnavailable
     from multigpubeamsearch.rust_control import extension
 
@@ -169,12 +169,26 @@ def test_installed_public_component_costs_preserve_retry_and_selection(monkeypat
     except NativeUnavailable:
         native = None
     evaluate = getattr(native, "evaluate_public_component_costs", None)
-    if evaluate is None:
+    driver = getattr(native, "run_public_component_trials", None)
+    if evaluate is None or driver is None:
         if os.environ.get("REQUIRE_RUST_PUBLIC_CALIBRATION_STATS") == "1":
-            pytest.fail("installed wheel lacks the Rust component-cost evaluator")
-        pytest.skip("requires the installed Rust component-cost evaluator")
+            pytest.fail("installed wheel lacks the Rust component calibration driver")
+        pytest.skip("requires the installed Rust component calibration driver")
 
     native_calls = []
+    driver_calls = []
+    inside_driver = False
+
+    def observe_driver(*args):
+        nonlocal inside_driver
+        driver_calls.append(args[0])
+        inside_driver = True
+        try:
+            return driver(*args)
+        finally:
+            inside_driver = False
+
+    monkeypatch.setattr(native, "run_public_component_trials", observe_driver)
 
     def observe(rows, plan, moves, inference_seconds, include_repeats):
         native_calls.append(include_repeats)
@@ -193,24 +207,53 @@ def test_installed_public_component_costs_preserve_retry_and_selection(monkeypat
     )
     bulk = dict(baseline, BEAM_STREAM4_BATCH_CANDIDATES="1000")
 
+    events = []
+    expect_driver = True
+
     class Planner:
-        supports_components = True
+        def __init__(self, runner, environment, world, directory, *, deadline):
+            assert world == 3 and directory == tmp_path / "service-plans"
+            assert inside_driver == expect_driver
+
+        def __enter__(self):
+            events.append("planner-open")
+            return self
+
+        def __exit__(self, *_):
+            events.append("planner-close")
 
         def admit(self, beam, environment):
-            assert beam == 2999
-            return [dict(plan, STREAM4_BATCH_CANDIDATES=int(
-                environment["BEAM_STREAM4_BATCH_CANDIDATES"])) for _ in range(3)]
+            assert beam == 2999 and inside_driver == expect_driver
+            flush = int(environment["BEAM_STREAM4_BATCH_CANDIDATES"])
+            events.append(("admit", flush))
+            if flush == 800:
+                raise ValueError("not enough native workspace")
+            return [dict(plan, STREAM4_BATCH_CANDIDATES=flush,
+                         GLOBAL_BEAM_WIDTH_EFFECTIVE=2998 if flush == 750 else beam)
+                    for _ in range(3)]
+
+    monkeypatch.setattr(plan_session, "NativePlanSession", Planner)
 
     class Probe:
         deadline = float("inf")
         beam = 2999
+        runner = "fixture"
+        environment = {}
+        world = 3
+        directory = tmp_path
 
-        def __init__(self):
+        def __init__(self, expire):
             self.measured = []
+            self.expire = expire
 
         def measure_components(self, environment, plans, *, move_count):
             assert move_count == 1 and len(plans) == 3
-            self.measured.append(int(environment["BEAM_STREAM4_BATCH_CANDIDATES"]))
+            assert inside_driver == expect_driver
+            flush = int(environment["BEAM_STREAM4_BATCH_CANDIDATES"])
+            events.append(("measure", flush))
+            self.measured.append(flush)
+            if self.expire and flush == 1000:
+                self.deadline = 0
             seconds = [0.5, 0.5, 2.5, 5.0, 5.0] if len(self.measured) == 1 else [0.5] * 5
             # The NCCL probe divides the outer count into equal per-rank
             # volumes. With three ranks, 1000 candidates gives 999 items.
@@ -223,26 +266,49 @@ def test_installed_public_component_costs_preserve_retry_and_selection(monkeypat
                            dict(items=999, seconds=[value * scale for value in seconds])],
             ) for rank, scale in enumerate((0.75, 0.875, 1.0))]
 
-    def run():
-        probe = Probe()
+    def run(*, expire=False):
+        events.clear()
+        probe = Probe(expire)
         coarse_estimates = []
 
         def candidate_factory(rows, admitted, _):
+            assert inside_driver == expect_driver
+            events.append("propose")
             coarse_estimates.append(component_autotune.service_envelope(
                 rows, admitted, moves=1, inference_seconds=0.0001, parent_batch=500))
-            return [("bulk", bulk)]
+            return [
+                ("narrow", dict(baseline, BEAM_STREAM4_BATCH_CANDIDATES="750")),
+                ("rejected", dict(baseline, BEAM_STREAM4_BATCH_CANDIDATES="800")),
+                ("bulk", bulk),
+            ]
 
-        result = component_autotune.tune_components(
-            probe, Planner(), [plan] * 3, baseline, [], moves=1,
-            inference={"estimate": {"median": 0.0001}, "parent_batch": 500},
-            candidate_factory=candidate_factory,
-        )
+        def tune():
+            return component_autotune.tune_components(
+                probe, None, [plan] * 3, baseline, [], moves=1,
+                inference={"estimate": {"median": 0.0001}, "parent_batch": 500},
+                candidate_factory=candidate_factory,
+            )
+
+        expected_events = [("measure", 500), "propose", "planner-open", ("admit", 750),
+                           ("admit", 800), ("admit", 1000), "planner-close",
+                           ("measure", 1000)]
+        if expire:
+            with pytest.raises(ValueError, match="retry skipped because calibration budget expired") as caught:
+                tune()
+            assert str(caught.value.__cause__) == "unstable timing samples"
+            assert events == expected_events
+            return None
+
+        result = tune()
+        assert events == expected_events + [("measure", 500)]
         assert probe.measured == [500, 1000, 500]
+        assert [row["name"] for row in result["tested"]] == ["baseline", "rejected", "bulk"]
+        assert result["tested"][1]["rejected"] == "not enough native workspace"
         assert result["baseline_retry"]["status"] == "recovered"
         assert result["baseline_retry"]["attempts"] == 1
         assert result["requested_beam_effective"] == 2999
         assert result["selection"] == "bulk"
-        estimates = {row["name"]: row["estimate"] for row in result["tested"]}
+        estimates = {row["name"]: row["estimate"] for row in result["tested"] if "estimate" in row}
         assert estimates["baseline"]["service_envelope_seconds"] == pytest.approx(1.01)
         assert estimates["bulk"]["service_envelope_seconds"] == pytest.approx(1.01)
         assert estimates["baseline"]["downstream_service_work_seconds"] == pytest.approx(1.613)
@@ -252,8 +318,13 @@ def test_installed_public_component_costs_preserve_retry_and_selection(monkeypat
 
     compiled = run()
     assert native_calls == [True, False, True, True]
+    run(expire=True)
+    assert driver_calls == [2999, 2999]
+    expect_driver = False
+    monkeypatch.delattr(native, "run_public_component_trials")
     monkeypatch.delattr(native, "evaluate_public_component_costs")
     assert run() == compiled
+    run(expire=True)
 
 
 def setup_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False,

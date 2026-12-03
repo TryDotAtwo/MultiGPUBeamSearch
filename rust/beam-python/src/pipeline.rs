@@ -1,10 +1,14 @@
 use beam_core::components::{
     public_service_costs, ComponentTiming, ServiceGeometry, TransportReceipt,
 };
-use beam_runtime::calibration::ProfileEvaluator;
+use beam_runtime::{
+    calibration::ProfileEvaluator,
+    component_trials::{self, Admission, Admissions, ComponentTrials, TrialRecord},
+};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
+    types::{PyDict, PyList},
 };
 use std::{
     collections::BTreeMap,
@@ -183,9 +187,119 @@ fn evaluate_public_component_costs(
     serde_json::to_string(&result).map_err(error)
 }
 
+type ComponentAdmission = (String, Option<Py<PyAny>>, Option<u64>, Option<String>);
+type ComponentRetry = (Py<PyAny>, String, crate::planning::ProfileEstimate);
+type ComponentSelection = (Py<PyList>, String, Vec<(String, String)>, Option<ComponentRetry>);
+
+struct PythonComponentTrials<'py> {
+    has_time: Bound<'py, PyAny>,
+    measure: Bound<'py, PyAny>,
+    score: Bound<'py, PyAny>,
+    admit: Bound<'py, PyAny>,
+}
+
+impl ComponentTrials for PythonComponentTrials<'_> {
+    type Target = Py<PyAny>;
+    type Rows = Py<PyAny>;
+    type Observation = Py<PyAny>;
+    type Error = PyErr;
+
+    fn has_time(&self) -> PyResult<bool> {
+        self.has_time.call0()?.extract()
+    }
+
+    fn measure(&self, target: &Self::Target) -> PyResult<Self::Rows> {
+        Ok(self.measure.call1((target,))?.unbind())
+    }
+
+    fn score(
+        &self,
+        name: &str,
+        target: &Self::Target,
+        rows: &Self::Rows,
+    ) -> PyResult<(Self::Observation, Vec<f64>)> {
+        self.score.call1((name, target, rows))?.extract()
+    }
+
+    fn admit(&self, rows: &Self::Rows) -> PyResult<Admissions<Self::Target>> {
+        let admitted: Vec<ComponentAdmission> = self.admit.call1((rows,))?.extract()?;
+        admitted
+            .into_iter()
+            .map(|(name, target, beam, rejection)| {
+                let admission = match (target, beam, rejection) {
+                    (Some(target), Some(effective_beam), None) => Admission::Admitted {
+                        target,
+                        effective_beam,
+                    },
+                    (None, None, Some(reason)) => Admission::Rejected(reason),
+                    _ => return Err(PyValueError::new_err("invalid component admission record")),
+                };
+                Ok((name, admission))
+            })
+            .collect()
+    }
+
+    fn value_error(&self, error: &PyErr) -> PyResult<Option<String>> {
+        let py = self.measure.py();
+        if error.is_instance_of::<PyValueError>(py) {
+            Ok(Some(error.value(py).str()?.to_string_lossy().into_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn error(&self, message: String, cause: Option<PyErr>) -> PyErr {
+        let error = PyValueError::new_err(message);
+        if cause.is_some() {
+            error.set_cause(self.measure.py(), cause);
+        }
+        error
+    }
+}
+
+#[pyfunction]
+fn run_public_component_trials<'py>(
+    py: Python<'py>,
+    beam: u64,
+    baseline: Py<PyAny>,
+    has_time: Bound<'py, PyAny>,
+    measure: Bound<'py, PyAny>,
+    score: Bound<'py, PyAny>,
+    admit: Bound<'py, PyAny>,
+) -> PyResult<ComponentSelection> {
+    let probe = PythonComponentTrials {
+        has_time,
+        measure,
+        score,
+        admit,
+    };
+    let selection = component_trials::run_public_component_trials(&probe, beam, &baseline)?;
+    let records = PyList::empty(py);
+    for record in selection.tested {
+        match record {
+            TrialRecord::Measured(observation) => records.append(observation)?,
+            TrialRecord::Rejected { name, reason } => {
+                let row = PyDict::new(py);
+                row.set_item("name", name)?;
+                row.set_item("rejected", reason)?;
+                records.append(row)?;
+            }
+        }
+    }
+    let retry = selection.retry.map(|retry| {
+        (
+            retry.observation,
+            retry.initial_error,
+            crate::planning::profile_estimate(retry.estimate),
+        )
+    });
+    Ok((records.unbind(), selection.winner, selection.rejected, retry))
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PipelineProbe>()?;
     module.add_function(wrap_pyfunction!(evaluate_public_component_costs, module)?)?;
+    module.add_function(wrap_pyfunction!(run_public_component_trials, module)?)?;
     module.add_function(wrap_pyfunction!(run_pipeline_probe_ranks, module)?)?;
     Ok(())
 }

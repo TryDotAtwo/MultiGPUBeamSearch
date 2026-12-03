@@ -1,3 +1,8 @@
+## 2026-12-03 - Schedule public permutation component calibration in Rust
+
+- Schedule the baseline, exact-width candidate trials and one unstable-baseline retry in Rust. Keep the existing planning and measurement adapters, compatibility estimator and public report.
+- Compare the installed driver with the old-wheel path. Cover a narrowed candidate, an admission refusal, planner release before measurements and deadline expiry before retry.
+
 ## 2026-12-03 - Project the public permutation result in Rust
 
 - Use the Rust runtime for status, replay and scoring fields, and for result length and path visibility. Keep the independent replay and existing CayleyPy object and metadata layout.

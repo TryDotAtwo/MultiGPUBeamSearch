@@ -9,6 +9,7 @@ pub mod cnot_exchange;
 pub mod cnot_search;
 pub mod cnot_selection;
 pub mod component_probe;
+pub mod component_trials;
 pub mod component_tuning;
 pub mod depth_control;
 pub mod device_selection;

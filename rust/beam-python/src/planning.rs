@@ -514,7 +514,7 @@ fn qualify_public_inference(
 }
 
 type InputMeasurement = (String, u64, Vec<f64>, bool, bool, bool);
-type ProfileEstimate = (String, f64, f64, f64, f64, usize);
+pub(crate) type ProfileEstimate = (String, f64, f64, f64, f64, usize);
 type ProfileRejections = Vec<(String, String)>;
 
 fn profile_measurements(rows: Vec<InputMeasurement>) -> Vec<Measurement> {
@@ -541,7 +541,7 @@ fn profile_measurements(rows: Vec<InputMeasurement>) -> Vec<Measurement> {
         .collect()
 }
 
-fn profile_estimate(row: Estimate) -> ProfileEstimate {
+pub(crate) fn profile_estimate(row: Estimate) -> ProfileEstimate {
     (
         row.profile,
         row.median,
