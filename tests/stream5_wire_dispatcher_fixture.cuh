@@ -1,3 +1,4 @@
+#include "hash.hpp"
 #include "history_backpointer.hpp"
 #include <algorithm>
 #include <cstring>
