@@ -1,9 +1,7 @@
 name: Vast compact history on eight GPUs
 
 on:
-  push:
-    branches: [codex/cuda-history-vast-8]
-    paths: ['.github/workflows/vast-history-ab.yml']
+  workflow_dispatch:
 
 permissions:
   contents: read
