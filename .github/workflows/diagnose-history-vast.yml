@@ -17,6 +17,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: '15719446013'
+          merge-multiple: true
           run-id: '47104230944'
           github-token: ${{ github.token }}
       - name: Show the package failure and confirm hardware
@@ -24,4 +25,4 @@ jobs:
         run: |
           set -euo pipefail
           grep -E '^[0-7], NVIDIA|^GPU[0-7][[:space:]]' fixture.log
-          grep -E '^[EW]: |^Err:|^dpkg:|conflict|held broken|unmet dependencies|^Package .*not available|^Problem:' cube555.log | tail -n 25
+          grep -E '^[EW]: |^Err:|^dpkg:|conflict|held broken|unmet dependencies|^Package .*not available|^Problem:' cube555.log | tail -n 25 || tail -n 25 cube555.log
