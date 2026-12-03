@@ -1,4 +1,5 @@
 """Run both history formats on one bounded, campaign-owned Vast lease."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,39 @@ def owned():
     return vast.our_instances(vast.instances(), LABEL)
 
 
+def connect(contract, deadline):
+    pubkey = vast.KEY.with_suffix(".pub").read_text(encoding="ascii").strip()
+    attached = False
+    delay = 10
+    while time.monotonic() < deadline:
+        try:
+            row = next((row for row in owned() if int(row["id"]) == contract), {})
+            if row.get("actual_status") == "running":
+                rate = vast.number(row.get("dph_total"))
+                if rate > RATE:
+                    raise RuntimeError("Live Vast rate exceeds the campaign limit")
+                if not attached:
+                    vast.api("POST", f"/instances/{contract}/ssh", {"ssh_key": pubkey})
+                    attached = True
+                ssh = vast.ssh_command(row)
+                if ssh:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        if subprocess.run(ssh + ["true"], stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, timeout=10).returncode == 0:
+                            return ssh, rate
+            delay = 10
+        except HTTPError as error:
+            if error.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            wait = vast.number(error.headers.get("Retry-After"), delay * 2)
+            delay = max(15, min(65, wait))
+            print(f"Vast HTTP {error.code} while provisioning; retrying in {delay:g}s", flush=True)
+        except (TimeoutError, ConnectionError):
+            delay = min(60, delay * 2)
+        time.sleep(delay)
+    raise RuntimeError("The Vast guest did not become SSH-ready")
+
+
 def cleanup(record):
     for _ in range(10):
         try:
@@ -200,7 +234,8 @@ def run():
     if os.environ["GITHUB_RUN_ATTEMPT"] != "1" or owned():
         raise RuntimeError("Campaign requires a fresh attempt and a new lease")
     record = {"status": "not_started", "cleanup": "not_needed", "run_id": RUN,
-              "source_sha": os.environ["GITHUB_SHA"], "budget_usd": 10}
+              "source_sha": os.environ["GITHUB_SHA"],
+              "fixture_source_sha": os.environ.get("FIXTURE_SOURCE_SHA", os.environ["GITHUB_SHA"]), "budget_usd": 10}
     save(RECEIPT, record)
     digest = os.environ["FIXTURE_ARTIFACT_DIGEST"].removeprefix("sha256:")
     if not re.fullmatch("[0-9a-f]{64}", digest):
@@ -233,7 +268,7 @@ def run():
             break
         else:
             raise RuntimeError("No eligible available eight-GPU lease")
-        ssh, live_rate = vast.connect(contract, started + 10 * 60, LABEL)
+        ssh, live_rate = connect(contract, started + 12 * 60)
         record.update(actual_usd_per_hour=live_rate, status="fixture")
         save(RECEIPT, record)
         stage = "set -- " + shlex.join([directory, digest, artifact_url()]) + "\n" + STAGE
@@ -279,6 +314,7 @@ def watch():
     deadline = time.monotonic() + 93 * 60
     repo = os.environ["GITHUB_REPOSITORY"]
     endpoint = f"https://api.github.com/repos/{repo}/actions/runs/{RUN}/jobs"
+    time.sleep(80)
     while time.monotonic() < deadline:
         try:
             rows = owned()
@@ -295,7 +331,7 @@ def watch():
                 break
         except (OSError, KeyError, ValueError):
             pass
-        time.sleep(25)
+        time.sleep(60)
     cleanup({"status": "watchdog", "cleanup": "pending", "run_id": RUN})
 
 

@@ -14,64 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      artifact: ${{ steps.fixture.outputs.artifact-id }}
-      digest: ${{ steps.fixture.outputs.artifact-digest }}
-    env:
-      CUDA_HOME: /usr/local/cuda-12.8
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: NVIDIA/cutlass
-          ref: 7107b05535f8977f5ecb9d01ee203205b1fd9bc4
-          path: .cutlass
-          persist-credentials: false
-      - name: Install CUDA 12.8 and NCCL
-        shell: bash
-        run: |
-          keyring="$RUNNER_TEMP/cuda-keyring.deb"
-          curl -fsSL --retry 3 -o "$keyring" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i "$keyring"
-          sudo apt-get update
-          nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / {print $3; exit}')"
-          test -n "$nccl_version"
-          sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
-            "libnccl2=$nccl_version" "libnccl-dev=$nccl_version" ninja-build nlohmann-json3-dev
-      - name: Compile the fixture and package its CUDA userspace
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -G Ninja -S . -B "$RUNNER_TEMP/build" \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
-            -DBEAM_CUDA_ARCHITECTURES=80\;86 -DBEAM_STATE_LOGICAL_BYTES=150 -DBEAM_MOVE_COUNT=30 \
-            -DCUTLASS_DIR="$PWD/.cutlass"
-          cmake --build "$RUNNER_TEMP/build" --parallel 3 --target final_union_dispatcher_cuda_tests
-          mkdir "$RUNNER_TEMP/payload"
-          cp "$RUNNER_TEMP/build/final_union_dispatcher_cuda_tests" "$RUNNER_TEMP/payload/test"
-          while read -r soname target; do
-            cp -L "$target" "$RUNNER_TEMP/payload/$soname"
-          done < <(LD_LIBRARY_PATH="$CUDA_HOME/lib64" ldd "$RUNNER_TEMP/payload/test" |
-            awk '/libnccl|libcudart|libcurand/ { print $1, $3 }')
-          test -s "$RUNNER_TEMP/payload/libnccl.so.2"
-          cp tools/benchmark_history_cube555.py "$RUNNER_TEMP/payload/"
-      - name: Stage the fixture
-        id: fixture
-        uses: actions/upload-artifact@v4
-        with:
-          name: eight-gpu-history-fixture
-          path: ${{ runner.temp }}/payload/
-          if-no-files-found: error
-          retention-days: 7
   lease-watchdog:
     if: github.run_attempt == '1'
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
@@ -84,14 +28,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
   eight-gpu-ab:
     if: github.run_attempt == '1'
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 88
     env:
       VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
       GH_TOKEN: ${{ github.token }}
-      FIXTURE_ARTIFACT_ID: ${{ needs.build.outputs.artifact }}
-      FIXTURE_ARTIFACT_DIGEST: ${{ needs.build.outputs.digest }}
+      FIXTURE_ARTIFACT_ID: '15716467346'
+      FIXTURE_ARTIFACT_DIGEST: 'sha256:b0a6c053336d3198b368c433701239f1dc75cf1bb8d5e93e2f5fcd8f2425106b'
+      FIXTURE_SOURCE_SHA: '755de755aaa244c26c8cb344b90be4ee1d5c7cd9'
     steps:
       - uses: actions/checkout@v4
         with:
