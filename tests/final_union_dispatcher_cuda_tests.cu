@@ -202,10 +202,10 @@ int main(int argc, char** argv) {
         const int world = env("WORLD_SIZE");
         const bool benchmark = argc == 5 && world == 2 && std::string(argv[2]) == "final_bench";
         const bool wire_bench = argc == 5 && world == 2 && std::string(argv[2]) == "wire_step";
-        const bool history_bench = argc == 5 && (world == 2 || world == 4) && std::string(argv[2]) == "history_step";
+        const bool history_bench = argc == 5 && (world == 2 || world == 4 || world == 8) && std::string(argv[2]) == "history_step";
         if ((!benchmark && !wire_bench && !history_bench && argc != 2 && argc != 3) ||
             (!history_bench && world != 1 && world != 2))
-            throw std::runtime_error("requires one/two ranks and rendezvous path, or four for history A/B");
+            throw std::runtime_error("requires one/two ranks and rendezvous path, or four/eight for history A/B");
         const bool flipped_owners = argc == 3 && std::string(argv[2]) == "flipped_owners";
         const bool birth_placement = std::getenv("BEAM_TEST_BIRTH_PLACEMENT") != nullptr;
         const bool simulated_nodes = std::getenv("BEAM_TEST_SIMULATE_NODES") != nullptr;

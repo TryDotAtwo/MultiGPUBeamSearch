@@ -1,3 +1,7 @@
+## 2026-12-03 - Eight-GPU timing on Vast
+
+- Measure speedup from compact CUDA backpointers against the previous wide format on one Vast instance with eight RTX 3060-class GPUs. The authorized aggregate limit is USD 10.
+
 ## 2026-12-03 - Compact CUDA history
 
 - Check whether Cube555 K=1,048,576 on four ranks can write each final backpointer as a uint32 on the GPU. Keep a wide fallback. Verify decoding and replay across ranks after balancing.

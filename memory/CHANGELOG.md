@@ -1,3 +1,8 @@
+## 2026-12-03 - Eight-GPU CUDA history A/B
+
+- Extend the paired full-depth CUDA history fixture to eight ranks. Compare the wide and compact formats in one binary with identical inputs and measure the slowest rank. The separate trained Cube555 probe uses the same Vast guest and preserves fixture results if model setup fails.
+- Use a verified single-node Vast offer with a bounded campaign lease and a distinct cleanup job. Keep the logs on GitHub.
+
 ## 2026-12-03 - Four-byte CUDA history staging
 
 - Added opt-in `BEAM_COMPACT_HISTORY=1` for the CUDA production runner. At final scatter, it writes one 32-bit backpointer to the child's history slot. The record preserves an 18-bit parent index, 4 bits each for source rank and Stream 3 owner, and 6 bits for the move. Larger profiles, full-candidate diagnostics and the Rust v1 history callback use the wide format.
