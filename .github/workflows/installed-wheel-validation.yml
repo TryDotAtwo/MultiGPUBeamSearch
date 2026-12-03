@@ -690,15 +690,57 @@ jobs:
           cp "$GITHUB_WORKSPACE/tools/run_permutation_bundle.sh" "$bundle/"
           tar -C "$bundle" -czf permutation-payload.tar.gz .
           guest="$RUNNER_TEMP/permutation-guest"
-          mkdir -p "$guest"/{source,test_results/{fixture,already-used,physical-without-gpu,corrupt}}
+          mkdir -p "$guest"/{source,validation/{fixture,physical-without-gpu},test_results/{already-used,corrupt}}
           tar -C "$guest/source" -xzf permutation-payload.tar.gz
           cd "$guest"
           unset PYTHONPATH PYTHONHOME
           run_id="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 
-          bash source/run_permutation_bundle.sh "$PWD/fixture-work" "$PWD/test_results/fixture" \
-            "$run_id" "$WHEEL_SOURCE_SHA" --bundle-fixture
-          fixture="$PWD/test_results/fixture/installed-permutation"
+          # Execute the production transport commands in an isolated hosted
+          # shell. The installed fixture and the no-GPU failure use one bundle.
+          python - "$PWD" "$RUNNER_TEMP/permutation-payload.tar.gz" "$run_id" "$WHEEL_SOURCE_SHA" <<'PY'
+          from pathlib import Path
+          import os
+          import sys
+          import time
+
+          sys.path.insert(0, str(Path(os.environ["GITHUB_WORKSPACE"]) / "tools"))
+          from run_staged_permutation_ssh import transfer_bundle
+
+          guest = Path(sys.argv[1])
+          archive = Path(sys.argv[2])
+          run_id, source_sha = sys.argv[3:]
+          wheel_sha = (guest / "source" / "wheel.sha256").read_text().strip()
+          ssh = ("bash", "-c")
+          remote_parent = guest / "remote"
+          remote_parent.mkdir()
+          common = (run_id, source_sha, wheel_sha)
+          fixture = guest / "test_results" / "transport-fixture"
+          assert transfer_bundle(ssh, archive, fixture, *common,
+                                 time.time() + 180, 5, fixture=True,
+                                 remote_parent=str(remote_parent)) is None
+          physical = guest / "test_results" / "transport-physical-without-gpu"
+          try:
+              transfer_bundle(ssh, archive, physical, *common,
+                              time.time() + 180, 5, remote_parent=str(remote_parent))
+          except RuntimeError as error:
+              assert "launcher exited 2" in str(error), error
+          else:
+              raise AssertionError("an unconfigured CPU host must not pass physical acceptance")
+          before = list(remote_parent.iterdir())
+          try:
+              transfer_bundle(ssh, archive, guest / "test_results" / "transport-expired",
+                              *common, time.time() - 1, 5, remote_parent=str(remote_parent))
+          except ValueError as error:
+              assert str(error).startswith("bundle upload cannot start:"), error
+          else:
+              raise AssertionError("an expired budget must not reach the guest")
+          assert sorted(before) == sorted(remote_parent.iterdir())
+          PY
+          tar -C validation/fixture -xzf test_results/transport-fixture/remote-results.tar.gz
+          tar -C validation/physical-without-gpu -xzf \
+            test_results/transport-physical-without-gpu/remote-results.tar.gz
+          fixture="$PWD/validation/fixture/installed-permutation"
           grep -Fx '0' "$fixture/launcher.exit"
           grep -F 'PERMUTATION_TORCHRUN_CPU_FIXTURE ' "$fixture/launcher.log"
           diagnostics="$fixture/diagnostics/torchrun-fixture"
@@ -720,12 +762,8 @@ jobs:
           test ! -e "$used/permutation-1-and-2-gpu.json"
           test ! -e "$used/diagnostics"
 
-          status=0
-          CUDA_VISIBLE_DEVICES='' bash source/run_permutation_bundle.sh "$PWD/physical-work" \
-            "$PWD/test_results/physical-without-gpu" "$run_id" "$WHEEL_SOURCE_SHA" || status=$?
-          test "$status" -eq 2
-          physical="$PWD/test_results/physical-without-gpu/installed-permutation"
-          grep -Fx "$status" "$physical/launcher.exit"
+          physical="$PWD/validation/physical-without-gpu/installed-permutation"
+          grep -Fx '2' "$physical/launcher.exit"
           grep -F 'the acceptance fixture requires the existing two-GPU CUDA instance' "$physical/launcher.log"
 
           printf '%s\n' "corrupted CUTLASS" > source/cutlass.tar.gz

@@ -1,3 +1,8 @@
+## 2026-12-03 - Deliver the staged permutation wheel over SSH
+
+- Send the tested archive to a fresh guest directory, verify its digest before execution and keep bounded diagnostics on success and failure. Validate physical results with the existing source, wheel, rank and run checks.
+- Rehearse the same transport commands on hosted Linux with the staged wheel. Check the installed fixture, a physical-mode rejection on CPU and an expired deadline before upload.
+
 ## 2026-12-03 - Select measured-pressure component challengers in Rust
 
 - Preserve the service regimes, stable family order, flush filter and four-challenger limit used by ordinary downstream calibration. Keep the existing proposal geometry and schedule estimates.
