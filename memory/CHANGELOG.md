@@ -1,3 +1,8 @@
+## 2026-12-03 - Select measured-pressure component challengers in Rust
+
+- Preserve the service regimes, stable family order, flush filter and four-challenger limit used by ordinary downstream calibration. Keep the existing proposal geometry and schedule estimates.
+- Exercise the real candidate callback with the installed extension and compare its output with the old-wheel path across all four service regimes.
+
 ## 2026-12-03 - Schedule public permutation component calibration in Rust
 
 - Schedule the baseline, exact-width candidate trials and one unstable-baseline retry in Rust. Keep the existing planning and measurement adapters, compatibility estimator and public report.

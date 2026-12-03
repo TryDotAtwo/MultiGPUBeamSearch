@@ -348,6 +348,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(qualify_public_inference, module)?)?;
     module.add_function(wrap_pyfunction!(estimate_public_profile, module)?)?;
     module.add_function(wrap_pyfunction!(select_public_profile, module)?)?;
+    module.add_function(wrap_pyfunction!(select_public_component_candidates, module)?)?;
     module.add_function(wrap_pyfunction!(select_profile, module)?)?;
     module.add_function(wrap_pyfunction!(rank_frontier_counts, module)?)?;
     module.add_function(wrap_pyfunction!(validate_rank_plans_json, module)?)?;
@@ -598,6 +599,28 @@ fn select_profile(
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     })
 }
+
+type ComponentShortlist = (Vec<usize>, Vec<(usize, &'static str)>, &'static str, Option<f64>);
+
+#[pyfunction]
+fn select_public_component_candidates(
+    candidates: Vec<(String, i64)>,
+    baseline_flush: i64,
+    inference: f64,
+    downstream: f64,
+    sort: f64,
+) -> ComponentShortlist {
+    let shortlist = beam_core::profile_policy::select_public_component_candidates(
+        &candidates, baseline_flush, inference, downstream, sort,
+    );
+    (
+        shortlist.selected,
+        shortlist.omitted,
+        shortlist.regime,
+        shortlist.pressure_ratio,
+    )
+}
+
 #[pyfunction]
 fn promote_optimization(py: Python<'_>, pairs: &str) -> PyResult<String> {
     let rows: Vec<beam_core::calibration::PairedMeasurement> =

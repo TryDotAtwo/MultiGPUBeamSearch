@@ -70,11 +70,13 @@ def test_full_frontier_rejects_slow_component_proxy_winner(tmp_path,monkeypatch,
 
 
 def test_installed_full_frontier_uses_rust_profile_shortlist(tmp_path, monkeypatch):
-    from multigpubeamsearch import adaptive_profiles
+    from multigpubeamsearch import adaptive_profiles, component_autotune, profile_heuristics
     from multigpubeamsearch.calibration_session import _rust_probe_runtime
 
-    selector = getattr(_rust_probe_runtime(), 'shortlist_profiles', None)
-    if not callable(selector):
+    native = _rust_probe_runtime()
+    selector = getattr(native, 'shortlist_profiles', None)
+    component_selector = getattr(native, 'select_public_component_candidates', None)
+    if not all(map(callable, (selector, component_selector))):
         if os.environ.get('REQUIRE_RUST_PROFILE_SHORTLIST'):
             pytest.fail('installed wheel lacks Rust profile shortlist')
         pytest.skip('installed Rust profile selector required')
@@ -83,7 +85,44 @@ def test_installed_full_frontier_uses_rust_profile_shortlist(tmp_path, monkeypat
         pytest.fail('public calibration used the Python shortlist')
 
     monkeypatch.setattr(adaptive_profiles, '_python_shortlist', unexpected_fallback)
-    check_full_frontier(tmp_path, monkeypatch, 1024, None, pareto_ties=True)
+    cases = []
+
+    def examine_candidates(factory, plan, baseline):
+        proposals = [
+            ('bulk', dict(baseline)),
+            ('outer-small', dict(baseline, BEAM_STREAM4_BATCH_CANDIDATES='1')),
+            ('outer-first', dict(baseline)),
+            ('outer-later', dict(baseline)),
+            ('shards-8', dict(baseline)),
+            ('staging-4', dict(baseline)),
+            ('lanes-2', dict(baseline)),
+        ]
+        admitted = dict(plan, B_MICRO=int(baseline['BEAM_B_MICRO']))
+        monkeypatch.setattr(adaptive_profiles, 'proposals', lambda *args, **kw: (proposals, {}))
+        for inference, downstream, sort, regime, first in (
+                (10.0, .05, .03, 'inference_dominated', 'outer-first'),
+                (1.0, 2.0, 1.8, 'sort_pressure', 'bulk'),
+                (1.0, 2.0, 0.1, 'transport_or_mixed', 'outer-first'),
+                (float('nan'), 2.0, 1.8, 'unknown', 'outer-first')):
+            pressure = {'inference_seconds': inference, 'downstream_service_work_seconds': downstream,
+                        'stream4_seconds': sort}
+            monkeypatch.setattr(component_autotune, 'service_envelope', lambda *a, **kw: pressure)
+            with monkeypatch.context() as legacy:
+                legacy.delattr(native, 'select_public_component_candidates')
+                expected, trace = profile_heuristics.narrow(
+                    proposals, baseline, pressure, plan=admitted, moves=3)
+            assert trace['regime'] == regime and expected[0][0] == first
+            with monkeypatch.context() as active:
+                active.setattr(profile_heuristics, '_narrow_python', unexpected_fallback)
+                actual = factory([], admitted, {})
+                assert profile_heuristics.narrow(
+                    proposals, baseline, pressure, plan=admitted, moves=3) == (expected, trace)
+            assert actual == [('coarse-' + name, env) for name, env in expected]
+            cases.append(regime)
+
+    check_full_frontier(tmp_path, monkeypatch, 1024, None, pareto_ties=True,
+                        examine_candidates=examine_candidates)
+    assert cases == ['inference_dominated', 'sort_pressure', 'transport_or_mixed', 'unknown']
 
 
 def test_installed_full_frontier_uses_rust_calibration_statistics(tmp_path, monkeypatch):
@@ -328,7 +367,7 @@ def test_installed_public_component_costs_preserve_retry_and_selection(monkeypat
 
 
 def setup_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False,
-                        statistics_rows=None):
+                        statistics_rows=None, examine_candidates=None):
     from multigpubeamsearch.calibration_stats import Measurement
     from multigpubeamsearch import component_autotune,beam_geometry,adaptive_profiles
     plan=dict(frontier_state_capacity=beam//2,GLOBAL_BEAM_WIDTH_EFFECTIVE=beam,
@@ -350,6 +389,8 @@ def setup_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False,
             seconds=.01 if env.get('marker')=='base' else .03
             return [Measurement('unused',beam,(seconds,seconds),True,True)]*5
     def components(probe,session,plans,baseline,candidates,**kwargs):
+        if examine_candidates is not None:
+            examine_candidates(kwargs['candidate_factory'], plans[0], baseline)
         base=dict(baseline,marker='base');candidate=dict(baseline,marker='candidate')
         tested = [dict(name='baseline', plans=plans, environment=base,
                        estimate={'downstream_service_work_seconds': 2.0})]
@@ -384,8 +425,10 @@ def setup_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False,
     return run, measured
 
 
-def check_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False):
-    run, measured = setup_full_frontier(tmp_path, monkeypatch, beam, failure, pareto_ties=pareto_ties)
+def check_full_frontier(tmp_path,monkeypatch,beam,failure,*,pareto_ties=False,
+                        examine_candidates=None):
+    run, measured = setup_full_frontier(tmp_path, monkeypatch, beam, failure,
+        pareto_ties=pareto_ties, examine_candidates=examine_candidates)
     if failure=='baseline':
         with pytest.raises(ValueError,match='timed out'):run()
         return
