@@ -1,0 +1,27 @@
+name: Diagnose Cube555 setup outside the GPU lease
+
+on:
+  push:
+    branches: [codex/cuda-history-vast-8]
+    paths: ['.github/workflows/diagnose-history-vast.yml']
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '15719446013'
+          run-id: '47104230944'
+          github-token: ${{ github.token }}
+      - name: Show the package failure and confirm hardware
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -E '^[0-7], NVIDIA|^GPU[0-7][[:space:]]' fixture.log
+          grep -E '^[EW]: |^Err:|^dpkg:|conflict|held broken|unmet dependencies|^Package .*not available|^Problem:' cube555.log | tail -n 25
