@@ -1,0 +1,55 @@
+name: Reproduce the Cube555 LibTorch build without renting GPUs
+
+on:
+  push:
+    branches: [codex/cuda-history-vast-8]
+    paths: ['.github/workflows/build-history-libtorch.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CUDA_HOME: /usr/local/cuda-12.8
+      TORCH_CUDA_ARCH_LIST: '8.9'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/cutlass
+          ref: 7107b05535f8977f5ecb9d01ee203205b1fd9bc4
+          path: .cutlass
+          persist-credentials: false
+      - name: Install the same CUDA and Torch packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-keyring.deb" \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
+          sudo apt-get -qq update
+          nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / {print $3; exit}')"
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 \
+            cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
+            "libnccl2=$nccl_version" "libnccl-dev=$nccl_version" nlohmann-json3-dev
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --no-cache-dir --disable-pip-version-check \
+            torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
+      - name: Compile the production target for SM89
+        shell: bash
+        run: |
+          set -euo pipefail
+          torch_prefix="$("$RUNNER_TEMP/venv/bin/python" -c 'import torch;print(torch.utils.cmake_prefix_path)')"
+          cmake -S . -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCMAKE_PREFIX_PATH="$torch_prefix" \
+            -DBEAM_CUDA_ARCHITECTURES=89 -DBEAM_STATE_LOGICAL_BYTES=150 \
+            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=30 -DBEAM_ENABLE_DEBUG=ON \
+            -DBEAM_ENABLE_DEBUG_LOGS=ON -DBEAM_ENABLE_DEPTH_LOGS=OFF \
+            -DBEAM_DEBUG_STREAM_TIMING=OFF -DBEAM_ENABLE_LIBTORCH_STREAM1=ON \
+            -DCUTLASS_DIR="$PWD/.cutlass"
+          cmake --build "$RUNNER_TEMP/build" --parallel 3 --target production_runner_libtorch_stream1
