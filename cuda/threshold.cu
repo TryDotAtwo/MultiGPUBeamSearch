@@ -405,7 +405,7 @@ __global__ void final_scatter_load_balance_kernel(
     const std::uint32_t* block_offsets,
     const std::uint32_t* output_base,
     CandidateMeta* final_candidate_buffer,
-    std::uint32_t* packed_history,
+    HistoryBackpointerLayout history_layout,
     std::uint32_t* final_candidate_count,
     FinalRequest* final_request_buffer,
     std::uint32_t local_rank,
@@ -448,11 +448,7 @@ __global__ void final_scatter_load_balance_kernel(
         ceil_div_u64_device(static_cast<std::uint64_t>(target_rank) * balance_keep_count, world_size);
     const std::uint32_t target_local_idx = static_cast<std::uint32_t>(global_idx - target_rank_begin);
     const CandidateMeta candidate = survivor_shard[i];
-    if (packed_history != nullptr) {
-        packed_history[local_out] = HistoryBackpointer32::encode(candidate.parent_idx, candidate.route_packed);
-    } else {
-        final_candidate_buffer[local_out] = candidate;
-    }
+    history_layout.store(final_candidate_buffer, local_out, candidate);
     if (target_rank == local_rank) {
         FinalRequest request{};
         request.parent_idx = candidate.parent_idx;
@@ -641,7 +637,7 @@ void final_filter_load_balance_cuda(
     std::uint32_t shard_capacity_candidates,
     std::uint32_t stream4_batch_candidates,
     cudaStream_t stream,
-    std::uint32_t* packed_history) {
+    HistoryBackpointerLayout history_layout) {
     NvtxRange range("Final_filter_load_balance_launch");
     const std::uint64_t item_count = static_cast<std::uint64_t>(shard_count) * shard_capacity_candidates;
     const std::uint32_t block_size = 256;
@@ -675,7 +671,7 @@ void final_filter_load_balance_cuda(
         block_offsets,
         nullptr,
         final_candidate_buffer,
-        packed_history,
+        history_layout,
         final_candidate_count,
         final_request_buffer,
         local_rank,
@@ -713,7 +709,7 @@ void final_filter_load_balance_cuda(
         block_offsets,
         final_request_count,
         final_candidate_buffer,
-        packed_history,
+        history_layout,
         final_candidate_count,
         final_request_buffer,
         local_rank,

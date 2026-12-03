@@ -1,5 +1,6 @@
 #pragma once
 
+#include "history_backpointer.hpp"
 #include "static_memory.hpp"
 #include "stream1.hpp"
 #include "stream2.hpp"
@@ -344,8 +345,9 @@ DepthDispatchState run_depth_cuda_graphs(
 // guaranteed by a successful full run_depth_cuda_graphs(). Final union reuses
 // their temporary arena before exact global selection and materialization.
 struct FinalHistoryCopyOptions {
-    std::uint32_t* compact_host = nullptr;
+    void* compact_host = nullptr;
     cudaEvent_t copy_started = nullptr;
+    HistoryBackpointerLayout layout{};
 };
 
 FinalizeDepthState finalize_depth_single_gpu(

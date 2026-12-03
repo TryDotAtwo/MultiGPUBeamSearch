@@ -1,5 +1,6 @@
 #pragma once
 
+#include "history_backpointer.hpp"
 #include "final_placement.hpp"
 #include "types.hpp"
 
@@ -95,7 +96,7 @@ void final_scatter_history_records_cuda(
     CandidateMeta* history_candidates,
     std::uint32_t record_count,
     cudaStream_t stream,
-    std::uint32_t* packed_history = nullptr);
+    HistoryBackpointerLayout history_layout = {});
 
 void validate_final_requests_cuda(
     const FinalRequest* requests,

@@ -65,15 +65,12 @@ struct CpuCandidateHistory {
     };
 
     struct HistoryInput {
-        const CandidateMeta* wide;
-        const std::uint32_t* compact;
+        const void* records;
+        HistoryBackpointerLayout layout;
 
         HistoryEntry operator[](std::uint64_t index) const {
-            if (compact != nullptr) {
-                const auto record = compact[index];
-                return {HistoryBackpointer32::parent_index(record), HistoryBackpointer32::route(record), 0U};
-            }
-            return {wide[index].parent_idx, wide[index].route_packed, 0U};
+            const auto backpointer = layout.load(records, index);
+            return {backpointer.parent_idx, backpointer.route_packed, 0U};
         }
     };
 
@@ -129,10 +126,10 @@ struct CpuCandidateHistory {
     HistoryBudgetEstimate budget_estimate{};
     HistoryPlan static_plan;
     std::uint32_t worker_count = 1;
-    bool compact_gpu_history = false;
+    HistoryBackpointerLayout gpu_layout{};
 
     std::size_t gpu_entry_bytes() const {
-        return compact_gpu_history ? sizeof(std::uint32_t) : sizeof(CandidateMeta);
+        return gpu_layout.entry_bytes();
     }
     bool prune_enabled = true;
     std::vector<Slot> slots;
@@ -173,7 +170,7 @@ struct CpuCandidateHistory {
         std::uint64_t history_ram_budget_bytes = 0,
         std::uint64_t history_disk_budget_bytes = 0,
         const std::filesystem::path& history_disk_path = {},
-        bool request_compact_gpu_history = false,
+        HistoryBackpointerLayout requested_layout = {},
         bool profile_copy = false) {
         if (copy_stream != nullptr) {
             throw std::runtime_error("candidate history already initialized");
@@ -183,7 +180,7 @@ struct CpuCandidateHistory {
         }
         mode = selected_mode;
         // The v1 Rust callback consumes CandidateMeta arrays.
-        compact_gpu_history = request_compact_gpu_history && !rust_history;
+        gpu_layout = rust_history ? HistoryBackpointerLayout{} : requested_layout;
         worker_count = selected_worker_count;
         std::filesystem::create_directories(dir);
 
@@ -457,7 +454,7 @@ struct CpuCandidateHistory {
         std::uint32_t staging_capacity) {
         MaterializeResult result{depth_index, location, offset_entries, {}};
         if(rust_history) {
-            rust_history.write(depth_index,host.wide,count);
+            rust_history.write(depth_index,static_cast<const CandidateMeta*>(host.records),count);
             return result;
         }
         if (selected_mode == CandidateHistoryMode::Ram) {
@@ -632,9 +629,7 @@ struct CpuCandidateHistory {
                         }
                         const CandidateHistoryMode selected_mode = mode;
                         const std::filesystem::path path = slot.path;
-                        const HistoryInput host{
-                            compact_gpu_history ? nullptr : static_cast<const CandidateMeta*>(slot.host),
-                            compact_gpu_history ? static_cast<const std::uint32_t*>(slot.host) : nullptr};
+                        const HistoryInput host{slot.host, gpu_layout};
                         const std::uint32_t count = slot.count;
                         const std::uint32_t depth_index = slot.depth_index;
                         const HistoryStorageLocation location = slot.location;

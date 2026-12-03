@@ -1,3 +1,7 @@
+## 2026-12-03 - Automatic CUDA history width
+
+- Select the compact backpointer width from frontier capacity and route geometry automatically. Cover worlds from 1 to 128 GPUs and a global frontier of three billion states.
+
 ## 2026-12-03 - Compact CUDA history
 
 - Check whether Cube555 K=1,048,576 on four ranks can write each final backpointer as a uint32 on the GPU. Keep a wide fallback. Verify decoding and replay across ranks after balancing.

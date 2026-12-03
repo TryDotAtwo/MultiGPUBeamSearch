@@ -1,3 +1,8 @@
+## 2026-12-03 - Automatic CUDA backpointer layout
+
+- Select an aligned 4- or 8-byte backpointer at startup from the common parent capacity, world size and move count. Both CUDA final scatter paths write the selected format into the existing arena. Pinned slots and D2H transfers use its width. CPU arena and disk records retain the existing ABI.
+- Keep full candidate records for score/path diagnostics, the existing Rust history callback and the explicit `BEAM_COMPACT_HISTORY=0` override. Cover 1–128 ranks, the 32/64-bit transition and three billion global states in the codec tests.
+
 ## 2026-12-03 - Four-byte CUDA history staging
 
 - Added opt-in `BEAM_COMPACT_HISTORY=1` for the CUDA production runner. At final scatter, it writes one 32-bit backpointer to the child's history slot. The record preserves an 18-bit parent index, 4 bits each for source rank and Stream 3 owner, and 6 bits for the move. Larger profiles, full-candidate diagnostics and the Rust v1 history callback use the wide format.

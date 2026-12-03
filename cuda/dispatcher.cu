@@ -4347,17 +4347,16 @@ FinalizeDepthState finalize_depth_single_gpu(
     const std::vector<std::uint32_t>* final_clean_counts,
     FinalHistoryCopyOptions history_options) {
     NvtxRange range("Dispatcher_finalize_depth_single_gpu");
-    const bool compact_history = history_options.compact_host != nullptr;
-    if (compact_history &&
-        (history_host_buffer != nullptr ||
-         !HistoryBackpointer32::supports(plan.frontier_states, plan.config.world_size, MOVE_COUNT))) {
-        throw std::invalid_argument("compact history requires a supported layout and a single destination");
+    const auto history_layout = history_options.layout;
+    const bool compact_history = history_layout.is_compact();
+    if (compact_history != (history_options.compact_host != nullptr) ||
+        (compact_history && history_host_buffer != nullptr) ||
+        !history_layout.supports(plan.frontier_states, plan.config.world_size, MOVE_COUNT)) {
+        throw std::invalid_argument("history layout and host destination do not match the frontier");
     }
-    // Final write and pinned D2H use the same arena prefix. Keep the wide
-    // allocation because diagnostics also borrow it as CandidateMeta scratch.
-    void* history_host = compact_history ? static_cast<void*>(history_options.compact_host) : history_host_buffer;
-    auto* packed_history = compact_history
-        ? reinterpret_cast<std::uint32_t*>(memory.final.final_candidate_buffer) : nullptr;
+    // Both formats use the same arena prefix. Diagnostics also borrow the
+    // wide allocation as CandidateMeta scratch.
+    void* history_host = compact_history ? history_options.compact_host : history_host_buffer;
     const auto copy_history = [&](std::uint32_t count) {
         if (history_host == nullptr) return;
         if (history_stream == nullptr || history_copy_done == nullptr) {
@@ -4371,7 +4370,7 @@ FinalizeDepthState finalize_depth_single_gpu(
         }
         // Match startup registration boundaries for pageable-range pinning.
         constexpr std::uint64_t chunk = 1ULL << 30;
-        const std::uint64_t entry_bytes = compact_history ? sizeof(std::uint32_t) : sizeof(CandidateMeta);
+        const std::uint64_t entry_bytes = history_layout.entry_bytes();
         const std::uint64_t bytes = count * entry_bytes;
         for (std::uint64_t offset = 0; offset < bytes; offset += chunk) {
             check_cuda(cudaMemcpyAsync(
@@ -4993,7 +4992,7 @@ FinalizeDepthState finalize_depth_single_gpu(
                     memory.final.final_candidate_buffer,
                     history_recv_total,
                     streams.stream3,
-                    packed_history);
+                    history_layout);
             }
             if (local_source_count != 0U) {
                 check_cuda(cudaMemcpyAsync(
@@ -5487,7 +5486,7 @@ FinalizeDepthState finalize_depth_single_gpu(
         plan.config.shard_capacity_candidates,
         plan.config.stream4_batch_candidates,
         streams.stream3,
-        packed_history);
+        history_layout);
 #if BEAM_DEBUG_STREAM_TIMING
     record_timing_stop_and_sync(
         streams.stream3,
