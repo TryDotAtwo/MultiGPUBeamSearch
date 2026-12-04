@@ -9,7 +9,7 @@ on:
       - tools/benchmark_single_frontier_vast.py
       - tools/prepare_single_frontier_request.py
       - .github/workflows/single-frontier-acceptance.yml
-      - .github/vast/single-frontier-20261204-r2.json
+      - .github/vast/single-frontier-20261204-r3.json
   pull_request:
     paths:
       - tools/single_frontier_evidence.py
@@ -59,12 +59,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: single-frontier-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/single-frontier-vast-20261204-r2') && 'vast-lease' || github.ref }}
+  group: single-frontier-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/single-frontier-vast-20261204-r3') && 'vast-lease' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   evidence-consumer:
-    if: github.ref != 'refs/heads/codex/single-frontier-vast-20261204-r2'
+    if: github.ref != 'refs/heads/codex/single-frontier-vast-20261204-r3'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -80,9 +80,10 @@ jobs:
           import subprocess
           from pathlib import Path
           tree = ast.parse(Path('tools/benchmark_single_frontier_vast.py').read_text())
-          remote = next(node.value.value for node in tree.body if isinstance(node, ast.Assign)
-                        and any(isinstance(target, ast.Name) and target.id == 'REMOTE' for target in node.targets))
-          subprocess.run(['bash', '-n'], input=remote, text=True, check=True)
+          for snippet in ('FETCH_CUDA', 'REMOTE'):
+              remote = next(node.value.value for node in tree.body if isinstance(node, ast.Assign)
+                            and any(isinstance(target, ast.Name) and target.id == snippet for target in node.targets))
+              subprocess.run(['bash', '-n'], input=remote, text=True, check=True)
           PY
   prepare-request:
     needs: evidence-consumer
@@ -186,8 +187,19 @@ jobs:
           )
           tar -cf "$RUNNER_TEMP/frontier-cuda-debs.tar" -C "$temp" cuda-debs
           ls -lh "$RUNNER_TEMP/frontier-cuda-debs.tar"
+      - uses: actions/upload-artifact@v4
+        id: cuda-bundle
+        with:
+          name: staged-frontier-cuda-packages
+          path: ${{ runner.temp }}/frontier-cuda-debs.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
       - name: Run matched modes on the cheapest eligible eight-GPU offer
         run: python3 tools/benchmark_single_frontier_vast.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FRONTIER_CUDA_ARTIFACT_ID: ${{ steps.cuda-bundle.outputs.artifact-id }}
       - name: Confirm release of this workflow's lease
         if: always()
         run: python3 tools/benchmark_single_frontier_vast.py --cleanup

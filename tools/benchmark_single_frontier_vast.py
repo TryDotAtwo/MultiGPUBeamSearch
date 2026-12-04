@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 import validate_final_placement_vast as vast
 
@@ -83,6 +83,38 @@ def market():
             candidates.append({"offer_id": int(row["id"]), "gpu": name, "hourly_usd": rate,
                                "quoted_bound_usd": estimated, "noncompute_allowance_usd": reserve})
     return sorted(candidates, key=lambda row: (row["hourly_usd"], row["offer_id"]))
+
+
+FETCH_CUDA = r"""
+set -euo pipefail
+mkdir -m 700 "$1"
+cd "$1"
+IFS= read -r signed_url
+curl -fsS --retry 2 --connect-timeout 20 --max-time 1050 "$signed_url" -o cuda.zip
+python3 -m zipfile -e cuda.zip .
+tar -xf frontier-cuda-debs.tar
+rm cuda.zip frontier-cuda-debs.tar
+"""
+
+
+class ArtifactRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, newurl):
+        return None
+
+
+def cuda_bundle_url():
+    artifact_id = int(os.environ["FRONTIER_CUDA_ARTIFACT_ID"])
+    endpoint = f"https://api.github.com/repos/{REPOSITORY}/actions/artifacts/{artifact_id}/zip"
+    request = Request(endpoint, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+    try:
+        with build_opener(ArtifactRedirect).open(request, timeout=30):
+            pass
+    except HTTPError as error:
+        location = error.headers.get("Location", "")
+        if error.code == 302 and location.startswith("https://"):
+            return location
+        raise
+    raise RuntimeError("GitHub did not return a signed CUDA artifact download URL")
 
 
 REMOTE = r"""
@@ -191,9 +223,7 @@ def collect(ssh, directory):
 
 def run():
     budget, _, seconds = limits()
-    cuda_packages = Path(os.environ["RUNNER_TEMP"]) / "frontier-cuda-debs.tar"
-    if not cuda_packages.is_file() or cuda_packages.stat().st_size == 0:
-        raise RuntimeError("Prepare the CUDA package bundle on the hosted runner before renting")
+    cuda_bundle_url()  # Check that staging succeeded before renting.
     if os.environ.get("GITHUB_RUN_ATTEMPT") != "1" or owned():
         raise RuntimeError("Use a fresh workflow run after the previous owned lease is released")
     source = os.environ["SOURCE_SHA"]
@@ -246,14 +276,16 @@ def run():
         ssh, rate = connect(record["instance_id"], started + min(720, seconds - 180), record["noncompute_allowance_usd"])
         record.update(actual_hourly_usd=rate, status="running")
         save(record)
-        upload = shlex.join(["bash", "-c", 'set -eu; mkdir -m 700 "$1"; tar xf - -C "$1"', "--", directory])
-        with cuda_packages.open("rb") as bundle:
-            subprocess.run(ssh + [upload], stdin=bundle, timeout=min(420, seconds - 180), check=True)
+        fetch = shlex.join(["bash", "-c", FETCH_CUDA, "--", directory])
+        download = cuda_bundle_url()
+        with (OUT / "remote.log").open("w", encoding="utf-8") as output:
+            subprocess.run(ssh + [fetch], input=download + "\n", text=True, stdout=output,
+                           stderr=subprocess.STDOUT, timeout=min(1150, seconds - 180), check=True)
         command = shlex.join(["bash", "-s", "--", directory, source, str(width), str(depth), large_beams, str(search_timeout)])
         remaining = started + seconds - time.monotonic() - 150
         if remaining <= 0:
             raise RuntimeError("Provisioning exhausted the bounded lease interval")
-        with (OUT / "remote.log").open("w", encoding="utf-8") as output:
+        with (OUT / "remote.log").open("a", encoding="utf-8") as output:
             result = subprocess.run(ssh + [command], input=REMOTE, text=True, stdout=output,
                                     stderr=subprocess.STDOUT, timeout=remaining)
         record["remote_exit_code"] = result.returncode

@@ -8,8 +8,8 @@ import subprocess
 from urllib.request import Request, urlopen
 
 REPOSITORY = "TryDotAtwo/MultiGPUBeamSearch"
-BRANCH = "codex/single-frontier-vast-20261204-r2"
-MARKER = ".github/vast/single-frontier-20261204-r2.json"
+BRANCH = "codex/single-frontier-vast-20261204-r3"
+MARKER = ".github/vast/single-frontier-20261204-r3.json"
 
 
 def git(*args):
