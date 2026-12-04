@@ -1,0 +1,28 @@
+name: Read this frontier experiment's hosted evidence
+on:
+  push:
+    branches: [codex/single-frontier-report-20261204]
+    paths: [.github/workflows/single-frontier-artifact-report.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: single-frontier-acceptance-47345169068
+          path: evidence
+          run-id: 47345169068
+          github-token: ${{ github.token }}
+      - name: Print compact diagnostics and results
+        shell: bash
+        run: |
+          if [[ -f evidence/report.json ]]; then
+            cat evidence/report.json
+          fi
+          if [[ -f evidence/remote.log ]]; then
+            tail -n 60 evidence/remote.log
+          fi
