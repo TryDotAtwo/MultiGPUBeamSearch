@@ -1,0 +1,184 @@
+name: Single-frontier native acceptance
+
+on:
+  push:
+    paths:
+      - tools/single_frontier_evidence.py
+      - tools/test_single_frontier_evidence.py
+      - tools/benchmark_single_frontier.py
+      - tools/benchmark_single_frontier_vast.py
+      - tools/prepare_single_frontier_request.py
+      - .github/workflows/single-frontier-acceptance.yml
+      - .github/vast/single-frontier-20261204.json
+  pull_request:
+    paths:
+      - tools/single_frontier_evidence.py
+      - tools/test_single_frontier_evidence.py
+      - tools/benchmark_single_frontier.py
+      - tools/benchmark_single_frontier_vast.py
+      - tools/prepare_single_frontier_request.py
+      - .github/workflows/single-frontier-acceptance.yml
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Read-only offer quote or explicitly authorized acceptance run
+        type: choice
+        options: [quote, acceptance]
+        default: quote
+      budget_usd:
+        description: Remaining user-authorized budget in USD, at most 10
+        type: string
+        required: true
+      max_hourly_usd:
+        description: Explicit maximum total hourly price of the eight-GPU lease
+        type: string
+        required: true
+      lease_minutes:
+        description: Maximum lease duration including provisioning and compilation, 10 to 240 minutes
+        type: string
+        default: '80'
+      beam_width:
+        description: Global large-frontier width, identical on one and eight GPUs
+        type: string
+        default: '1048576'
+      depth:
+        description: Completed search layers for the matched performance pair
+        type: string
+        default: '14'
+      large_beams:
+        description: Descending 8-GPU candidates, lower width attempted after an observed OOM or timeout
+        type: string
+        default: '8388608,4194304'
+      search_timeout_seconds:
+        description: Individual large-search bound, also bounded by the campaign lease
+        type: string
+        default: '2700'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: single-frontier-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/single-frontier-vast-20261204') && 'vast-lease' || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  evidence-consumer:
+    if: github.ref != 'refs/heads/codex/single-frontier-vast-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the comparator and controller source before a paid launch
+        run: |
+          python3 -m py_compile tools/single_frontier_evidence.py tools/test_single_frontier_evidence.py tools/benchmark_single_frontier.py tools/benchmark_single_frontier_vast.py tools/prepare_single_frontier_request.py
+          python3 -m unittest discover -s tools -p test_single_frontier_evidence.py -v
+          python3 - <<'PY'
+          import ast
+          import subprocess
+          from pathlib import Path
+          tree = ast.parse(Path('tools/benchmark_single_frontier_vast.py').read_text())
+          remote = next(node.value.value for node in tree.body if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == 'REMOTE' for target in node.targets))
+          subprocess.run(['bash', '-n'], input=remote, text=True, check=True)
+          PY
+  prepare-request:
+    needs: evidence-consumer
+    if: always() && (needs.evidence-consumer.result == 'success' || needs.evidence-consumer.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      operation: ${{ steps.request.outputs.operation }}
+      source_sha: ${{ steps.request.outputs.source_sha }}
+      budget_usd: ${{ steps.request.outputs.budget_usd }}
+      max_hourly_usd: ${{ steps.request.outputs.max_hourly_usd }}
+      lease_minutes: ${{ steps.request.outputs.lease_minutes }}
+      beam_width: ${{ steps.request.outputs.beam_width }}
+      depth: ${{ steps.request.outputs.depth }}
+      large_beams: ${{ steps.request.outputs.large_beams }}
+      search_timeout_seconds: ${{ steps.request.outputs.search_timeout_seconds }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: request
+        run: python3 tools/prepare_single_frontier_request.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+  quote:
+    needs: prepare-request
+    if: always() && needs.prepare-request.result == 'success' && needs.prepare-request.outputs.operation == 'quote'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare-request.outputs.source_sha }}
+      - run: python3 tools/benchmark_single_frontier_vast.py --quote
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          BUDGET_USD: ${{ needs.prepare-request.outputs.budget_usd }}
+          MAX_HOURLY_USD: ${{ needs.prepare-request.outputs.max_hourly_usd }}
+          LEASE_MINUTES: ${{ needs.prepare-request.outputs.lease_minutes }}
+  lease-watchdog:
+    needs: prepare-request
+    if: always() && needs.prepare-request.result == 'success' && needs.prepare-request.outputs.operation == 'acceptance' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 265
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare-request.outputs.source_sha }}
+      - run: python3 tools/benchmark_single_frontier_vast.py --watch
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          BUDGET_USD: ${{ needs.prepare-request.outputs.budget_usd }}
+          MAX_HOURLY_USD: ${{ needs.prepare-request.outputs.max_hourly_usd }}
+          LEASE_MINUTES: ${{ needs.prepare-request.outputs.lease_minutes }}
+  acceptance:
+    needs: prepare-request
+    if: always() && needs.prepare-request.result == 'success' && needs.prepare-request.outputs.operation == 'acceptance' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 255
+    env:
+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+      BUDGET_USD: ${{ needs.prepare-request.outputs.budget_usd }}
+      MAX_HOURLY_USD: ${{ needs.prepare-request.outputs.max_hourly_usd }}
+      LEASE_MINUTES: ${{ needs.prepare-request.outputs.lease_minutes }}
+      BEAM_WIDTH: ${{ needs.prepare-request.outputs.beam_width }}
+      DEPTH: ${{ needs.prepare-request.outputs.depth }}
+      LARGE_BEAMS: ${{ needs.prepare-request.outputs.large_beams }}
+      SEARCH_TIMEOUT_SECONDS: ${{ needs.prepare-request.outputs.search_timeout_seconds }}
+      SOURCE_SHA: ${{ needs.prepare-request.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare-request.outputs.source_sha }}
+      - name: Run matched modes on the cheapest eligible eight-GPU offer
+        run: python3 tools/benchmark_single_frontier_vast.py
+      - name: Confirm release of this workflow's lease
+        if: always()
+        run: python3 tools/benchmark_single_frontier_vast.py --cleanup
+      - name: Publish complete evidence on GitHub
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: single-frontier-acceptance-${{ github.run_id }}
+          path: ${{ runner.temp }}/single-frontier/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Show the measured comparison
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/single-frontier/report.json" ]]; then
+            printf '\n```json\n' >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/single-frontier/report.json" >> "$GITHUB_STEP_SUMMARY"
+            printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
