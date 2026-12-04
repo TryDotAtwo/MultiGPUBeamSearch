@@ -1,0 +1,103 @@
+name: Single-frontier live status
+
+on:
+  push:
+    branches: ['codex/single-frontier-observe-47352793026']
+    paths: ['.github/workflows/single-frontier-live-status.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read only benchmark progress from its allocated GPU guest
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys, time
+          from pathlib import Path
+          from urllib.error import HTTPError
+          
+          sys.path.insert(0, "tools")
+          import validate_final_placement_vast as vast
+          
+          contract, label = 64084363, "mgb-single-frontier-47352793026"
+          matches = [row for row in vast.our_instances(vast.instances(), label) if row["id"] == contract]
+          if not matches:
+              raise SystemExit("This benchmark lease already ended")
+          vast.KEY = vast.TEMP / "single-frontier-observer"
+          subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(vast.KEY)], check=True)
+          key = vast.KEY.with_suffix(".pub").read_text().strip()
+          key_piece = key.split()[1]
+          endpoint = f"/instances/{contract}/ssh"
+          ssh = vast.ssh_command(matches[0])
+          if not ssh:
+              raise SystemExit("No SSH endpoint for the running benchmark")
+          if not vast.api("POST", endpoint, {"ssh_key": key}).get("success"):
+              raise SystemExit("Could not attach the per-instance temporary observation key")
+          
+          remote = r'''
+          import json, re
+          from pathlib import Path
+          root = Path("/root/mgb-single-frontier-47352793026")
+          out = root / "test_results/single-frontier"
+          report = out / "report.json"
+          if report.is_file():
+              try:
+                  data = json.loads(report.read_text())
+                  compact = {k: data.get(k) for k in ("status", "error", "performance", "failed_trials")}
+                  compact["correctness"] = [
+                      {"ranks": row["ranks"], "case": row["case"], "layers": len(row["layers"]),
+                       "replay_valid": row["replay_valid"], "path": row["path"],
+                       "frontier_sizes": [x["states"] for x in row["layers"]]}
+                      for row in data["correctness"]
+                  ]
+                  print("COMPACT_REPORT", json.dumps(compact))
+              except json.JSONDecodeError:
+                  pass
+          for prefix in ("cache-trace", "cache-release"):
+              folders = sorted((root / prefix / "runs").glob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
+              for folder in folders[:1]:
+                  rows = []
+                  for path in sorted(folder.rglob("*.log")):
+                      with path.open("rb") as handle:
+                          handle.seek(max(path.stat().st_size - 65536, 0))
+                          tail = handle.read().decode(errors="replace")
+                      starts = re.findall(r"^runtime_depth_start=(\d+) frontier_size=(\d+)", tail, re.M)
+                      done = re.findall(r"^runtime_depth_done=(\d+) depth_sec=(\S+)", tail, re.M)
+                      if starts:
+                          rows.append({"log": path.name, "last_start": starts[-1], "last_done": done[-1] if done else None})
+                  print("PROGRESS", prefix, json.dumps(rows))
+          print("CASE_DIRS", sorted(p.name for p in out.glob("*gpu-mode*")))
+          '''
+          try:
+              for attempt in range(5):
+                  res = subprocess.run(ssh + ["python3", "-"], input=remote, text=True, timeout=30)
+                  if res.returncode == 0:
+                      break
+                  time.sleep(6)
+              else:
+                  raise SystemExit("Could not read benchmark progress over the hosted SSH connection")
+          finally:
+              try:
+                  entries = vast.api("GET", endpoint + "/")
+              except HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+              else:
+                  if isinstance(entries, dict):
+                      entries = entries.get("ssh_keys", entries.get("keys", entries.get("results", [])))
+                  for entry in entries:
+                      if isinstance(entry, dict) and key_piece in json.dumps(entry):
+                          key_id = entry.get("id", entry.get("ssh_key_id"))
+                          if str(key_id).isdigit():
+                              vast.api("DELETE", f"{endpoint}/{key_id}/")
+          PY
