@@ -9,7 +9,7 @@ on:
       - tools/benchmark_single_frontier_vast.py
       - tools/prepare_single_frontier_request.py
       - .github/workflows/single-frontier-acceptance.yml
-      - .github/vast/single-frontier-20261204-r3.json
+      - .github/vast/single-frontier-20261204-r4.json
   pull_request:
     paths:
       - tools/single_frontier_evidence.py
@@ -59,12 +59,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: single-frontier-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/single-frontier-vast-20261204-r3') && 'vast-lease' || github.ref }}
+  group: single-frontier-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/single-frontier-vast-20261204-r4') && 'vast-lease' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   evidence-consumer:
-    if: github.ref != 'refs/heads/codex/single-frontier-vast-20261204-r3'
+    if: github.ref != 'refs/heads/codex/single-frontier-vast-20261204-r4'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -162,7 +162,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.prepare-request.outputs.source_sha }}
-      - name: Fetch CUDA packages before renting the GPU host
+      - name: Fetch CUDA and Python packages before renting the GPU host
         shell: bash
         run: |
           set -euo pipefail
@@ -185,7 +185,13 @@ jobs:
             apt-get -q -o Acquire::Retries=3 download "${cuda_deps[@]}" \
               "libnccl2=$nccl_version" "libnccl-dev=$nccl_version"
           )
-          tar -cf "$RUNNER_TEMP/frontier-cuda-debs.tar" -C "$temp" cuda-debs
+          mkdir "$temp/wheelhouse"
+          python3 -m pip --timeout 150 --retries 4 download --only-binary=:all: \
+            --dest "$temp/wheelhouse" --index-url https://download.pytorch.org/whl/cu128 \
+            torch==2.7.1+cu128
+          python3 -m pip --timeout 120 --retries 4 download --only-binary=:all: \
+            --dest "$temp/wheelhouse" cayleypy==0.2.0 nvidia-ml-py==12.575.51
+          tar -cf "$RUNNER_TEMP/frontier-cuda-debs.tar" -C "$temp" cuda-debs wheelhouse
           ls -lh "$RUNNER_TEMP/frontier-cuda-debs.tar"
       - uses: actions/upload-artifact@v4
         id: cuda-bundle

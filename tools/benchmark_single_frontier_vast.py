@@ -87,13 +87,10 @@ def market():
 
 FETCH_CUDA = r"""
 set -euo pipefail
-mkdir -m 700 "$1"
+mkdir -p -m 700 "$1"
 cd "$1"
 IFS= read -r signed_url
-curl -fsS --retry 2 --connect-timeout 20 --max-time 1050 "$signed_url" -o cuda.zip
-python3 -m zipfile -e cuda.zip .
-tar -xf frontier-cuda-debs.tar
-rm cuda.zip frontier-cuda-debs.tar
+curl -fsS --connect-timeout 20 --max-time 1150 --continue-at - "$signed_url" -o cuda.zip
 """
 
 
@@ -122,6 +119,9 @@ set -euo pipefail
 cd "$1"
 export SOURCE_SHA="$2"
 mkdir -p test_results/single-frontier-host
+python3 -m zipfile -e cuda.zip .
+tar -xf frontier-cuda-debs.tar
+rm cuda.zip frontier-cuda-debs.tar
 nvidia-smi --query-gpu=index,name,uuid,memory.total,driver_version --format=csv,noheader > test_results/single-frontier-host/gpus.csv
 test "$(wc -l < test_results/single-frontier-host/gpus.csv)" = 8
 nvidia-smi topo -m > test_results/single-frontier-host/topology.txt
@@ -155,9 +155,9 @@ export CUDA_HOME=/usr/local/cuda-12.8 CUDACXX=/usr/local/cuda-12.8/bin/nvcc
 export PYTHONPATH="$PWD/source/integrations/cayleypy_native:$PWD/source"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=4
 export NCCL_SOCKET_IFNAME=lo NCCL_DEBUG=WARN
-python -m pip --timeout 150 --retries 4 install --disable-pip-version-check torch==2.7.1 \
-  --index-url https://download.pytorch.org/whl/cu128
-python -m pip --timeout 120 --retries 4 install --disable-pip-version-check cayleypy==0.2.0 nvidia-ml-py==12.575.51
+python -m pip install --disable-pip-version-check --no-index --find-links "$PWD/wheelhouse" \
+  torch==2.7.1+cu128 cayleypy==0.2.0 nvidia-ml-py==12.575.51
+rm -rf wheelhouse cuda-debs
 python -u source/tools/benchmark_single_frontier.py "$PWD" --beam-width "$3" --depth "$4" --large-beams "$5" --search-timeout "$6"
 """
 
@@ -277,10 +277,19 @@ def run():
         record.update(actual_hourly_usd=rate, status="running")
         save(record)
         fetch = shlex.join(["bash", "-c", FETCH_CUDA, "--", directory])
-        download = cuda_bundle_url()
         with (OUT / "remote.log").open("w", encoding="utf-8") as output:
-            subprocess.run(ssh + [fetch], input=download + "\n", text=True, stdout=output,
-                           stderr=subprocess.STDOUT, timeout=min(1150, seconds - 180), check=True)
+            transfer_deadline = min(started + seconds - 180, time.monotonic() + 2400)
+            for attempt in range(3):
+                remaining = transfer_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("The staged dependency download exhausted its lease interval")
+                try:
+                    subprocess.run(ssh + [fetch], input=cuda_bundle_url() + "\n", text=True,
+                                   stdout=output, stderr=subprocess.STDOUT, timeout=min(1200, remaining), check=True)
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if attempt == 2:
+                        raise
         command = shlex.join(["bash", "-s", "--", directory, source, str(width), str(depth), large_beams, str(search_timeout)])
         remaining = started + seconds - time.monotonic() - 150
         if remaining <= 0:
