@@ -55,7 +55,8 @@ void stream2_hash_goal_cuda(
     std::uint32_t depth,
     std::uint32_t local_rank,
     Stream2SolvedBuffers solved,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical = nullptr);
 
 void stream2_hash_goal_graph_job_cuda(
     const State128* current_frontier_states,
@@ -70,6 +71,7 @@ void stream2_hash_goal_graph_job_cuda(
     std::uint32_t depth,
     std::uint32_t local_rank,
     Stream2SolvedBuffers solved,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical = nullptr);
 
 } // namespace beam

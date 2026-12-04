@@ -1,3 +1,7 @@
+## 2026-12-04 - Single frontier and chunk reuse
+
+- Implement exact CUDA frontier reuse. Verify frontier and replay parity on one GPU and multiple GPUs. Compare peak VRAM and full-depth time at large matched frontiers on the cheapest suitable eight-GPU Vast instance, with a USD 10 total cap.
+
 ## 2026-12-03 - Automatic CUDA history width
 
 - Select the compact backpointer width from frontier capacity and route geometry automatically. Cover worlds from 1 to 128 GPUs and a global frontier of three billion states.

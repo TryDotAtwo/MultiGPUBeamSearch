@@ -31,6 +31,9 @@ struct StaticMemoryPlan {
     std::uint64_t final_materialize_chunk_capacity = 0;
     std::uint64_t final_materialize_exchange_capacity = 0;
     std::uint64_t final_selected_candidate_capacity = 0;
+    std::uint32_t frontier_parent_chunk = 0;
+    std::uint32_t frontier_group_count = 0;
+    std::size_t post_depth_scratch_bytes = 0;
     std::uint32_t storage_shard_count = 0;
     std::uint64_t survivor_count = 0;
     std::uint64_t final_state_count = 0;
@@ -145,6 +148,10 @@ struct LayoutStreamsView {
 
 struct LayoutFinalView {
     State128* next_frontier_states_tmp = nullptr;
+    std::uint64_t* post_depth_scratch = nullptr;
+    State128* frontier_parent_snapshot = nullptr;
+    std::uint32_t* frontier_group_counts = nullptr;
+    std::uint32_t* frontier_group_indices = nullptr;
     std::uint32_t* final_keep_flags = nullptr;
     std::uint32_t* final_block_counts = nullptr;
     std::uint32_t* final_block_offsets = nullptr;
@@ -188,6 +195,11 @@ struct StaticDeviceMemory {
     void* allocation = nullptr;
     std::size_t allocation_bytes = 0;
     State128* current_frontier_states = nullptr;
+    std::uint32_t* frontier_logical_to_physical = nullptr;
+    std::uint32_t* frontier_next_logical_to_physical = nullptr;
+    std::uint32_t* frontier_free_slots = nullptr;
+    std::uint32_t frontier_free_count = 0;
+    bool frontier_slots_initialized = false;
     std::uint32_t* solved_flag = nullptr;
     std::uint32_t* stop_flag = nullptr;
     std::uint32_t* solved_count = nullptr;

@@ -1,3 +1,9 @@
+## 2026-12-04 - Experimental single CUDA frontier
+
+- Add `BEAM_SINGLE_FRONTIER=1`. Keep one full state arena, a persistent free-slot stack and a logical-to-physical index map. Publish the next map at the layer boundary so existing history IDs and captured graph addresses are stable.
+- Preserve the existing exact selection and birth placement. Group the resulting history by source rank and parent chunk. Release contracting chunks first, then growing chunks. Snapshot a parent chunk only when its children need its slots before the last read.
+- Multi-rank mode requires existing birth placement. Finish the receivers' local work before admitting exported states through bounded NCCL slots. Compare with the two-buffer path under identical placement, inputs and scorer geometry.
+
 ## 2026-12-03 - Automatic CUDA backpointer layout
 
 - Select an aligned 4- or 8-byte backpointer at startup from the common parent capacity, world size and move count. Both CUDA final scatter paths write the selected format into the existing arena. Pinned slots and D2H transfers use its width. CPU arena and disk records retain the existing ABI.

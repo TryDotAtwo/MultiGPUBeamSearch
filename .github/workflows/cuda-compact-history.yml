@@ -1,15 +1,19 @@
-name: Check CUDA compact backpointers
+name: Check CUDA compact history and single-frontier caller
 
 on:
   push:
-    branches: [codex/cuda-history-backpointer32]
+    branches: [codex/cuda-history-backpointer32, codex/single-frontier-chunks]
     paths:
       - '.github/workflows/cuda-compact-history.yml'
       - 'cuda/**'
       - 'src/history_backpointer.hpp'
+      - 'src/memory*'
+      - 'src/runtime*'
       - 'tests/**'
       - 'tools/history/**'
       - 'tools/production_runner.cu'
+      - 'tools/stream1_*'
+      - 'CMakeLists.txt'
   workflow_dispatch:
 
 permissions:
@@ -27,8 +31,10 @@ jobs:
           "$RUNNER_TEMP/history_backpointer32_test"
   build-cuda-history:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CUDA_HOME: /usr/local/cuda-12.8
+      CUDA_ARCHITECTURES: ${{ github.ref == 'refs/heads/codex/single-frontier-chunks' && '86' || '80;86' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +61,7 @@ jobs:
         run: |
           cmake -G Ninja -S . -B "$RUNNER_TEMP/build" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
-            -DBEAM_CUDA_ARCHITECTURES=80\;86 -DBEAM_STATE_LOGICAL_BYTES=150 -DBEAM_MOVE_COUNT=30 \
+            -DBEAM_CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" -DBEAM_STATE_LOGICAL_BYTES=150 -DBEAM_MOVE_COUNT=30 \
             -DCUTLASS_DIR="$PWD/.cutlass"
           cmake --build "$RUNNER_TEMP/build" --parallel 3 --target final_union_dispatcher_cuda_tests production_runner
       - uses: actions/upload-artifact@v4

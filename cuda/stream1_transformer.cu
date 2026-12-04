@@ -1,4 +1,5 @@
 #include "stream1.hpp"
+#include "frontier_state_view.cuh"
 #include "stream1_policy_snapshot.hpp"
 #include "stream1_kernel_description.hpp"
 #include "stream1_transformer_fmha.hpp"
@@ -92,7 +93,7 @@ __device__ __forceinline__ void stream1_transformer_store_scalar_device(half* pt
     ptr[idx] = __float2half(value);
 }
 __global__ void stream1_transformer_build_input_kernel(
-    const State128* __restrict__ current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* __restrict__ parent_base,
     const std::uint32_t* __restrict__ count,
     Stream1TransformerNetworkView network,
@@ -122,7 +123,7 @@ __global__ void stream1_transformer_build_input_kernel(
             static_cast<std::uint64_t>(piece) * network.dims.d_model + dim,
             network.dims.dtype);
         const std::uint64_t parent_idx = *parent_base + static_cast<std::uint64_t>(parent_offset + row);
-        const State128* state = current_frontier_states + parent_idx;
+        const State128* state = &current_frontier_states[parent_idx];
         for (std::uint32_t slot = 0; slot < network.dims.max_piece_size; ++slot) {
             const std::uint64_t piece_slot = static_cast<std::uint64_t>(piece) * network.dims.max_piece_size + slot;
             if (network.piece_mask[piece_slot] == 0U) {
@@ -140,7 +141,7 @@ __global__ void stream1_transformer_build_input_kernel(
 }
 
 __device__ __forceinline__ float stream1_transformer_input_token_value_generic_device(
-    const State128* __restrict__ current_frontier_states,
+    FrontierStateView current_frontier_states,
     std::uint64_t parent_base,
     Stream1TransformerNetworkView network,
     std::uint32_t parent_offset,
@@ -155,8 +156,7 @@ __device__ __forceinline__ float stream1_transformer_input_token_value_generic_d
         network.fast_piece_static,
         static_cast<std::uint64_t>(piece) * network.dims.d_model + dim,
         network.dims.dtype);
-    const State128* state = current_frontier_states +
-        parent_base + static_cast<std::uint64_t>(parent_offset + row);
+    const State128* state = &current_frontier_states[parent_base + static_cast<std::uint64_t>(parent_offset + row)];
     for (std::uint32_t slot = 0; slot < network.dims.max_piece_size; ++slot) {
         const std::uint64_t piece_slot =
             static_cast<std::uint64_t>(piece) * network.dims.max_piece_size + slot;
@@ -176,7 +176,7 @@ __device__ __forceinline__ float stream1_transformer_input_token_value_generic_d
 
 template<bool Dual = false>
 __global__ void stream1_transformer_build_input_layernorm256_generic_kernel(
-    const State128* __restrict__ current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* __restrict__ parent_base,
     const std::uint32_t* __restrict__ count,
     const std::uint32_t* __restrict__ graph_job_index,
@@ -318,7 +318,8 @@ void stream1_transformer_build_input_layernorm256_generic_launch(
     half* tokens,
     std::uint32_t b_micro,
     std::uint32_t parent_offset,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
     const Stream1TransformerDims dims = network.dims;
     if (dims.dtype != STREAM1_DTYPE_FP16 || dims.d_model != 256U ||
         dims.seq_len > dims.padded_seq_len) {
@@ -328,14 +329,16 @@ void stream1_transformer_build_input_layernorm256_generic_launch(
     stream1_transformer_build_input_layernorm256_generic_kernel<<<
         b_micro * dims.seq_len, 128,
         STREAM1_TRANSFORMER_LN256_SHARED_FLOATS * sizeof(float), stream>>>(
-            current_frontier_states, parent_base, count, graph_job_index,
+            FrontierStateView{current_frontier_states, frontier_logical_to_physical},
+            parent_base, count, graph_job_index,
             network, tokens, b_micro, parent_offset, nullptr, nullptr, nullptr);
 }
 
 void stream1_transformer_build_input_dual_ln_cuda(
     const State128* states, const std::uint64_t* base, const std::uint32_t* count, const std::uint32_t* job,
     const Stream1TransformerNetworkView& network, half* tokens, half* normalized,
-    std::uint32_t batch, std::uint32_t offset, cudaStream_t stream) {
+    std::uint32_t batch, std::uint32_t offset, cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
     const auto dims = network.dims;
     if (dims.dtype != STREAM1_DTYPE_FP16 || dims.d_model != 256U ||
         dims.seq_len != dims.padded_seq_len || dims.transformer_layers == 0U) {
@@ -345,7 +348,8 @@ void stream1_transformer_build_input_dual_ln_cuda(
     const auto block = network.blocks[0]; // block descriptors are host-side
     stream1_transformer_build_input_layernorm256_generic_kernel<true><<<batch * dims.seq_len, 128,
         STREAM1_TRANSFORMER_LN256_SHARED_FLOATS * sizeof(float), stream>>>(
-            states, base, count, job, network, tokens, batch, offset, normalized, block.ln1_gamma, block.ln1_beta);
+            FrontierStateView{states, frontier_logical_to_physical},
+            base, count, job, network, tokens, batch, offset, normalized, block.ln1_gamma, block.ln1_beta);
 }
 
 __global__ void stream1_transformer_zero_padded_rows_kernel(
@@ -419,7 +423,7 @@ void stream1_transformer_zero_padded_rows_launch(
         values, dims, rows, plan.tail_tokens_per_row);
 }
 __device__ float stream1_transformer_input_token_value51x256_device(
-    const State128* __restrict__ current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* __restrict__ parent_base,
     Stream1TransformerNetworkView network,
     std::uint32_t parent_offset,
@@ -435,7 +439,7 @@ __device__ float stream1_transformer_input_token_value51x256_device(
         static_cast<std::uint64_t>(piece) * 256ULL + dim,
         network.dims.dtype);
     const std::uint64_t parent_idx = *parent_base + static_cast<std::uint64_t>(parent_offset + row);
-    const State128* state = current_frontier_states + parent_idx;
+    const State128* state = &current_frontier_states[parent_idx];
     for (std::uint32_t slot = 0; slot < 3U; ++slot) {
         const std::uint64_t piece_slot = static_cast<std::uint64_t>(piece) * 3ULL + slot;
         if (network.piece_mask[piece_slot] == 0U) {
@@ -451,7 +455,7 @@ __device__ float stream1_transformer_input_token_value51x256_device(
 }
 
 __global__ void stream1_transformer_build_input_layernorm51x256_kernel(
-    const State128* __restrict__ current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* __restrict__ parent_base,
     const std::uint32_t* __restrict__ count,
     Stream1TransformerNetworkView network,
@@ -530,7 +534,7 @@ __global__ void stream1_transformer_build_input_layernorm51x256_kernel(
 }
 
 void stream1_transformer_build_input_layernorm51x256_launch(
-    const State128* current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* parent_base,
     const std::uint32_t* count,
     const Stream1TransformerNetworkView& network,
@@ -554,7 +558,7 @@ void stream1_transformer_build_input_layernorm51x256_launch(
 }
 
 __global__ void stream1_transformer_build_input_kernel_graph_job(
-    const State128* __restrict__ current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* __restrict__ parent_base,
     const std::uint32_t* __restrict__ count,
     const std::uint32_t* __restrict__ graph_job_index,
@@ -586,7 +590,7 @@ __global__ void stream1_transformer_build_input_kernel_graph_job(
             static_cast<std::uint64_t>(piece) * network.dims.d_model + dim,
             network.dims.dtype);
         const std::uint64_t parent_idx = parent_base[job] + static_cast<std::uint64_t>(parent_offset + row);
-        const State128* state = current_frontier_states + parent_idx;
+        const State128* state = &current_frontier_states[parent_idx];
         for (std::uint32_t slot = 0; slot < network.dims.max_piece_size; ++slot) {
             const std::uint64_t piece_slot = static_cast<std::uint64_t>(piece) * network.dims.max_piece_size + slot;
             if (network.piece_mask[piece_slot] == 0U) {
@@ -604,7 +608,7 @@ __global__ void stream1_transformer_build_input_kernel_graph_job(
 }
 
 __device__ float stream1_transformer_input_token_value51x256_graph_job_device(
-    const State128* __restrict__ current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* __restrict__ parent_base,
     const std::uint32_t* __restrict__ graph_job_index,
     Stream1TransformerNetworkView network,
@@ -622,7 +626,7 @@ __device__ float stream1_transformer_input_token_value51x256_graph_job_device(
         network.dims.dtype);
     const std::uint32_t job = *graph_job_index;
     const std::uint64_t parent_idx = parent_base[job] + static_cast<std::uint64_t>(parent_offset + row);
-    const State128* state = current_frontier_states + parent_idx;
+    const State128* state = &current_frontier_states[parent_idx];
     for (std::uint32_t slot = 0; slot < 3U; ++slot) {
         const std::uint64_t piece_slot = static_cast<std::uint64_t>(piece) * 3ULL + slot;
         if (network.piece_mask[piece_slot] == 0U) {
@@ -638,7 +642,7 @@ __device__ float stream1_transformer_input_token_value51x256_graph_job_device(
 }
 
 __global__ void stream1_transformer_build_input_layernorm51x256_graph_job_kernel(
-    const State128* __restrict__ current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* __restrict__ parent_base,
     const std::uint32_t* __restrict__ count,
     const std::uint32_t* __restrict__ graph_job_index,
@@ -719,7 +723,7 @@ __global__ void stream1_transformer_build_input_layernorm51x256_graph_job_kernel
 }
 
 void stream1_transformer_build_input_layernorm51x256_graph_job_launch(
-    const State128* current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* parent_base,
     const std::uint32_t* count,
     const std::uint32_t* graph_job_index,
@@ -3530,7 +3534,7 @@ void stream1_transformer_block51_run_layers_cuda(
 }
 
 void stream1_transformer_inference_block51_cuda(
-    const State128* current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* parent_base,
     const std::uint32_t* count,
     const Stream1TransformerNetworkView& network,
@@ -3585,7 +3589,7 @@ void stream1_transformer_inference_block51_cuda(
 }
 
 void stream1_transformer_inference_block51_graph_job_cuda(
-    const State128* current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* parent_base,
     const std::uint32_t* count,
     const std::uint32_t* graph_job_index,
@@ -3998,7 +4002,8 @@ void stream1_transformer_inference_graph_job_cuda(
     std::uint32_t b_micro,
     std::uint32_t slot_b_micro,
     std::uint32_t parent_offset,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
     NvtxRange range("Stream1_transformer_graph_job_inference_launch");
     if (scratch.numeric_error == nullptr) throw std::invalid_argument("missing Transformer numeric error flag");
     const Stream1TransformerDims dims = network.dims;
@@ -4017,6 +4022,7 @@ void stream1_transformer_inference_graph_job_cuda(
     if (dims.padded_seq_len > 64U || dims.head_dim > 64U) {
         throw std::invalid_argument("Stream1 piece_transformer fused attention tile requires seq_len<=64 and head_dim<=64");
     }
+    const FrontierStateView frontier{current_frontier_states, frontier_logical_to_physical};
     const Stream1TransformerAttentionBackend attention_backend =
         stream1_transformer_select_attention_backend(dims.dtype);
     if (b_micro == 0U) {
@@ -4024,7 +4030,7 @@ void stream1_transformer_inference_graph_job_cuda(
     }
     if (stream1_transformer_block51_requested() && dims.seq_len == 51U && dims.padded_seq_len >= 51U) {
         stream1_transformer_inference_block51_graph_job_cuda(
-            current_frontier_states,
+            frontier,
             parent_base,
             count,
             graph_job_index,
@@ -4044,7 +4050,7 @@ void stream1_transformer_inference_graph_job_cuda(
     if (dual_input_ln) {
         stream1_transformer_build_input_dual_ln_cuda(
             current_frontier_states, parent_base, count, graph_job_index, network,
-            scratch.tokens, scratch.attention_context, b_micro, parent_offset, stream);
+            scratch.tokens, scratch.attention_context, b_micro, parent_offset, stream, frontier_logical_to_physical);
     } else if (stream1_transformer_fused_input_layernorm_requested()) {
         stream1_transformer_build_input_layernorm256_generic_launch(
             current_frontier_states,
@@ -4055,13 +4061,14 @@ void stream1_transformer_inference_graph_job_cuda(
             scratch.tokens,
             b_micro,
             parent_offset,
-            stream);
+            stream,
+            frontier_logical_to_physical);
         stream1_transformer_zero_padded_rows_launch(scratch.tokens, dims, b_micro, stream);
     } else {
         const dim3 token_block(128);
         const dim3 token_grid(token_rows, (dims.d_model + token_block.x - 1U) / token_block.x);
         stream1_transformer_build_input_kernel_graph_job<<<token_grid, token_block, 0, stream>>>(
-            current_frontier_states,
+            frontier,
             parent_base,
             count,
             graph_job_index,
@@ -4109,7 +4116,7 @@ void stream1_transformer_inference_graph_job_cuda(
         dims,
         scratch.numeric_error);
 #else
-    (void)current_frontier_states;
+    (void)frontier;
     (void)parent_base;
     (void)count;
     (void)graph_job_index;
@@ -4130,7 +4137,8 @@ void stream1_transformer_inference_cuda(
     std::uint32_t* score_ring,
     std::uint32_t b_micro,
     std::uint32_t parent_offset,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
     NvtxRange range("Stream1_transformer_inference_launch");
     if (scratch.numeric_error == nullptr) throw std::invalid_argument("missing Transformer numeric error flag");
     const Stream1TransformerDims dims = network.dims;
@@ -4149,6 +4157,7 @@ void stream1_transformer_inference_cuda(
     if (dims.padded_seq_len > 64U || dims.head_dim > 64U) {
         throw std::invalid_argument("Stream1 piece_transformer fused attention tile requires seq_len<=64 and head_dim<=64");
     }
+    const FrontierStateView frontier{current_frontier_states, frontier_logical_to_physical};
     const Stream1TransformerAttentionBackend attention_backend =
         stream1_transformer_select_attention_backend(dims.dtype);
     if (b_micro == 0U) {
@@ -4156,7 +4165,7 @@ void stream1_transformer_inference_cuda(
     }
     if (stream1_transformer_block51_requested() && dims.seq_len == 51U && dims.padded_seq_len >= 51U) {
         stream1_transformer_inference_block51_cuda(
-            current_frontier_states,
+            frontier,
             parent_base,
             count,
             network,
@@ -4174,7 +4183,7 @@ void stream1_transformer_inference_cuda(
     if (dual_input_ln) {
         stream1_transformer_build_input_dual_ln_cuda(
             current_frontier_states, parent_base, count, nullptr, network,
-            scratch.tokens, scratch.attention_context, b_micro, parent_offset, stream);
+            scratch.tokens, scratch.attention_context, b_micro, parent_offset, stream, frontier_logical_to_physical);
     } else if (stream1_transformer_fused_input_layernorm_requested()) {
         stream1_transformer_build_input_layernorm256_generic_launch(
             current_frontier_states,
@@ -4185,13 +4194,14 @@ void stream1_transformer_inference_cuda(
             scratch.tokens,
             b_micro,
             parent_offset,
-            stream);
+            stream,
+            frontier_logical_to_physical);
         stream1_transformer_zero_padded_rows_launch(scratch.tokens, dims, b_micro, stream);
     } else {
         const dim3 token_block(128);
         const dim3 token_grid(token_rows, (dims.d_model + token_block.x - 1U) / token_block.x);
         stream1_transformer_build_input_kernel<<<token_grid, token_block, 0, stream>>>(
-            current_frontier_states,
+            frontier,
             parent_base,
             count,
             network,
@@ -4237,7 +4247,7 @@ void stream1_transformer_inference_cuda(
         dims,
         scratch.numeric_error);
 #else
-    (void)current_frontier_states;
+    (void)frontier;
     (void)parent_base;
     (void)count;
     (void)network;

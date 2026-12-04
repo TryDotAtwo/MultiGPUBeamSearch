@@ -16,7 +16,8 @@ inline void launch_stream1_transformer_chunks_cuda(
     const Stream1TransformerNetworkView& network, const Stream1TransformerScratchView& scratch,
     std::uint32_t* scores, std::uint32_t outer, std::uint32_t inner, cudaStream_t stream,
     Observer observe = {}, const Stream1PolicySnapshot* policies = nullptr,
-    const Stream1ExecutionContract* contract = nullptr) {
+    const Stream1ExecutionContract* contract = nullptr,
+    const std::uint32_t* frontier_logical_to_physical = nullptr) {
     if (contract && (outer!=contract->outer_microbatch() || inner!=contract->transformer_microbatch() ||
                      (windowed && !contract->graph_executor())))
         throw std::invalid_argument("Transformer chunk profile disagrees with execution contract");
@@ -36,10 +37,11 @@ inline void launch_stream1_transformer_chunks_cuda(
     for_each_stream1_transformer_chunk_observed(outer, inner, [&](std::uint32_t offset, std::uint32_t count) {
         if (windowed) {
             stream1_transformer_inference_graph_job_cuda(frontier, bases, counts, job_index,
-                loaded_network, scratch, scores, count, outer, offset, stream);
+                loaded_network, scratch, scores, count, outer, offset, stream, frontier_logical_to_physical);
         } else {
             stream1_transformer_inference_cuda(frontier, bases, counts, loaded_network, scratch,
-                scores + static_cast<std::uint64_t>(offset) * MOVE_COUNT, count, offset, stream);
+                scores + static_cast<std::uint64_t>(offset) * MOVE_COUNT, count, offset, stream,
+                frontier_logical_to_physical);
         }
     }, observe);
 }

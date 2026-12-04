@@ -6,6 +6,7 @@
 #include "distributed_rank.hpp"
 #include "final_materialize.hpp"
 #include "final_placement.hpp"
+#include "frontier_reuse_plan.cuh"
 #include "hash.hpp"
 #include "nvtx_ranges.hpp"
 #include "stream3.hpp"
@@ -23,6 +24,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1441,7 +1443,7 @@ void instantiate_cuda_graph_job_templates(
                     network.mlp_scratch_lanes[lane],
                     memory.streams.score_ring + candidate_offset,
                     plan.config.b_micro,
-                    stream1_lane);
+                    stream1_lane, memory.frontier_logical_to_physical);
             } else if (network.backend == DispatcherStream1Backend::PieceTransformer) {
                 const std::uint32_t transformer_micro =
                     network.transformer_micro == 0U ? plan.config.b_micro : network.transformer_micro;
@@ -1452,7 +1454,8 @@ void instantiate_cuda_graph_job_templates(
                     network.transformer_scratch_lanes[lane],
                     memory.streams.score_ring + (graphs.ring_slot_windowed ? 0ULL : candidate_offset),
                     plan.config.b_micro, transformer_micro, stream1_lane,
-                    Stream1NoChunkObserver{}, network.transformer_policy_snapshot, network.transformer_execution_contract);
+                    Stream1NoChunkObserver{}, network.transformer_policy_snapshot, network.transformer_execution_contract,
+                    memory.frontier_logical_to_physical);
             } else {
                 throw std::invalid_argument("unknown Stream1 dispatcher backend");
             }
@@ -1470,7 +1473,7 @@ void instantiate_cuda_graph_job_templates(
                     0,
                     plan.config.local_rank,
                     solved,
-                    stream2_lane);
+                    stream2_lane, memory.frontier_logical_to_physical);
             } else {
                 stream2_hash_goal_cuda(
                     memory.current_frontier_states,
@@ -1486,7 +1489,7 @@ void instantiate_cuda_graph_job_templates(
                     0,
                     plan.config.local_rank,
                     solved,
-                    stream2_lane);
+                    stream2_lane, memory.frontier_logical_to_physical);
             }
             check_cuda(cudaEventRecord(stream2_done, stream2_lane), "cudaEventRecord ring_slot_join");
             check_cuda(cudaStreamWaitEvent(stream1_lane, stream2_done, 0), "cudaStreamWaitEvent stream1_join");
@@ -4388,6 +4391,12 @@ FinalizeDepthState finalize_depth_single_gpu(
     if (multi_rank && (collective == nullptr || collective->comm == nullptr)) {
         throw std::invalid_argument("multi rank finalization requires NCCL collective");
     }
+    if (multi_rank && plan.config.single_frontier && collective->final_placement_control == nullptr) {
+        throw std::invalid_argument("multi rank single frontier requires BEAM_FINAL_BIRTH_PLACEMENT=1");
+    }
+    if (current_frontier_size > plan.frontier_states) {
+        throw std::invalid_argument("current frontier exceeds its local capacity");
+    }
     if (tables.generators == nullptr) {
         throw std::invalid_argument("finalization requires generators");
     }
@@ -4900,6 +4909,8 @@ FinalizeDepthState finalize_depth_single_gpu(
 
         std::array<bool, 3> slot_response_pending{};
         std::array<std::uint32_t, 3> slot_response_recv_total{};
+        std::optional<FrontierReuseLayer> reused;
+        FrontierReuseParents reuse_parents{};
         const auto drain_response_slot = [&](std::uint32_t slot) {
             if (!slot_response_pending[slot]) {
                 return;
@@ -4912,11 +4923,14 @@ FinalizeDepthState finalize_depth_single_gpu(
                 cudaStreamWaitEvent(streams.stream3, streams.final_response_done[slot], 0),
                 "cudaStreamWaitEvent final response exchange done");
             if (slot_response_recv_total[slot] != 0U) {
-                final_scatter_responses_cuda(
-                    response_recv_slot,
-                    memory.final.next_frontier_states_tmp,
-                    slot_response_recv_total[slot],
-                    streams.stream3);
+                const auto count = slot_response_recv_total[slot];
+                if (reused) {
+                    frontier_reuse_scatter_cuda(response_recv_slot, count, reused->take(count),
+                        memory.current_frontier_states, memory.frontier_next_logical_to_physical, streams.stream3);
+                } else {
+                    final_scatter_responses_cuda(response_recv_slot, memory.final.next_frontier_states_tmp,
+                        count, streams.stream3);
+                }
             }
             response_recv_total_all += slot_response_recv_total[slot];
             slot_response_recv_total[slot] = 0U;
@@ -4946,6 +4960,16 @@ FinalizeDepthState finalize_depth_single_gpu(
             return history_recv_total;
         };
 
+        const auto scatter_history_chunk = [&](std::uint32_t slot, std::uint32_t count) {
+            check_cuda(cudaStreamWaitEvent(streams.stream3, streams.final_history_done[slot], 0),
+                "cudaStreamWaitEvent final history exchange done");
+            if (count != 0U) {
+                final_scatter_history_records_cuda(memory.final.final_mat_history_recv
+                        + static_cast<std::uint64_t>(slot) * exchange_capacity,
+                    memory.final.final_candidate_buffer, count, streams.stream3, history_layout);
+            }
+        };
+
         // All ranks enter this sequence once per admitted round. A staged
         // donor's send buffers may belong to a different slot from the work
         // buffers used for incoming requests and outgoing responses.
@@ -4963,7 +4987,6 @@ FinalizeDepthState finalize_depth_single_gpu(
             FinalRequest* request_recv_slot = memory.final.final_mat_request_recv + slot_exchange_offset;
             FinalResponse* response_send_slot = memory.final.final_mat_response_send + slot_exchange_offset;
             FinalResponse* response_recv_slot = memory.final.final_mat_response_recv + slot_exchange_offset;
-            FinalHistoryRecord* history_recv_slot = memory.final.final_mat_history_recv + slot_exchange_offset;
             const std::uint32_t local_source_count = request_plan.count[local_rank];
             const std::uint32_t local_source_offset = request_plan.offset[local_rank];
             request_plan.count[local_rank] = 0U;
@@ -4983,17 +5006,7 @@ FinalizeDepthState finalize_depth_single_gpu(
             if (static_cast<std::uint64_t>(local_source_count) + request_recv_total > exchange_capacity) {
                 throw std::runtime_error("final response work chunk exceeds static capacity");
             }
-            check_cuda(
-                cudaStreamWaitEvent(streams.stream3, streams.final_history_done[slot], 0),
-                "cudaStreamWaitEvent final history exchange done");
-            if (history_recv_total != 0U) {
-                final_scatter_history_records_cuda(
-                    history_recv_slot,
-                    memory.final.final_candidate_buffer,
-                    history_recv_total,
-                    streams.stream3,
-                    history_layout);
-            }
+            if (!reused) scatter_history_chunk(slot, history_recv_total);
             if (local_source_count != 0U) {
                 check_cuda(cudaMemcpyAsync(
                     request_a,
@@ -5050,14 +5063,15 @@ FinalizeDepthState finalize_depth_single_gpu(
             const std::uint32_t local_return_count = response_plan.count[local_rank];
             const std::uint32_t local_return_offset = response_plan.offset[local_rank];
             if (local_return_count != 0U) {
-                final_materialize_cuda(
-                    memory.current_frontier_states,
-                    request_b + local_return_offset,
-                    tables.generators,
-                    nullptr,
-                    memory.final.next_frontier_states_tmp,
-                    local_return_count,
-                    streams.stream3);
+                if (reused) {
+                    frontier_reuse_local_cuda(reuse_parents, request_b + local_return_offset,
+                        tables.generators, local_return_count, reused->take(local_return_count),
+                        memory.current_frontier_states, memory.frontier_next_logical_to_physical, streams.stream3);
+                } else {
+                    final_materialize_cuda(memory.current_frontier_states, request_b + local_return_offset,
+                        tables.generators, nullptr, memory.final.next_frontier_states_tmp,
+                        local_return_count, streams.stream3);
+                }
             }
             response_recv_total_all += local_return_count;
             response_plan.count[local_rank] = 0U;
@@ -5065,13 +5079,16 @@ FinalizeDepthState finalize_depth_single_gpu(
                 if (peer == local_rank || response_plan.count[peer] == 0U) {
                     continue;
                 }
-                final_materialize_responses_cuda(
-                    memory.current_frontier_states,
-                    request_b + response_plan.offset[peer],
-                    tables.generators,
-                    response_send_slot + response_plan.offset[peer],
-                    response_plan.count[peer],
-                    streams.stream3);
+                const auto* peer_requests = request_b + response_plan.offset[peer];
+                auto* peer_response = response_send_slot + response_plan.offset[peer];
+                const auto peer_count = response_plan.count[peer];
+                if (reused) {
+                    frontier_reuse_responses_cuda(reuse_parents, peer_requests, tables.generators,
+                        peer_count, peer_response, streams.stream3);
+                } else {
+                    final_materialize_responses_cuda(memory.current_frontier_states, peer_requests,
+                        tables.generators, peer_response, peer_count, streams.stream3);
+                }
             }
             check_cuda(
                 cudaEventRecord(streams.final_response_ready[slot], streams.stream3),
@@ -5247,13 +5264,123 @@ FinalizeDepthState finalize_depth_single_gpu(
                         const bool send = schedule.sends(round, local_rank);
                         const auto received = exchange_history_chunk(
                             work_slot, send ? history : no_send, staged_history);
-                        run_materialize_round(
-                            work_slot, received, send ? requests : no_send, staged_requests);
+                        if (plan.config.single_frontier) {
+                            scatter_history_chunk(work_slot, received);
+                            check_cuda(cudaStreamSynchronize(streams.stream3), "consume final history stripe");
+                        } else {
+                            run_materialize_round(
+                                work_slot, received, send ? requests : no_send, staged_requests);
+                        }
                     }
                 }
                 for (std::uint32_t birth = 0U; birth < world_size; ++birth) {
                     if (route_cursor[birth] != placement.cells[row_offset + birth].size()) {
                         throw std::runtime_error("final placement left unconsumed birth routes");
+                    }
+                }
+            }
+            if (plan.config.single_frontier) {
+                if (history_recv_total_all != local_target_count) {
+                    throw std::runtime_error("single frontier history does not cover local destinations");
+                }
+                const auto old_count = static_cast<std::uint32_t>(current_frontier_size);
+                std::vector<std::uint32_t> old_counts(world_size);
+                upload_control(&old_count, 1U);
+                gather_control(1U, old_counts.data());
+                const auto groups = prepare_frontier_reuse_groups(plan, memory, history_layout,
+                    local_target_count, streams.stream3, [&](std::uint32_t* data, std::size_t size) {
+                        check_nccl_dispatcher(ncclAllReduce(data, data, size, ncclUint32, ncclSum,
+                            collective->comm, streams.stream3), "ncclAllReduce frontier reuse groups");
+                    });
+                reused.emplace(plan, memory, old_count, streams.stream3);
+                std::vector<std::vector<FrontierParentChunk>> orders(world_size);
+                std::vector<bool> exports(world_size);
+                std::vector<std::size_t> next(world_size);
+                std::vector<const FrontierParentChunk*> active(world_size);
+                std::vector<std::uint32_t> cursor(world_size);
+                std::vector<std::uint32_t> end(world_size);
+                for (std::uint32_t rank = 0; rank < world_size; ++rank) {
+                    if (old_counts[rank] > plan.frontier_states) {
+                        throw std::runtime_error("single frontier rank has incompatible parent capacity");
+                    }
+                    orders[rank] = frontier_parent_order(plan, groups, rank, old_counts[rank]);
+                    const auto kept = std::accumulate(orders[rank].begin(), orders[rank].end(), 0ULL,
+                        [](std::uint64_t n, const FrontierParentChunk& chunk) { return n + chunk.kept; });
+                    exports[rank] = std::any_of(orders[rank].begin(), orders[rank].end(),
+                        [](const FrontierParentChunk& chunk) { return chunk.children > chunk.kept; });
+                    if (kept > quotas[rank] || (exports[rank] && kept != quotas[rank])) {
+                        throw std::runtime_error("single frontier requires disjoint state senders and receivers");
+                    }
+                }
+                // Receivers can finish their local children independently, which leaves
+                // at least quota-kept slots for the later excess from the donors.
+                if (!exports[local_rank]) {
+                    for (const auto& chunk : orders[local_rank]) {
+                        materialize_local_frontier_chunk(*reused, chunk, groups, memory, history_layout,
+                            tables.generators, static_cast<std::uint16_t>(local_rank), staged_requests,
+                            stripe_capacity, streams.stream3);
+                        request_work_total_all += chunk.kept;
+                        response_recv_total_all += chunk.kept;
+                    }
+                }
+                {
+                    for (;;) {
+                        bool any = false;
+                        std::uint64_t remaining = 0;
+                        for (std::uint32_t rank = 0; rank < world_size; ++rank) {
+                            active[rank] = nullptr;
+                            cursor[rank] = end[rank] = 0U;
+                            if (!exports[rank] || next[rank] == orders[rank].size()) continue;
+                            const auto& chunk = orders[rank][next[rank]++];
+                            any = true;
+                            active[rank] = &chunk;
+                            remaining += chunk.children;
+                            cursor[rank] = groups.offsets[chunk.group];
+                            end[rank] = groups.offsets[chunk.group + 1U];
+                        }
+                        if (!any) break;
+                        const auto* local = active[local_rank];
+                        if (local != nullptr) {
+                            reused->begin(*local);
+                            reuse_parents = reused->parents(*local);
+                        }
+                        while (remaining != 0U) {
+                            drain_response_slot(work_slot);
+                            std::fill(local_row.begin(), local_row.end(), 0U);
+                            std::uint32_t total = 0;
+                            for (std::uint32_t rank = 0; rank < world_size && total < stripe_capacity; ++rank) {
+                                const auto count = std::min(end[rank] - cursor[rank], stripe_capacity - total);
+                                if (count == 0U) continue;
+                                frontier_reuse_requests_cuda(memory.final.final_candidate_buffer, history_layout,
+                                    memory.final.frontier_group_indices + cursor[rank], count,
+                                    static_cast<std::uint16_t>(local_rank), staged_requests + total, streams.stream3);
+                                cursor[rank] += count;
+                                local_row[rank] = count;
+                                total += count;
+                            }
+                            // Responses to this stripe can only return to this rank.
+                            local_row[world_size + local_rank] = total;
+                            const auto send_plan = make_final_exchange_plan(local_row.data(), world_size);
+                            check_cuda(cudaStreamSynchronize(streams.stream3), "prepare frontier reuse request stripe");
+                            upload_control(local_row.data(), 2U * world_size);
+                            gather_control(2U * world_size, chunk_rows.data());
+                            std::uint64_t admitted = 0;
+                            for (std::uint32_t rank = 0; rank < world_size; ++rank) {
+                                admitted += chunk_rows[rank * 2U * world_size + world_size + rank];
+                            }
+                            if (admitted == 0U || admitted > remaining) {
+                                throw std::runtime_error("single frontier request stripes disagree with source counts");
+                            }
+                            schedule.prepare(chunk_rows, exchange_caps);
+                            for (std::size_t round = 0; round < schedule.size(); ++round) {
+                                drain_response_slot(work_slot);
+                                run_materialize_round(work_slot, 0U,
+                                    schedule.sends(round, local_rank) ? send_plan : no_send, staged_requests);
+                            }
+                            remaining -= admitted;
+                        }
+                        drain_response_slot(work_slot);
+                        if (local != nullptr) reused->end(*local);
                     }
                 }
             }
@@ -5346,7 +5473,14 @@ FinalizeDepthState finalize_depth_single_gpu(
         }
         check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final chunk pipeline before history copy");
         copy_history(local_target_count);
-        if (local_target_count != 0U) {
+        if (plan.config.single_frontier && global_keep_count == 0U) {
+            reused.emplace(plan, memory, static_cast<std::uint32_t>(current_frontier_size), streams.stream3);
+            const FrontierParentChunk empty{0U, 0U, static_cast<std::uint32_t>(current_frontier_size), 0U, 0U};
+            reused->end(empty);
+        }
+        if (reused) {
+            reused->publish(local_target_count);
+        } else if (local_target_count != 0U) {
             check_cuda(cudaMemcpyAsync(
                 memory.current_frontier_states,
                 memory.final.next_frontier_states_tmp,
@@ -5522,7 +5656,27 @@ FinalizeDepthState finalize_depth_single_gpu(
 #if BEAM_DEBUG_STREAM_TIMING
     record_timing_start(streams.stream3, "cudaEventRecord final materialize timing start");
 #endif
-    if (final_request_count != 0) {
+    if (plan.config.single_frontier) {
+        if (final_candidate_count != final_request_count) {
+            throw std::runtime_error("single frontier requires one history entry per child");
+        }
+        const auto old_count = static_cast<std::uint32_t>(current_frontier_size);
+        const auto groups = prepare_frontier_reuse_groups(plan, memory, history_layout,
+            final_request_count, streams.stream3, [](std::uint32_t*, std::size_t) {});
+        FrontierReuseLayer reuse(plan, memory, old_count, streams.stream3);
+        const auto chunks = frontier_parent_order(plan, groups, 0U, old_count);
+        std::uint32_t written = 0;
+        for (const auto& chunk : chunks) {
+            materialize_local_frontier_chunk(reuse, chunk, groups, memory, history_layout,
+                tables.generators, 0U, memory.final.final_request_buffer,
+                static_cast<std::uint32_t>(plan.final_materialize_chunk_capacity), streams.stream3);
+            written += chunk.kept;
+        }
+        if (written != final_request_count) {
+            throw std::runtime_error("single frontier materialized an incomplete layer");
+        }
+        reuse.publish(final_request_count);
+    } else if (final_request_count != 0) {
 #if BEAM_DEBUG_FINAL_VALIDATE
         validate_final_requests_cuda(
             memory.final.final_request_buffer,

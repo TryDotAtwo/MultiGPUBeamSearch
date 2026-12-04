@@ -181,7 +181,8 @@ void launch_native_eager_ring_slot(const DispatcherRingSlotLaunchContext& contex
             network.mlp_scratch_lanes.at(context.lane),
             memory.streams.score_ring + candidate_offset,
             state->config.b_micro,
-            context.stream1_lane);
+            context.stream1_lane,
+            memory.frontier_logical_to_physical);
     } else if (network.backend == DispatcherStream1Backend::PieceTransformer) {
         const std::uint32_t transformer_micro =
             network.transformer_micro == 0U ? state->config.b_micro : network.transformer_micro;
@@ -191,7 +192,8 @@ void launch_native_eager_ring_slot(const DispatcherRingSlotLaunchContext& contex
             network.transformer_scratch_lanes.at(context.lane),
             memory.streams.score_ring + candidate_offset, state->config.b_micro,
             transformer_micro, context.stream1_lane,
-            Stream1NoChunkObserver{}, network.transformer_policy_snapshot, network.transformer_execution_contract);
+            Stream1NoChunkObserver{}, network.transformer_policy_snapshot,
+            network.transformer_execution_contract, memory.frontier_logical_to_physical);
     } else {
         throw std::invalid_argument("unknown native_eager Stream1 dispatcher backend");
     }
@@ -210,7 +212,8 @@ void launch_native_eager_ring_slot(const DispatcherRingSlotLaunchContext& contex
         0,
         state->config.local_rank,
         state->solved,
-        context.stream2_lane);
+        context.stream2_lane,
+        memory.frontier_logical_to_physical);
     BEAM_CUDA_CHECK(cudaEventRecord(hash_ready, context.stream2_lane));
     BEAM_CUDA_CHECK(cudaStreamWaitEvent(context.stream1_lane, hash_ready, 0));
 }
@@ -2433,11 +2436,11 @@ SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
     if (batch_limit == 0ULL || batch_limit > max_selection_batch_records) {
         throw std::invalid_argument("solve bucket selection batch limit must be in [1,65536]");
     }
-    if (memory.final.next_frontier_states_tmp == nullptr) {
+    if (memory.final.post_depth_scratch == nullptr) {
         throw std::runtime_error("solve bucket distributed gather scratch buffer is unavailable");
     }
     const std::uint64_t scratch_words =
-        (plan.frontier_states * sizeof(State128)) / sizeof(std::uint64_t);
+        plan.post_depth_scratch_bytes / sizeof(std::uint64_t);
     const std::uint64_t exchange_records_per_chunk =
         solve_bucket_gather_records_per_chunk(scratch_words, world_size);
     if (exchange_records_per_chunk == 0ULL) {
@@ -2504,8 +2507,7 @@ SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
     if (world_size <= 1U) {
         selected_records = local_selected_records;
     } else {
-        std::uint64_t* scratch =
-            reinterpret_cast<std::uint64_t*>(memory.final.next_frontier_states_tmp);
+        std::uint64_t* scratch = memory.final.post_depth_scratch;
         for (std::uint64_t base = 0ULL; base < batch_limit; base += exchange_records_per_chunk) {
             const std::uint64_t chunk_records = std::min<std::uint64_t>(
                 exchange_records_per_chunk,
@@ -2602,9 +2604,9 @@ std::uint32_t propagate_frontier_live(
     const DispatcherStreams& streams, ncclComm_t comm, std::uint32_t world_size) {
     std::uint32_t local = frontier_size != 0ULL ? 1U : 0U;
     if (world_size <= 1U) return local;
-    if (memory.final.next_frontier_states_tmp == nullptr)
+    if (memory.final.post_depth_scratch == nullptr)
         throw std::runtime_error("frontier live allreduce scratch buffer is unavailable");
-    auto* scratch = reinterpret_cast<std::uint32_t*>(memory.final.next_frontier_states_tmp);
+    auto* scratch = reinterpret_cast<std::uint32_t*>(memory.final.post_depth_scratch);
     BEAM_CUDA_CHECK(cudaMemcpyAsync(scratch, &local, sizeof(local), cudaMemcpyHostToDevice, streams.stream5));
     require_nccl(ncclAllReduce(scratch, scratch + 1, 1, ncclUint32, ncclMax,
         comm, streams.stream5), "ncclAllReduce frontier live");
@@ -2630,10 +2632,10 @@ std::uint32_t propagate_solved_flag(
     if (world_size <= 1U) {
         return local;
     }
-    if (memory.final.next_frontier_states_tmp == nullptr) {
+    if (memory.final.post_depth_scratch == nullptr) {
         throw std::runtime_error("solved flag allreduce scratch buffer is too small");
     }
-    std::uint32_t* scratch = reinterpret_cast<std::uint32_t*>(memory.final.next_frontier_states_tmp);
+    auto* scratch = reinterpret_cast<std::uint32_t*>(memory.final.post_depth_scratch);
     BEAM_CUDA_CHECK(cudaMemcpyAsync(
         scratch,
         &local,
@@ -2690,15 +2692,15 @@ DistributedReconstructionResult reconstruct_solution_distributed(
     constexpr std::uint32_t query_words = 4;
     constexpr std::uint32_t response_words = 2;
     const std::uint64_t scratch_words =
-        (plan.frontier_states * sizeof(State128)) / sizeof(std::uint64_t);
+        plan.post_depth_scratch_bytes / sizeof(std::uint64_t);
     const std::uint64_t required_words =
         static_cast<std::uint64_t>(packet_words) * (static_cast<std::uint64_t>(world_size) + 1ULL) +
         query_words + response_words;
-    if (scratch_words < required_words || memory.final.next_frontier_states_tmp == nullptr) {
+    if (scratch_words < required_words || memory.final.post_depth_scratch == nullptr) {
         throw std::runtime_error("distributed reconstruction scratch buffer is too small");
     }
 
-    std::uint64_t* scratch = reinterpret_cast<std::uint64_t*>(memory.final.next_frontier_states_tmp);
+    std::uint64_t* scratch = memory.final.post_depth_scratch;
     std::uint64_t* packet_send_device = scratch;
     std::uint64_t* packet_recv_device = scratch + packet_words;
     std::uint64_t* query_device =
@@ -3383,11 +3385,11 @@ std::uint64_t synchronize_rank0_accepted_count(
     if (world_size <= 1U) {
         return rank0_count;
     }
-    if (memory.final.next_frontier_states_tmp == nullptr) {
+    if (memory.final.post_depth_scratch == nullptr) {
         throw std::runtime_error("solve bucket accepted-count broadcast scratch is unavailable");
     }
     std::uint64_t synchronized_count = rank == 0U ? rank0_count : 0ULL;
-    std::uint64_t* scratch = reinterpret_cast<std::uint64_t*>(memory.final.next_frontier_states_tmp);
+    std::uint64_t* scratch = memory.final.post_depth_scratch;
     BEAM_CUDA_CHECK(cudaMemcpyAsync(
         scratch,
         &synchronized_count,
@@ -3419,6 +3421,8 @@ void reset_static_memory_for_task(
     const State128& host_target,
     std::uint32_t rank) {
     BEAM_CUDA_CHECK(cudaMemset(memory.allocation, 0, memory.allocation_bytes));
+    // The arena clear seeds logical slot zero with physical slot zero.
+    memory.frontier_slots_initialized = false;
     BEAM_CUDA_CHECK(cudaMemset(memory.current_frontier_states, 0, plan.current_frontier_bytes));
     if (rank == 0U) {
         BEAM_CUDA_CHECK(cudaMemcpy(
@@ -3671,11 +3675,19 @@ int run_production_runner(int argc, char** argv) {
         placement_control(nullptr, free_placement_control);
     if (world_size > 1U) {
         const bool enabled = env_bool("BEAM_FINAL_BIRTH_PLACEMENT", false);
-        const auto rows = gather_cluster_fields<2>(
-            {static_cast<std::uint64_t>(enabled), enabled ? read_final_node_id() : unknown_final_node},
+        const bool single_frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U) != 0U;
+        const auto rows = gather_cluster_fields<3>(
+            {static_cast<std::uint64_t>(enabled), enabled ? read_final_node_id() : unknown_final_node,
+             static_cast<std::uint64_t>(single_frontier)},
             world_size, nccl_runtime.comm);
         if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row[0] != enabled; })) {
             throw std::runtime_error("BEAM_FINAL_BIRTH_PLACEMENT differs across ranks");
+        }
+        if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row[2] != single_frontier; })) {
+            throw std::runtime_error("BEAM_SINGLE_FRONTIER differs across ranks");
+        }
+        if (single_frontier && !enabled) {
+            throw std::runtime_error("multi-rank BEAM_SINGLE_FRONTIER requires BEAM_FINAL_BIRTH_PLACEMENT");
         }
         if (enabled) {
             if (std::all_of(rows.begin(), rows.end(), [](const auto& row) {
@@ -3803,6 +3815,7 @@ int run_production_runner(int argc, char** argv) {
     const StaticMemoryPlan plan = config_build.plan;
     // This is a result contract, including release CLI/torchrun launches.
     std::cout << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << plan.derived.global_beam_width_effective << "\n";
+    std::cout << "single_frontier=" << static_cast<unsigned>(plan.config.single_frontier) << "\n";
     if (cluster_search) {
         const std::array<std::uint64_t, 22> protocol{
             cli_puzzle_id, cli_depth_limit, beam, plan.derived.global_beam_width_effective,
@@ -4291,6 +4304,7 @@ int run_production_runner(int argc, char** argv) {
         launcher_config.b_micro = config.b_micro;
         launcher_config.move_count = static_cast<std::uint32_t>(MOVE_COUNT);
         launcher_config.current_frontier_states = memory.current_frontier_states;
+        launcher_config.frontier_logical_to_physical = memory.frontier_logical_to_physical;
         launcher_config.parent_base = memory.streams.parent_base;
         launcher_config.count = memory.streams.count;
         launcher_config.score_ring = memory.streams.score_ring;
@@ -4533,9 +4547,20 @@ int run_production_runner(int argc, char** argv) {
     }
     const std::uint64_t benchmark_parent_count =
         logical_rank_frontier(plan.derived.global_beam_width_effective, world_size, rank);
+    const auto load_benchmark_frontier = [&] {
+        const auto count = benchmark::load_frontier(
+            benchmark_frontier, memory.current_frontier_states, benchmark_parent_count, stream1_model.num_classes);
+        if (memory.frontier_logical_to_physical != nullptr) {
+            initialize_frontier_identity_cuda(
+                memory.frontier_logical_to_physical, static_cast<std::uint32_t>(count), nullptr);
+            BEAM_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            memory.frontier_slots_initialized = false;
+        }
+        return count;
+    };
     std::uint64_t frontier_size = rank == 0U ? 1ULL : 0ULL;
     if(!benchmark_frontier.empty()) {
-        frontier_size=benchmark::load_frontier(benchmark_frontier,memory.current_frontier_states,benchmark_parent_count,stream1_model.num_classes);
+        frontier_size = load_benchmark_frontier();
         if(world_size>1U) {
             require_nccl(ncclAllReduce(stream1_scratch.transformer_numeric_error,stream1_scratch.transformer_numeric_error,1,ncclUint32,ncclMax,nccl_runtime.comm,streams.stream5),"benchmark ready barrier");
             BEAM_CUDA_CHECK(cudaStreamSynchronize(streams.stream5));
@@ -4564,8 +4589,7 @@ int run_production_runner(int argc, char** argv) {
             // Repeat the exact admitted fixture outside the timed depth. Normal
             // searches never enter this branch; native per-depth resets remain
             // responsible for thresholds, buffers and service counters.
-            frontier_size=benchmark::load_frontier(benchmark_frontier,memory.current_frontier_states,
-                benchmark_parent_count,stream1_model.num_classes);
+            frontier_size = load_benchmark_frontier();
             if(world_size>1U) {
                 require_nccl(ncclAllReduce(stream1_scratch.transformer_numeric_error,
                     stream1_scratch.transformer_numeric_error,1,ncclUint32,ncclMax,
@@ -5153,7 +5177,23 @@ int run_production_runner(int argc, char** argv) {
                 throw std::runtime_error("frontier snapshot already exists");
             }
             std::vector<State128> snapshot(static_cast<std::size_t>(frontier_size));
-            if (frontier_size != 0ULL) {
+            if (!snapshot.empty() && memory.frontier_logical_to_physical != nullptr) {
+                const auto chunk_states = std::min<std::size_t>(
+                    1024U, plan.post_depth_scratch_bytes / sizeof(State128));
+                auto* chunk = reinterpret_cast<State128*>(memory.final.post_depth_scratch);
+                if (chunk == nullptr || chunk_states == 0U) {
+                    throw std::runtime_error("frontier snapshot scratch buffer is unavailable");
+                }
+                for (std::size_t begin = 0; begin < snapshot.size(); begin += chunk_states) {
+                    const auto count = static_cast<std::uint32_t>(
+                        std::min(chunk_states, snapshot.size() - begin));
+                    gather_frontier_states_cuda(
+                        memory.current_frontier_states, memory.frontier_logical_to_physical,
+                        begin, count, chunk, nullptr);
+                    BEAM_CUDA_CHECK(cudaMemcpy(snapshot.data() + begin, chunk,
+                        count * sizeof(State128), cudaMemcpyDeviceToHost));
+                }
+            } else if (!snapshot.empty()) {
                 BEAM_CUDA_CHECK(cudaMemcpy(snapshot.data(), memory.current_frontier_states,
                     snapshot.size() * sizeof(State128), cudaMemcpyDeviceToHost));
             }

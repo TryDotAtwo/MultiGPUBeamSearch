@@ -82,6 +82,7 @@ struct RuntimeConfig {
     bool stream5_compact_wire = false;
     std::uint32_t final_materialize_chunk_candidates = 0;
     std::uint32_t final_materialize_exchange_scale_ppm = 2'000'000;
+    bool single_frontier = false;
     std::uint64_t user_global_beam_width = 1'000'000;
     std::uint32_t global_threshold_update_period_shards = 64;
     std::uint32_t solved_result_capacity = 1024;

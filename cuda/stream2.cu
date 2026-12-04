@@ -1,6 +1,7 @@
 #include "stream2.hpp"
 
 #include "config.hpp"
+#include "frontier_state_view.cuh"
 #include "hash.hpp"
 #include "nvtx_ranges.hpp"
 #include "state.hpp"
@@ -115,7 +116,7 @@ __device__ bool stream2_suffix_find_hit(
 }
 
 __global__ void stream2_hash_goal_kernel(
-    const State128* current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* parent_base,
     const std::uint32_t* count,
     const std::uint8_t* generators,
@@ -223,14 +224,15 @@ void stream2_hash_goal_cuda(
     std::uint32_t depth,
     std::uint32_t local_rank,
     Stream2SolvedBuffers solved,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
     NvtxRange range("Stream2_hash_goal_launch");
     const std::uint32_t ring_slot_count = 1;
     const std::uint32_t total = b_micro * static_cast<std::uint32_t>(MOVE_COUNT);
     const dim3 block(128);
     const dim3 grid((total + block.x - 1) / block.x);
     stream2_hash_goal_kernel<<<grid, block, 0, stream>>>(
-        current_frontier_states,
+        FrontierStateView{current_frontier_states, frontier_logical_to_physical},
         parent_base,
         count,
         generators,
@@ -247,7 +249,7 @@ void stream2_hash_goal_cuda(
 }
 
 __global__ void stream2_hash_goal_graph_job_kernel(
-    const State128* current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* parent_base,
     const std::uint32_t* count,
     const std::uint32_t* graph_job_index,
@@ -352,13 +354,14 @@ void stream2_hash_goal_graph_job_cuda(
     std::uint32_t depth,
     std::uint32_t local_rank,
     Stream2SolvedBuffers solved,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
     NvtxRange range("Stream2_hash_goal_graph_job_launch");
     const std::uint32_t total = b_micro * static_cast<std::uint32_t>(MOVE_COUNT);
     const dim3 block(128);
     const dim3 grid((total + block.x - 1) / block.x);
     stream2_hash_goal_graph_job_kernel<<<grid, block, 0, stream>>>(
-        current_frontier_states,
+        FrontierStateView{current_frontier_states, frontier_logical_to_physical},
         parent_base,
         count,
         graph_job_index,

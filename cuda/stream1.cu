@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "cuda_check.hpp"
+#include "frontier_state_view.cuh"
 #include "nvtx_ranges.hpp"
 
 #include <cuda_runtime.h>
@@ -20,8 +21,59 @@
 
 namespace beam {
 
+namespace {
+
+constexpr std::uint32_t frontier_block_threads = 128U;
+
+std::uint32_t frontier_grid_blocks(std::uint32_t count) {
+    return count / frontier_block_threads + (count % frontier_block_threads != 0U);
+}
+
+__global__ void gather_frontier_states_kernel(
+    FrontierStateView frontier, std::uint64_t begin, std::uint32_t count, State128* output) {
+    const std::uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < count) {
+        output[index] = frontier[begin + index];
+    }
+}
+
+__global__ void initialize_frontier_identity_kernel(
+    std::uint32_t* logical_to_physical, std::uint32_t count) {
+    const std::uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < count) {
+        logical_to_physical[index] = index;
+    }
+}
+
+} // namespace
+
+void gather_frontier_states_cuda(
+    const State128* frontier,
+    const std::uint32_t* logical_to_physical,
+    std::uint64_t begin,
+    std::uint32_t count,
+    State128* output,
+    cudaStream_t stream) {
+    if (count == 0U) {
+        return;
+    }
+    gather_frontier_states_kernel<<<frontier_grid_blocks(count), frontier_block_threads, 0, stream>>>(
+        FrontierStateView{frontier, logical_to_physical}, begin, count, output);
+    BEAM_CUDA_CHECK(cudaGetLastError());
+}
+
+void initialize_frontier_identity_cuda(
+    std::uint32_t* logical_to_physical, std::uint32_t count, cudaStream_t stream) {
+    if (count == 0U) {
+        return;
+    }
+    initialize_frontier_identity_kernel<<<frontier_grid_blocks(count), frontier_block_threads, 0, stream>>>(
+        logical_to_physical, count);
+    BEAM_CUDA_CHECK(cudaGetLastError());
+}
+
 __global__ void stream1_score_contract_kernel(
-    const State128* current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* parent_base,
     const std::uint32_t* count,
     std::uint32_t* score_ring,
@@ -60,14 +112,15 @@ void stream1_score_contract_cuda(
     std::uint32_t ring,
     std::uint32_t ring_slot,
     std::uint32_t b_micro,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
     NvtxRange range("Stream1_contract_score_launch");
     const std::uint32_t ring_slot_count = 1;
     const std::uint32_t total = b_micro * static_cast<std::uint32_t>(MOVE_COUNT);
     const dim3 block(128);
     const dim3 grid((total + block.x - 1) / block.x);
     stream1_score_contract_kernel<<<grid, block, 0, stream>>>(
-        current_frontier_states,
+        FrontierStateView{current_frontier_states, frontier_logical_to_physical},
         parent_base,
         count,
         score_ring,
@@ -117,7 +170,7 @@ __device__ void stream1_store_scalar_device(half* ptr, std::uint64_t idx, float 
 }
 
 __global__ void stream1_inference_custom_kernel(
-    const State128* current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* parent_base,
     const std::uint32_t* count,
     Stream1NetworkView network,
@@ -164,7 +217,7 @@ __global__ void stream1_inference_custom_kernel(
 }
 
 __global__ void stream1_folded_input_half4_tiled_kernel(
-    const State128* __restrict__ current_frontier_states,
+    FrontierStateView current_frontier_states,
     const std::uint64_t* __restrict__ parent_base,
     const std::uint32_t* __restrict__ count,
     const std::uint8_t* __restrict__ generators,
@@ -505,12 +558,13 @@ void stream1_inference_custom_cuda(
     std::uint32_t,
     std::uint32_t,
     std::uint32_t b_micro,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
     NvtxRange range("Stream1_custom_inference_launch");
     const std::size_t shared_bytes =
         (static_cast<std::size_t>(network.dims.hidden1) + static_cast<std::size_t>(network.dims.hidden2)) * sizeof(float);
     stream1_inference_custom_kernel<<<b_micro, MOVE_COUNT, shared_bytes, stream>>>(
-        current_frontier_states,
+        FrontierStateView{current_frontier_states, frontier_logical_to_physical},
         parent_base,
         count,
         network,
@@ -529,7 +583,8 @@ void stream1_inference_cutlass_cuda(
     const Stream1CutlassScratch& scratch,
     std::uint32_t* score_ring,
     std::uint32_t b_micro,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
     NvtxRange range("Stream1_CUTLASS_inference_launch");
     if (network.dims.output_dim != MOVE_COUNT &&
         network.dims.output_dim != STREAM1_SINGLE_SCORE_OUTPUT_DIM) {
@@ -555,7 +610,7 @@ void stream1_inference_cutlass_cuda(
     const dim3 input_block(128);
     const dim3 input_grid(inference_rows, (network.dims.hidden1 + input_block.x * 4U - 1U) / (input_block.x * 4U));
     stream1_folded_input_half4_tiled_kernel<<<input_grid, input_block, 0, stream>>>(
-        current_frontier_states,
+        FrontierStateView{current_frontier_states, frontier_logical_to_physical},
         parent_base,
         count,
         generators,
@@ -702,6 +757,7 @@ void stream1_inference_cutlass_cuda(
     }
 #else
     (void)current_frontier_states;
+    (void)frontier_logical_to_physical;
     (void)parent_base;
     (void)count;
     (void)generators;

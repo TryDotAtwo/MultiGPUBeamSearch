@@ -639,7 +639,11 @@ struct FinalLayoutShape {
     std::uint64_t survivors = 0;
     std::uint64_t selected_capacity = 0;
     std::uint64_t survivor_blocks = 0;
+    std::uint32_t parent_chunk = 0;
+    std::uint32_t parent_groups = 0;
 };
+
+constexpr std::size_t single_frontier_post_depth_bytes = 128U * 1024U;
 
 FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const DerivedConfig& derived) {
     const std::uint32_t storage_shard_count = storage_shard_count_for(config);
@@ -663,6 +667,17 @@ FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const Deri
         static_cast<std::uint64_t>(storage_shard_count) * config.shard_capacity_candidates;
     shape.selected_capacity = std::min<std::uint64_t>(derived.global_beam_width_effective, shape.survivors);
     shape.survivor_blocks = (shape.survivors + 255ULL) / 256ULL;
+    if (config.single_frontier) {
+        // A common parent chunk size is required even when ranks tune their
+        // inference and exchange batches independently.
+        shape.parent_chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(shape.frontier, 32768U));
+        const auto chunks = (shape.frontier + shape.parent_chunk - 1ULL) / shape.parent_chunk;
+        const auto groups = chunks * config.world_size;
+        if (groups > std::numeric_limits<std::uint32_t>::max() / 2U) {
+            throw std::invalid_argument("single frontier has too many parent chunks");
+        }
+        shape.parent_groups = static_cast<std::uint32_t>(groups);
+    }
     return shape;
 }
 
@@ -702,7 +717,15 @@ std::size_t bytes_final_materialize(const RuntimeConfig& config, const DerivedCo
     if (config.world_size > 1U) {
         cursor.take<CandidateMeta>(shape.frontier);
     }
-    cursor.take<State128>(shape.frontier, alignof(State128));
+    if (config.single_frontier) {
+        cursor.take<State128>(shape.parent_chunk, alignof(State128));
+        cursor.take<std::uint32_t>(2ULL * shape.parent_groups + 1U, 256);
+        cursor.take<std::uint32_t>(shape.frontier, 256); // grouped child indices
+        cursor.take<std::uint32_t>(shape.frontier, 256); // next logical map
+        cursor.take<std::uint64_t>(single_frontier_post_depth_bytes / sizeof(std::uint64_t), 256);
+    } else {
+        cursor.take<State128>(shape.frontier, alignof(State128));
+    }
     if (config.world_size > 1U) {
         cursor.take<std::uint32_t>(shape.final_slots * shape.final_exchange, 256);
         cursor.take<std::uint32_t>(shape.final_slots * shape.final_exchange, 256);
@@ -790,6 +813,11 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     plan.final_materialize_cub_temp_bytes = final_materialize_cub_temp_bytes(
         static_cast<std::uint32_t>(plan.final_materialize_exchange_capacity));
     plan.current_frontier_bytes = static_cast<std::size_t>(plan.frontier_states) * sizeof(State128);
+    const auto final_shape = make_final_layout_shape(config, derived);
+    plan.frontier_parent_chunk = final_shape.parent_chunk;
+    plan.frontier_group_count = final_shape.parent_groups;
+    plan.post_depth_scratch_bytes = config.single_frontier
+        ? single_frontier_post_depth_bytes : plan.current_frontier_bytes;
     plan.solved_bytes = bytes_solved(config);
     plan.layout_phase1_streams_bytes = bytes_streams(config, derived);
     plan.layout_phase2_select_bytes = bytes_final_select(config, derived);
@@ -806,6 +834,9 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     });
     plan.total_device_bytes =
         align_up_size(plan.current_frontier_bytes, 256) +
+        (config.single_frontier
+            ? 2U * align_up_size(static_cast<std::size_t>(plan.frontier_states) * sizeof(std::uint32_t), 256)
+            : 0U) +
         align_up_size(plan.solved_bytes, 256) +
         align_up_size(plan.scratch_pool_bytes, 256);
     return plan;
@@ -833,6 +864,10 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
     memory.allocation_bytes = plan.total_device_bytes;
     Cursor root{reinterpret_cast<std::byte*>(memory.allocation), 0};
     memory.current_frontier_states = root.take<State128>(plan.frontier_states, 256);
+    if (plan.config.single_frontier) {
+        memory.frontier_logical_to_physical = root.take<std::uint32_t>(plan.frontier_states, 256);
+        memory.frontier_free_slots = root.take<std::uint32_t>(plan.frontier_states, 256);
+    }
     root.offset = align_up_size(root.offset, 256);
     memory.solved_flag = root.take<std::uint32_t>(1);
     memory.stop_flag = root.take<std::uint32_t>(1);
@@ -1011,8 +1046,23 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
     if (plan.config.world_size > 1U) {
         memory.final.final_candidate_buffer = final_materialize.take<CandidateMeta>(plan.frontier_states);
     }
-    memory.final.next_frontier_states_tmp =
-        final_materialize.take<State128>(plan.frontier_states, alignof(State128));
+    if (plan.config.single_frontier) {
+        memory.final.frontier_parent_snapshot =
+            final_materialize.take<State128>(plan.frontier_parent_chunk, alignof(State128));
+        memory.final.frontier_group_counts =
+            final_materialize.take<std::uint32_t>(2ULL * plan.frontier_group_count + 1U, 256);
+        memory.final.frontier_group_indices =
+            final_materialize.take<std::uint32_t>(plan.frontier_states, 256);
+        memory.frontier_next_logical_to_physical =
+            final_materialize.take<std::uint32_t>(plan.frontier_states, 256);
+        memory.final.post_depth_scratch = final_materialize.take<std::uint64_t>(
+            plan.post_depth_scratch_bytes / sizeof(std::uint64_t), 256);
+    } else {
+        memory.final.next_frontier_states_tmp =
+            final_materialize.take<State128>(plan.frontier_states, alignof(State128));
+        memory.final.post_depth_scratch =
+            reinterpret_cast<std::uint64_t*>(memory.final.next_frontier_states_tmp);
+    }
     if (plan.config.world_size > 1U) {
         const std::uint64_t final_slot_items =
             static_cast<std::uint64_t>(plan.final_materialize_slot_count) *

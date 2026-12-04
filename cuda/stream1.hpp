@@ -119,6 +119,20 @@ struct Stream1TransformerScratchView {
     std::uint32_t* numeric_error = nullptr; // Sticky shared flag across all lanes.
 };
 
+// Gather a contiguous range of logical slots for consumers of dense input.
+void gather_frontier_states_cuda(
+    const State128* frontier,
+    const std::uint32_t* logical_to_physical,
+    std::uint64_t begin,
+    std::uint32_t count,
+    State128* output,
+    cudaStream_t stream);
+
+void initialize_frontier_identity_cuda(
+    std::uint32_t* logical_to_physical,
+    std::uint32_t count,
+    cudaStream_t stream);
+
 void stream1_score_contract_cuda(
     const State128* current_frontier_states,
     const std::uint64_t* parent_base,
@@ -127,7 +141,8 @@ void stream1_score_contract_cuda(
     std::uint32_t ring,
     std::uint32_t ring_slot,
     std::uint32_t b_micro,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical = nullptr);
 
 void stream1_inference_custom_cuda(
     const State128* current_frontier_states,
@@ -138,7 +153,8 @@ void stream1_inference_custom_cuda(
     std::uint32_t ring,
     std::uint32_t ring_slot,
     std::uint32_t b_micro,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical = nullptr);
 
 void stream1_inference_cutlass_cuda(
     const State128* current_frontier_states,
@@ -149,7 +165,8 @@ void stream1_inference_cutlass_cuda(
     const Stream1CutlassScratch& scratch,
     std::uint32_t* score_ring,
     std::uint32_t b_micro,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical = nullptr);
 
 void stream1_transformer_inference_cuda(
     const State128* current_frontier_states,
@@ -160,7 +177,8 @@ void stream1_transformer_inference_cuda(
     std::uint32_t* score_ring,
     std::uint32_t b_micro,
     std::uint32_t parent_offset,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical = nullptr);
 
 void stream1_transformer_inference_graph_job_cuda(
     const State128* current_frontier_states,
@@ -173,7 +191,8 @@ void stream1_transformer_inference_graph_job_cuda(
     std::uint32_t b_micro,
     std::uint32_t slot_b_micro,
     std::uint32_t parent_offset,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical = nullptr);
 
 void stream1_cutlass_linear_cuda(
     const half* input,

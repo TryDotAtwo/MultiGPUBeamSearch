@@ -1,5 +1,6 @@
 #include "history_backpointer.hpp"
 #include "final_materialize.hpp"
+#include "final_state_ops.cuh"
 
 #include "config.hpp"
 #include "distributed_rank.hpp"
@@ -71,26 +72,6 @@ __global__ void validate_final_requests_kernel(
 #endif
 
 } // namespace
-
-__device__ void final_response_set_target_local_idx_device(FinalResponse& response, std::uint32_t target_local_idx) {
-    response.v[FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET] = static_cast<std::uint8_t>(target_local_idx);
-    response.v[FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET + 1] = static_cast<std::uint8_t>(target_local_idx >> 8);
-    response.v[FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET + 2] = static_cast<std::uint8_t>(target_local_idx >> 16);
-    response.v[FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET + 3] = static_cast<std::uint8_t>(target_local_idx >> 24);
-}
-
-__device__ std::uint32_t final_response_get_target_local_idx_device(const FinalResponse& response) {
-    return static_cast<std::uint32_t>(response.v[FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET]) |
-           (static_cast<std::uint32_t>(response.v[FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET + 1]) << 8) |
-           (static_cast<std::uint32_t>(response.v[FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET + 2]) << 16) |
-           (static_cast<std::uint32_t>(response.v[FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET + 3]) << 24);
-}
-
-__device__ void clear_state_padding_device(State128& state) {
-    for (std::uint32_t p = STATE_LEN; p < STATE_STORAGE_LEN; ++p) {
-        state.v[p] = 0;
-    }
-}
 
 __device__ std::uint64_t ceil_div_u64_final_device(std::uint64_t a, std::uint64_t b) {
     return b == 0ULL ? 0ULL : (a + b - 1ULL) / b;
@@ -298,11 +279,7 @@ __global__ void final_materialize_kernel(
     }
     const FinalRequest request = requests[i];
     const State128 parent = current_frontier_states[request.parent_idx];
-    FinalResponse response{};
-    for (std::uint32_t p = 0; p < STATE_STORAGE_LEN; ++p) {
-        const std::uint8_t source = generators[static_cast<std::uint32_t>(request.move) * STATE_STORAGE_LEN + p];
-        response.v[p] = parent.v[source];
-    }
+    FinalResponse response = apply_final_move_device(parent, request.move, generators);
     final_response_set_target_local_idx_device(response, request.target_local_idx);
     if (responses != nullptr) {
         responses[i] = response;
@@ -325,11 +302,7 @@ __global__ void final_materialize_responses_kernel(
     }
     const FinalRequest request = requests[i];
     const State128 parent = current_frontier_states[request.parent_idx];
-    FinalResponse response{};
-    for (std::uint32_t p = 0; p < STATE_STORAGE_LEN; ++p) {
-        const std::uint8_t source = generators[static_cast<std::uint32_t>(request.move) * STATE_STORAGE_LEN + p];
-        response.v[p] = parent.v[source];
-    }
+    FinalResponse response = apply_final_move_device(parent, request.move, generators);
     final_response_set_target_local_idx_device(response, request.target_local_idx);
     responses[i] = response;
 }

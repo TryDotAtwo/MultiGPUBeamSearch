@@ -1,6 +1,7 @@
 #include "stream1_libtorch_ring_slot_launcher.hpp"
 
 #include "cuda_check.hpp"
+#include "../cuda/stream1.hpp"
 #include "stream1_transformer_libtorch_backend.hpp"
 #include "stream1_mlp_libtorch_backend.hpp"
 #include "cube444_blend_libtorch.hpp"
@@ -188,10 +189,20 @@ struct RingSlotLauncher::Impl {
 
         auto state_options = torch::TensorOptions().device(torch::Device(torch::kCUDA, config.device_index)).dtype(torch::kUInt8);
         auto score_options = torch::TensorOptions().device(torch::Device(torch::kCUDA, config.device_index)).dtype(torch::kInt32);
-        torch::Tensor states = torch::from_blob(
-            const_cast<State128*>(config.current_frontier_states) + context.parent_base,
-            {static_cast<std::int64_t>(context.count), static_cast<std::int64_t>(STATE_STORAGE_LEN)},
-            state_options);
+        const auto state_shape = {
+            static_cast<std::int64_t>(context.count), static_cast<std::int64_t>(STATE_STORAGE_LEN)};
+        torch::Tensor states;
+        if (config.frontier_logical_to_physical != nullptr) {
+            states = torch::empty(state_shape, state_options);
+            gather_frontier_states_cuda(
+                config.current_frontier_states, config.frontier_logical_to_physical,
+                context.parent_base, context.count,
+                reinterpret_cast<State128*>(states.data_ptr<std::uint8_t>()), context.stream1_lane);
+        } else {
+            states = torch::from_blob(
+                const_cast<State128*>(config.current_frontier_states) + context.parent_base,
+                state_shape, state_options);
+        }
         torch::Tensor logits;
         const auto outputs = ensemble ? ensemble->output_dim : blend ? 24U : transformer ? transformer->output_dim : mlp->output_dim;
         if (ensemble) {
@@ -262,7 +273,8 @@ struct RingSlotLauncher::Impl {
             0,
             config.local_rank,
             config.solved,
-            context.stream2_lane);
+            context.stream2_lane,
+            config.frontier_logical_to_physical);
         BEAM_CUDA_CHECK(cudaEventRecord(hash_ready[context.lane], context.stream2_lane));
         BEAM_CUDA_CHECK(cudaStreamWaitEvent(context.stream1_lane, hash_ready[context.lane], 0));
         if(benchmark_mode) {
