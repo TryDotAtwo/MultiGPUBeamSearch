@@ -3,6 +3,8 @@
 - Add `BEAM_SINGLE_FRONTIER=1`. Keep one full state arena, a persistent free-slot stack and a logical-to-physical index map. Publish the next map at the layer boundary so existing history IDs and captured graph addresses are stable.
 - Preserve the existing exact selection and birth placement. Group the resulting history by source rank and parent chunk. Release contracting chunks first, then growing chunks. Snapshot a parent chunk only when its children need its slots before the last read.
 - Multi-rank mode requires existing birth placement. Finish the receivers' local work before admitting exported states through bounded NCCL slots. Compare with the two-buffer path under identical placement, inputs and scorer geometry.
+- On 1 and 8 RTX 3060s, ordered frontier bytes matched through eight layers at widths 65,536 and 524,288 respectively. Both modes returned the same independently replayed move sequence. On 8 GPUs at widths 1,048,576 and 8,388,608, the single frontier saved 14 and 140 MiB per GPU. Median warmed full-layer times were 20.3768 → 20.4747 and 160.993 → 160.833 seconds. The one-GPU speed trial reached its 300-second limit. [Vast run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/47352793026)
+- Retrieve the compact report before the full log archive. Keep raw snapshot digests and byte parity in the report. Large reproducible dumps are excluded from the transport archive, and a failed transfer cannot publish a truncated archive under the final name.
 
 ## 2026-12-03 - Automatic CUDA backpointer layout
 

@@ -187,10 +187,9 @@ jobs:
           )
           mkdir "$temp/wheelhouse"
           python3 -m pip --timeout 150 --retries 4 download --only-binary=:all: \
-            --dest "$temp/wheelhouse" --index-url https://download.pytorch.org/whl/cu128 \
-            torch==2.7.1+cu128
-          python3 -m pip --timeout 120 --retries 4 download --only-binary=:all: \
-            --dest "$temp/wheelhouse" cayleypy==0.2.0 nvidia-ml-py==12.575.51
+            --dest "$temp/wheelhouse" --index-url https://pypi.org/simple \
+            --extra-index-url https://download.pytorch.org/whl/cu128 \
+            torch==2.7.1+cu128 cayleypy==0.2.0 nvidia-ml-py==12.575.51
           tar -cf "$RUNNER_TEMP/frontier-cuda-debs.tar" -C "$temp" cuda-debs wheelhouse
           ls -lh "$RUNNER_TEMP/frontier-cuda-debs.tar"
       - uses: actions/upload-artifact@v4

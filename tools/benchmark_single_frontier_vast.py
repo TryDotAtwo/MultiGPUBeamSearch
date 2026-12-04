@@ -208,17 +208,22 @@ def cleanup(record):
 
 
 def collect(ssh, directory):
-    command = shlex.join(["tar", "-czf", "-", "-C", directory, "test_results"])
-    target = OUT / "remote-evidence.tar.gz"
-    with target.open("wb") as output:
-        result = subprocess.run(ssh + [command], stdout=output, stderr=subprocess.PIPE, timeout=90)
-    if result.returncode:
-        target.unlink(missing_ok=True)
-        raise RuntimeError("Could not preserve the remote acceptance evidence")
     summary = shlex.join(["cat", directory + "/test_results/single-frontier/report.json"])
     result = subprocess.run(ssh + [summary], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
     if result.returncode == 0:
         (OUT / "report.json").write_bytes(result.stdout)
+
+    # The report already includes the ordered-byte comparison and per-rank digests.
+    # Transfer all test logs without the large, reproducible per-layer state dumps.
+    command = shlex.join(["tar", "--exclude=*/frontier/*.bin", "-czf", "-", "-C", directory, "test_results"])
+    target = OUT / "remote-evidence.tar.gz"
+    partial = target.with_suffix(".partial")
+    try:
+        with partial.open("wb") as output:
+            subprocess.run(ssh + [command], stdout=output, stderr=subprocess.PIPE, timeout=90, check=True)
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def run():
