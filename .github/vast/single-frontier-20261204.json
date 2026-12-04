@@ -1,0 +1,11 @@
+{
+  "operation": "acceptance",
+  "source_sha": "ab7b624d63fb7c8265262a2070cf05c6dd38f813",
+  "budget_usd": 10,
+  "max_hourly_usd": 3,
+  "lease_minutes": 180,
+  "beam_width": 1048576,
+  "large_beams": "8388608,4194304",
+  "depth": 14,
+  "search_timeout_seconds": 2700
+}
