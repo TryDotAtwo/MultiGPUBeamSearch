@@ -94,8 +94,19 @@ nvidia-smi --query-gpu=index,name,uuid,memory.total,driver_version --format=csv,
 test "$(wc -l < test_results/single-frontier-host/gpus.csv)" = 8
 nvidia-smi topo -m > test_results/single-frontier-host/topology.txt
 export DEBIAN_FRONTEND=noninteractive
-apt-get -qq update -o Acquire::Retries=3
-apt-get -qy -o Acquire::Retries=3 install --no-install-recommends build-essential cmake ninja-build nlohmann-json3-dev \
+mkdir apt-sources
+for entry in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+  [[ -f "$entry" ]] || continue
+  if ! grep -Fq developer.download.nvidia.com "$entry"; then cp "$entry" apt-sources/; fi
+done
+if [[ -f /etc/apt/sources.list ]]; then
+  sed '/developer[.]download[.]nvidia[.]com/d' /etc/apt/sources.list > apt-sources.list
+else
+  touch apt-sources.list
+fi
+apt_sources=(-o "Dir::Etc::sourcelist=$PWD/apt-sources.list" -o "Dir::Etc::sourceparts=$PWD/apt-sources")
+apt-get "${apt_sources[@]}" -qq update -o Acquire::Retries=3
+apt-get "${apt_sources[@]}" -qy -o Acquire::Retries=3 install --no-install-recommends build-essential cmake ninja-build nlohmann-json3-dev \
   python3-venv "$PWD"/cuda-debs/*.deb
 mkdir source cutlass
 curl -fsSL --retry 2 --max-time 300 "https://codeload.github.com/TryDotAtwo/MultiGPUBeamSearch/tar.gz/$SOURCE_SHA" \
