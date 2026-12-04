@@ -9,7 +9,7 @@ on:
       - tools/benchmark_single_frontier_vast.py
       - tools/prepare_single_frontier_request.py
       - .github/workflows/single-frontier-acceptance.yml
-      - .github/vast/single-frontier-20261204.json
+      - .github/vast/single-frontier-20261204-r2.json
   pull_request:
     paths:
       - tools/single_frontier_evidence.py
@@ -59,12 +59,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: single-frontier-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/single-frontier-vast-20261204') && 'vast-lease' || github.ref }}
+  group: single-frontier-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/single-frontier-vast-20261204-r2') && 'vast-lease' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   evidence-consumer:
-    if: github.ref != 'refs/heads/codex/single-frontier-vast-20261204'
+    if: github.ref != 'refs/heads/codex/single-frontier-vast-20261204-r2'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -161,6 +161,31 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.prepare-request.outputs.source_sha }}
+      - name: Fetch CUDA packages before renting the GPU host
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$temp/keyring.deb" \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$temp/keyring.deb"
+          sudo apt-get -qq update -o Acquire::Retries=3
+          packages=(cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-nvrtc-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8)
+          mapfile -t cuda_deps < <(
+            apt-cache depends --recurse --important "${packages[@]}" |
+              awk '/^(cuda-|libcu[^ ]*-12-8$)/ {print $1}' |
+              sort -u
+          )
+          nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / && !found {print $3; found=1}')"
+          test -n "$nccl_version"
+          mkdir "$temp/cuda-debs"
+          (
+            cd "$temp/cuda-debs"
+            apt-get -q -o Acquire::Retries=3 download "${cuda_deps[@]}" \
+              "libnccl2=$nccl_version" "libnccl-dev=$nccl_version"
+          )
+          tar -cf "$RUNNER_TEMP/frontier-cuda-debs.tar" -C "$temp" cuda-debs
+          ls -lh "$RUNNER_TEMP/frontier-cuda-debs.tar"
       - name: Run matched modes on the cheapest eligible eight-GPU offer
         run: python3 tools/benchmark_single_frontier_vast.py
       - name: Confirm release of this workflow's lease
@@ -178,7 +203,11 @@ jobs:
         if: always()
         run: |
           if [[ -f "$RUNNER_TEMP/single-frontier/report.json" ]]; then
+            cat "$RUNNER_TEMP/single-frontier/report.json"
             printf '\n```json\n' >> "$GITHUB_STEP_SUMMARY"
             cat "$RUNNER_TEMP/single-frontier/report.json" >> "$GITHUB_STEP_SUMMARY"
             printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ -f "$RUNNER_TEMP/single-frontier/remote.log" ]]; then
+            tail -n 50 "$RUNNER_TEMP/single-frontier/remote.log"
           fi

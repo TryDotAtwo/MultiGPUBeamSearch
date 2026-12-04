@@ -87,7 +87,6 @@ def market():
 
 REMOTE = r"""
 set -euo pipefail
-mkdir -m 700 "$1"
 cd "$1"
 export SOURCE_SHA="$2"
 mkdir -p test_results/single-frontier-host
@@ -96,11 +95,8 @@ test "$(wc -l < test_results/single-frontier-host/gpus.csv)" = 8
 nvidia-smi topo -m > test_results/single-frontier-host/topology.txt
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update -o Acquire::Retries=3
-nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / {print $3; exit}')"
-test -n "$nccl_version"
 apt-get -qy -o Acquire::Retries=3 install --no-install-recommends build-essential cmake ninja-build nlohmann-json3-dev \
-  cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-nvrtc-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8 \
-  "libnccl2=$nccl_version" "libnccl-dev=$nccl_version" python3-venv
+  python3-venv "$PWD"/cuda-debs/*.deb
 mkdir source cutlass
 curl -fsSL --retry 2 --max-time 300 "https://codeload.github.com/TryDotAtwo/MultiGPUBeamSearch/tar.gz/$SOURCE_SHA" \
   | tar xz --strip-components=1 -C source
@@ -184,6 +180,9 @@ def collect(ssh, directory):
 
 def run():
     budget, _, seconds = limits()
+    cuda_packages = Path(os.environ["RUNNER_TEMP"]) / "frontier-cuda-debs.tar"
+    if not cuda_packages.is_file() or cuda_packages.stat().st_size == 0:
+        raise RuntimeError("Prepare the CUDA package bundle on the hosted runner before renting")
     if os.environ.get("GITHUB_RUN_ATTEMPT") != "1" or owned():
         raise RuntimeError("Use a fresh workflow run after the previous owned lease is released")
     source = os.environ["SOURCE_SHA"]
@@ -236,6 +235,9 @@ def run():
         ssh, rate = connect(record["instance_id"], started + min(720, seconds - 180), record["noncompute_allowance_usd"])
         record.update(actual_hourly_usd=rate, status="running")
         save(record)
+        upload = shlex.join(["bash", "-c", 'set -eu; mkdir -m 700 "$1"; tar xf - -C "$1"', "--", directory])
+        with cuda_packages.open("rb") as bundle:
+            subprocess.run(ssh + [upload], stdin=bundle, timeout=min(420, seconds - 180), check=True)
         command = shlex.join(["bash", "-s", "--", directory, source, str(width), str(depth), large_beams, str(search_timeout)])
         remaining = started + seconds - time.monotonic() - 150
         if remaining <= 0:
