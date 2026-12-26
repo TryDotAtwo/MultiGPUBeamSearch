@@ -142,7 +142,7 @@ def size_regular(upper, *, admit, deadline):
 
 
 def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
-                      seconds=None,working=False,deadline=None):
+                      seconds=None,working=False,deadline=None,domain=None):
     started=time.monotonic()
     if deadline is None:
         if seconds is None:
@@ -160,14 +160,18 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
     # at least the local logical width. Final target indices are uint32.
     physical=min((1<<32)-1,free_ceiling//(storage+2*32))*world
     arrangements,orbits=orbit_bound(contract)
-    upper=min(physical,arrangements)
+    if domain is None:
+        from .permutation_frontier import layer_domain
+        domain=layer_domain(contract,ceiling=physical)
+    upper=min(physical,arrangements,domain['upper_bound'])
     if deadline<=time.monotonic():
         raise TimeoutError('capacity planning deadline expired')
     with NativePlanSession(runner,environment,world,Path(run_dir)/'capacity-session',deadline=deadline) as session:
         data=size_regular(upper,admit=session.admit,deadline=deadline)
     data.update(wall_seconds=time.monotonic()-started,upper_bound=upper,
         position_orbit_sizes=orbits,orbit_bound=arrangements,reachable_orbit_verified=False,
-        upper_bound_source='current state + two metadata banks, uint32 local index, orbit multisets')
+        layer_domain=domain,
+        upper_bound_source='current state, two banks, local index, orbit counts and equal-length actions')
     (Path(run_dir)/'maximum-beam.json').write_text(json.dumps(data,indent=2))
     return data
 

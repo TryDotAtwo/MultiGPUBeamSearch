@@ -1,0 +1,33 @@
+name: Bound equal-depth words by their relative permutation action
+on:
+  push:
+    branches: [codex/check-relative-actions-20261226]
+permissions:
+  contents: read
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONPATH: integrations/cayleypy_native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare native contracts and Python consumer
+        run: |
+          set -euo pipefail
+          (python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu &&
+           python -m pip install -q cayleypy==0.2.0 pytest) &
+          deps=$!
+          cargo test --locked -p beam-runtime --test frontier_policy fixture_state_budget
+          cargo build --locked --manifest-path rust/beam-python/Cargo.toml
+          wait "$deps"
+          cp target/debug/lib_beam_runtime.so integrations/cayleypy_native/multigpubeamsearch/_beam_runtime.so
+      - name: Check consumer, admission, representative workload and evidence identity
+        run: |
+          cd integrations/cayleypy_native/tests
+          PYTHONPATH=.. python -m pytest -q test_permutation_frontier.py 'test_working_capacity.py::test_observed_exposure_uses_published_width_after_maximum_reduction[width-False]' test_working_capacity.py::test_symbolic_frontier_transmits_the_objective_even_to_a_different_rust_default

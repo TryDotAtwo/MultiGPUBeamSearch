@@ -570,9 +570,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if not options.autotune:raise NativeUnavailable('maximum beam requires autotuning')
         from .working_capacity import maximum_options
         options=maximum_options(options)
-        # The initial curve needs room for the caller's entire inference
-        # domain on each rank. The native planner supplies the real width,
-        # and refine_maximum calibrates that exact width before dispatch.
+        # This is an inference probe envelope. The single-root action
+        # can lower it before any helper runs.
         beam_width=options.calibration_max_batch * len(devices)
     if contract.replay(()):
         return NativeOutcome((), 0.0, None, None, {"already_solved": True, "replay_valid": True})
@@ -624,6 +623,12 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             env["BEAM_ENSEMBLE_BACKEND"] = runtime.build_metadata['inference_backend']
         first = model.manifest["ensemble"]["models"][0]
         env["BEAM_WEIGHT_DIR"] = str(model.weights_dir / first["weights_dir"])
+    if maximum_requested:
+        from .permutation_frontier import layer_domain
+        domain_started=time.monotonic()
+        domain=layer_domain(contract,ceiling=((1<<32)-1)*len(devices),depth=forward_depth_limit)
+        domain['wall_seconds']=time.monotonic()-domain_started
+        beam_width=min(beam_width,domain['upper_bound'])
     microbatch_env, microbatch_metadata = microbatch_environment(contract, model, beam_width, len(devices),
         row_limit=runtime.profile.get("inference_row_limit", 8192))
     env.update(microbatch_env)
@@ -632,7 +637,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             ('stream1_native_mlp_benchmark','stream1_libtorch_mlp_benchmark')))
     if calibrate:
         from .autotune import tune_inference
-        calibration_started=time.monotonic()
+        calibration_started=domain_started if maximum_requested else time.monotonic()
         # Both calls use this identical helper environment. Later mutations
         # configure the search runner, not the measured inference executable.
         probe_environment=dict(env)
@@ -707,7 +712,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(calibration['parent_batch']),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(calibration['reserve_bytes']))
         capacity=discover_capacity(contract,runtime,devices,env,runner,run_dir,
-            deadline=pipeline_deadline,working=True)
+            deadline=pipeline_deadline,working=True,domain=domain)
         def exact_inference(width,index):
             directory=run_dir/f'maximum-inference-{index}';directory.mkdir()
             bounded = replace(options, calibration_seconds=min(options.calibration_seconds, pipeline_left()))
@@ -722,7 +727,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 BEAM_ENSEMBLE_RESERVE_BYTES=str(chosen['reserve_bytes']))
             directory=run_dir/f'maximum-capacity-{index}';directory.mkdir()
             return discover_capacity(contract,runtime,devices,env,runner,directory,
-                deadline=pipeline_deadline,working=True)
+                deadline=pipeline_deadline,working=True,domain=domain)
         capacity,calibration=refine_maximum(capacity,calibration,
             tune=exact_inference,discover=readmit_inference)
         runtime.profile['inference_calibration']=calibration

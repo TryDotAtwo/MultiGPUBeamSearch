@@ -50,6 +50,7 @@ fn fixture_state_budget_does_not_silently_cap_symbolic_maximum() {
     request.inference.signature["world_size"] = json!(1);
     assert!(request.capacity_ceiling().unwrap().upper_bound > 8192);
     request.execution.frontier_ceiling = Some(8192);
+    assert_eq!(request.initial_inference_width().unwrap(), 8192);
     assert_eq!(request.capacity_ceiling().unwrap().upper_bound, 8192);
 }
 fn plans(beam: u64) -> Vec<Value> {

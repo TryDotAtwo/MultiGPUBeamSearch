@@ -529,6 +529,14 @@ def calibrate_frontier(contract, model, runtime, options, devices, beam_width,
     import torch
     from .models import verify_prepared_model
     initial = options.calibration_max_batch * len(devices) if beam_width == 'max' else beam_width
+    domain = None
+    if contract is not None and (beam_width == "max" or options.calibration_discover_capacity):
+        from .permutation_frontier import layer_domain
+        # Standalone calibration has no search horizon. Only use the
+        # time-independent action bound, supplied from the actual start.
+        domain = layer_domain(contract, ceiling=((1 << 32) - 1) * len(devices))
+        if beam_width == "max":
+            initial = min(initial, domain["upper_bound"])
     inference = _inference_request(contract, model, runtime, options, devices, initial,
         run_dir, environment)
     if beam_width == "max":
@@ -544,10 +552,8 @@ def calibrate_frontier(contract, model, runtime, options, devices, beam_width,
         physical_bytes=runtime.build_metadata['shape']['storage_len'], puzzle_id=0,
         grow=runtime.build_metadata.get('frontier_calibration_protocol') == 'natural-growth-v1',
         fixtures=[], cwd=str(Path.cwd()), gpu_memory_bytes=[p.total_memory for p in hardware])
-    if contract is not None and (beam_width == "max" or options.calibration_discover_capacity):
-        from .maximum_beam import orbit_bound
-        bound, _ = orbit_bound(contract)
-        execution["frontier_ceiling"] = min(bound, (1 << 64) - 1)
+    if domain is not None:
+        execution["frontier_ceiling"] = domain["upper_bound"]
     try:
         result = json.loads(extension().FrontierCalibration(json.dumps(dict(
             beam_width=beam_width, inference=inference, execution=execution))).run())
