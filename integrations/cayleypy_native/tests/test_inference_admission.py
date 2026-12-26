@@ -76,3 +76,27 @@ def test_try_shared_layout_before_changing_inference(monkeypatch,tmp_path):
         NativeOptions(),(0,1),1048576,tmp_path,env,None,fixture())
     assert calls==[(1048576,'8192',None),(1048576,'8192','1')]
     assert env['BEAM_STREAM5_SHARED_SLOT']=='1' and result['parent_batch']==8192
+
+
+def test_projection_follows_admitted_batch_and_rank_order():
+    from multigpubeamsearch.inference_admission import bind_folded_input
+
+    data = fixture()
+    for row in data["records"]:
+        packed = row["batch"] == 2048 and row["device"] == 0
+        row["folded_input"] = dict(packed_ms=1 if packed else 2, reference_ms=2, packed=packed)
+    data["records"].reverse()
+    def admit(candidate):
+        if candidate["parent_batch"] == 8192:
+            raise CapacityRejected("no space")
+        return [{}, {}]
+    chosen, _ = select_admitted(data, admit)
+    env = {}
+    bind_folded_input(env, chosen, 2)
+    assert env["BEAM_STREAM1_FOLDED_PROFILE"] == "2048:10"
+    row = next(r for r in chosen["records"] if r["batch"] == 2048)
+    row["folded_input"]["packed"] = True  # tie cannot select packing
+    with pytest.raises(NativeBackendError, match="invalid folded"):
+        bind_folded_input(env, chosen, 2)
+    bind_folded_input(env, fixture(), 2)
+    assert "BEAM_STREAM1_FOLDED_PROFILE" not in env

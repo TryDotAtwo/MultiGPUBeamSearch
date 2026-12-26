@@ -216,36 +216,16 @@ __global__ void stream1_inference_custom_kernel(
     score_ring[parent_local * MOVE_COUNT + move] = score_key_from_float_device(q);
 }
 
-__global__ void stream1_folded_input_half4_tiled_kernel(
-    FrontierStateView current_frontier_states,
-    const std::uint64_t* __restrict__ parent_base,
-    const std::uint32_t* __restrict__ count,
+// The two layouts share the very same accumulation. A lane owns h..h+3
+// for a single row. Each of its sums visits positions in ascending order.
+__device__ __forceinline__ void stream1_accumulate_folded_row(
+    const std::uint8_t* state_shared,
     const std::uint8_t* __restrict__ generators,
     const half* __restrict__ input_weight,
     const half* __restrict__ input_bias,
     half* __restrict__ hidden1,
     Stream1NetworkDims dims,
-    std::uint32_t b_micro) {
-    const std::uint32_t row = blockIdx.x;
-    const std::uint32_t h = (blockIdx.y * blockDim.x + threadIdx.x) * 4U;
-    const std::uint32_t count_value = *count;
-    const bool child_rows = dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM;
-    const std::uint32_t parent_local = child_rows ? row / static_cast<std::uint32_t>(MOVE_COUNT) : row;
-    const std::uint32_t move = child_rows ? row % static_cast<std::uint32_t>(MOVE_COUNT) : 0U;
-    const std::uint32_t row_count = b_micro * (child_rows ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U);
-    const bool row_valid = row < row_count && parent_local < count_value;
-    __shared__ std::uint8_t state_shared[STATE_STORAGE_LEN];
-    if (row_valid) {
-        const std::uint64_t parent_idx = *parent_base + parent_local;
-        for (std::uint32_t pos = threadIdx.x; pos < STATE_LEN; pos += blockDim.x) {
-            state_shared[pos] = current_frontier_states[parent_idx].v[pos];
-        }
-    }
-    __syncthreads();
-    if (!row_valid || h >= dims.hidden1) {
-        return;
-    }
-
+    std::uint32_t row, std::uint32_t h, std::uint32_t move, bool child_rows) {
     float acc0 = 0.0f;
     float acc1 = 0.0f;
     float acc2 = 0.0f;
@@ -319,7 +299,7 @@ __global__ void stream1_folded_input_half4_tiled_kernel(
         }
     }
 
-    half* out = hidden1 + row * dims.hidden1 + h;
+    half* out = hidden1 + static_cast<std::uint64_t>(row) * dims.hidden1 + h;
     if (dims.normalization != STREAM1_NORM_LAYERNORM) {
         acc0 = relu_device(acc0);
     }
@@ -353,6 +333,82 @@ __global__ void stream1_folded_input_half4_tiled_kernel(
         }
         stream1_store_scalar_device(out, 2, acc2, dims.dtype);
     }
+}
+
+__global__ void stream1_folded_input_half4_tiled_kernel(
+    FrontierStateView current_frontier_states,
+    const std::uint64_t* __restrict__ parent_base,
+    const std::uint32_t* __restrict__ count,
+    const std::uint8_t* __restrict__ generators,
+    const half* __restrict__ input_weight,
+    const half* __restrict__ input_bias,
+    half* __restrict__ hidden1,
+    Stream1NetworkDims dims,
+    std::uint32_t b_micro) {
+    const std::uint32_t row = blockIdx.x;
+    const std::uint32_t h = (blockIdx.y * blockDim.x + threadIdx.x) * 4U;
+    const std::uint32_t count_value = *count;
+    const bool child_rows = dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM;
+    const std::uint32_t parent_local = child_rows ? row / static_cast<std::uint32_t>(MOVE_COUNT) : row;
+    const std::uint32_t move = child_rows ? row % static_cast<std::uint32_t>(MOVE_COUNT) : 0U;
+    const std::uint32_t row_count = b_micro * (child_rows ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U);
+    const bool row_valid = row < row_count && parent_local < count_value;
+    __shared__ std::uint8_t state_shared[STATE_STORAGE_LEN];
+    if (row_valid) {
+        const std::uint64_t parent_idx = *parent_base + parent_local;
+        for (std::uint32_t pos = threadIdx.x; pos < STATE_LEN; pos += blockDim.x) {
+            state_shared[pos] = current_frontier_states[parent_idx].v[pos];
+        }
+    }
+    __syncthreads();
+    if (!row_valid || h >= dims.hidden1) {
+        return;
+    }
+
+    stream1_accumulate_folded_row(state_shared, generators, input_weight, input_bias,
+                                 hidden1, dims, row, h, move, child_rows);
+}
+
+// Aligned physical rows are multiples of four shared bank words.
+// One extra word rotates successive parents across the banks.
+constexpr std::uint32_t folded_parent_stride = STATE_STORAGE_LEN + sizeof(std::uint32_t);
+
+__global__ void stream1_folded_input_packed_kernel(
+    FrontierStateView current_frontier_states,
+    const std::uint64_t* __restrict__ parent_base,
+    const std::uint32_t* __restrict__ count,
+    const std::uint8_t* __restrict__ generators,
+    const half* __restrict__ input_weight,
+    const half* __restrict__ input_bias,
+    half* __restrict__ hidden1,
+    Stream1NetworkDims dims,
+    std::uint32_t b_micro) {
+    extern __shared__ __align__(4) std::uint8_t staged[];
+    const std::uint32_t rows = blockDim.y;
+    const std::uint32_t first = blockIdx.x * rows;
+    const std::uint32_t lane = threadIdx.y * blockDim.x + threadIdx.x;
+    const bool child_rows = dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM;
+    const std::uint32_t moves = child_rows ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U;
+    const std::uint32_t first_parent = first / moves;
+    const std::uint32_t count_value = min(b_micro, *count);
+    if (first_parent >= count_value) return;  // Uniform for the whole CTA.
+    const std::uint32_t live = min(rows, count_value * moves - first);
+    const std::uint32_t parents = (first + live - 1U) / moves - first_parent + 1U;
+    const std::uint64_t base = *parent_base + first_parent;
+    // Only live logical parents are mapped. An incomplete last row group
+    // also helps stage the input before it leaves at the one block barrier.
+    for (std::uint32_t i = lane; i < parents * STATE_LEN; i += folded_input_threads) {
+        const std::uint32_t parent = i / STATE_LEN;
+        const std::uint32_t pos = i % STATE_LEN;
+        staged[parent * folded_parent_stride + pos] = current_frontier_states[base + parent].v[pos];
+    }
+    __syncthreads();
+    const std::uint32_t h = threadIdx.x * folded_values_per_lane;
+    if (threadIdx.y >= live || h >= dims.hidden1) return;
+    const std::uint32_t row = first + threadIdx.y;
+    const std::uint32_t offset = (row / moves - first_parent) * folded_parent_stride;
+    stream1_accumulate_folded_row(staged + offset, generators, input_weight, input_bias,
+                                 hidden1, dims, row, h, row % moves, child_rows);
 }
 
 __global__ void stream1_bias_relu_kernel(
@@ -580,6 +636,46 @@ void stream1_inference_custom_cuda(
         b_micro);
 }
 
+void stream1_load_packed_projection() {
+    cudaFuncAttributes attributes{};
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, stream1_folded_input_packed_kernel));
+}
+
+void stream1_project_input_cuda(
+    const State128* current_frontier_states,
+    const std::uint64_t* parent_base,
+    const std::uint32_t* count,
+    const std::uint8_t* generators,
+    const Stream1NetworkView& network,
+    half* projected,
+    std::uint32_t b_micro,
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical) {
+    const std::uint32_t inference_rows = b_micro * (
+        network.dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM
+            ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U);
+    const auto rows = folded_rows_per_block(network.dims.hidden1, network.pack_folded_rows);
+    const FrontierStateView frontier{current_frontier_states, frontier_logical_to_physical};
+    if (rows > 1U) {
+        const auto moves = network.dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM
+            ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U;
+        // From an arbitrary starting offset at most ceil((R-1)/moves)+1
+        // consecutive parents contribute to R rows.
+        const auto slots = 1U + (rows - 1U + moves - 1U) / moves;
+        const dim3 block(folded_input_threads / rows, rows);
+        const auto blocks = inference_rows / rows + (inference_rows % rows != 0U);
+        stream1_folded_input_packed_kernel<<<blocks, block, slots * folded_parent_stride, stream>>>(
+            frontier, parent_base, count, generators, network.input_weight,
+            network.input_bias, projected, network.dims, b_micro);
+    } else {
+        const dim3 input_block(folded_input_threads);
+        const dim3 input_grid(inference_rows, (network.dims.hidden1 + input_block.x * 4U - 1U) / (input_block.x * 4U));
+        stream1_folded_input_half4_tiled_kernel<<<input_grid, input_block, 0, stream>>>(
+            frontier, parent_base, count, generators, network.input_weight,
+            network.input_bias, projected, network.dims, b_micro);
+    }
+}
+
 void stream1_inference_cutlass_cuda(
     const State128* current_frontier_states,
     const std::uint64_t* parent_base,
@@ -613,18 +709,8 @@ void stream1_inference_cutlass_cuda(
         }
     }
 #if BEAM_HAS_CUTLASS
-    const dim3 input_block(128);
-    const dim3 input_grid(inference_rows, (network.dims.hidden1 + input_block.x * 4U - 1U) / (input_block.x * 4U));
-    stream1_folded_input_half4_tiled_kernel<<<input_grid, input_block, 0, stream>>>(
-        FrontierStateView{current_frontier_states, frontier_logical_to_physical},
-        parent_base,
-        count,
-        generators,
-        network.input_weight,
-        network.input_bias,
-        scratch.hidden1,
-        network.dims,
-        b_micro);
+    stream1_project_input_cuda(current_frontier_states, parent_base, count, generators,
+                               network, scratch.hidden1, b_micro, stream, frontier_logical_to_physical);
     if (network.dims.normalization == STREAM1_NORM_LAYERNORM) {
         stream1_layernorm_relu_kernel<<<inference_rows, 256, 256 * sizeof(float), stream>>>(
             scratch.hidden1,

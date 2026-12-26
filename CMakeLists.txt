@@ -245,6 +245,10 @@ set_target_properties(threshold_bank_union_cuda_tests PROPERTIES CUDA_STANDARD 1
 target_link_libraries(stream2_cuda_tests PRIVATE beam_cuda)
 set_target_properties(stream2_cuda_tests PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${BEAM_CUDA_ARCHITECTURES}")
 
+add_executable(stream1_folded_rows_cuda_tests EXCLUDE_FROM_ALL tests/stream1_folded_rows_cuda_tests.cu)
+target_link_libraries(stream1_folded_rows_cuda_tests PRIVATE beam_cuda)
+set_target_properties(stream1_folded_rows_cuda_tests PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${BEAM_CUDA_ARCHITECTURES}")
+
 add_executable(stream1_cuda_tests tests/stream1_cuda_tests.cu)
 target_link_libraries(stream1_cuda_tests PRIVATE beam_cuda)
 set_target_properties(stream1_cuda_tests PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${BEAM_CUDA_ARCHITECTURES}")

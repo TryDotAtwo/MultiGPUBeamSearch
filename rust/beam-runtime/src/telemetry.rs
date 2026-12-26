@@ -12,7 +12,7 @@ use std::{
 pub struct Row {
     pub index: u32,
     pub uuid: String,
-    pub temperature: i32,
+    pub temperature: f64,
     pub throttled: bool,
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -57,8 +57,10 @@ pub fn parse(text: &str) -> Result<Vec<Row>> {
             .parse()
             .map_err(|_| Error::Message("invalid GPU telemetry index".into()))?;
         let temperature = fields[2]
-            .parse()
-            .map_err(|_| Error::Message("invalid GPU telemetry temperature".into()))?;
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| Error::Message("invalid GPU telemetry temperature".into()))?;
         if fields[1].is_empty() || !seen.insert(index) {
             return Err(Error::Message("missing or duplicate GPU telemetry".into()));
         }
