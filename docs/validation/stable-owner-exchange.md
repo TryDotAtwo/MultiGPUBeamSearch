@@ -275,3 +275,57 @@ the shared slot. The recorded widths are working maxima in that planner's
 search space, with its native free-memory reserve. They do not predict the
 capacity of a resident neural model. The peak sensor polled both devices
 every 20 ms. It can miss short-lived allocations.
+
+### Sharing storage with retired survivor banks
+
+The native default lets phase 3 overwrite retired A/B records.
+`BEAM_REUSE_RETIRED_SURVIVORS=0` selects a disjoint native control.
+Let E be expansion scratch excluding survivor banks, U the union scratch,
+S the exact-selection extent, M the materialization extent and A the bytes
+of records safe to overlap. After alignment, the first bank begins at
+max(E, U, S, M − A). The alias is bounded by the actual record array.
+The selection stream completes its final read before materialization
+writes. The reset still owns counts, thresholds and histograms after
+the banks. Pre-selection gather and reconstruction keep their own prefix.
+For a single frontier only the two temporary uint32 arrays per slot are
+credited. See the [native planner](../../cuda/static_memory.cu) and
+[measurement procedure](../../tools/benchmark_survivor_reuse.py).
+
+Each test planned all four combinations at the same GPU budget of
+11,470,241,792 bytes per rank. The disjoint widths matched the earlier
+physical tests. The two new ceilings per graph were grown and measured
+in this comparison. Each output rank owned exactly K/2 full states.
+
+| Graph and storage | Disjoint K | Reused K | Added width | Bytes shared per rank at new K | Full layer at new K, s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Cube555](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51960647718), two frontiers | 45,993,984 | 54,816,768 | 19.18% | 2,192,769,024 | 101.726 |
+| Cube555, one frontier | 64,696,320 | 66,191,360 | 2.31% | 264,765,440 | 121.900 |
+| [LRX](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51961312513), two frontiers | 52,838,400 | 64,819,200 | 22.67% | 2,592,866,304 | 12.1913 |
+| LRX, one frontier | 71,208,960 | 73,031,680 | 2.56% | 292,126,720 | 13.5796 |
+
+Together, one frontier and the safe A/B overlap raised the working ceiling
+by **43.91% on Cube555** and **38.22% on LRX** over disjoint two-buffer
+storage. The effects do not add. Once a full state slab disappears, the
+room for additional reuse is much smaller. At each maximum the peak was
+11.27 GiB per GPU to two decimals, including the existing device footprint.
+
+For correctness, the separate Cube555 trace at K = 2,097,152 compared all
+ordered state bytes and padding at ten depths for each layout against
+its own disjoint control. Actual overlap was 84,768,992 and 8,388,608
+bytes per rank, respectively. Both ordered comparisons passed. At maximum
+width and on LRX the checks cover capacity and complete rank populations.
+The equal-width traces are diagnostic builds, so the new alias has no
+matched release timing claim here.
+
+[Admission and measured layer table](../../test_results/owner-exchange-20261226/retired.jsonl) ·
+[Cube555 comparison](../../test_results/owner-exchange-20261226/retired-cube-report.json) ·
+[LRX comparison](../../test_results/owner-exchange-20261226/retired-lrx-report.json)
+
+### Scope and cost
+
+The [Vast account reconciliation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51963146271)
+found no active campaign leases and no pending charges for the twenty
+instances. Total attributed spend was USD 0.947, including USD 0.607 for
+compute, USD 0.093 for storage and USD 0.247 for transfers. All measured
+dual-rank runs used two physical RTX 3060s on one host. The CPU coverage
+of larger logical rank counts does not establish multi-node performance.

@@ -1,3 +1,7 @@
+## 2026-12-26 - Publish retired survivor and selector evidence
+
+- Publish the Cube555 and LRX maximum-width comparisons, the equal-width Cube555 byte checks and the earlier ensemble calibration. Separate actual GPU runs from hosted control-path tests. Link the public tables, workload model and limits in both validation notes.
+
 ## 2026-12-26 - Bound the cost of a stalled optional measurement
 
 - Respect the user deadline on every rank. Limit a component transaction to its predicted gross value after contingent full measurements. For a full cohort, cover every priced scenario and limit further overruns to the gross benefit. Restore the outer budget after timeout and stop all launched processes.

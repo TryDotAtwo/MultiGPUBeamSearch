@@ -1,0 +1,365 @@
+{
+  "correctness": [],
+  "graph": "LRX on S120, reversed permutation",
+  "modes": [
+    {
+      "memory_width": 52838400,
+      "plans": [
+        {
+          "BEAM_WIDTH_ALIGNMENT": 4096,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 52838400,
+          "LOCAL_RANK": 0,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 16512000,
+          "SHARD_COUNT": 2,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 16512000,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469562734,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 26419200,
+          "gpu_budget_bytes": 11470241792,
+          "reuse_retired_survivors": 0,
+          "single_frontier": 0,
+          "survivor_overlap_bytes": 0
+        },
+        {
+          "BEAM_WIDTH_ALIGNMENT": 4096,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 52838400,
+          "LOCAL_RANK": 1,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 16512000,
+          "SHARD_COUNT": 2,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 16512000,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469562734,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 26419200,
+          "gpu_budget_bytes": 11470241792,
+          "reuse_retired_survivors": 0,
+          "single_frontier": 0,
+          "survivor_overlap_bytes": 0
+        }
+      ],
+      "profile": {
+        "BEAM_B_MICRO": "8192",
+        "BEAM_SHARD_COUNT": "2",
+        "BEAM_STREAM3_RING_SLOTS": "2",
+        "BEAM_STREAM4_ACTIVE_SORT_SLOTS": "1",
+        "BEAM_STREAM4_BATCH_CANDIDATES": "16512000"
+      },
+      "retired": 0,
+      "search_complete": true,
+      "single": 0,
+      "working_width": 52838400
+    },
+    {
+      "measured": {
+        "elapsed_seconds": 47.363563670776784,
+        "full_layer_seconds": 12.1913,
+        "ranks": [
+          {
+            "current_frontier_bytes": 4148428800,
+            "depth": 29,
+            "exchange_slots": 1,
+            "materialize_bytes": 7300528640,
+            "next_frontier_size": 32409600,
+            "overlap_bytes": 2592866304,
+            "parents": 32409600,
+            "rank": 0,
+            "receive_slot_candidates": 16380,
+            "scratch_bytes": 7320189696,
+            "seconds": 12.1913,
+            "send_slot_candidates": 16380,
+            "static_bytes": 11468659712
+          },
+          {
+            "current_frontier_bytes": 4148428800,
+            "depth": 29,
+            "exchange_slots": 1,
+            "materialize_bytes": 7300528640,
+            "next_frontier_size": 32409600,
+            "overlap_bytes": 2592866304,
+            "parents": 32409600,
+            "rank": 1,
+            "receive_slot_candidates": 16380,
+            "scratch_bytes": 7320189696,
+            "seconds": 12.1913,
+            "send_slot_candidates": 16380,
+            "static_bytes": 11468659712
+          }
+        ],
+        "vram": {
+          "idle_used_bytes": [
+            400556032,
+            400556032
+          ],
+          "interval_seconds": 0.02,
+          "peak_used_bytes": [
+            12105940992,
+            12105940992
+          ],
+          "samples": 2332,
+          "scope": "device used memory sampled over the complete native search"
+        },
+        "width": 64819200
+      },
+      "memory_width": 64819200,
+      "plans": [
+        {
+          "BEAM_WIDTH_ALIGNMENT": 6144,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 64819200,
+          "LOCAL_RANK": 0,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 13504512,
+          "SHARD_COUNT": 3,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 13504512,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469562734,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 32409600,
+          "gpu_budget_bytes": 11470241792,
+          "reuse_retired_survivors": 1,
+          "single_frontier": 0,
+          "survivor_overlap_bytes": 2592866304
+        },
+        {
+          "BEAM_WIDTH_ALIGNMENT": 6144,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 64819200,
+          "LOCAL_RANK": 1,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 13504512,
+          "SHARD_COUNT": 3,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 13504512,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469562734,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 32409600,
+          "gpu_budget_bytes": 11470241792,
+          "reuse_retired_survivors": 1,
+          "single_frontier": 0,
+          "survivor_overlap_bytes": 2592866304
+        }
+      ],
+      "profile": {
+        "BEAM_B_MICRO": "8192",
+        "BEAM_SHARD_COUNT": "3",
+        "BEAM_STREAM3_RING_SLOTS": "2",
+        "BEAM_STREAM4_ACTIVE_SORT_SLOTS": "1",
+        "BEAM_STREAM4_BATCH_CANDIDATES": "13504512"
+      },
+      "retired": 1,
+      "search_complete": true,
+      "single": 0,
+      "working_width": 64819200
+    },
+    {
+      "memory_width": 71208960,
+      "plans": [
+        {
+          "BEAM_WIDTH_ALIGNMENT": 10240,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 71208960,
+          "LOCAL_RANK": 0,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 8901632,
+          "SHARD_COUNT": 5,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 8901632,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469154158,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 35604480,
+          "gpu_budget_bytes": 11470241792,
+          "reuse_retired_survivors": 0,
+          "single_frontier": 1,
+          "survivor_overlap_bytes": 0
+        },
+        {
+          "BEAM_WIDTH_ALIGNMENT": 10240,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 71208960,
+          "LOCAL_RANK": 1,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 8901632,
+          "SHARD_COUNT": 5,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 8901632,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469154158,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 35604480,
+          "gpu_budget_bytes": 11470241792,
+          "reuse_retired_survivors": 0,
+          "single_frontier": 1,
+          "survivor_overlap_bytes": 0
+        }
+      ],
+      "profile": {
+        "BEAM_B_MICRO": "8192",
+        "BEAM_SHARD_COUNT": "5",
+        "BEAM_STREAM3_RING_SLOTS": "2",
+        "BEAM_STREAM4_ACTIVE_SORT_SLOTS": "1",
+        "BEAM_STREAM4_BATCH_CANDIDATES": "8901632"
+      },
+      "retired": 0,
+      "search_complete": true,
+      "single": 1,
+      "working_width": 71208960
+    },
+    {
+      "measured": {
+        "elapsed_seconds": 50.892041482031345,
+        "full_layer_seconds": 13.5796,
+        "ranks": [
+          {
+            "current_frontier_bytes": 4674027520,
+            "depth": 29,
+            "exchange_slots": 1,
+            "materialize_bytes": 3842768896,
+            "next_frontier_size": 36515840,
+            "overlap_bytes": 292126720,
+            "parents": 36515840,
+            "rank": 0,
+            "receive_slot_candidates": 16380,
+            "scratch_bytes": 6501400832,
+            "seconds": 13.5794,
+            "send_slot_candidates": 16380,
+            "static_bytes": 11467596288
+          },
+          {
+            "current_frontier_bytes": 4674027520,
+            "depth": 29,
+            "exchange_slots": 1,
+            "materialize_bytes": 3842768896,
+            "next_frontier_size": 36515840,
+            "overlap_bytes": 292126720,
+            "parents": 36515840,
+            "rank": 1,
+            "receive_slot_candidates": 16380,
+            "scratch_bytes": 6501400832,
+            "seconds": 13.5796,
+            "send_slot_candidates": 16380,
+            "static_bytes": 11467596288
+          }
+        ],
+        "vram": {
+          "idle_used_bytes": [
+            400556032,
+            400556032
+          ],
+          "interval_seconds": 0.02,
+          "peak_used_bytes": [
+            12105940992,
+            12105940992
+          ],
+          "samples": 2510,
+          "scope": "device used memory sampled over the complete native search"
+        },
+        "width": 73031680
+      },
+      "memory_width": 73031680,
+      "plans": [
+        {
+          "BEAM_WIDTH_ALIGNMENT": 10240,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 73031680,
+          "LOCAL_RANK": 0,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 9128960,
+          "SHARD_COUNT": 5,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 9128960,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11468499310,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 36515840,
+          "gpu_budget_bytes": 11470241792,
+          "reuse_retired_survivors": 1,
+          "single_frontier": 1,
+          "survivor_overlap_bytes": 292126720
+        },
+        {
+          "BEAM_WIDTH_ALIGNMENT": 10240,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 73031680,
+          "LOCAL_RANK": 1,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 9128960,
+          "SHARD_COUNT": 5,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 9128960,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11468499310,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 36515840,
+          "gpu_budget_bytes": 11470241792,
+          "reuse_retired_survivors": 1,
+          "single_frontier": 1,
+          "survivor_overlap_bytes": 292126720
+        }
+      ],
+      "profile": {
+        "BEAM_B_MICRO": "8192",
+        "BEAM_SHARD_COUNT": "5",
+        "BEAM_STREAM3_RING_SLOTS": "2",
+        "BEAM_STREAM4_ACTIVE_SORT_SLOTS": "1",
+        "BEAM_STREAM4_BATCH_CANDIDATES": "9128960"
+      },
+      "retired": 1,
+      "search_complete": true,
+      "single": 1,
+      "working_width": 73031680
+    }
+  ],
+  "scope": "Hamming with compact wire and birth placement. Four capacity plans, grow the two new maxima.",
+  "source_sha": "f08d6ba374a3939aa135e3ea538e3b7ad652cc55",
+  "status": "passed"
+}

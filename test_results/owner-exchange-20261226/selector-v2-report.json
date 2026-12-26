@@ -1,0 +1,318 @@
+{
+  "calibration_seconds": 127.76778066999395,
+  "depth": 64,
+  "full_grid_complete": false,
+  "graph": "Cube555 1020, transformer 0.8 + residual MLP 0.2",
+  "inference_seconds": 85.64690419100225,
+  "owner_stop": "insufficient time or remaining full steps",
+  "owner_winner": "baseline",
+  "search": {
+    "completed": 64,
+    "full_depths": [
+      [
+        4,
+        4.8948
+      ],
+      [
+        5,
+        4.90337
+      ],
+      [
+        6,
+        4.89812
+      ],
+      [
+        7,
+        4.90351
+      ],
+      [
+        8,
+        4.90421
+      ],
+      [
+        9,
+        4.90549
+      ],
+      [
+        10,
+        4.90608
+      ],
+      [
+        11,
+        4.91119
+      ],
+      [
+        12,
+        4.91723
+      ],
+      [
+        13,
+        4.91989
+      ],
+      [
+        14,
+        4.9188
+      ],
+      [
+        15,
+        4.91852
+      ],
+      [
+        16,
+        4.92315
+      ],
+      [
+        17,
+        4.92329
+      ],
+      [
+        18,
+        4.92803
+      ],
+      [
+        19,
+        4.92303
+      ],
+      [
+        20,
+        4.92489
+      ],
+      [
+        21,
+        4.92767
+      ],
+      [
+        22,
+        4.9238
+      ],
+      [
+        23,
+        4.92573
+      ],
+      [
+        24,
+        4.92518
+      ],
+      [
+        25,
+        4.925
+      ],
+      [
+        26,
+        4.92816
+      ],
+      [
+        27,
+        4.92592
+      ],
+      [
+        28,
+        4.92998
+      ],
+      [
+        29,
+        4.92869
+      ],
+      [
+        30,
+        4.92898
+      ],
+      [
+        31,
+        4.92725
+      ],
+      [
+        32,
+        4.92815
+      ],
+      [
+        33,
+        4.92776
+      ],
+      [
+        34,
+        4.92898
+      ],
+      [
+        35,
+        4.92723
+      ],
+      [
+        36,
+        4.92803
+      ],
+      [
+        37,
+        4.92947
+      ],
+      [
+        38,
+        4.93002
+      ],
+      [
+        39,
+        4.92784
+      ],
+      [
+        40,
+        4.92855
+      ],
+      [
+        41,
+        4.92206
+      ],
+      [
+        42,
+        4.92866
+      ],
+      [
+        43,
+        4.92951
+      ],
+      [
+        44,
+        4.92903
+      ],
+      [
+        45,
+        4.92978
+      ],
+      [
+        46,
+        4.92937
+      ],
+      [
+        47,
+        4.92628
+      ],
+      [
+        48,
+        4.92893
+      ],
+      [
+        49,
+        4.92761
+      ],
+      [
+        50,
+        4.92624
+      ],
+      [
+        51,
+        4.92408
+      ],
+      [
+        52,
+        4.92168
+      ],
+      [
+        53,
+        4.92301
+      ],
+      [
+        54,
+        4.9241
+      ],
+      [
+        55,
+        4.92556
+      ],
+      [
+        56,
+        4.92503
+      ],
+      [
+        57,
+        4.92574
+      ],
+      [
+        58,
+        4.92323
+      ],
+      [
+        59,
+        4.92594
+      ],
+      [
+        60,
+        4.92659
+      ],
+      [
+        61,
+        4.92534
+      ],
+      [
+        62,
+        4.92668
+      ],
+      [
+        63,
+        4.92296
+      ]
+    ],
+    "geometry": {
+      "B_MICRO": 8192,
+      "RING_COUNT": 1,
+      "SHARD_COUNT": 8,
+      "STREAM3_OWNER_TILED": 0,
+      "STREAM3_RING_SLOTS": 1,
+      "STREAM4_ACTIVE_SORT_SLOTS": 4,
+      "STREAM4_BATCH_CANDIDATES": 65536,
+      "STREAM5_SHARED_SLOT": 0
+    },
+    "median_full_seconds": 4.9257349999999995
+  },
+  "search_status": "not_found_within_budget",
+  "selected": "baseline",
+  "selector": {
+    "decisions": [
+      {
+        "candidates": [
+          {
+            "break_even_full_steps": null,
+            "expected_probe_seconds": 35.84185704060997,
+            "expected_saving_per_step": 0,
+            "fits": true,
+            "max_scenario_seconds": 36.259446351196445,
+            "name": "coarse-shards-1",
+            "net_seconds_at_limit": -35.84185704060997
+          }
+        ],
+        "leader": "baseline",
+        "probe": null,
+        "remaining_seconds": 561.2406335249834
+      }
+    ],
+    "directions": [
+      -1,
+      0,
+      1
+    ],
+    "full_step_limit": 60,
+    "observations": [
+      {
+        "launches": 6,
+        "name": "baseline",
+        "observed_direction": null,
+        "posterior": [
+          0.3333333333333333,
+          0.3333333333333333,
+          0.3333333333333333
+        ],
+        "seconds": 4.89887,
+        "wall_seconds": 35.839888885995606
+      }
+    ],
+    "policy": "bayesian-full-step-v2",
+    "prior": [
+      0.3333333333333333,
+      0.3333333333333333,
+      0.3333333333333333
+    ],
+    "stop_reason": "no_profitable_probe"
+  },
+  "source_sha": "46c4ac52ed004ef789b22c37d1c886a91c71796b",
+  "status": "passed",
+  "wall_after_build": 429.68081798098865,
+  "width": 65536
+}

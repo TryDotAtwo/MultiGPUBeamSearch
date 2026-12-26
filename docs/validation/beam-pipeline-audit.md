@@ -3,7 +3,9 @@
 Scope is the permutation search on MultiGPUBeamSearch main at `dfa62e9d`, the
 CayleyPy native entry point and its active CUDA code. The Rust migration branch,
 the separate single-frontier branch and custom CNOT scoring have separate
-execution paths. Conclusions here concern the indicated paths on main.
+execution paths. The original audit below concerns those paths on main. The follow-up
+[transport and storage measurements](stable-owner-exchange.md) cover the
+integrated changes and their limits.
 
 ## From an instruction to the collective
 
@@ -57,6 +59,12 @@ GPU evidence on memory transactions, active warps and complete layer time.
 
 ## Plugin audit
 
+The versions in the findings below describe the initial review. The
+follow-up uses Beam Search 0.1.26 and GPU Engineering 0.1.33. Their
+measurement rules distinguish maximum possible work from expected
+remaining work. The BFS maintainer reported the 0.1.12 update. The
+decision model and evidence below apply these rules to the beam path.
+
 BFS 0.1.11 was enabled and readable. Its identity rules distinguish a lookup
 key from a proof of state equality. Beam Search 0.1.24 covers warp ownership,
 thresholds, prefix collisions, replay and bounded storage. The following gaps
@@ -89,19 +97,20 @@ measurement only if its information can repay its cost. BFS exhaustion and a
 bound on the entire domain are unsuitable for a beam with repeated states.
 
 The [selector](../../integrations/cayleypy_native/multigpubeamsearch/bayesian_selector.py)
-operates after native admission and component screening. It schedules optional
-full-step comparisons at the coarse and refinement stages. Its model is a
-one-probe approximation with explicit assumptions.
+works with the [component scheduler](../../integrations/cayleypy_native/multigpubeamsearch/component_purchase.py).
+The Python adapter prices a new component observation before launching it
+and then prices a full step conditional on the actual result. Both stages
+share the exposed workload forecast.
 
 1. For one root, d moves, width K and remaining forward depth D, at most
    H = max(0, D − ceil(log_d K)) steps can start full for d > 1. The code uses
    integer growth, including K = 1 and single-move cases. Deduplication and early
    success may reduce H. This is an optimistic horizon for one request.
-2. Version 2 uses one observation per valid comparison of cohorts at the same
+2. The directional model uses one observation per valid comparison of cohorts at the same
    K and rank count. For a nonzero log component-work ratio x, classify the
    measured full-step difference against the baseline as reversed, unresolved
-   or aligned. A directional result requires the same separated intervals and
-   improvement margin as the runner selector. Tied component work gives no
+   or aligned. A directional result requires the same separated intervals
+   as the runner selector. Tied component work gives no
    direction. A rejected or throttled cohort gives no update.
 3. For the categorical probabilities p, the determinant of the multinomial
    Fisher information in two free coordinates is 1/(p₁ p₂ p₃). The Jeffreys
@@ -121,17 +130,150 @@ one-probe approximation with explicit assumptions.
    observed excess of elapsed wall time over these steps. Do not clip a
    fourfold service change to a twofold cost. Require the largest scenario
    to fit the remaining time. Record the break-even number of full steps and
-   the net seconds at H. Select the largest positive opportunity and update
-   after it runs. The deadline is enforced by the launcher.
+   the net seconds at H as diagnostics. Only a positive forecast of net
+   savings can buy the next pilot. The launcher enforces the deadline.
 6. Only accepted slowest-rank measurements can replace the current runner.
    Unfinished grids stay out of the completed-search cache. Cache identity
    includes the policy version. Counts, K, scores, placement and history
-   remain fixed within a comparison. Early solutions reduce actual return.
+   remain fixed within a comparison.
+
+### Version 3 and the remaining workload
+
+At entry, read the aggregate of earlier terminal calls for the same problem,
+initial state, scorer, binary, devices, K, depth and stopping options.
+After parsing the terminal result and validating the actual width, increment
+the aggregate once. A depth earns credit only when every worker published its
+completion and the summed input was K. A solution found before publication
+can legitimately leave one final start without a completion. Missing ranks,
+holes, failed launches and incomplete cohorts give no new observation.
+The cache stores a key digest and three counters, with an empty-history
+fallback when it is absent or busy.
+
+Let n count eligible requests, r count those with at least one complete full
+layer and S sum all such layers. A Bernoulli Jeffreys prior for reaching any
+full step gives (r + ½)/(n + 1). Given that event, the Bayesian bootstrap
+mean duration of the positive observations is S/r. Their product estimates
+useful remaining steps. A history containing only zeroes earns zero credit.
+With no observations the forecast is unknown and the reference is retained.
+H can disqualify an impossible purchase. It cannot buy one.
+
+Given the measured incumbent, predict a challenger band using the largest
+observed upper-endpoint to median ratio on this request. Pool outcomes into
+those with a separated interval and those that retain the incumbent. Only
+the former can contribute, at the gap between the incumbent's lower endpoint
+and the projected upper endpoint. Multiply the scenario-weighted gap by
+the work forecast and subtract the entire expected wall cost. In particular,
+a cheap component with a projected difference hidden by timing noise has
+zero credited gain. The same rule prices owner alternatives in a separate
+family. A pass over the measured affected service (Stream 3 or transfer)
+sets a sensitivity scale for worsening, masking and reciprocal improvement.
+No improvement of an unmeasured implementation is recorded as a result.
+
+An actual switch still needs a complete admitted cohort and non-overlapping
+timing intervals. The policy has no additional fixed 2% or 5% improvement
+margin. An explicit comparison argument can add a caller's own margin. The
+new PyO3 module advertises this rule. Python uses its compatible implementation
+when paired with an older wheel.
+
+This model assumes comparable future durations given a positive result and
+comparable relative timing dispersion within the current run. It is a one-step
+decision model. It does not establish an optimum across future roots, new
+hardware or changes in numerical behavior. Optional measurement and the
+mandatory reference are priced separately.
+
+### Paying for component observations
+
+The [public adapter](../../integrations/cayleypy_native/multigpubeamsearch/pipeline_autotune.py)
+first obtains a reference on the requested beam. It keeps the inference
+batch fixed. It derives distinct candidate settings from native bounds,
+alignment, local work, the admitted layout, SM count, L2 size and measured
+service demand. The named memory lower bound can rule out a configuration.
+Only native all-rank admission can approve one. The pool is a finite
+coarse-to-fine exploration, without a claim of exhaustive optimality.
+Labels and the isolated downstream-to-inference time ratio do not prune
+that pool. There is no preset number of trials.
+
+Before each optional measurement, predict three possible component times
+from the measured center. One scales each service by job counts, one keeps
+the observed center unchanged, and one scales by item volume at the
+proposed capacity. The service calculation keeps the same inference
+contribution in every case. Update the categorical Jeffreys weights once
+per valid observation by the nearest log time. A tie between the nearest
+models supplies no update. These are transfer hypotheses for planning.
+
+In full-step mode let V(s) be the net expected seconds saved by a full pilot
+after seeing service time s. The credit for seeing s is zero if the pilot
+cannot fit or cannot repay its own cost. Otherwise the credit is V(s).
+Average these credits using the three predictive weights and subtract the
+component transaction cost. Component-only mode uses the separated
+downstream service reduction directly, in its own proxy units. It never
+claims a faster full search.
+
+The initial cost includes measured all-rank startup, admission, component
+service and teardown. Subsequent decisions use the largest observed
+transaction time in this calibration. This empirical allowance can
+overestimate cheap geometries and underestimate the first costly one.
+The launcher enforces the caller's remaining budget. A component
+transaction can use at most its expected gross credit after contingent
+trials. A full trial gets the greater of the largest priced scenario and
+the gross benefit before measurement costs, subject to the same user
+deadline. This permits all modeled outcomes and limits any further
+overrun to the estimated break-even value. Admission and execution share a
+clock for each owner comparison. A timeout discards the partial observation,
+stops the workers and restores the outer deadline.
+
+The component measurement with the largest positive net value is taken.
+Before a full benchmark the planner releases its allocations. The actual
+component result can cancel the proposed full benchmark. Only a measured
+winner can reach the search. A partially compared set stays out of the
+completed-profile cache.
+
+This change covers the Python adapter with the exact-capacity protocol.
+The separate Rust command-line candidate generator has its own policy.
+The Rust timing and cache checks cited below concern interval separation.
+
+### Observed GPU search and control-path validation
+
+The [version 2 GPU run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51959426836)
+used the public adapter with a trained transformer and residual MLP ensemble
+on two RTX 3060s. It completed 64 depths, 60 full, at K = 65,536. No solution
+was found in the depth budget. The baseline reached both workers, with
+a 4.925735 s median full layer. The post-build call took 429.681 s including
+127.768 s calibration, of which 85.647 s was inference calibration. The
+reference cohort took 35.840 s. A proposed one-shard cohort was priced at
+35.842 s and skipped. There was no second observation or measured speedup.
+
+Under the recorded reciprocal/flat/proportional scenarios, the largest
+time ratio implied by the price and upper cost is about 1.01427. Even a
+perfect choice in the favorable scenario could recover only about 4.14 s
+over H = 60 steps. This bound uses the information available at purchase time.
+The final count of 60 full steps was observed only after execution.
+
+The [version 3 public call test](../../integrations/cayleypy_native/tests/test_bayesian_selector.py)
+compares the same H after different earlier terminal results. At H = 127
+the cold call abstains. One earlier early solve yields zero credit. One
+earlier 127-layer execution forecasts 95.25 layers and the measured winner
+reaches the worker. A separate test has a positive net value at H but a
+negative net value at expected exposure. Version 3 has CPU integration
+evidence. The preceding GPU timing belongs to version 2.
+
+Hosted checks covered [64 adapter and PyO3 cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51963671491),
+[12 Rust cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51964042597)
+and [66 adapter cases including component pricing](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51965248392).
+The sets overlap. The [first public integration run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51970150917)
+also showed that the general deadline alone let one stuck trial consume all
+the remaining time. The [revised public integration cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51970755526)
+exercise both a binding trial allowance and a binding outer deadline. The
+real Python scheduler obtains the same alternative under three simulated
+conditions. A prior early exit and an expensive rank startup each suppress its
+admission. With positive exposure and affordable startup the component owner
+opens and closes once, the measured full-step winner reaches dispatch, and
+CayleyPy replays the path. These cases use a simulated native process.
 
 ### Earlier control-path evidence
 
 The [hosted CPU run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51936553549)
-for version 1 passed 27 tests including the PyO3 receipt validator. In the [public API fixture](../../integrations/cayleypy_native/tests/test_bayesian_selector.py),
+for version 1 passed 27 tests including the PyO3 receipt validator. In the original public API fixture,
 K = 16, d = 3 and touch radius 2 gave H = 0 at depth 5 and H = 127 at depth
 132. Only the second call measured the challenger. The selected environment
 reached the runner boundary and CayleyPy replayed the returned path in both
