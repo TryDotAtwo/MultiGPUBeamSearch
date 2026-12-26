@@ -1,0 +1,22 @@
+name: Restore the missing source header on the running guest
+on:
+  push:
+    branches: [codex/owner-header-repair]
+permissions:
+  contents: read
+jobs:
+  status:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        owned: ["51945089902:68112430"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure staging rate
+        env:
+          EXPECTED: ${{ matrix.owned }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 -u tools/owner_status.py
