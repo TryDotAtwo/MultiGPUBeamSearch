@@ -1,0 +1,18 @@
+name: Locate pricing decisions in the public beam adapter
+on:
+  push:
+    branches: [codex/selector-exposure-calls]
+permissions:
+  contents: read
+jobs:
+  usage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Identify production thresholds and comparison contracts
+        run: |
+          git grep -nEi 'MIN_IMPROVEMENT|min_improvement|0?\.02([^0-9]|$)|0?\.98([^0-9]|$)|full_step_limit|FullStepSelector|material.gain|calibration_stats|_MIN_GAIN' -- 'integrations/cayleypy_native/*.py' 'rust/*.rs' 'native/*.rs' 'ARCHITECTURE_NEED.md' | cut -c1-225 | sed 's/^/BIND /'
+          git grep -nE 'full_depths|calibration_saturated_steps|native_forward_depth_limit|forward_depth_limit|rank_frontier_counts' -- 'integrations/cayleypy_native/multigpubeamsearch/*.py'|cut -c1-225 |sed 's/^/CALL /'
