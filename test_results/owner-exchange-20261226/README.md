@@ -30,9 +30,31 @@ pool limit used in both arms.
 - `retired.jsonl` compares disjoint storage with reuse after exact selection. Rows with `measured=false` give the same run's control admission. Their physical counterparts are in `frontiers.jsonl`. The other rows include the full natural layer at each new working ceiling.
 - `selector.jsonl` contains the version 2 on-device calibration observations and the separate actual full-depth median. [The selector report](../../docs/validation/beam-pipeline-audit.md) distinguishes these measurements from the subsequent CPU tests of component pricing and expected work.
 
+## Folded inputs, hashing and working width
+
+[Methods and interpretation](../../docs/validation/beam-pipeline-audit.md)
+cover the native computation, profile selection, comparisons and recovery.
+
+- `projection` and `hash` each contain both arms of a separate paired
+  experiment on two RTX 3060s. Keep the first full depth as the warmup
+  when reconstructing medians. Use the maximum of the rank times for a
+  layer. The search wall, peak use, geometry and correctness fields repeat
+  across depths within an arm. They should never be summed over layers.
+  The projection proof counts output slots, including inactive tails.
+  The hash experiment holds the packed input fixed. The two controls
+  come from different leases. Compare arms within a run.
+- `working` gives paired fresh half and full widths followed by the
+  deployed search. All widths count global parents. Each measured
+  retention range combines endpoint bounds and has no joint coverage
+  guarantee. The two original reporter failures occurred after execution.
+  `collector_run_id` identifies the successful hosted use of those
+  archived profiles and workers. LRX used the original input kernel.
+  Cube555 measured and applied the rank-local projections. The runs
+  compare throughput only.
+
 ## Published measurements
 
-The [public dataset](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results) provides the eight configurations
+The [public dataset](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results) includes the original configurations
 `routing`, `layers`, `capacity`, `wire`, `frontiers`, `matched`, `retired` and `selector`.
 The first [published snapshot](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results/tree/c2c6c205b6dd373f78911efe12e2bb6e148ada0f/measurements/owner-exchange-20261226) contains eight tables and their notes.
 The [publishing job](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51983281598) read back all ten uploaded files anonymously and compared their bytes.

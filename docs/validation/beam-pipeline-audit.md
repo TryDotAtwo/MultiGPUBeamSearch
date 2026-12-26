@@ -54,8 +54,128 @@ All four builds reported zero register spills. The local array traffic would
 be missed by looking at spills alone. The reference instead makes some loads
 depend on a global pointer. A cache hit and a coalesced transaction have
 different costs from a scattered miss. The graph variant also needs four more
-registers per thread. The working kernels retain copies pending same-input
-GPU evidence on memory transactions, active warps and complete layer time.
+registers per thread. The baseline kernels retain copies. The parent-delta experiment below
+uses a distinct layout and does not isolate the cost of a const reference.
+
+### Multiple rows per folded projection block
+
+Each lane accumulates up to four output channels in order of increasing
+position. The baseline allocates a 128-thread block per row and per tile
+of 512 outputs. For a row narrower than one tile, let R be the largest
+power of two dividing 128 such that 4 × 128 / R covers the hidden width.
+Use one row per block when R = 1 or the width needs multiple tiles.
+The change preserves the FP32 addition sequence within each output and
+the FP16 or BF16 write before the following operation.
+
+The packed block assigns 128 / R lanes to each of R consecutive rows.
+With M rows per parent, at most 1 + ceil((R − 1) / M) parents intersect
+a block. For Q heads M = 1. For scalar child scoring M is the number
+of moves. Only live logical parent indices address the frontier. Threads
+cover the logical length by striding before a block barrier. The shared
+stride adds a bank word to the aligned state. Inactive output lanes leave
+after staging. This permits partial blocks and noncontiguous parent slots.
+
+At hidden width eight, two lanes used to perform the inner loop. Now
+each full block computes 64 rows. The [SM86 compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51998248001)
+used 30 and 29 registers per thread respectively. Both kernels had one
+block barrier, zero stack and zero spills. Their static global load counts
+were identical. Dynamic work depends on the number of active rows.
+
+[Paired measurements on two RTX 3060s](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51996876994)
+used the same release binary, native scalar Hamming scorer, ordered moves,
+Cube555 input 1020 and 273 parents per microbatch. The two compared
+settings kept routing, hashing and downstream geometry fixed.
+
+| K = 2,097,152 | One row | Packed |
+| --- | ---: | ---: |
+| Median complete layer, depths 6–9 | 3.307080 s | 0.905045 s |
+| Wall time of the ten-depth search | 18.475 s | 5.901 s |
+| Sampled peak device use on each rank | 1,324,482,560 B | 1,324,482,560 B |
+| Static allocation on each rank | 649,075,456 B | 649,075,456 B |
+
+Each layer uses the slower worker. Depth 5 was the first full layer and
+is retained as warmup. The ratios are 3.65× for the layer and 3.13×
+for the whole call. The control ran first. These ratios measure this
+particular pairing and do not estimate the effect on a trained ensemble.
+
+The [projection test](../../tests/stream1_folded_rows_cuda_tests.cu)
+checked both layouts against 425,584 expected 16-bit slots per layout,
+including untouched tails, remapped parents, positions 128–149, both
+output conventions and hidden widths 8, 96, 192 and 256. The separate
+trace build matched all ordered state bytes and zero padding through
+eight layers at K = 131,072. Both searches at K = 8,192 returned moves
+21, 11, 1, verified by independent replay. The large release timings
+do not carry an ordered byte dump.
+
+### How the ordinary path selects the input kernel
+
+[The native calibration helper](../../tools/stream1_native_mlp_benchmark.cpp)
+first runs the one-row layout and compares with the independent LibTorch
+oracle. When multiple rows fit and more than one output row exists, two
+of the existing three warmups become timed projections over the same
+batch, stream, weights, generator table, parent states and scratch. The
+packed kernel is preloaded before its event. The observation compares
+packed then reference, with the baseline retained on zero or tied times.
+The remaining replay warms the selected graph. A second oracle check and
+seven timed whole forward passes still apply to the deployed choice.
+When no comparison is possible, all three graph warmups remain.
+
+This is one noisy pair per measured batch and GPU. It gives a point choice
+under comparable event costs, without a confidence claim. There is no
+extra inference grid, device-name policy or learned cutoff from the trial.
+A close pair can reverse under contention. The full pipeline measures the
+selected geometry, so the isolated input ratio is never a layer speedup.
+
+Python and Rust derive the rank vector after admission. They reject a
+missing or duplicate rank or a decision inconsistent with the times.
+The new profile belongs to that parent batch. An unmeasured batch and
+an older helper use the one-row path. The low-level
+`BEAM_STREAM1_PACK_FOLDED_ROWS` override remains for controlled
+comparisons. [Hosted tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51999682762)
+cover memory fallback and reversed receipt order. On the live two-GPU
+Cube555 call at 8,192 parents, the measured times were 0.5763 and
+0.5772 ms for packed, against 19.9137 and 19.9035 ms for the reference.
+Both workers logged 64 rows per block in the subsequent search.
+
+### Sharing the parent hash
+
+For each position p, write Z(p, v) for the original two-word table
+entry. For a move with source map g the child hash equals
+
+```
+H(parent) XOR XOR_{p : g(p) != p} [Z(p, parent[p]) XOR Z(p, parent[g(p)])].
+```
+
+The first XOR cancels the old contribution and the next installs the
+moved value. Each warp computes one hash over all storage positions.
+It shares the parent bytes and old terms, then lanes handle distinct
+moves. The move table is transposed by the ordinal of each change.
+It is allocated before measuring free memory, retained across graph
+replays and released with the runner. A central hash hit triggers an
+exact byte check on the direct goal path. This identity preserves the
+existing 128-bit hashes. It does not turn hash-based duplicate detection
+into a collision-free state comparison.
+
+The [SM86 build](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51998248001)
+used 40 registers and 10,880 bytes of shared memory per 128-thread
+block in this shape. The per-thread stack went from 176 bytes to zero.
+The new static disassembly also has 21 shuffle instructions and shared
+loads. Those counts alone cannot establish a speedup.
+
+On [two RTX 3060s with packed projection fixed](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51999824587),
+the 30 moves changed 888 positions in total. Per parent, the main
+hash loop requested 160 + 888 table terms instead of 30 × 160. The
+change table occupied 5,400 bytes. At K = 2,097,152 the median
+of four warmed slowest-rank layers changed from 1.002985 to 0.973522 s
+(1.0303×). Peak sampled device use was unchanged. The ordered trace
+and independent replay matched at the smaller widths above. The direct
+and graph-job tests covered full versus corrected hashes including a
+forced central-key collision and a remapped parent.
+
+The different GPU pairing and independent control in this experiment
+preclude multiplying this ratio by the projection ratio. The direct
+runner option is `BEAM_STREAM2_SHARE_PARENT_HASH=1`. The existing
+hash path remains the general default.
 
 ## Plugin audit
 
@@ -409,6 +529,53 @@ changed profile. [Rust and Python checks](https://github.com/TryDotAtwo/MultiGPU
 cover the inference bootstrap size, device capability routing and the
 working boundary. The 128-rank case validates arithmetic on a CPU.
 
+### Working width on the public path
+
+Each search on two RTX 3060s used the scalar Hamming scorer, one
+frontier buffer with birth placement and the ordinary maximum request.
+The input and the transfer schedule differ between graphs. In particular
+the [LRX run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51998983810)
+predates packing and the [Cube555 run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52000018375)
+selected packing automatically. Each trial completed the bounded
+admission search and deployed the admitted width. The maximum is
+conditional on the profile, GPU budget and planning domain.
+
+| Input | Half K | T(half) | K | T(K) | R | Sensitivity range | Live median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cube555 1020 | 29,125,632 | 10.2641 s | 58,251,264 | 19.8087 s | 103.63% | 88.08–110.58% | 19.8424 s |
+| LRX S120 reversed | 36,249,600 | 6.24468 s | 72,499,200 | 13.7107 s | 91.09% | 86.38–94.92% | 13.6860 s |
+
+Each first pair uses fresh full-step measurements at the two widths
+under the same configuration. R is the throughput ratio. The last
+column uses every saturated layer of the subsequent search. Timing
+ranges use the rectangular combinations of existing median bounds.
+They are sensitivity checks, with no simultaneous coverage guarantee.
+
+Both 80% decisions are stable within these ranges. A 90% rule is
+sensitive to timing in both cases. A 95% rule would reject the LRX
+width across the range. Neither search solved within its budget of
+12 or 36 depths respectively. There was no solve-quality comparison
+against half width. These observations cannot justify a universal
+threshold for solution quality. When comparing equal numbers of
+completed full steps and ignoring other work, solve rate per second
+would require a success probability ratio above T(K)/T(half), about
+1.93 or 2.20. More generally the required ratio is the ratio of
+expected complete attempt costs, including early exits and failures.
+
+The original jobs finished the GPU work before the report code failed
+on parent-versus-row units for LRX and a missing in-memory manifest
+on a public NativeModel for Cube555. Hosted recovery read the two
+original workers, the final admitted inference result and matching
+execution profile using the [corrected collector](../../tools/benchmark_working_width.py).
+[LRX recovery](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52003755825)
+confirmed 36 depths and seven saturated layers. [Cube555 recovery](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52003638625)
+confirmed 12 depths and six saturated layers. Both runs used 8,192
+parents per GPU microbatch. No GPU rerun was needed for recovery.
+Each trial has 24 complete inference telemetry observations. They
+predate the stricter Python full-step telemetry checks. Their archived
+controller subset did not include the full-step sensor files, so no
+retrospective claim about complete sensor coverage is made.
+
 ### Observed GPU search and control-path validation
 
 The [version 2 GPU run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51959426836)
@@ -453,7 +620,7 @@ sampled evidence before rejection and verify expected identities, both
 endpoints and intermediate reads. A missing sample set is insufficient.
 [Driver parser tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51999847887)
 preserve finite fractional Celsius values and reject non-numeric or
-non-finite values on both Python and Rust paths.
+non-finite values on both Python and Rust paths. The [physical preflight](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51999824587) observed decimal temperatures on both GPUs and accepted the two complete, unthrottled samples.
 
 Hosted checks covered [64 adapter and PyO3 cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51963671491),
 [12 Rust cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51964042597)

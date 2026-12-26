@@ -21,6 +21,34 @@ def public(path):
         return response.read()
 
 
+def add_configs(existing, configs):
+    """Append new measurement configs without replacing existing card metadata."""
+    import yaml
+
+    if existing is None:
+        body = (f"# MultiGPUBeamSearch results\n\n[Project](https://github.com/{GITHUB}) · "
+                f"[Measurement notes](measurements/{FOLDER}/README.md)\n")
+        meta = {"configs": []}
+    else:
+        prefix, sep, rest = existing.decode().partition("---\n")
+        front, end, body = rest.partition("---\n")
+        if prefix or not sep or not end:
+            raise ValueError("Missing dataset card front matter")
+        meta = yaml.safe_load(front)
+    entries = meta["configs"]
+    current = {row["config_name"]: row["data_files"] for row in entries}
+    for name, pattern in configs.items():
+        if name in current:
+            if current[name] != pattern:
+                raise ValueError("Existing dataset config has different files")
+        else:
+            entries.append(dict(config_name=name, data_files=pattern))
+    if existing is not None and len(entries) == len(current):
+        return existing
+    return ("---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+            + "---\n" + body).encode()
+
+
 def main():
     if os.getenv("GITHUB_REPOSITORY") != GITHUB or os.getenv("GITHUB_ACTIONS") != "true":
         raise SystemExit("Use the project workflow")
@@ -35,7 +63,9 @@ def main():
     files = {}
     tables = {"routing": "partition", "layers": "layers", "capacity": "capacity",
               "wire": "wire", "frontiers": "frontiers", "matched": "matched",
-              "retired": "retired", "selector": "selector"}
+              "retired": "retired", "selector": "selector", "reference": "reference",
+              "projection": "projection", "hash": "hash", "working": "working",
+              "kernels": "kernels"}
     for table in tables.values():
         name = table + ".jsonl"
         path = source / name
@@ -59,14 +89,13 @@ def main():
     info = api.dataset_info(REPO, token=False)
     if info.private or info.gated or info.id != REPO:
         raise RuntimeError("Expected the public project dataset")
-    if not any(row.rfilename == "README.md" for row in info.siblings or []):
-        configs = "".join(
-            f"- config_name: {config}\n  data_files: measurements/*/{table}.jsonl\n"
-            for config, table in tables.items() if folder + "/" + table + ".jsonl" in files)
-        files["README.md"] = (
-            f"---\nconfigs:\n{configs}---\n# MultiGPUBeamSearch results\n\n"
-            + f"[Project](https://github.com/{GITHUB}) · [Measurement notes](measurements/{FOLDER}/README.md)\n"
-        ).encode()
+    configs = {config: f"measurements/*/{name}.jsonl" for config, name in tables.items()
+               if f"{folder}/{name}.jsonl" in files}
+    has_card = any(row.rfilename == "README.md" for row in info.siblings or [])
+    existing = public(f"/datasets/{REPO}/resolve/{info.sha}/README.md") if has_card else None
+    card = add_configs(existing, configs)
+    if existing != card:
+        files["README.md"] = card
     operations = [CommitOperationAdd(path_in_repo=path, path_or_fileobj=content)
                   for path, content in files.items()]
     result = api.create_commit(repo_id=REPO, repo_type="dataset", operations=operations,
