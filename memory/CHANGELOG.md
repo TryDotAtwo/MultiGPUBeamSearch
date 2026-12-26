@@ -1,3 +1,7 @@
+## 2026-12-26 - Stream 1 shared-memory lifetimes
+
+- Stage all logical positions with a block stride in the generic folded MLP. Synchronize reads of the mean before recycling the LayerNorm reduction buffer, including the residual path.
+
 ## 2026-11-21 - Make CNOT runtime acceptance select Rust explicitly
 
 - `tools/verify_cnot.py` accepts `--engine`, reports the selected engine and scorer runtime type, and `--require-rust-scorer` requires both the Rust controller and the PyO3 Rust-owned TQP scorer for trained checkpoint cases. The search algorithm and scorer numerics are unchanged.

@@ -182,9 +182,11 @@ __global__ void stream1_folded_input_half4_tiled_kernel(
     const std::uint32_t row_count = b_micro * (child_rows ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U);
     const bool row_valid = row < row_count && parent_local < count_value;
     __shared__ std::uint8_t state_shared[STATE_STORAGE_LEN];
-    if (row_valid && threadIdx.x < STATE_STORAGE_LEN) {
+    if (row_valid) {
         const std::uint64_t parent_idx = *parent_base + parent_local;
-        state_shared[threadIdx.x] = current_frontier_states[parent_idx].v[threadIdx.x];
+        for (std::uint32_t pos = threadIdx.x; pos < STATE_LEN; pos += blockDim.x) {
+            state_shared[pos] = current_frontier_states[parent_idx].v[pos];
+        }
     }
     __syncthreads();
     if (!row_valid || h >= dims.hidden1) {
@@ -364,6 +366,8 @@ __global__ void stream1_layernorm_relu_kernel(
         __syncthreads();
     }
     const float mean = reduce[0] / static_cast<float>(cols);
+    // Every warp must read the mean before lane zero reuses reduce[0].
+    __syncthreads();
     float var_sum = 0.0f;
     for (std::uint32_t col = threadIdx.x; col < cols; col += blockDim.x) {
         const float x = stream1_load_scalar_device(matrix, base + col, dtype) +
@@ -419,6 +423,8 @@ __global__ void stream1_layernorm_residual_relu_kernel(
         __syncthreads();
     }
     const float mean = reduce[0] / static_cast<float>(cols);
+    // Every warp must read the mean before lane zero reuses reduce[0].
+    __syncthreads();
     float var_sum = 0.0f;
     for (std::uint32_t col = threadIdx.x; col < cols; col += blockDim.x) {
         const float x = stream1_load_scalar_device(matrix, base + col, dtype) +
