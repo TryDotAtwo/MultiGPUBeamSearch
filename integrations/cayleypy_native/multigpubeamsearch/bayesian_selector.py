@@ -67,7 +67,7 @@ class FullStepSelector:
         total = sum(self.counts) + len(self.counts) * _HALF
         return tuple((v + _HALF) / total for v in self.counts)
 
-    def observe(self, row, measured, wall):
+    def observe(self, row, measured, wall, *, service_known=True):
         name = row["name"]
         if not isfinite(wall) or wall < 0:
             raise ValueError("invalid pilot wall time")
@@ -86,12 +86,13 @@ class FullStepSelector:
         launches = 1 + timing.repeats
         direction = None
         if name == "baseline":
-            self.anchor, self.seconds = _proxy(row), seconds
+            self.anchor = _proxy(row) if service_known else None
+            self.seconds = seconds
             self.reference, self.world, self.launches = timing, world, launches
         else:
             if launches != self.launches:
                 raise ValueError("full-step repeat count changed")
-            x = _proxy(row) - self.anchor
+            x = _proxy(row) - self.anchor if service_known else None
             if x:
                 faster = timing.high < self.reference.low
                 slower = self.reference.high < timing.low

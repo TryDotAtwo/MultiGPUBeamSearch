@@ -721,14 +721,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         from .forward_work import workload
 
         def current_work():
-            if runtime.build_metadata.get("component_calibration_protocol") == "exact-capacity-v1":
-                return workload(contract, model, runtime, options, devices, beam_width,
-                                forward_depth_limit, env, signature=calibration.get("signature", {}))
+            return workload(contract, model, runtime, options, devices, beam_width,
+                            forward_depth_limit, env, signature=calibration.get("signature", {}))
 
         def prior_work():
             # Admission can replace a batch that failed at the requested K.
             admitted = current_work()
-            return {"prior_work": admitted.read()} if admitted is not None else {}
+            return {"prior_work": admitted.read()}
         if maximum_requested:
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                 run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit, **prior_work())

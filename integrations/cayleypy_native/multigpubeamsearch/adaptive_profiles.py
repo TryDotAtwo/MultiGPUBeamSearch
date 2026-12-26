@@ -21,6 +21,15 @@ def context(devices, plans, inference):
         signature=inference.get('signature',{}))
 
 
+def native_bounds(environment):
+    # These defaults are the automatic ranges in cuda/runtime_config.cpp.
+    # A shard proposal also lowers the lane count to at most its shard count.
+    return dict(min_shards=int(environment.get("BEAM_MIN_SHARD_COUNT", 1)),
+                max_shards=int(environment.get("BEAM_MAX_SHARD_COUNT", 128)),
+                min_slots=int(environment.get("BEAM_MIN_STREAM3_RING_SLOTS", 1)),
+                max_slots=int(environment.get("BEAM_MAX_STREAM3_RING_SLOTS", 8)))
+
+
 def key(env):
     return tuple(sorted(env.items()))
 

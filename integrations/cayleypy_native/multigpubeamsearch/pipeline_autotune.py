@@ -7,7 +7,8 @@ import time
 from .calibration_frontier import write_frontiers
 from .models import verify_prepared_model
 from .pipeline_probe import NativePipelineProbe, trial_window
-from .pipeline_profiles import tune_pipeline, rank_frontier_counts
+from .pipeline_profiles import rank_frontier_counts
+from .full_step_only import tune_pipeline
 from .errors import NativeBackendError
 
 
@@ -71,11 +72,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         from . import adaptive_profiles as adaptive
         adaptive_context=adaptive.context(devices,initial_plans,inference)
         adaptive_context["outer_rows_per_parent"]=(contract.move_count if native_single and model.manifest["output_dim"]==1 else 1)
-        adaptive_context['native_bounds'] = {
-            'min_shards': int(environment.get('BEAM_MIN_SHARD_COUNT', 1)),
-            'max_shards': int(environment.get('BEAM_MAX_SHARD_COUNT', 128)),
-            'min_slots': int(environment.get('BEAM_MIN_STREAM3_RING_SLOTS', 1)),
-            'max_slots': int(environment.get('BEAM_MAX_STREAM3_RING_SLOTS', 8))}
+        adaptive_context['native_bounds'] = adaptive.native_bounds(environment)
         selector=None
         if forward_depth_limit is not None:
             from .bayesian_selector import FullStepSelector, POLICY
@@ -396,9 +393,13 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     workload=beam_width
     probe=NativePipelineProbe(runner,probe_env,workload,world,directory/'measurements',
         fixtures,storage,deadline=search_deadline,verify=verify,grow=grow)
-    probe.planning_session=session
+    # The planner already admitted this exact baseline on every rank.
+    # No CUDA planning arena survives into a full trial.
+    if session is not None:
+        session.close()
+        actual.planning_session=None
+    plans=initial_plans
     try:
-        plans=probe.admit(baseline)
         receipt=dict(kind='native-natural-growth-v1', requested_beam=beam_width) if grow else write_frontiers(contract,rank_frontier_counts(plans),
             storage,directory/'frontiers',deadline=deadline,
             max_states=options.calibration_frontier_max_states or plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'])
@@ -407,33 +408,12 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
               'pipeline_verified':False,'cache_hit':False}
         (directory/'selection.json').write_text(json.dumps(data,indent=2))
         return data
-    def admit(env):
-        return actual.admit(env)
-    fast={}
-    if session is not None:
-        from .beam_geometry import Shape,memory_shortlist,ring_pool_limit
-        initial=initial_plans[0]
-        shape=Shape.from_environment(beam_width,world,int(initial.get('B_MICRO',baseline['BEAM_B_MICRO'])),
-            contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment)
-        baseline['BEAM_SHARD_COUNT']=str(initial['SHARD_COUNT'])
-        baseline['BEAM_STREAM3_RING_SLOTS']=str(initial['STREAM3_RING_SLOTS'])
-        baseline['BEAM_STREAM4_ACTIVE_SORT_SLOTS']=str(initial['STREAM4_ACTIVE_SORT_SLOTS'])
-        rows=memory_shortlist(shape,effective_beam=initial['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
-            staging_slots=initial['STREAM3_RING_SLOTS'],sort_slots=initial['STREAM4_ACTIVE_SORT_SLOTS'],
-            budget_bytes=min(p['gpu_budget_bytes'] for p in initial_plans),
-            physical_ring_limit=ring_pool_limit(environment))
-        candidates=[('shards-'+str(r['shards']),dict(baseline,BEAM_SHARD_COUNT=str(r['shards'])))
-            for r in rows if r['shards']!=initial['SHARD_COUNT']][:2]
-        if len(candidates)<2:
-            ring=4 if initial['STREAM3_RING_SLOTS']!=4 else 2
-            candidates.append(('staging-'+str(ring),dict(baseline,BEAM_STREAM3_RING_SLOTS=str(ring))))
-        def finish_planning():
-            session.close();actual.planning_session=None;probe.planning_session=None
-        fast=dict(candidate_profiles=candidates,finish_planning=finish_planning)
     try:
-        selection=tune_pipeline(micro,baseline,admit=admit,measure=probe.measure,
-            deadline=search_deadline,max_outer=max(micro,min(65536,options.calibration_max_batch*8)),
-            tune_outer=not native_single,**fast)
+        selection=tune_pipeline(micro, baseline, plans=plans, probe=probe, admit=probe.admit,
+            measure=probe.measure, deadline=search_deadline, tune_outer=not native_single,
+            contract=contract, storage=storage, devices=devices, inference=inference,
+            environment=environment, forward_depth_limit=forward_depth_limit, history=prior_work,
+            admission_seconds=admission_wall + getattr(session, "startup_seconds", 0.))
     except ValueError as error:
         raise NativeBackendError('full-pipeline baseline calibration failed: '+str(directory)) from error
     actual.deadline=deadline
