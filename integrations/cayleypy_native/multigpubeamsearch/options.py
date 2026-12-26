@@ -44,8 +44,8 @@ class NativeOptions:
     calibration_full_frontier: bool = False
     calibration_discover_capacity: bool = False
     experimental_index_sort: bool = False
-    stream3_owner_tiled: bool = False
-    stream5_shared_slot: bool = False
+    stream3_owner_tiled: bool | None = None
+    stream5_shared_slot: bool | None = None
 
     def __post_init__(self):
         for name in ("source_dir", "cache_dir", "cutlass_dir", "runner_path"):
@@ -55,8 +55,8 @@ class NativeOptions:
         if self.devices is not None:
             object.__setattr__(self, "devices", tuple(self.devices))
         for name in _OWNER_FLAGS:
-            if type(getattr(self, name)) is not bool:
-                raise ValueError(f"{name} must be boolean")
+            if getattr(self, name) is not None and type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean or None")
 
         from .rust_control import validate_options
 

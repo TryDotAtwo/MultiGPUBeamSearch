@@ -26,4 +26,4 @@ jobs:
       - name: Check opt-in, geometry, dispatch, profiles and calibration
         working-directory: integrations/cayleypy_native
         run: |
-          python -m pytest -q tests/test_backend.py tests/test_ring_pool_geometry.py tests/test_pipeline_cache.py tests/test_adaptive_profiles.py tests/test_pipeline_autotune.py tests/test_shared_profiles.py tests/test_bayesian_selector.py
+          python -m pytest -q tests/test_backend.py tests/test_ring_pool_geometry.py tests/test_pipeline_cache.py tests/test_adaptive_profiles.py tests/test_pipeline_autotune.py tests/test_shared_profiles.py tests/test_bayesian_selector.py tests/test_owner_calibration.py tests/test_inference_admission.py

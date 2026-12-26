@@ -75,6 +75,24 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             selector=FullStepSelector(initial_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
                 contract.move_count,forward_depth_limit)
             adaptive_context['selector']=dict(policy=POLICY,forward_depth_limit=forward_depth_limit)
+        from .owner_calibration import adapt_owner, alternatives
+        routes=alternatives(options,environment) if (selector and world>1 and
+            not getattr(options,'calibration_discover_capacity',False)) else {}
+        if routes:
+            adaptive_context['owner_modes']=routes
+            if grow and environment.get('BEAM_TEST_CSV'):
+                from hashlib import sha256
+                adaptive_context['owner_start']=sha256(Path(environment['BEAM_TEST_CSV']).read_bytes()).hexdigest()
+        def choose_route(data,cached=False):
+            # The baseline and its profile identity remain separate from the
+            # exact full-step routing comparison. Never accept flags from disk.
+            data.pop('owner_environment',None)
+            if not routes:return {}
+            try:
+                return adapt_owner(data,actual,options,environment,selector,deadline,cached=cached)
+            except (ValueError,KeyError,TypeError,TimeoutError) as error:
+                data['owner_fallback']=str(error)
+                return {}
         identity=cache_identity(inference,environment,beam=beam_width,world=world,
             full_frontier=getattr(options,'calibration_full_frontier',False))
         if identity is not None:
@@ -85,6 +103,11 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             cached=read_profile(path,identity,actual.admit)
             if cached is not None:
                 verify_prepared_model(model,contract)
+                if routes:
+                    if session is not None:session.close()
+                    actual.planning_session=None
+                    actual.deadline=deadline
+                cached['owner_environment']=choose_route(cached,True)
                 (directory/'selection.json').write_text(json.dumps(cached,indent=2))
                 return cached
         # GitHub records are proposals, not current-host timing receipts. Reuse
@@ -288,8 +311,10 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 full_comparison_measurements=[r.__dict__ for r in samples])
             # Preserve the measured winner and the explicit finite-search stop reason.
             (directory/'selection.json').write_text(json.dumps(data,indent=2))
+        delta=choose_route(data)
         if path is not None and options.calibration_full_frontier:
             write_profile(path,identity,data)
+        if delta:data['owner_environment']=delta
         (directory/'selection.json').write_text(json.dumps(data,indent=2))
         return data
     # A measured small-frontier profile cannot certify or optimize a larger

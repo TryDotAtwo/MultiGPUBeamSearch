@@ -53,3 +53,26 @@ def test_runtime_failure_is_not_hidden_as_capacity_rejection():
         raise RuntimeError("communicator failed")
     with pytest.raises(RuntimeError,match="communicator"):
         select_admitted(fixture(),fail)
+
+
+def test_try_shared_layout_before_changing_inference(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    from multigpubeamsearch import plan_session, models, inference_admission
+    from multigpubeamsearch.options import NativeOptions
+    calls=[]
+    class Session:
+        def __init__(self, runner, env, world, path, deadline):
+            self.shared=env.get('BEAM_STREAM5_SHARED_SLOT')
+        def admit(self,beam,env):
+            calls.append((beam,env['BEAM_B_MICRO'],self.shared))
+            if self.shared is None:
+                raise CapacityRejected('no room')
+            return [{}]*2
+        def close(self):pass
+    monkeypatch.setattr(plan_session,'NativePlanSession',Session)
+    monkeypatch.setattr(models,'verify_prepared_model',lambda *args:None)
+    env={}
+    result=inference_admission.admit_inference(None,SimpleNamespace(backend='ensemble'),None,
+        NativeOptions(),(0,1),1048576,tmp_path,env,None,fixture())
+    assert calls==[(1048576,'8192',None),(1048576,'8192','1')]
+    assert env['BEAM_STREAM5_SHARED_SLOT']=='1' and result['parent_batch']==8192

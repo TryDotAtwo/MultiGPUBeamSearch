@@ -845,8 +845,17 @@ default; its measured scope and results are recorded in
 `test_results/refactor_20261114/STAGE_RUST_MLP_SNAPSHOT.md`.
 
 Multi-GPU searches can opt into tiled Stream 3 owner partitioning and a single
-shared Stream 5 exchange slot independently. Both options default to `False`
-and have no effect on one GPU.
+shared Stream 5 exchange slot independently. Each option accepts `True` or `False` to pin a
+decision. The default `None` allows the measured path to choose. Both options
+have no effect on one GPU.
+
+A rejected inference batch can retry the smaller receive layout at the same
+beam and batch before trying a different batch. With full-frontier tuning and
+a known forward depth, the tuner reuses the winning geometry's measurements
+and compares admitted routing variants when the remaining work can amortize
+a full cohort. The slowest rank determines layer time. Component timing alone
+does not measure owner routing. Short searches retain the admitted mode.
+Maximum-width discovery retains its chosen layout when comparing widths.
 
 ```python
 options = NativeOptions(num_gpus=2, stream3_owner_tiled=True, stream5_shared_slot=True)

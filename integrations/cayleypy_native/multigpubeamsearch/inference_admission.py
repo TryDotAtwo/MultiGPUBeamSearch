@@ -77,11 +77,14 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
     deadline=time.monotonic()+min(60.0,options.calibration_pipeline_seconds*.25)
     multiplier=contract.move_count if model.backend=="mlp" and model.manifest["output_dim"]==1 else 1
     retained=[]
-    def admit(candidate):
+    def try_layout(candidate, shared):
         env=dict(environment,BEAM_B_MICRO=str(candidate["parent_batch"]*multiplier),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(candidate["parent_batch"]),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(candidate["reserve_bytes"]))
-        session=NativePlanSession(runner,env,len(devices),root/str(candidate["parent_batch"]),
+        if shared:
+            env["BEAM_STREAM5_SHARED_SLOT"]="1"
+        trial=str(candidate["parent_batch"])+("-shared" if shared else "")
+        session=NativePlanSession(runner,env,len(devices),root/trial,
                                   deadline=deadline)
         try:
             plans=session.admit(beam,{"BEAM_B_MICRO":env["BEAM_B_MICRO"],
@@ -92,11 +95,26 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         if retain_session:retained.append(session)
         else:session.close()
         return plans
+    def admit(candidate):
+        try:
+            return try_layout(candidate,False)
+        except CapacityRejected:
+            if (len(devices)<2 or getattr(options,"stream5_shared_slot",False) is not None
+                    or environment.get("BEAM_STREAM5_SHARED_SLOT")=="1"):
+                raise
+        # An actual rejection justifies trying the smaller layout before
+        # changing an empirically selected inference batch. Reopen the plan
+        # session because its fixed environment owns the receive policy.
+        plans=try_layout(candidate,True)
+        candidate["shared_receive_admitted"]=True
+        return plans
     try:
         chosen,plans=select_admitted(calibration,admit)
         verify_prepared_model(model,contract)
         chosen["inference_admission"]["requested_beam"]=beam
         chosen["inference_admission"]["plans"]=plans
+        if chosen["inference_admission"]["attempts"][-1].get("shared_receive_admitted"):
+            environment["BEAM_STREAM5_SHARED_SLOT"]="1"
         calibration.clear();calibration.update(chosen)
         environment.update(BEAM_B_MICRO=str(chosen["parent_batch"]*multiplier),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(chosen["parent_batch"]),

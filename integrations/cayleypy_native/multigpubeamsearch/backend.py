@@ -737,6 +737,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         selected=measured or downstream.get('phase')=='component_calibrated'
         if selected:
             env.update(downstream['environment'])
+            if measured and not maximum_requested:
+                env.update(downstream.get('owner_environment',{}))
             microbatch_metadata['configured_row_budget']=int(env['BEAM_B_MICRO'])
             microbatch_metadata['derived_parent_batch']=int(env['BEAM_B_MICRO'])//rows_per_parent
             microbatch_metadata['derived_candidates_per_slot']=microbatch_metadata['derived_parent_batch']*contract.move_count
