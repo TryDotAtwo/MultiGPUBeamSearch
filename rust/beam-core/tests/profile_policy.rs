@@ -10,7 +10,7 @@ fn proposals_preserve_frozen_inference_and_semantic_controls() {
         ("BEAM_SHARD_COUNT", "2"),
         ("BEAM_STREAM3_RING_SLOTS", "4"),
         ("BEAM_STREAM4_ACTIVE_SORT_SLOTS", "2"),
-        ("BEAM_STREAM4_BATCH_CANDIDATES", "1024"),
+        ("BEAM_STREAM4_BATCH_CANDIDATES", "3072"),
         ("BEAM_ENSEMBLE_INFERENCE_MICRO", "16"),
     ]
     .into_iter()
@@ -47,9 +47,28 @@ fn proposals_preserve_frozen_inference_and_semantic_controls() {
         &BTreeSet::new(),
     )
     .unwrap();
-    assert_eq!(p.regime, "inference_dominated");
-    assert!(!p.candidates.is_empty() && p.candidates.len() <= 4);
-    assert!(p.candidates[0].name.starts_with("outer-"));
+    assert_eq!(p.regime, "measured_service");
+    assert!(!p.candidates.is_empty() && p.omitted.is_empty());
+    let mut other = service.clone();
+    other.stream4_seconds += 0.03;
+    other.downstream_service_work_seconds += 0.03;
+    other.service_work_seconds += 0.03;
+    let across = proposals(
+        &geometry,
+        &baseline,
+        &hardware,
+        &other,
+        false,
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let domain = |rows: &beam_core::profile_policy::Proposals| {
+        rows.candidates
+            .iter()
+            .map(|r| r.environment.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(domain(&p), domain(&across));
     let mut seen = BTreeSet::new();
     for row in p.candidates {
         assert_eq!(row.environment["BEAM_ENSEMBLE_INFERENCE_MICRO"], "16");
@@ -68,7 +87,11 @@ fn proposals_preserve_frozen_inference_and_semantic_controls() {
         assert!(seen.insert(row.environment));
     }
     let fine = proposals(&geometry, &baseline, &hardware, &service, true, &seen).unwrap();
-    assert!(fine.candidates.len() <= 10);
+    assert!(fine.omitted.is_empty());
+    let local = proposals(&geometry, &baseline, &hardware, &service, true, &BTreeSet::new()).unwrap();
+    assert!(local.candidates.iter().any(|r| {
+        r.environment["BEAM_STREAM4_BATCH_CANDIDATES"] == "2048"
+    }));
     assert!(fine
         .candidates
         .iter()

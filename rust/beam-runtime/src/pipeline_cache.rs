@@ -359,7 +359,7 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
             return true;
         }
         match value.parse::<u128>() {
-            Ok(value) => value == 0 || value > (1_u128 << 40),
+            Ok(value) => value == 0 || value > u32::MAX as u128,
             Err(_) => true,
         }
     }) {
