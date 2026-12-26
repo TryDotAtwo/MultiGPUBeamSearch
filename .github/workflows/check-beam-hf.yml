@@ -1,0 +1,81 @@
+name: Verify beam dataset provisioning and OIDC consumer
+on:
+  push:
+    branches: [codex/verify-oidc-beam-publisher]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q huggingface_hub==2.8.0
+      - name: Exercise the owner and publishing paths without account credentials
+        run: |
+          PYTHONPATH=tools python - <<'PY'
+          from contextlib import nullcontext
+          from io import BytesIO
+          import json, os
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch, Mock
+          import bootstrap_beam_publisher as setup
+          import publish_owner_results as publish
+          from huggingface_hub.utils._oauth_device import poll_device_token, request_device_code
+          assert setup.DATASET == publish.REPO
+          info = SimpleNamespace(id=setup.DATASET, private=False, gated=False, siblings=[], sha="e"*40)
+          entries=[]
+          class Owner:
+              def __init__(self, **options): assert options["token"]=="test-owner"
+              def whoami(self): return {"name":setup.ACCOUNT}
+              def create_repo(self, repo, **opts): assert repo==setup.DATASET and opts["private"] is False
+              def dataset_info(self, repo): return info
+          def serve(req, **kw):
+              assert req.full_url==setup.ENDPOINT
+              if req.method=="POST":
+                  assert req.data
+                  entries.append(json.loads(req.data))
+              return BytesIO(json.dumps(entries).encode())
+          with patch.object(setup, 'HfApi',Owner), patch.object(setup, 'build_opener',return_value=SimpleNamespace(open=serve)):
+              setup.provision("test-owner")
+              setup.provision("test-owner")
+          assert len(entries)==1 and entries[0]['permissions']==['repo.content.write']
+          claims={k:d['value'] for k,d in entries[0]['claims'].items() if d['kind']=='eq'}
+          assert claims['repository']==os.environ['GITHUB_REPOSITORY']
+          assert f"branches: [{claims['ref'].removeprefix('refs/heads/')}]" in Path(setup.FILE).read_text()
+          with patch.object(publish, "get_token", side_effect=AssertionError("unsafe branch")):
+              try: publish.main()
+              except SystemExit: pass
+              else: raise AssertionError("test branch was accepted")
+          data={}
+          def exchange(resource, subject_token):
+              assert resource=="datasets/"+setup.DATASET and subject_token=="test-subject"
+              return {"access_token":"test-publisher","expires_in":3600}
+          class Publisher:
+              def __init__(self, **options):
+                  assert options=={"endpoint":setup.ROOT,"token":"test-publisher"}
+              def dataset_info(self, repo, token):
+                  assert repo==setup.DATASET and token is False
+                  return info
+              def create_commit(self, **kwargs):
+                  assert kwargs["repo_id"]==setup.DATASET and kwargs["parent_commit"]==info.sha
+                  for op in kwargs["operations"]:
+                      data[op.path_in_repo]=op.path_or_fileobj
+                  return SimpleNamespace(oid="f"*40)
+          def readback(path):
+              prefix="/datasets/"+setup.DATASET+"/resolve/"+"f"*40+"/"
+              assert path.startswith(prefix)
+              return data[path[len(prefix):]]
+          env={"GITHUB_"+k.upper():v for k,v in claims.items()}
+          env.update(HF_OIDC_RESOURCE="datasets/"+setup.DATASET,HF_OIDC_ID_TOKEN="test-subject")
+          with patch.dict(os.environ,env), patch("huggingface_hub._oidc.oidc_login",exchange), patch.object(publish,"HfApi",Publisher), patch.object(publish, "public",readback):
+              publish.main()
+          assert len(data)==10 and sum(k.endswith(".jsonl") for k in data)==8
+          print("SCOPED_PUBLISHER_CONTRACT_OK",len(data))
+          PY
