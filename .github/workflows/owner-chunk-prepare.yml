@@ -24,6 +24,21 @@ jobs:
             git diff "$c^" "$c" -- cuda src tools/production_runner.cu tools/history tools/pipeline_component_probe.cuh tools/stream1_libtorch_ring_slot_launcher.cpp tools/stream1_libtorch_ring_slot_launcher.hpp tests/final_placement_test.cpp tests/history_backpointer32_test.cpp > /tmp/port
             if [[ -s /tmp/port ]]; then
               if ! git apply --index --3way --whitespace=fix /tmp/port; then
+                if [[ $c = 23935395 && "$(git diff --name-only --diff-filter=U)" = cuda/dispatcher.cu ]]; then
+                  python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('cuda/dispatcher.cu')
+          t = p.read_text()
+          assert t.count('<<<<<<< ours') == t.count('>>>>>>> theirs') == 1
+          a, b = t.split('<<<<<<< ours\n')
+          ours, rest = b.split('=======\n', 1)
+          theirs, tail = rest.split('>>>>>>> theirs\n')
+          assert 'send_plan_snapshot.count[peer]' in ours and 'remote_materialize_payload_bytes' in theirs
+          p.write_text(a + ours + tail)
+          PY
+                  git add cuda/dispatcher.cu
+                  continue
+                fi
                 git diff --cc | sed -n '1,150p'
                 exit 1
               fi
