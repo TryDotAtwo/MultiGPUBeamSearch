@@ -1,0 +1,30 @@
+name: Full reference reuse on the public adapter
+on:
+  push:
+    branches: [codex/check-admitted-reference]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check readiness of the dual GPU controller
+        env:
+          HAS_VAST: ${{ secrets.VAST_API_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "VAST_AVAILABLE=$HAS_VAST"
+          gh api repos/TryDotAtwo/MultiGPUBeamSearch/actions/artifacts/17908382805 --jq '[.id, .expired, .expires_at]' || true
+      - run: |
+          python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q pytest numpy cayleypy==0.2.0
+      - working-directory: integrations/cayleypy_native
+        run: python -m pytest -q tests/test_reference_cache.py tests/test_bayesian_selector.py tests/test_component_purchase.py tests/test_owner_calibration.py

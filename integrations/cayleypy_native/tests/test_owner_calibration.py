@@ -37,7 +37,17 @@ def test_frozen_geometry_measures_only_full_cohorts_and_readmits(monkeypatch):
     assert not owner.adapt_owner(data,probe,opts,{},selector,inf)
     assert not measured
     selector=previous(10000)
+    refreshed=[]
+    def fresh_control(seconds):
+        assert seconds > 0 and not measured
+        refreshed.append(True)
+        return data["tested"][0], cohort("baseline", .98, .99), 7.
+    selector.defer_reference(8., fresh_control)
     selected=owner.adapt_owner(data,probe,opts,{},selector,inf)
+    assert refreshed == [True]
+    assert data["measurements"][0]["seconds_by_rank"] == (.98, .99)
+    assert data["full_comparison_measurements"] == data["measurements"]
+    assert selector.pending_reference is None
     assert selected=={'BEAM_STREAM3_OWNER_TILED':'1','BEAM_STREAM5_SHARED_SLOT':'1'}
     assert len(measured)==3
     assert owner.adapt_owner(data,probe,opts,{},selector,inf,cached=True)==selected

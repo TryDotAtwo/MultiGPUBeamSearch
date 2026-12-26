@@ -145,7 +145,14 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 session.close()
                 actual.planning_session = None
                 return data
-        if options.calibration_full_frontier:
+        control_cache = prior_control = None
+        if options.calibration_full_frontier and grow and selector and identity is not None:
+            from .reference_cache import reference_cache
+            control_cache = reference_cache(options.cache_dir, identity, initial_plans,
+                                            contract.start, actual.repeats)
+            if control_cache and selector.history.completed:
+                prior_control = control_cache.read()
+        if options.calibration_full_frontier and prior_control is None:
             from .working_capacity import verification_cost
             cost=verification_cost(beam_width,inference,max(.001,deadline-time.monotonic()),
                                    include_reference=False)
@@ -241,13 +248,31 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 search_trace['selector']=selector.trace
             def optional(rows):
                 return selector.optional(rows,samples,deadline) if selector else rows
-            def measure(row):
+            def live_measure(row, seconds):
                 started=time.monotonic()
-                with trial_window(actual, row.get("trial_seconds")):
+                with trial_window(actual, seconds):
                     cohort=[replace(r,profile=row['name'])
                         for r in actual.measure(row['environment'],row['plans'])]
+                return row, cohort, time.monotonic()-started
+
+            def refresh_control(seconds):
+                from .calibration_stats import estimate
+                row, cohort, wall = live_measure(base, seconds)
+                estimate("baseline", cohort)
+                control_cache.save(cohort, wall)
+                return row, cohort, wall
+
+            def measure(row):
+                if row is base and prior_control is not None:
+                    cohort, wall = prior_control
+                    selector.observe(base, cohort, wall)
+                    selector.defer_reference(wall, refresh_control)
+                    return cohort
+                _, cohort, wall = live_measure(row, row.get("trial_seconds"))
                 if selector:
-                    selector.observe(row,cohort,time.monotonic()-started)
+                    selector.observe(row, cohort, wall)
+                if row is base and control_cache:
+                    control_cache.save(cohort, wall)
                 return cohort
             from itertools import chain
             acquired=purchase.acquire(pending,base,samples,data,full=True) if purchase else ()
@@ -357,7 +382,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             # Preserve the measured winner and the explicit finite-search stop reason.
             (directory/'selection.json').write_text(json.dumps(data,indent=2))
         delta=choose_route(data)
-        if data.get("owner_calibration", {}).get("stop"):
+        if data.get("owner_calibration", {}).get("stop") or (selector and selector.pending_reference):
             data["full_grid_complete"] = False
         if path is not None and options.calibration_full_frontier:
             write_profile(path,identity,data)

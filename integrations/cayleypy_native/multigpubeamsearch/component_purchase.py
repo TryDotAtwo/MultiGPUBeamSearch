@@ -180,6 +180,16 @@ class ComponentPurchase:
             buy = self.selector.worthwhile(price)
             self.selector.trace["decisions"].append(dict(leader=incumbent.profile,
                 remaining_seconds=remaining, candidates=[price], probe=name if buy else None))
+            if buy and self.selector.pending_reference:
+                if not self.selector.renew(samples, self.deadline):
+                    self.trace["stop_reason"] = "reference_refresh_failed"
+                    return
+                incumbent, _ = select(samples, baseline="baseline")
+                remaining = max(0., self.deadline - time.monotonic())
+                price = self.selector._price(candidate, incumbent, remaining)
+                buy = self.selector.worthwhile(price)
+                self.selector.trace["decisions"].append(dict(leader=incumbent.profile,
+                    remaining_seconds=remaining, candidates=[price], probe=name if buy else None))
             if buy:
                 yield dict(candidate, trial_seconds=price["trial_seconds"])
             else:
