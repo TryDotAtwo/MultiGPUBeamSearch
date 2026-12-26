@@ -1,3 +1,7 @@
+## 2026-12-26 - Preserve the price rule with older native wheels
+
+- Advertise the interval-only gain policy in PyO3. Fall back to the Python selector if the installed extension predates it. Exercise a separated one-percent case at the native Python boundary.
+
 ## 2026-12-26 - Charge optional pilots to expected useful work
 
 - Replace maximum-depth purchases with a conditional forecast from completed matching public requests. A cold request with no exposure observations keeps its measured reference. Record only completed full inputs on all ranks after terminal validation. Treat solver early exits separately from missing logs.

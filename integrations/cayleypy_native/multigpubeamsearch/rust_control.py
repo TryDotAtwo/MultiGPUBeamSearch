@@ -453,6 +453,9 @@ def inference_select_compatible(samples, baseline):
         native = extension()
     except (NativeUnavailable, ImportError):
         return None
+    # Older wheels applied an extra two-percent hurdle to all cohorts.
+    if getattr(native, "INFERENCE_GAIN_POLICY", None) != "separated-v1":
+        return None
     builder = getattr(native, "inference_select_compatible", None)
     if not callable(builder):
         return None

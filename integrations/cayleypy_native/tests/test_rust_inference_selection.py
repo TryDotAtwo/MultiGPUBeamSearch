@@ -52,6 +52,7 @@ def _python_reference(samples, baseline):
 @pytest.mark.parametrize(
     "baseline_values,candidate_values,baseline",
     [
+        ([1.00] * 5, [0.99] * 5, "baseline"),
         ([0.98, 0.99, 1.00, 1.01, 1.02], [0.68, 0.69, 0.70, 0.71, 0.72], "baseline"),
         ([0.98, 0.99, 1.00, 1.01, 1.02], [0.98, 0.99, 1.00, 1.01, 1.02], "baseline"),
         ([0.50, 0.70, 0.90, 1.20, 1.40], [0.78, 0.79, 0.80, 0.81, 0.82], "baseline"),
@@ -109,3 +110,12 @@ def test_python_inference_selector_remains_fallback(monkeypatch):
     assert autotune.select_inference(samples, baseline="baseline") == _python_reference(
         samples, "baseline"
     )
+
+
+def test_new_python_does_not_restore_the_old_cutoff(monkeypatch):
+    from types import SimpleNamespace
+    samples = _measurements([1.] * 5, [.99] * 5)
+    old = SimpleNamespace(inference_select_compatible=lambda request: pytest.fail("stale gain policy"))
+    monkeypatch.setattr(rust_control, "extension", lambda: old)
+    chosen, _ = autotune.select_inference(samples, baseline="baseline")
+    assert chosen.profile == samples[-1].profile != "baseline"
