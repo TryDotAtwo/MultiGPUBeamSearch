@@ -64,7 +64,7 @@ impl ProfileEvaluator for Engine {
         self.events
             .push(format!("measure:{}", environment["BEAM_B_MICRO"]));
         let seconds = if environment["BEAM_B_MICRO"] == "128" {
-            8.
+            9.9 // strictly separated even though the relative gain is only 1%
         } else {
             10.
         };

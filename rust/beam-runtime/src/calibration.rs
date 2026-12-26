@@ -1,7 +1,7 @@
 //! Bounded control loops for exact native admission and complete-step selection.
 use crate::{Error, Result};
 use beam_core::{
-    calibration::{select, Estimate, Measurement},
+    calibration::{select_separated, Estimate, Measurement},
     planning::{validate_rank_plans, RankPlan, TUNABLE_KEYS},
 };
 use serde::{Deserialize, Serialize};
@@ -223,7 +223,7 @@ pub fn tune_profiles(
             Err(error) => return Err(error),
         }
     }
-    let (estimate, statistics) = select(&measurements, "baseline", 0.05)?;
+    let (estimate, statistics) = select_separated(&measurements, "baseline")?;
     rejected.extend(statistics);
     let environment = profiles
         .iter()
@@ -240,6 +240,6 @@ pub fn tune_profiles(
         world_size: world,
         measurements,
         planning_scope: "exact_requested_frontier".into(),
-        search_policy: "rust-full-step-shortlist-v1".into(),
+        search_policy: "rust-full-step-shortlist-v2".into(),
     })
 }

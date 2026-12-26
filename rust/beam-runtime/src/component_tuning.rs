@@ -1,7 +1,7 @@
 //! Exact-capacity downstream probes. Their sum is a proxy, never a depth time.
 use crate::{telemetry::Receipt, Error, Result};
 use beam_core::{
-    calibration::{estimate, select, Measurement},
+    calibration::{estimate, select_separated, Measurement},
     components::{
         service_envelope, validate_components, ComponentPlan, ComponentReceipt, ServiceEnvelope,
     },
@@ -286,7 +286,7 @@ fn run(
             Err(error) => return Err(error),
         }
     }
-    let (winner, mut rejections) = select(&samples, "baseline", 0.0)?;
+    let (winner, mut rejections) = select_separated(&samples, "baseline")?;
     for trial in &tested {
         if let Some(reason) = &trial.rejected {
             rejections.insert(trial.name.clone(), reason.clone());

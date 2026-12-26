@@ -1,6 +1,6 @@
 //! Bounded inference-microbatch policy. Numerical scoring remains native.
 use crate::{
-    calibration::{estimate, select, Estimate, Measurement},
+    calibration::{estimate, select_separated, Estimate, Measurement},
     ContractError,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -395,7 +395,7 @@ pub fn select_inference(
     };
     // Preserve the existing microbatch-selection threshold. Kernel promotion is
     // the separate paired full-step 5% / memory gate, never this component test.
-    let (winner, other) = select(samples, &baseline, 0.0)?;
+    let (winner, other) = select_separated(samples, &baseline)?;
     rejected.extend(other);
     Ok((winner, rejected))
 }

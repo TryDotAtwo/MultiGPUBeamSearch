@@ -1,3 +1,7 @@
+## 2026-12-26 - Match Rust profile selection and cached replay
+
+- Share the interval-only rule between live inference, component tuning, full-step ranking and both receipt readers. Update the declared policy. The separate paired release-promotion API keeps its pre-existing contract.
+
 ## 2026-12-26 - Preserve the price rule with older native wheels
 
 - Advertise the interval-only gain policy in PyO3. Fall back to the Python selector if the installed extension predates it. Exercise a separated one-percent case at the native Python boundary.

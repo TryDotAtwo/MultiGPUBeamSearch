@@ -5,7 +5,7 @@ use crate::{
     Error, Result,
 };
 use beam_core::{
-    calibration::select,
+    calibration::select_separated,
     components::{service_envelope, ComponentReceipt},
     profile_policy::{self, Environment},
 };
@@ -93,7 +93,7 @@ pub fn validate_components(config: &TuneConfig, data: &Selection) -> Result<()> 
             return Err(invalid());
         }
     }
-    let (winner, _) = select(&samples, "baseline", 0.05)?;
+    let (winner, _) = select_separated(&samples, "baseline")?;
     let chosen = data
         .tested
         .iter()

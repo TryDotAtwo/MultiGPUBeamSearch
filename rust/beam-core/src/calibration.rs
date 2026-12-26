@@ -113,6 +113,15 @@ pub fn estimate(profile: &str, samples: &[Measurement]) -> Result<Estimate> {
     }
     summarize(profile, values)
 }
+/// Automatic tuning has no caller-specified minimum gain. Both the live
+/// decision and cache replay must still clear the measured timing intervals.
+pub fn select_separated(
+    samples: &[Measurement],
+    baseline: &str,
+) -> Result<(Estimate, BTreeMap<String, String>)> {
+    select(samples, baseline, 0.0)
+}
+
 pub fn select(
     samples: &[Measurement],
     baseline: &str,

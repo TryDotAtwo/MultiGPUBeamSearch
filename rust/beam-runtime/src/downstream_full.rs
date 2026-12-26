@@ -7,7 +7,7 @@ use crate::{
     pipeline::{Config, PipelineProbe},
     pipeline_cache, profile_cache, Error, Result,
 };
-use beam_core::calibration::{estimate, select};
+use beam_core::calibration::{estimate, select_separated};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -102,7 +102,7 @@ fn valid_record(record: &Record, prepared: &Prepared, components: &Selection) ->
     {
         return Err(Error::Message("incomplete full-step cache cohort".into()));
     }
-    let (winner, _) = select(rows, "baseline", 0.05)?;
+    let (winner, _) = select_separated(rows, "baseline")?;
     let selected = profiles
         .iter()
         .find(|r| r.name == winner.profile)
@@ -258,7 +258,7 @@ pub fn run(
         ),
         (
             "full_selection_policy",
-            json!("at_least_5_percent_separated_full_step_v1"),
+            json!("separated_full_step_v2"),
         ),
         ("current_rank_plans", json!(current)),
     ] {
