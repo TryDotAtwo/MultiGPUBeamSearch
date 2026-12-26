@@ -1,0 +1,26 @@
+name: Verify the native beam calibration and replay decision
+on:
+  push:
+    branches: [codex/owner-native-cache-policy]
+permissions:
+  contents: read
+jobs:
+  decision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve native comparison and cache tests
+        run: |
+          git grep -nE "rust-full-step-shortlist-v1|at_least_5_percent_separated_full_step_v1|select\\(.*0\\.0[25]|0\\.9[58]\\b" -- rust/ | cut -c1-160 | sed 's/^/POLICY_SITE /' || true
+          ls rust/beam-runtime/tests | grep -E "calibr|downstream|component|profile|cache|pipeline" || true
+      - name: Compare the ordinary decision and its Rust receipts
+        run: |
+          cargo test --locked -p beam-core --test inference
+          opts=(--test calibration --test component_tuning)
+          for f in rust/beam-runtime/tests/*{downstream,pipeline_cache,profile_cache}*.rs; do
+            if test -f "$f"; then opts+=(--test "$(basename "$f" .rs)"); fi
+          done
+          cargo test --locked -p beam-runtime "${opts[@]}"
