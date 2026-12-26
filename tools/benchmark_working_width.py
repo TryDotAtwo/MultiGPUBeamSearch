@@ -166,7 +166,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--verify-projection", action="store_true")
-    parser.add_argument("--objective", choices=("width", "working"), default="working")
+    parser.add_argument("--objective", choices=("width", "working"), default="width")
     parser.add_argument("--diagnostic-half", action="store_true",
                         help="Time a fresh working comparison after dispatch of the width objective.")
     parser.add_argument("--graph", choices=("cube", "lrx"), required=True)

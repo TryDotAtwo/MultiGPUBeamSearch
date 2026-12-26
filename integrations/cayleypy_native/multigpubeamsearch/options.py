@@ -64,7 +64,7 @@ class NativeOptions:
     single_frontier: bool | None = None
     final_birth_placement: bool | None = None
     # Only for beam_width="max". Both objectives require a verified full layer.
-    maximum_objective: str = "working"
+    maximum_objective: str = "width"
 
     def __post_init__(self):
         for name in ("source_dir", "cache_dir", "cutlass_dir", "runner_path"):

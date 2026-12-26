@@ -83,7 +83,7 @@ impl Default for NativeOptions {
             calibration_full_frontier: false,
             calibration_discover_capacity: false,
             experimental_index_sort: false,
-            maximum_objective: MaximumObjective::Working,
+            maximum_objective: MaximumObjective::Width,
         }
     }
 }

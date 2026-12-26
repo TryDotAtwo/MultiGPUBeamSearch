@@ -119,8 +119,10 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
 
     graph = CayleyGraph(PermutationGroups.lrx(5), device="cpu", random_seed=42)
     contract = GraphContract.from_graph(graph, [1, 0, 2, 3, 4])
+    request = {"maximum_objective": objective} if objective == "working" else {}
     options = NativeOptions(cache_dir=tmp_path, calibration_full_frontier=True, report_calibration=False,
-                            calibration_max_batch=48, maximum_objective=objective)
+                            calibration_max_batch=48, **request)
+    assert options.maximum_objective == objective
     model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
         manifest=dict(output_dim=1, dtype="fp16", ensemble=dict(models=[dict(weights_dir="member")])))
     monkeypatch.setattr(backend, "prepare_runtime", lambda *a, **kw: SimpleNamespace(
@@ -191,6 +193,28 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
                      else [(32, 0, 0), (32, 1, 2), (16, 0, 0)])
 
 
+def test_symbolic_frontier_transmits_the_objective_even_to_a_different_rust_default(tmp_path, monkeypatch):
+    import torch
+    from multigpubeamsearch import models, rust_control
+    calls = []
+    def capture(message):
+        calls.append(json.loads(message))
+        return SimpleNamespace(run=lambda: "{}")
+    monkeypatch.setattr(rust_control, "extension", lambda: SimpleNamespace(FrontierCalibration=capture))
+    monkeypatch.setattr(rust_control, "_inference_request", lambda *a: dict(
+        options=rust_control.options_descriptor(a[3])))
+    monkeypatch.setattr(models, "verify_prepared_model", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(
+        total_memory=1, multi_processor_count=1, L2_cache_size=1))
+    runtime = SimpleNamespace(build_metadata=dict(binary_sha256="fixture", shape=dict(storage_len=1)))
+    for options, width in ((NativeOptions(), "max"), (NativeOptions(maximum_objective="working"), "max"),
+                           (NativeOptions(), 16)):
+        rust_control.calibrate_frontier(None, SimpleNamespace(backend="ensemble"), runtime,
+            options, [0], width, tmp_path, {}, tmp_path / "runner")
+    assert [call["inference"]["options"].get("maximum_objective") for call in calls] == [
+        "width", "working", None]
+
+
 def test_width_objective_still_requires_full_step_at_admitted_width():
     from multigpubeamsearch.working_capacity import choose_working_capacity
 
@@ -211,7 +235,7 @@ def test_truncated_all_rank_prefix_is_not_terminal_work():
     assert exposure["complete"] is False
 
 
-def test_maximum_uses_fresh_half_width_even_when_history_looks_efficient(tmp_path, monkeypatch):
+def test_legacy_working_uses_fresh_half_width_even_when_history_looks_efficient(tmp_path, monkeypatch):
     from multigpubeamsearch import working_capacity as working
 
     monkeypatch.setattr(working, 'record_evidence',

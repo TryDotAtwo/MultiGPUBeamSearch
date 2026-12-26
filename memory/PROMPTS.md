@@ -1,3 +1,7 @@
+2026-12-26: Ivan requested a one-time review of the complete active stack, including choices before measurements. Trace which alternatives are excluded by graph, model, topology and machine assumptions. Separate resource and semantic constraints from heuristics. Optimize complete time including discovery. The existing budget may also cover other GPU types when that would distinguish a portability hypothesis. No test grid or mandatory repeats.
+
+2026-12-26: Ivan asked where the 80% throughput rule originated and what purpose it serves. Trace the original change and judge it against the maximum-width objective. Keep a numeric width unchanged.
+
 2026-12-26: Ivan requests useful work in parallel during active computations, including independent tests on several hosts. Use the existing combined $30 ceiling for dual RTX 3060 hosts. Keep all jobs remote, address different questions, and release each host as soon as its work finishes.
 
 2026-12-26: Ivan questioned whether retaining 80% throughput is an appropriate width criterion. Evaluate the objective and observed evidence without assuming a new threshold or silently changing the working-width contract.
