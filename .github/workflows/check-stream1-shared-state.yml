@@ -18,9 +18,10 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-key.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i "$RUNNER_TEMP/cuda-key.deb"
           sudo apt-get -qq update -o Acquire::Retries=3
-          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 cuda-cuobjdump-12-8
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 cuda-cuobjdump-12-8 cuda-nvdisasm-12-8
       - name: Compare by-value with read-only reference at the same shape
         run: |
+          set -o pipefail
           export PATH="/usr/local/cuda-12.8/bin:$PATH"
           sed 's/const State128 parent = current_frontier_states/const State128\& parent = current_frontier_states/g' cuda/stream2.cu > "$RUNNER_TEMP/ref.cu"
           test "$(grep -c 'const State128& parent = current_frontier_states' "$RUNNER_TEMP/ref.cu")" = 2
@@ -35,5 +36,5 @@ jobs:
               / (LDL|STL|LDG|STG)[. ]/ {
                 if(match($0,/(LDL|STL|LDG|STG)[. ]/)) n[kernel,substr($0,RSTART,3)]++
               }
-              END {for (i in n) {split(i,a,SUBSEP);print substr(a[1],1,55),a[2],n[i]}}'
+              END {if(!length(n)) exit 1; for (i in n) {split(i,a,SUBSEP);print substr(a[1],1,55),a[2],n[i]}}'
           done
