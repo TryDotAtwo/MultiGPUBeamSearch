@@ -47,34 +47,12 @@ fn shortlist(components: &Selection, prepared: &Prepared) -> Result<Vec<Profile>
         environment: base.environment.clone(),
     }];
     valid.retain(|r| r.name != "baseline");
-    valid.sort_by(|a, b| {
-        a.estimate
-            .as_ref()
-            .unwrap()
-            .service_work_seconds
-            .total_cmp(&b.estimate.as_ref().unwrap().service_work_seconds)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    if !valid.is_empty() {
-        let row = valid.remove(0);
-        selected.push(Profile {
-            name: row.name.clone(),
-            environment: row.environment.clone(),
-        });
-    }
-    valid.sort_by_key(|r| {
-        r.plans
-            .iter()
-            .filter_map(|p| p["estimated_required_device_bytes"].as_u64())
-            .max()
-            .unwrap_or(u64::MAX)
-    });
-    if let Some(row) = valid.first() {
-        selected.push(Profile {
-            name: row.name.clone(),
-            environment: row.environment.clone(),
-        });
-    }
+    // Keep every paid, valid observation. Order by the geometry itself.
+    valid.sort_by(|a, b| a.environment.cmp(&b.environment));
+    selected.extend(valid.into_iter().map(|row| Profile {
+        name: row.name.clone(),
+        environment: row.environment.clone(),
+    }));
     Ok(selected)
 }
 fn valid_record(record: &Record, prepared: &Prepared, components: &Selection) -> Result<()> {
@@ -209,8 +187,9 @@ pub fn run(
             .iter()
             .map(|m| m.profile.clone())
             .collect();
-        let complete =
-            tested.len() == profiles.len() && profiles.iter().all(|p| tested.contains(&p.name));
+        let complete = components.search_complete
+            && tested.len() == profiles.len()
+            && profiles.iter().all(|p| tested.contains(&p.name));
         (
             Record {
                 schema: 1,
@@ -256,10 +235,7 @@ pub fn run(
             "selection_objective",
             json!("statistically separated full-step time in the measured bounded shortlist"),
         ),
-        (
-            "full_selection_policy",
-            json!("separated_full_step_v2"),
-        ),
+        ("full_selection_policy", json!("separated_full_step_v2")),
         ("current_rank_plans", json!(current)),
     ] {
         data[key] = value;

@@ -6,6 +6,9 @@
 
 namespace beam {
 
+// Full-grid threshold marking has one lane per emitted candidate.
+std::uint64_t stream3_mark_resident_candidates();
+
 constexpr std::uint32_t STREAM_FATAL_TRACE_WORDS = 26;
 constexpr std::uint32_t STREAM_FATAL_STREAM3_SPILL_OVERFLOW = 3001;
 constexpr std::uint32_t STREAM_FATAL_STREAM3_DOUBLE_BUFFER_OVERFLOW = 3002;

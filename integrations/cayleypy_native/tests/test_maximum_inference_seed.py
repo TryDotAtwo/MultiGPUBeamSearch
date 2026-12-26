@@ -59,3 +59,24 @@ def test_thermal_invalidated_winner_cannot_expand_frontier():
             {'parent_batch':8192,'reserve_bytes':9<<30},tune=tune,
             discover=lambda *args:discoveries.append(args))
     assert discoveries==[]
+
+
+def test_bind_only_live_identical_helper_work_and_keep_original_evidence():
+    from multigpubeamsearch.autotune import _bind_same_probe
+    source=dict(world_size=2,max_batch=8192,requested_beam_width=16384,
+                probe_capacity=8192,probe_parents=8192,capacity_bootstrap_only=False,
+                states_sha256='a',hardware_sha256='h')
+    prior=dict(signature=source,records=cohort(8192,0,.6),parent_batch=8192,
+        reserve_bytes=512<<20,phase='inference_verified',coarse_candidates=[8192],
+        measured_candidates=[8192],capacity_limited_search=False,rejected={},
+        shared_proposal=False,cache_hit=False,calibration_wall_seconds=2.,probe_process_starts=2)
+    target=dict(source,requested_beam_width=240001)
+    bound=_bind_same_probe(prior,target,[8192],8192)
+    assert bound['signature']==target and bound['probe_process_starts']==0
+    assert bound['probe_reuse']['source_requested_beam']==16384
+    assert prior['signature']==source and prior['probe_process_starts']==2
+    for key,val in (('states_sha256','b'),('hardware_sha256','x'),('probe_capacity',4096)):
+        assert _bind_same_probe(prior,dict(target,**{key:val}),[8192],8192) is None
+    assert _bind_same_probe(prior,target,[8192],8191) is None
+    for key in ('cache_hit','shared_proposal','capacity_limited_search'):
+        assert _bind_same_probe(dict(prior,**{key:True}),target,[8192],8192) is None

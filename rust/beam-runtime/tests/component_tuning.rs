@@ -1,6 +1,8 @@
 use beam_core::profile_policy::{Environment, Hardware};
 use beam_runtime::{
-    component_tuning::{tune_components, ComponentEvaluator, ComponentProbe, TuneConfig},
+    component_tuning::{
+        calibrate_control, tune_components, ComponentEvaluator, ComponentProbe, TuneConfig,
+    },
     telemetry::{parse, Receipt},
     Error, Result,
 };
@@ -111,7 +113,8 @@ fn bounded_component_tuning_keeps_exact_admission_raw_receipts_and_no_full_step_
     assert!(!result.pipeline_verified);
     assert_eq!(result.workload_parents, 4097);
     assert_ne!(result.selection, "baseline");
-    assert!(result.tested.len() <= 5);
+    assert!(result.search_complete);
+    assert_eq!(result.tested.len(), result.proposals.candidates.len() + 1);
     assert!(result.tested.iter().any(|r| r
         .rejected
         .as_deref()
@@ -267,4 +270,22 @@ fn component_cache_recomputes_evidence_and_readmits_exact_geometry() {
         );
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unpriced_job_records_available_directions_but_buys_no_challengers() {
+    let mut engine = Engine::default();
+    let result = calibrate_control(
+        &mut engine,
+        &config(),
+        &baseline(),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(result.selection, "baseline");
+    assert!(!result.proposals.candidates.is_empty());
+    assert!(!result.search_complete && !result.pipeline_verified);
+    assert_eq!(result.tested.len(), 1);
+    assert_eq!(engine.events, ["admit:16", "measure:16", "close"]);
+    assert!(engine.closed);
 }

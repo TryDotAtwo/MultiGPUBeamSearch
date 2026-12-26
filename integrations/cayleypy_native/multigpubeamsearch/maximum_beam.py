@@ -85,18 +85,18 @@ def orbit_bound(contract):
 def parallel_plan(plans):
     """Compare real concurrency before/after admission, on every rank.
 
-    STREAM3_RING_SLOTS groups sequential inference submissions on each
-    lane. The native configuration already rejects a group shorter than
-    STREAM1_CONCURRENCY. Record it, but do not mistake it for a lane count.
+    A group contains sequential submissions per lane, but also defines
+    the size of the threshold grid. Preserve one resident wave where
+    useful work permits. A larger cold packet is not a hardware minimum.
     """
     for plan in plans:
-        keys=('preferred_sort_slots','preferred_ring_count','preferred_staging_slots',
+        keys=('preferred_sort_slots','preferred_ring_count','resident_staging_slots',
               'STREAM4_ACTIVE_SORT_SLOTS','RING_COUNT','STREAM3_RING_SLOTS','STREAM1_CONCURRENCY')
         if any(type(plan.get(k)) is not int or plan[k]<=0 for k in keys):
             raise ValueError('native scheduler must report pre-admission concurrency')
         if (plan['STREAM4_ACTIVE_SORT_SLOTS'] < plan['preferred_sort_slots'] or
                 plan['RING_COUNT'] < plan['preferred_ring_count'] or
-                plan['STREAM3_RING_SLOTS'] < plan['STREAM1_CONCURRENCY']):
+                plan['STREAM3_RING_SLOTS'] < max(plan['STREAM1_CONCURRENCY'],plan['resident_staging_slots'])):
             return False
     return True
 

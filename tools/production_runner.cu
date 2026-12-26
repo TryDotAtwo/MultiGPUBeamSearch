@@ -18,6 +18,7 @@
 #include "native_rank_status.hpp"
 #include "../cuda/dispatcher.hpp"
 #include "../cuda/runtime_config.hpp"
+#include "../cuda/stream3.hpp"
 #include "native_cuda_device.hpp"
 #include "../src/hash.hpp"
 #include "../src/owner_wire.hpp"
@@ -3740,6 +3741,9 @@ int run_production_runner(int argc, char** argv) {
                   << std::accumulate(table.begin(), table.begin() + MOVE_COUNT, std::uint64_t{0})
                   << "\nstream2_change_table_bytes=" << bytes << "\n";
     }
+    // Query the loaded kernel before charging free memory, including lazy
+    // module setup. The same collective already agrees on the device budget.
+    const auto rank_mark_candidates = stream3_mark_resident_candidates();
     std::size_t free_before = 0;
     std::size_t total_before = 0;
     BEAM_CUDA_CHECK(cudaMemGetInfo(&free_before, &total_before));
@@ -3758,9 +3762,13 @@ int run_production_runner(int argc, char** argv) {
     // Even a single-node pair must agree on the collective sequence and credits.
     const bool cluster_search = world_size > 1U;
     std::size_t planning_free = free_before;
+    auto mark_candidates = rank_mark_candidates;
     if (cluster_search) {
-        for (const auto& row : gather_cluster_fields<1>({free_before}, world_size, nccl_runtime.comm))
+        for (const auto& row : gather_cluster_fields<2>({free_before, rank_mark_candidates},
+                                                        world_size, nccl_runtime.comm)) {
             planning_free = std::min(planning_free, static_cast<std::size_t>(row[0]));
+            mark_candidates = std::max(mark_candidates, row[1]);
+        }
     }
     if(env_bool("BEAM_CALIBRATION_PLAN_SESSION",false)) {
         // One context/NCCL owner and one model manifest for all capacity queries.
@@ -3805,7 +3813,7 @@ int run_production_runner(int argc, char** argv) {
             }
             const auto requested=request.at("beam").get<std::uint64_t>();
             try {
-                const auto build=build_runtime_config_from_budget(requested,world_size,rank,stream1_model,planning_free);
+                const auto build=build_runtime_config_from_budget(requested,world_size,rank,stream1_model,planning_free,mark_candidates);
                 const auto& c=build.config;const auto& p=build.plan;
                 if(request.value("prepare_component",false)) {
                     if(component_memory) throw std::runtime_error("component session allocation is already owned");
@@ -3831,6 +3839,8 @@ int run_production_runner(int argc, char** argv) {
                     {"preferred_sort_slots",build.preferred_sort_slots},
                     {"preferred_ring_count",build.preferred_ring_count},
                     {"preferred_staging_slots",build.preferred_staging_slots},
+                    {"resident_staging_slots",build.resident_staging_slots},
+                    {"rank_mark_candidates",rank_mark_candidates},{"cohort_mark_candidates",mark_candidates},
                     {"STREAM4_ACTIVE_SORT_SLOTS",c.stream4_active_sort_slots},
                     {"STREAM4_BATCH_CANDIDATES",c.stream4_batch_candidates},
                     {"SHARD_CAPACITY_CANDIDATES",c.shard_capacity_candidates},
@@ -3847,7 +3857,7 @@ int run_production_runner(int argc, char** argv) {
         return 0;
     }
     const RuntimeConfigBuild config_build =
-        build_runtime_config_from_budget(beam, world_size, rank, stream1_model, planning_free);
+        build_runtime_config_from_budget(beam, world_size, rank, stream1_model, planning_free, mark_candidates);
     const RuntimeConfig config = config_build.config;
     const std::uint32_t stream1_transformer_micro =
         stream1_model.backend == STREAM1_BACKEND_PIECE_TRANSFORMER

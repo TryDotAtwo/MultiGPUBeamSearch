@@ -51,16 +51,30 @@ def pipeline_candidates(inference_micro, baseline, *, max_outer=None, tune_outer
         for multiple in _scales(1, cap // inference_micro):
             add(f"outer-{multiple}x", "BEAM_B_MICRO", inference_micro * multiple)
     bounds = native_bounds(baseline)
-    for ring in range(bounds["min_slots"], bounds["max_slots"] + 1):
+    # Explicit diagnostics can be called before any plan exists. Use
+    # representation bounds in that case, then tighten by actual useful
+    # submissions when the integer width is available. Sample scales, never
+    # enumerate the entire uint32 range or assume cold planner defaults.
+    local = None
+    if plan.get("GLOBAL_BEAM_WIDTH_EFFECTIVE") and plan.get("WORLD_SIZE"):
+        local = (plan["GLOBAL_BEAM_WIDTH_EFFECTIVE"] - 1) // plan["WORLD_SIZE"] + 1
+    parents = plan.get("B_MICRO", inference_micro)
+    cap_u32 = (1 << 32) - 1
+    max_slots = min(bounds.get("max_slots", cap_u32),
+                    ((1 << 31) - 1) // parents)
+    if local:
+        max_slots = min(max_slots, max(bounds["min_slots"], (local-1)//parents + 1))
+    max_shards = min(bounds.get("max_shards", cap_u32 // 2), cap_u32 // 2)
+    for ring in _scales(bounds["min_slots"], max_slots):
         add(f"ring-{ring}", "BEAM_STREAM3_RING_SLOTS", ring)
-    for count in _scales(bounds["min_shards"], bounds["max_shards"]):
+    for count in _scales(bounds.get("min_shards", 1), max_shards):
         add(f"shards-{count}", "BEAM_SHARD_COUNT", count)
     alignment = plan.get("STREAM4_BATCH_ALIGNMENT")
     capacity = plan.get("SHARD_CAPACITY_CANDIDATES")
     if alignment and capacity:
         for units in _scales(1, capacity // alignment):
             add(f"sort-batch-{units * alignment}", "BEAM_STREAM4_BATCH_CANDIDATES", units * alignment)
-    shards = int(fixed.get("BEAM_SHARD_COUNT", plan.get("SHARD_COUNT", bounds["max_shards"])))
+    shards = int(fixed.get("BEAM_SHARD_COUNT", plan.get("SHARD_COUNT", max_shards)))
     for slots in _scales(1, shards):
         add(f"sort-slots-{slots}", "BEAM_STREAM4_ACTIVE_SORT_SLOTS", slots)
     return result

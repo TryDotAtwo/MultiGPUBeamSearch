@@ -3,7 +3,7 @@ use crate::{components::ServiceEnvelope, planning::TUNABLE_KEYS, ContractError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 pub type Environment = BTreeMap<String, String>;
-pub const POLICY: &str = "rust-native-admitted-shortlist-v1";
+pub const POLICY: &str = "rust-schedule-transitions-v2";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hardware {
     pub sm_count: u32,
@@ -43,7 +43,9 @@ pub fn validate_environment(env: &Environment, micro: u64) -> Result<(), Contrac
         if (!TUNABLE_KEYS.contains(&key.as_str()) && key != "BEAM_ENSEMBLE_INFERENCE_MICRO")
             || value.is_empty()
             || !value.bytes().all(|c| c.is_ascii_digit())
-            || !value.parse::<u64>().is_ok_and(|n| n > 0 && n <= 1 << 40)
+            || !value
+                .parse::<u64>()
+                .is_ok_and(|n| n > 0 && n <= u32::MAX as u64)
         {
             return Err(invalid());
         }
@@ -94,8 +96,30 @@ pub fn proposals(
         return Err(invalid());
     }
     let local = shape.beam.div_ceil(shape.world as u64);
-    let max_shards = local.div_ceil(shape.alignment).clamp(1, 128);
-    let max_lanes = (hardware.sm_count as u64).div_ceil(16).clamp(1, max_shards);
+    let parents = outer / shape.row_factor;
+    let jobs = local.div_ceil(parents);
+    let candidates = parents
+        .checked_mul(shape.moves as u64)
+        .ok_or(ContractError::Overflow("candidates per submission"))?;
+    if candidates == 0 || candidates > i32::MAX as u64 {
+        return Err(invalid());
+    }
+    let max_staging = i32::MAX as u64 / candidates;
+    let max_shards = (u32::MAX / 2) as u64;
+    if shards > max_shards || staging > max_staging || lanes > shards {
+        return Err(invalid());
+    }
+    let times = [
+        service.inference_seconds,
+        service.stream3_seconds,
+        service.stream4_seconds,
+        service.transport_seconds,
+        service.union_seconds,
+        service.downstream_service_work_seconds,
+    ];
+    if times.iter().any(|t| !t.is_finite() || *t < 0.) || service.inference_seconds <= 0. {
+        return Err(invalid());
+    }
     let mut pool = Vec::new();
     let mut add = |name: String, updates: Vec<(&str, u64)>| {
         let mut environment = baseline.clone();
@@ -104,149 +128,113 @@ pub fn proposals(
         }
         pool.push(ProposedProfile { name, environment });
     };
-    if fine {
-        for s in [
-            shards.saturating_sub(1).max(1),
-            (shards + 1).min(max_shards),
-        ] {
-            add(
-                format!("shards-{s}"),
-                vec![
-                    ("BEAM_SHARD_COUNT", s),
-                    ("BEAM_STREAM4_ACTIVE_SORT_SLOTS", lanes.min(s)),
-                ],
-            );
+    // A fine step changes a discrete scheduling unit, never an arbitrary
+    // fraction of the selected batch. The cold proposals also include
+    // coupled changes to sort concurrency, survivor slabs and dispatches.
+    let gross = local as u128 * shape.moves as u128;
+    let per_shard = gross.div_ceil(shards as u128);
+    let mut shard_seeds = BTreeSet::from([shards.saturating_sub(1).max(1), shards + 1]);
+    let mut stage_seeds = BTreeSet::from([staging.saturating_sub(1).max(1), staging + 1]);
+    let mut lane_seeds = BTreeSet::from([lanes.saturating_sub(1).max(1), lanes + 1]);
+    let mut flush_seeds = BTreeSet::from([
+        batch.saturating_sub(shape.alignment),
+        batch.saturating_add(shape.alignment),
+    ]);
+    let mut outer_seeds = BTreeSet::from([outer.saturating_sub(quantum), outer + quantum]);
+    if !fine {
+        let sms = hardware.sm_count as u64;
+        shard_seeds.extend([1, lanes, sms, local.div_ceil(shape.alignment)]);
+        lane_seeds.extend([1, shards, sms.min(shards)]);
+        // Measured downstream release time per transaction and measured
+        // producer time per submission. The native planner admits memory.
+        let transactions = jobs.div_ceil(staging);
+        let release = (service.stream3_seconds + service.transport_seconds) / transactions as f64;
+        let submit = service.inference_seconds / jobs as f64;
+        let window = ((release / submit).ceil() as u64).saturating_add(1);
+        stage_seeds.extend([1, jobs.min(max_staging), window.min(max_staging)]);
+        let local_slab = round_up(local.div_ceil(shards) as u128, shape.alignment)?;
+        flush_seeds.insert(local_slab);
+        if per_shard <= i32::MAX as u128 {
+            flush_seeds.insert(round_up(per_shard, shape.alignment)?);
         }
-        for n in [lanes.saturating_sub(1).max(1), (lanes + 1).min(max_lanes)] {
-            add(
-                format!("lanes-{n}"),
-                vec![("BEAM_STREAM4_ACTIVE_SORT_SLOTS", n)],
-            );
+        if hardware.l2_bytes >= 32 {
+            flush_seeds.insert(round_up((hardware.l2_bytes / 32) as u128, shape.alignment)?);
         }
-        for n in [staging.saturating_sub(1).max(2), (staging + 1).min(8)] {
-            add(format!("staging-{n}"), vec![("BEAM_STREAM3_RING_SLOTS", n)]);
+        outer_seeds.insert(quantum);
+        if let Some(group) = outer.checked_mul(staging) {
+            outer_seeds.insert(group);
         }
-        let flush = round_up(batch as u128 * 5 / 4, shape.alignment)?;
+    }
+    for s in shard_seeds.into_iter().filter(|s| *s <= max_shards) {
         add(
-            format!("batch-{flush}"),
-            vec![("BEAM_STREAM4_BATCH_CANDIDATES", flush)],
+            format!("shards-{s}"),
+            vec![
+                ("BEAM_SHARD_COUNT", s),
+                ("BEAM_STREAM4_ACTIVE_SORT_SLOTS", lanes.min(s)),
+            ],
         );
-        for numerator in [3, 5] {
-            let n = round_up(outer as u128 * numerator / 4, quantum)?.max(quantum);
-            if n as u128 <= (local as u128 * shape.row_factor as u128).max(quantum as u128) {
-                add(format!("outer-{n}"), vec![("BEAM_B_MICRO", n)]);
-            }
-        }
-    } else {
-        for factor in [2, 4] {
-            let n = outer as u128 * factor;
-            if n <= local as u128 * shape.row_factor as u128 && n <= u64::MAX as u128 {
+        if !fine {
+            let slab = round_up(local.div_ceil(s) as u128, shape.alignment)?;
+            if slab <= (i32::MAX / 2) as u64 {
                 add(
-                    format!("outer-{n}"),
+                    format!("slab-{s}"),
                     vec![
-                        ("BEAM_B_MICRO", n as u64),
+                        ("BEAM_SHARD_COUNT", s),
                         (
-                            "BEAM_STREAM3_RING_SLOTS",
-                            staging.div_ceil(factor as u64).max(2),
+                            "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
+                            s.min(hardware.sm_count as u64),
                         ),
+                        ("BEAM_STREAM4_BATCH_CANDIDATES", slab),
                     ],
                 );
             }
         }
-        for n in [2, 4, 8] {
-            add(format!("staging-{n}"), vec![("BEAM_STREAM3_RING_SLOTS", n)]);
+    }
+    for n in stage_seeds.into_iter().filter(|t| *t <= max_staging) {
+        add(format!("staging-{n}"), vec![("BEAM_STREAM3_RING_SLOTS", n)]);
+    }
+    for n in lane_seeds.into_iter().filter(|n| *n <= shards) {
+        add(
+            format!("lanes-{n}"),
+            vec![("BEAM_STREAM4_ACTIVE_SORT_SLOTS", n)],
+        );
+    }
+    for n in flush_seeds
+        .into_iter()
+        .filter(|n| *n > 0 && *n <= (i32::MAX / 2) as u64)
+    {
+        add(
+            format!("batch-{n}"),
+            vec![("BEAM_STREAM4_BATCH_CANDIDATES", n)],
+        );
+    }
+    for n in outer_seeds {
+        if n == 0 || n > u32::MAX as u64 || n / shape.row_factor > local {
+            continue;
         }
-        for n in [1, max_lanes, (lanes * 2).min(max_lanes)] {
+        let grouped = (outer * staging).div_ceil(n);
+        let total = (n / shape.row_factor) as u128 * shape.moves as u128 * grouped as u128;
+        if total <= i32::MAX as u128 {
             add(
-                format!("lanes-{n}"),
-                vec![("BEAM_STREAM4_ACTIVE_SORT_SLOTS", n.min(shards))],
-            );
-        }
-        let bulk = round_up(
-            (local as u128 * shape.moves as u128).div_ceil(shards as u128 * 4),
-            shape.alignment,
-        )?;
-        add("bulk".into(), vec![("BEAM_STREAM4_BATCH_CANDIDATES", bulk)]);
-        if hardware.l2_bytes > 0 {
-            let n = round_up((hardware.l2_bytes / 32).max(1) as u128, shape.alignment)?;
-            add(
-                "l2-batch".into(),
-                vec![("BEAM_STREAM4_BATCH_CANDIDATES", n)],
-            );
-        }
-        for s in [
-            1,
-            (shards * 2).min(max_shards),
-            (shards / 2).max(1),
-            (hardware.sm_count as u64).div_ceil(8).min(max_shards),
-        ] {
-            add(
-                format!("shards-{s}"),
-                vec![
-                    ("BEAM_SHARD_COUNT", s),
-                    ("BEAM_STREAM4_ACTIVE_SORT_SLOTS", lanes.min(s)),
-                ],
+                format!("outer-{n}"),
+                vec![("BEAM_B_MICRO", n), ("BEAM_STREAM3_RING_SLOTS", grouped)],
             );
         }
     }
-    let ratio = service.downstream_service_work_seconds / service.inference_seconds;
-    if !ratio.is_finite() || ratio < 0. || service.inference_seconds <= 0. {
-        return Err(invalid());
-    }
-    let (regime, priority) = if ratio <= 0.05 {
-        (
-            "inference_dominated",
-            [
-                "outer-", "staging-", "lanes-", "bulk", "shards-", "l2-batch",
-            ],
-        )
-    } else if service.stream4_seconds >= service.downstream_service_work_seconds / 2. {
-        (
-            "sort_pressure",
-            [
-                "bulk", "shards-", "lanes-", "outer-", "staging-", "l2-batch",
-            ],
-        )
-    } else {
-        (
-            "transport_or_mixed",
-            [
-                "outer-", "staging-", "bulk", "shards-", "lanes-", "l2-batch",
-            ],
-        )
-    };
-    let family = |name: &str| {
-        priority
-            .iter()
-            .position(|p| name.starts_with(p))
-            .unwrap_or(priority.len())
-    };
-    pool.sort_by_key(|r| family(&r.name));
     let mut used = seen.clone();
     used.insert(baseline.clone());
-    let mut families = BTreeSet::new();
     let mut candidates = Vec::new();
-    let mut omitted = Vec::new();
     for row in pool {
         validate_environment(&row.environment, micro)?;
-        let flush = row.environment["BEAM_STREAM4_BATCH_CANDIDATES"]
-            .parse::<u64>()
-            .map_err(|_| invalid())?;
-        if flush < batch || !used.insert(row.environment.clone()) {
-            continue;
+        if used.insert(row.environment.clone()) {
+            candidates.push(row);
         }
-        if candidates.len() >= if fine { 10 } else { 4 }
-            || (!fine && !families.insert(family(&row.name)))
-        {
-            omitted.push(row.name);
-            continue;
-        }
-        candidates.push(row);
     }
+    candidates.sort_by(|a, b| a.environment.cmp(&b.environment));
     Ok(Proposals {
         candidates,
-        omitted,
-        regime: regime.into(),
+        omitted: Vec::new(),
+        regime: "measured_service".into(),
         policy: POLICY.into(),
     })
 }

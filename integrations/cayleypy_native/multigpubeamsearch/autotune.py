@@ -174,7 +174,37 @@ def _reserve_refinement(remaining, allowance, marginal, neighbors):
                 remaining < max(allowance, marginal) + neighbors * marginal)
 
 
-def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,capacity_bootstrap=False):
+def _bind_same_probe(prior, signature, candidates, parents):
+    """Reuse one live inference sweep only when K changes no helper input.
+
+    The caller keeps the graph, model, executable and environment fixed during
+    this sizing call. No stale/on-disk profile or width-specific proposal is
+    relabelled. The real runner still admits every rank at the new K.
+    """
+    if (not prior or prior.get('cache_hit') is not False
+            or prior.get('shared_proposal') is not False
+            or prior.get('capacity_limited_search') is not False
+            or prior.get('rejected') != {} or prior.get('coarse_candidates') != candidates
+            or signature.get('capacity_bootstrap_only') is not False):
+        return None
+    old = prior.get('signature', {})
+    if (dict(old, requested_beam_width=signature['requested_beam_width']) != signature
+            or not valid_cached_profile(prior, old, signature['max_batch'])):
+        return None
+    visited = set(prior.get('measured_candidates', ()))
+    if (visited != set(candidates).union(prior.get('refinement_candidates', ()))
+            or any(row.get('parents') != parents for row in prior['records'])):
+        return None
+    return dict(prior, signature=signature, probe_reuse={
+        'source_requested_beam': old['requested_beam_width'],
+        'parents_per_rank': parents, 'workspace_capacity': signature['probe_capacity'],
+        'original_wall_seconds': prior['calibration_wall_seconds'],
+        'original_process_starts': prior['probe_process_starts']},
+        calibration_wall_seconds=0., probe_process_starts=0)
+
+
+def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,
+                   capacity_bootstrap=False, live_probe=None):
     """Use the actual ensemble executable, all selected GPUs, and graph states.
 
     Cache hits retain complete source-bound measurement evidence. The native
@@ -192,6 +222,10 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     signature['capacity_bootstrap_only']=capacity_bootstrap
     workspace_capacity=min(options.calibration_max_batch,max(1,(beam_width+len(devices)-1)//len(devices)))
     signature['probe_capacity']=workspace_capacity
+    states=graph_samples(contract)
+    signature['states_sha256']=hashlib.sha256(json.dumps(states,separators=(',',':')).encode()).hexdigest()
+    parents=min((beam_width+len(devices)-1)//len(devices),max(8192,workspace_capacity))
+    signature['probe_parents']=parents
     key=hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()
     cache=options.cache_dir/'profiles'/f'{key}.json'
     if cache.is_file():
@@ -209,7 +243,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         manifest['models']=[dict(entry,weights_dir=str(model.weights_dir/entry['weights_dir'])) for entry in manifest['models']]
     else:
         manifest={'weights_dir':str(model.weights_dir)}
-    manifest['calibration_states']=graph_samples(contract)
+    manifest['calibration_states']=states
     manifest['generators']=[list(x) for x in contract.generators]
     (probe_dir/('ensemble.json' if model.backend=='ensemble' else 'calibration.json')).write_text(json.dumps(manifest))
     cap=min(max_batch,max(1,(beam_width+len(devices)-1)//len(devices)))
@@ -226,7 +260,11 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     shared_used = False
     coarse_candidates=list(candidates)
     refined=[]
-    parents=min((beam_width+len(devices)-1)//len(devices),max(8192,workspace_capacity))
+    if live_probe is not None and shared is None:
+        same=_bind_same_probe(live_probe,signature,coarse_candidates,parents)
+        if same is not None:
+            (directory/'inference-selection.json').write_text(json.dumps(same,indent=2))
+            return same
     started=time.monotonic()
     deadline=started+(min(30.,options.calibration_seconds) if capacity_bootstrap else options.calibration_seconds)
     fastest_followup=None
@@ -353,7 +391,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     winner,stat_rejected=select_inference(samples,baseline=str(baseline))
     verify_prepared_model(model,contract)
     data={'shared_profile':shared if shared_used else None,
-          'shared_profile_validated':shared_used,
+          'shared_profile_validated':shared_used, 'shared_proposal':shared is not None,
           'signature':signature,'phase':'inference_verified','parent_batch':int(winner.profile),
           'reserve_bytes':reserves[winner.profile],'estimate':winner.__dict__,
           'records':records,'rejected':rejected,'stat_rejected':stat_rejected,

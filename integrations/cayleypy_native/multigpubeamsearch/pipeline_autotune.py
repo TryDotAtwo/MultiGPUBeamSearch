@@ -189,16 +189,32 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment)
         pending=[]
         search_trace=dict(context=adaptive_context,rounds=[],stop_reason=None)
+        no_work=None
+        if selector is None or not selector.expected:
+            no_work=('unknown_forward_depth' if selector is None else
+                     'unknown_remaining_work' if selector.expected is None else 'no_exposed_full_steps')
+        if no_work and not options.calibration_full_frontier:
+            # No measured alternative can be purchased. Bind this actual
+            # all-rank admission, skip the isolated timing run and never
+            # write an unmeasured control as a selected performance profile.
+            verify_prepared_model(model,contract)
+            search_trace.update(stop_reason=no_work,component_purchase=dict(stop_reason=no_work))
+            if selector is not None:
+                search_trace['selector']=selector.trace
+            data=dict(phase='admitted_control', requested_beam_width=beam_width,
+                requested_beam_effective=initial['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
+                environment=baseline, selection='baseline', tested=[], plans=initial_plans,
+                measurement_scope='native_admission_only', search_policy=adaptive.POLICY,
+                adaptive_search=search_trace, search_complete=False, pipeline_verified=False,
+                cache_hit=False)
+            (directory/'selection.json').write_text(json.dumps(data,indent=2))
+            return data
         def candidate_factory(rows,plan,service):
             from .component_autotune import service_envelope
             from .profile_heuristics import narrow
-            if selector is None or not selector.expected:
-                # Without a priced horizon no optional probe can be bought.
-                # Avoid enumerating or caching a fictitious completed search.
-                reason=('unknown_forward_depth' if selector is None else
-                        'unknown_remaining_work' if selector.expected is None else 'no_exposed_full_steps')
-                search_trace["component_purchase"] = {"stop_reason": reason}
-                search_trace["stop_reason"] = reason
+            if no_work:
+                search_trace["component_purchase"] = {"stop_reason": no_work}
+                search_trace["stop_reason"] = no_work
                 return []
             proposed,trace=adaptive.proposals(shape,baseline,adaptive_context,
                 service=service,ring_limit=ring_pool_limit(environment))

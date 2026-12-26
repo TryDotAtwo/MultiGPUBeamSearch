@@ -99,7 +99,9 @@ def run_max(exp, args, report):
             raise ValueError("Ordinary automatic width needs live evidence, no forced full trials")
         fields = ("B_MICRO","STREAM4_ACTIVE_SORT_SLOTS","STREAM3_RING_SLOTS","SHARD_COUNT",
                   "RING_COUNT","STREAM1_CONCURRENCY","preferred_sort_slots","preferred_ring_count",
-                  "preferred_staging_slots","estimated_required_device_bytes","gpu_budget_bytes")
+                  "preferred_staging_slots","resident_staging_slots","rank_mark_candidates",
+                  "cohort_mark_candidates","SHARD_CAPACITY_CANDIDATES",
+                  "estimated_required_device_bytes","gpu_budget_bytes")
         admission = inf["inference_admission"]
         if admission["requested_beam"] != width:
             raise ValueError("Resolved K did not reach ordinary admission")
@@ -112,6 +114,8 @@ def run_max(exp, args, report):
         report["first_observation"] = cap["first_observed_layer"]
         report["observed_layers"] = cap["observed_full_layers"]
         report["phase"] = chosen["phase"]
+        report["live_probe_reuse"] = inf.get("probe_reuse")
+        report["component_trials"] = len(chosen.get("tested", ()))
     report["objective"] = cap["maximum_objective"]
     if report["objective"] != args.objective:
         raise ValueError("Requested objective did not reach the planner")
@@ -144,13 +148,17 @@ def run_max(exp, args, report):
         geometry = report["search"]["geometry"]
         if (len(report["search"]["full_depths"]) != report["observed_layers"] or
                 geometry["STREAM4_ACTIVE_SORT_SLOTS"] < report["ordinary_plans"][0]["preferred_sort_slots"]
-                or geometry["RING_COUNT"] < report["ordinary_plans"][0]["preferred_ring_count"]):
+                or geometry["RING_COUNT"] < report["ordinary_plans"][0]["preferred_ring_count"]
+                or geometry["STREAM3_RING_SLOTS"] < report["ordinary_plans"][0]["resident_staging_slots"]):
             raise ValueError("Workers did not preserve ordinary parallelism")
     if result.path_found:
         moves = list(resolve_move_path(exp.graph, result.path))
         if not replay(list(map(int, exp.start)), list(exp.contract.center), exp.contract.generators, moves):
             raise ValueError("Invalid path")
         report["solution_length"] = len(moves)
+    if args.compare_staging:
+        compare_staging(exp, prepared, args, report, chosen, inf,
+                        exp.contract.move_count if output_dim == 1 else 1)
     if args.diagnostic_half:
         # This diagnostic reuses the measured full boundary on the same
         # workers' devices. It has its own clock outside both search and
@@ -161,6 +169,81 @@ def run_max(exp, args, report):
         report["after_search"] = dict(seconds=time.monotonic()-started,
             selected=selected, comparisons=comparison["comparisons"])
         print("POST_SEARCH_REFERENCE", width, selected, report["after_search"]["seconds"], flush=True)
+
+
+def compare_staging(exp, prepared, args, report, chosen, inf, rows_per_parent):
+    """One paired diagnostic after the normal search, outside its clock.
+
+    Hold K, both banks, the measured projection, launch lanes and all other
+    scheduling settings constant. Only change the number of submissions
+    grouped in a Stream3 transaction. Never feed this result to the tuner.
+    """
+    from copy import deepcopy
+    from dataclasses import replace
+    from unittest.mock import patch
+    from multigpubeamsearch import autotune
+    from multigpubeamsearch.results import resolve_move_path
+
+    width = report["width"]
+    plan = report["ordinary_plans"][0]
+    slots = plan["STREAM1_CONCURRENCY"]
+    regular = report["search"]["geometry"]
+    if regular["STREAM3_RING_SLOTS"] <= slots:
+        report["paired"] = dict(skipped="ordinary group already at the lane count")
+        return
+    control = dict(width=width, control="minimum legal staging at matched K")
+    report["paired"] = control
+    directory = exp.output / "control"
+    directory.mkdir()
+    # A new work-history database prevents exposure to the first outcome.
+    opts = replace(prepared.options, cache_dir=exp.root / "cache-control")
+    if opts.runner_path is None:
+        raise ValueError("The control requires the same prepared runner")
+    saved = dict(exp.fixed)
+    exp.fixed.update(chosen["environment"])
+    exp.fixed.update(BEAM_STREAM3_RING_SLOTS=str(slots),
+                     BEAM_SHARD_CAPACITY_CANDIDATES=str(plan["SHARD_CAPACITY_CANDIDATES"]))
+    def same_curve(contract, model, runtime, options, devices, beam, *args, **kwargs):
+        if (beam != width or runtime.build_metadata["binary_sha256"] != inf["signature"]["runner"]
+                or contract.graph_hash != inf["signature"]["graph"]
+                or model.artifact_hash != inf["signature"]["models"]
+                or list(devices) != inf["signature"]["device_indices"]):
+            raise ValueError("Control runner, model, input or rank set changed")
+        curve = deepcopy(inf)
+        curve.pop("inference_admission", None)
+        return curve
+    try:
+        with patch.object(autotune, "tune_inference", same_curve), VramSampler(range(2)) as sampler:
+            started = time.monotonic()
+            result = exp.beam.beam_search(
+                exp.graph, native_options=opts, start_state=exp.start, predictor=prepared.model,
+                beam_width=width, max_steps=args.depth, beam_mode="simple",
+                use_child_scores=True, return_path=True)
+            control.update(wall_seconds=time.monotonic()-started, solved=bool(result.path_found))
+    finally:
+        exp.fixed.clear()
+        exp.fixed.update(saved)
+    meta = result.native_metadata
+    if not meta["worker_logs_complete"] or meta["devices"] != [0, 1]:
+        raise ValueError("Missing control ranks")
+    profile = meta["profile"]
+    downstream = profile["pipeline_calibration"]
+    calibration = profile["inference_calibration"]
+    plans = calibration["inference_admission"]["plans"]
+    control.update(calibration_seconds=profile["calibration_total_wall_seconds"],
+                   phase=downstream["phase"], vram=sampler.report())
+    verify_deployment(control, meta, directory, downstream, calibration,
+                      args.verify_projection, rows_per_parent)
+    if (dict(regular, STREAM3_RING_SLOTS=slots) != control["search"]["geometry"]
+            or any(p["SHARD_CAPACITY_CANDIDATES"] != plan["SHARD_CAPACITY_CANDIDATES"] for p in plans)
+            or control["projections"] != report["projections"]):
+        raise ValueError("Unmatched control geometry or projection")
+    if result.path_found:
+        moves = list(resolve_move_path(exp.graph, result.path))
+        if not replay(list(map(int, exp.start)), list(exp.contract.center), exp.contract.generators, moves):
+            raise ValueError("Invalid control path")
+        control["solution_length"] = len(moves)
+    control["matched"] = True
 
 
 def verify_deployment(report, meta, directory, chosen, inf, verify_projection, rows_per_parent):
@@ -193,6 +276,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--verify-projection", action="store_true")
+    parser.add_argument("--compare-staging", action="store_true",
+                        help="After ordinary automatic sizing, isolate Stream3 grouping at the same integer K.")
     parser.add_argument("--objective", choices=("width", "working"), default="width")
     parser.add_argument("--diagnostic-half", action="store_true",
                         help="Time a fresh working comparison after dispatch of the width objective.")
@@ -204,6 +289,8 @@ def main():
     args = parser.parse_args()
     if args.diagnostic_half and args.objective != "width":
         parser.error("Use --diagnostic-half only with --objective width")
+    if args.compare_staging and (args.objective != "width" or args.diagnostic_half):
+        parser.error("Staging comparison requires ordinary width admission")
     args.hamming = True
 
     import pynvml

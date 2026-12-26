@@ -211,7 +211,7 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
         let initial = owner.admit(&prepared.overrides)?;
         let baseline = component_tuning::normalized_environment(&prepared.tuning, &initial)?;
         (
-            component_tuning::tune_components(&mut owner, &prepared.tuning, &baseline, deadline)?,
+            component_tuning::calibrate_control(&mut owner, &prepared.tuning, &baseline, deadline)?,
             None,
         )
     };
@@ -240,6 +240,9 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
             &prepared.tuning,
             &components,
         )?;
+    }
+    if !components.search_complete {
+        data["optional_probe_stop"] = json!("unknown_remaining_work");
     }
     data["requested_beam_width"] = json!(request.beam_width);
     data["cache_identity"] = prepared.identity;

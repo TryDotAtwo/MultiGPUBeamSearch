@@ -633,7 +633,10 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     if calibrate:
         from .autotune import tune_inference
         calibration_started=time.monotonic()
-        calibration=tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env)
+        # Both calls use this identical helper environment. Later mutations
+        # configure the search runner, not the measured inference executable.
+        probe_environment=dict(env)
+        calibration=tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,probe_environment)
         # Native admission may reject this microbatch under the current beam
         # footprint. Never silently shrink the winner or the requested beam.
         rows_per_parent=contract.move_count if model.backend=='mlp' and model.manifest['output_dim']==1 else 1
@@ -698,6 +701,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     if maximum_requested:
         if not calibrate:raise NativeUnavailable('maximum beam requires a supported inference calibrator')
         from .maximum_beam import capacity_seed,discover_capacity,refine_maximum
+        live_probe=calibration
         calibration=capacity_seed(calibration)
         env.update(BEAM_B_MICRO=str(calibration['parent_batch']*rows_per_parent),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(calibration['parent_batch']),
@@ -707,7 +711,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         def exact_inference(width,index):
             directory=run_dir/f'maximum-inference-{index}';directory.mkdir()
             bounded = replace(options, calibration_seconds=min(options.calibration_seconds, pipeline_left()))
-            chosen=tune_inference(contract,model,runtime,bounded,devices,width,directory,env)
+            chosen=tune_inference(contract,model,runtime,bounded,devices,width,directory,
+                                  probe_environment,live_probe=live_probe)
             # A maximum frontier must shrink to accommodate the inference
             # winner. Fixed-width admission would instead downgrade its batch.
             return chosen
@@ -777,7 +782,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
         measured=downstream.get('phase')=='pipeline_measured'
         selected=measured or downstream.get('phase')=='component_calibrated'
-        if selected:
+        applied=selected or downstream.get('phase')=='admitted_control'
+        if applied:
             env.update(downstream['environment'])
             if measured and objective!='working':
                 env.update(downstream.get('owner_environment',{}))
@@ -788,7 +794,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         runtime.profile.update(autotuned=selected,pipeline_autotuned=selected,
             pipeline_calibration=downstream,calibration_total_wall_seconds=time.monotonic()-calibration_started)
         if maximum_requested:
-            if selected:capacity['execution_profile']=dict(downstream['environment'])
+            if applied:capacity['execution_profile']=dict(downstream['environment'])
             capacity.update(full_step_verified=False, full_step_source=None,
                 capacity_scope='native memory admission only', working_capacity=None)
             (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))

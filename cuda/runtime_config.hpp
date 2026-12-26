@@ -14,6 +14,7 @@ struct RuntimeConfigBuild {
     std::uint32_t preferred_sort_slots = 0;
     std::uint32_t preferred_ring_count = 0;
     std::uint32_t preferred_staging_slots = 0;
+    std::uint32_t resident_staging_slots = 0;
     std::uint64_t gpu_headroom_bytes = 0;
     std::uint64_t gpu_budget_bytes = 0;
     std::uint64_t estimated_non_static_device_bytes = 0;
@@ -50,7 +51,8 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint32_t world_size,
     std::uint32_t local_rank,
     const Stream1ModelConfig& stream1_model,
-    std::uint64_t free_before_bytes);
+    std::uint64_t free_before_bytes,
+    std::uint64_t stream3_resident_candidates = 0);
 
 RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t beam,
