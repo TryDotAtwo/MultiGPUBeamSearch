@@ -1,0 +1,26 @@
+name: Resume leased hosts from verified download prefixes
+on:
+  push:
+    branches: [codex/owner-continue-ranged]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  status:
+    if: github.run_attempt == '1' && github.event.before == 'ffe6cd77cdd1a983c0c9930bd71e30fed4db1bf7'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        owned: ["51941519357:68107014","51941835378:68107448"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch remaining ranges and verify archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FRONTIER_CUDA_ARTIFACT_ID: "17908382805"
+          EXPECTED: ${{ matrix.owned }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 -u tools/owner_status.py
