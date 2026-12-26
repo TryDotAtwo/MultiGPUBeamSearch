@@ -1,7 +1,7 @@
 name: Read deployed worker geometry from the completed width trial
 on:
   push:
-    branches: [codex/owners-recover-width]
+    branches: [codex/owners-recover-lrx]
 permissions:
   actions: read
   contents: read
@@ -16,14 +16,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          name: owner-runtime
-          run-id: 52000018375
+          name: owner-width
+          run-id: 51998983810
           path: ${{ runner.temp }}/input
       - name: Use the same collector on the saved workers
         env:
-          ORIGIN: '52000018375'
-          PACK: '1'
-          MOVES: '30'
+          ORIGIN: '51998983810'
+          PACK: '0'
+          MOVES: '3'
         run: |
           PYTHONPATH=tools python3 - <<'PY'
           from pathlib import Path
