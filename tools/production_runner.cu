@@ -4252,6 +4252,9 @@ int run_production_runner(int argc, char** argv) {
             device_weights.output_weight,
             device_weights.output_bias,
             dims};
+        network.mlp_view.pack_folded_rows = env_bool("BEAM_STREAM1_PACK_FOLDED_ROWS", false);
+        std::cout << "STREAM1_FOLDED_ROWS_PER_BLOCK="
+                  << folded_rows_per_block(dims.hidden1, network.mlp_view.pack_folded_rows) << "\n";
         network.mlp_scratch_lanes.reserve(config.inference_parallelism);
         for (std::uint32_t lane = 0; lane < config.inference_parallelism; ++lane) {
             network.mlp_scratch_lanes.push_back(
