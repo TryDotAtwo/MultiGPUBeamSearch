@@ -48,10 +48,11 @@ def options_descriptor(options):
     # They are validated by NativeOptions and travel in the job environment.
     for name in _CUDA_FLAGS:
         values.pop(name, None)
-    # Omission is also the Rust default, and keeps OFF requests readable by a
-    # previously installed Rust extension that predates the experimental key.
-    if values.get("maximum_objective") == "working":
+    # Keep ordinary validation and numeric probes readable by older wheels.
+    # The symbolic frontier request below always pins its objective explicitly.
+    if values.get("maximum_objective") == "width":
         values.pop("maximum_objective")
+    # An older strict options schema does not know the index-sort switch.
     if values['experimental_index_sort'] is False:
         values.pop('experimental_index_sort')
     return {name: str(value) if isinstance(value, Path) else value
@@ -530,6 +531,10 @@ def calibrate_frontier(contract, model, runtime, options, devices, beam_width,
     initial = options.calibration_max_batch * len(devices) if beam_width == 'max' else beam_width
     inference = _inference_request(contract, model, runtime, options, devices, initial,
         run_dir, environment)
+    if beam_width == "max":
+        # Never let a previous extension silently substitute the historical
+        # four-fifths rule when width is the requested objective.
+        inference["options"]["maximum_objective"] = options.maximum_objective
     hardware = [torch.cuda.get_device_properties(device) for device in devices]
     execution = dict(runner=dict(path=str(Path(runner).resolve()),
             sha256=runtime.build_metadata['binary_sha256'], bytes=None),

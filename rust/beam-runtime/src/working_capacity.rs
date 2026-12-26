@@ -42,8 +42,8 @@ pub struct WorkingSelection {
     pub comparisons: Vec<Value>,
     pub scope: String,
 }
-// FrontierCalibration in ARCHITECTURE_NEED.md specifies at most three
-// comparisons and a four-fifths efficiency floor. This describes throughput.
+// Explicit historical working-width policy only. The default maximum
+// requires a verified full step and never buys a half-width measurement.
 const MAX_COMPARISONS: usize = 3;
 const RETAINED: f64 = 4.;
 const TOTAL: f64 = 5.;
@@ -148,10 +148,11 @@ mod tests {
 
     #[test]
     fn width_objective_requires_verified_boundary_without_a_half_trial() {
-        let default: NativeOptions = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(default.maximum_objective, MaximumObjective::Working);
-        let opts: NativeOptions =
-            serde_json::from_value(json!({"maximum_objective":"width"})).unwrap();
+        let opts: NativeOptions = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(opts.maximum_objective, MaximumObjective::Width);
+        let legacy: NativeOptions =
+            serde_json::from_value(json!({"maximum_objective":"working"})).unwrap();
+        assert_eq!(legacy.maximum_objective, MaximumObjective::Working);
         let samples = vec![
             Measurement {
                 profile: "boundary".into(),
