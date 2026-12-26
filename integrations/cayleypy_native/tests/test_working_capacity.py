@@ -132,6 +132,7 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     def inference(*args):
         bootstrap.append(args[5])
         return dict(parent_batch=4, reserve_bytes=10, phase="inference_verified",
+                    signature=dict(world_size=len(args[4]), requested_beam_width=args[5]),
                     estimate=dict(median=.001, low=.001))
     monkeypatch.setattr(autotune, "tune_inference", inference)
     monkeypatch.setattr(maximum_beam, "capacity_seed", lambda c:c)
