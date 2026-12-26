@@ -1,0 +1,46 @@
+name: Read deployed worker geometry from the completed width trial
+on:
+  push:
+    branches: [codex/owners-cost-analysis-20261226]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: owner-regular-width
+          run-id: 52013592528
+          path: ${{ runner.temp }}/input
+      - name: Use the same collector on the saved workers
+        env:
+          ORIGIN: '52013592528'
+          PACK: '1'
+          MOVES: '3'
+        run: |
+          PYTHONPATH=tools python3 - <<'PY'
+          from pathlib import Path
+          import json, tarfile, os
+          archive = Path(os.environ["RUNNER_TEMP"]) / "input"
+          with tarfile.open(archive/"remote-evidence.tar.gz","r:gz") as f:
+              for member in f:
+                  path=Path(member.name)
+                  if not member.isfile() or 'controller' not in path.parts or path.name not in ('inference-selection.json','selection.json','maximum-beam.json'):continue
+                  row=json.loads(f.extractfile(member).read())
+                  summary={k:row.get(k) for k in ['parent_batch','reserve_bytes','calibration_wall_seconds','capacity_limited_search','shared_profile_validated','phase','wall_seconds','measurement_scope','selection','probe_process_starts','initial_free_memory_mib','measured_candidates'] if k in row}
+                  if 'signature' in row:summary['bound']={k:row['signature'].get(k) for k in ['requested_beam_width','probe_capacity','max_batch','capacity_bootstrap_only']}
+                  if 'estimate' in row: summary['estimate']=row['estimate'].get('median')
+                  a=row.get('adaptive_search',{})
+                  p=a.get('component_purchase',{})
+                  if p:summary['purchase']={k:v for k,v in p.items() if type(v) in (float,int,bool) or k=='stop_reason'}
+                  for t in row.get('tested',[]):
+                      print("TESTED",list(t.keys()),{k:v for k,v in t.items() if type(v) in (float,int,bool) or k in ['service','estimate']})
+                  print("PROFILE",path.name,json.dumps(summary,sort_keys=True))
+          PY
