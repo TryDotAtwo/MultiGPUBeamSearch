@@ -5,6 +5,7 @@
 #include "score_sort_bits.cuh"
 #include "stream4_index.cuh"
 #include "stream4_merge.cuh"
+#include "pressure_union.cuh"
 #include "stream4_scan.cuh"
 
 #include <cub/device/device_merge_sort.cuh>
@@ -703,6 +704,42 @@ void stream4_write_shard_histogram(
 }
 
 } // namespace
+
+void stream4_pressure_counts_cuda(std::uint64_t* local, const std::uint64_t* global,
+    std::uint32_t threshold, cudaStream_t stream) {
+    pressure_union::counts<<<1, 1, 0, stream>>>(local, global, threshold);
+    check_cub(cudaGetLastError(), "pressure count split");
+}
+
+void stream4_pressure_union_cuda(CandidateMeta* rows, std::uint32_t* clean,
+    std::uint32_t* histogram_a, std::uint32_t* active,
+    CandidateMeta* first, CandidateMeta* second, std::uint64_t* prefix,
+    std::uint64_t* allowance, std::uint64_t* remaining,
+    std::uint32_t shards, std::uint32_t capacity, std::uint32_t threshold,
+    std::uint64_t rank_ties, cudaStream_t stream) {
+    if (!shards || !capacity || capacity > static_cast<unsigned>(INT_MAX / 2))
+        throw std::invalid_argument("invalid pressure union capacity");
+    constexpr auto threads = pressure_union::threads;
+    const unsigned blocks = (capacity * 2U + threads - 1) / threads;
+    // Only the active histogram is needed until the next Stream4 publish.
+    // There are no concurrent readers or writers in this phase.
+    check_cub(cudaMemsetAsync(histogram_a, 0,
+        2ULL * shards * SCORE_BIN_COUNT * sizeof(unsigned), stream), "clear pressure histograms");
+    check_cub(cudaMemsetAsync(active, 0, 2ULL * shards * sizeof(unsigned), stream),
+              "publish pressure histograms");
+    for (unsigned logical = 0; logical < shards; ++logical) {
+        const auto a = 2ULL * logical;
+        auto* pair = rows + a * capacity;
+        pressure_union::merge<<<blocks, threads, 0, stream>>>(
+            pair, clean + a, first, second, prefix, capacity, threshold, Stream4BestCandidate{});
+        pressure_union::offsets<<<1, threads, 0, stream>>>(
+            prefix, blocks, remaining, allowance, clean + a, capacity, logical == 0, rank_ties);
+        pressure_union::scatter<<<blocks, threads, 0, stream>>>(
+            first, second, pair, prefix, allowance, histogram_a + a * SCORE_BIN_COUNT,
+            capacity, threshold);
+        check_cub(cudaGetLastError(), "compact exact pressure union");
+    }
+}
 
 void stream4_finalize_logical_shard_union_cuda(
     CandidateMeta* survivors, std::uint32_t* clean, std::uint32_t* dirty,

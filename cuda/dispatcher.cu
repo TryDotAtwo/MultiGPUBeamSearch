@@ -3400,17 +3400,70 @@ DepthDispatchState run_depth_cuda_graphs(
         // A rank-local throw after a global pressure request would strand
         // peers entering the next NCCL operation. Only pressure pays this cost.
         if (global_request == 2U) {
-            const std::uint32_t failed = required && !stream3_has_writable_buffer(required);
-            std::uint32_t any_failed = 0;
-            check_cuda(cudaMemcpyAsync(memory.streams.threshold_request_local, &failed, sizeof(failed),
-                cudaMemcpyHostToDevice, streams.stream5), "copy pressure admission");
-            check_nccl_dispatcher(ncclAllReduce(memory.streams.threshold_request_local,
-                memory.streams.threshold_request_global, 1, ncclUint32, ncclMax,
-                collective->comm, streams.stream5), "agree pressure admission");
-            check_cuda(cudaMemcpyAsync(&any_failed, memory.streams.threshold_request_global,
-                sizeof(any_failed), cudaMemcpyDeviceToHost, streams.stream5), "read pressure admission");
-            check_cuda(cudaStreamSynchronize(streams.stream5), "wait pressure admission");
-            if (any_failed) throw std::runtime_error("Stream3 round cannot reserve capacity after pressure flush");
+            auto& v = memory.streams;
+            const auto world = plan.config.world_size;
+            const auto rank = plan.config.local_rank;
+            // One vote reports both failure count and support for rebuilding
+            // paired banks. Non-uniform ranks cannot diverge into a collective.
+            constexpr auto max_world = kFinalExchangeMaxWorldSize;
+            static_assert((1ULL + max_world) * (1ULL + max_world) <= UINT32_MAX);
+            static_assert(2ULL * max_world <= SCORE_BIN_COUNT);
+            const auto radix = world + 1U;
+            const auto pressure_vote = [&]() {
+                const bool failed = required && !stream3_has_writable_buffer(required);
+                const std::uint32_t local = (exact_pressure ? 0U : radix) + static_cast<unsigned>(failed);
+                std::uint32_t total = 0;
+                check_cuda(cudaMemcpyAsync(v.threshold_request_local, &local, sizeof(local),
+                    cudaMemcpyHostToDevice, streams.stream5), "copy pressure admission");
+                check_nccl_dispatcher(ncclAllReduce(v.threshold_request_local, v.threshold_request_global,
+                    1, ncclUint32, ncclSum, collective->comm, streams.stream5), "agree pressure admission");
+                check_cuda(cudaMemcpyAsync(&total, v.threshold_request_global, sizeof(total),
+                    cudaMemcpyDeviceToHost, streams.stream5), "read pressure admission");
+                check_cuda(cudaStreamSynchronize(streams.stream5), "wait pressure admission");
+                return total;
+            };
+            const auto vote = pressure_vote();
+            if (vote % radix) {
+                if (vote >= radix)
+                    throw std::runtime_error("Stream3 pressure requires two survivor banks on every rank");
+                // All Stream4 slots are idle after the second flush. Its
+                // score-only cleanup cannot change the exact union below or
+                // at the boundary measured just before that flush.
+                const auto threshold = read_committed_threshold_host(memory, "read pressure boundary");
+                stream4_pressure_counts_cuda(v.local_score_hist, v.global_score_hist,
+                    threshold, streams.stream5);
+                check_nccl_dispatcher(ncclAllGather(v.local_score_hist, v.global_score_hist, 2,
+                    ncclUint64, collective->comm, streams.stream5), "agree exact pressure tie prefix");
+                std::array<std::uint64_t, 2 * max_world> counts{};
+                check_cuda(cudaMemcpyAsync(counts.data(), v.global_score_hist,
+                    2ULL * world * sizeof(std::uint64_t), cudaMemcpyDeviceToHost, streams.stream5),
+                    "read pressure prefixes");
+                check_cuda(cudaStreamSynchronize(streams.stream5), "wait pressure prefixes");
+                const auto width = plan.derived.global_beam_width_effective;
+                std::uint64_t remaining = width > counts[0] ? width - counts[0] : 0ULL;
+                for (unsigned peer = 0; peer < world; ++peer) {
+                    if (counts[2 * peer] != counts[0])
+                        throw std::runtime_error("inconsistent pressure histogram on ranks");
+                    if (peer < rank) remaining -= std::min(remaining, counts[2 * peer + 1]);
+                }
+                // The final union is sorted by hash within each logical
+                // shard. Earlier tied hashes and every strictly better hash
+                // remain witnesses after later inserts or better payloads.
+                stream4_pressure_union_cuda(v.survivor_shard, v.clean_count,
+                    v.shard_score_hist_a, v.shard_score_hist_active_index,
+                    v.stream4_val_a, v.stream4_val_b, v.stream4_score_count_a,
+                    v.stream4_score_count_b, v.local_score_hist,
+                    plan.config.shard_count, plan.config.shard_capacity_candidates,
+                    threshold, remaining, streams.stream5);
+                check_cuda(cudaStreamSynchronize(streams.stream5), "finish pressure union");
+                const auto retry = pressure_vote();
+                std::cout << "exact_pressure_union rank=" << rank << " threshold=" << threshold
+                          << " better=" << counts[0] << " local_ties=" << counts[2 * rank + 1]
+                          << " rank_tie_room=" << remaining << " required=" << required
+                          << " blocked_before=" << vote << " blocked_after=" << retry << std::endl;
+                if (retry)
+                    throw std::runtime_error("Stream3 round cannot reserve capacity after exact global union");
+            }
         }
 #if BEAM_DEBUG_STREAM_TIMING
         accumulate_elapsed_ms(

@@ -6,6 +6,22 @@
 
 namespace beam {
 
+// Destructive last read of the pressure histograms. The returned pair is
+// (global #below, this rank's #equal) for the shared score boundary.
+void stream4_pressure_counts_cuda(std::uint64_t* local, const std::uint64_t* global,
+    std::uint32_t threshold, cudaStream_t stream);
+
+// Only after both clean banks have finished all writes. Input order is the
+// final (rank, logical shard, hi, lo) tie order after the normal A/B union.
+// first/second/prefix use a single idle Stream4 slot (capacity each).
+// allowance and remaining are distinct one-word workspaces. No local top-K.
+void stream4_pressure_union_cuda(CandidateMeta* rows, std::uint32_t* clean,
+    std::uint32_t* histogram_a, std::uint32_t* active,
+    CandidateMeta* first, CandidateMeta* second, std::uint64_t* prefix,
+    std::uint64_t* allowance, std::uint64_t* remaining,
+    std::uint32_t shards, std::uint32_t capacity, std::uint32_t threshold,
+    std::uint64_t rank_ties, cudaStream_t stream);
+
 // Final phase only: callers have drained all writers. Two adjacent physical
 // buffers form one logical shard. All scratch arrays hold 2*capacity entries;
 // block arrays hold ceil(2*capacity/256), and CUB temp is sized for 2*capacity.
