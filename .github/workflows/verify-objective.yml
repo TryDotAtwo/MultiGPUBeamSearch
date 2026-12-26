@@ -1,0 +1,27 @@
+name: Check categorical memory estimates and native source packaging
+on:
+  push:
+    branches: [codex/owner-categorical-scope-20261226]
+    paths: [.github/workflows/verify-objective.yml]
+permissions:
+  contents: read
+jobs:
+  inputs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect affected LibTorch consumers and admission costs
+        run: |
+          python3 -m py_compile tools/benchmark_owner.py
+          python3 - <<'PY'
+          import pathlib as p, re
+          for root in ('rust','tools','integrations/cayleypy_native/multigpubeamsearch','cuda','src','native'):
+              for f in sorted(p.Path(root).rglob('*')):
+                  if f.suffix not in ('.hpp','.h','.cpp','.cu','.cuh','.rs','.py') or 'test' in f.name:
+                      continue
+                  for i,l in enumerate(f.read_text(errors='replace').splitlines(),1):
+                      if re.search(r'one_?hot|categorical_input|num_classes.*(byte|sizeof|state_len)|state_len.*num_classes.*(byte|sizeof)|\.cuh.*\.hpp|\.hpp.*\.cuh',l,re.I):
+                          print('INPUT',str(f),i,l.strip()[:160])
+          PY
