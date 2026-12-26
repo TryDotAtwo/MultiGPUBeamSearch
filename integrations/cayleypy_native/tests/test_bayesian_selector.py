@@ -50,6 +50,7 @@ def test_public_search_prices_probes_and_applies_measured_environment(monkeypatc
     graph = CayleyGraph(PermutationGroups.lrx(5), device="cpu", random_seed=42)
     model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
         manifest=dict(output_dim=1, dtype="fp16", ensemble=dict(models=[dict(weights_dir="member")])))
+    monkeypatch.setattr(dispatch, "_rust_resident_available", lambda: False)
     monkeypatch.setattr(dispatch, "runtime_devices", lambda *a: (0,))
     monkeypatch.setattr(bootstrap, "prepare_sources", lambda opts: opts)
     monkeypatch.setattr(dispatch, "prepare_model", lambda *a: model)

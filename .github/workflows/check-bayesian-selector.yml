@@ -17,6 +17,11 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.9.0
       - run: python -m pip install --quiet pytest numpy cayleypy==0.1.0
+      - name: Build the project's Rust receipt validator
+        run: |
+          export PYO3_PYTHON="$(command -v python)"
+          cargo build --locked -p beam-python
+          cp target/debug/lib_beam_runtime.so integrations/cayleypy_native/multigpubeamsearch/_beam_runtime.so
       - name: Run policy, public API, calibration and cache tests
         env:
           PYTHONPATH: integrations/cayleypy_native

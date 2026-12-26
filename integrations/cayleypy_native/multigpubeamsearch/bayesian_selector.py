@@ -1,7 +1,7 @@
 """Price optional full-step measurements. Only calibration_stats chooses a runner."""
 from __future__ import annotations
 
-from math import exp, fsum, isfinite, log
+from math import exp, fsum, isfinite, log, sqrt
 import time
 
 from .calibration_stats import estimate, select
@@ -11,6 +11,7 @@ POLICY = "bayesian-full-step-v1"
 _SLOPES = (-1, 0, 1)  # reversed, hidden by overlap, proportional
 _PRIOR = (1 / 6, 2 / 6, 3 / 6)
 _SPREAD = log(1.10)
+_RESIDUALS = ((-sqrt(3), 1 / 6), (0, 2 / 3), (sqrt(3), 1 / 6))
 _REPEATS = 6  # NativePipelineProbe: one warmup and five timed steps
 
 
@@ -71,7 +72,8 @@ class FullStepSelector:
                 self.log_mass[i] -= .5 * ((y - slope * x) / _SPREAD) ** 2
             peak = max(self.log_mass)
             mass = [exp(v - peak) for v in self.log_mass]
-            self.weights = tuple(v / fsum(mass) for v in mass)
+            total = fsum(mass)
+            self.weights = tuple(v / total for v in mass)
         self.trace["observations"].append(dict(name=name, seconds=seconds,
             wall_seconds=wall, posterior=self.weights))
 
@@ -81,7 +83,7 @@ class FullStepSelector:
         # component work need not imply identical behavior under contention.
         scenarios = [(p * q, self.seconds * exp(slope * x + z * _SPREAD))
                      for slope, p in zip(_SLOPES, self.weights)
-                     for z, q in ((-3 ** .5, 1/6), (0, 2/3), (3 ** .5, 1/6))]
+                     for z, q in _RESIDUALS]
         saving = fsum(p * (best - t) for p, t in scenarios if t < .98 * best)
         cost = self.overhead + _REPEATS * fsum(p * t for p, t in scenarios)
         upper = self.overhead + _REPEATS * max(t for _, t in scenarios)
