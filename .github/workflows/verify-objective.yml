@@ -1,0 +1,35 @@
+name: Observe current campaign host counts and usage
+on:
+  push:
+    branches: [codex/owners-usage-boundary-dec26]
+    paths: [.github/workflows/verify-objective.yml]
+permissions: {}
+jobs:
+  observation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Read only the project cohorts
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          targets = (52004079789,52005351617,52006391978,52006467702,)
+          req = urllib.request.Request("https://console.vast.ai/api/v0/instances/",
+              headers={"Authorization": "Bearer " + os.environ["VAST_API_KEY"]})
+          with urllib.request.urlopen(req, timeout=30) as f:
+              rows = json.load(f)["instances"]
+          hosts, rates = [], []
+          for run in targets:
+              cohort = [r for r in rows if r.get("label") == f"mgb-owner-{run}"]
+              print("MATCHES", run, len(cohort))
+              for r in cohort:
+                  hosts.append(r.get("machine_id"))
+                  rates.append(float(r["dph_total"]))
+                  name = r["gpu_name"].replace("_"," ")
+                  print("BEAM_GUEST", run, r["actual_status"] == "running",
+                        name == "RTX 3060", r["num_gpus"], round(rates[-1],5),
+                        r.get("gpu_util"), r.get("cpu_util"), r.get("disk_usage"))
+          print("COHORT", len(hosts), len(set(hosts)-{None}), round(sum(rates),5))
+          PY
