@@ -1,3 +1,5 @@
+2026-12-26: Ivan requires public GitHub and Hugging Face repositories for this project. Migrate and verify existing work first. Use only remote services with no operations or transfers through his computer. Preserve confidential and third-party material outside public repositories.
+
 2026-12-26: Ivan authorized parallel development and testing of substantial pipeline improvements on dual RTX 3060 Vast hosts. Total cap for this task is USD 30 across all hosts.
 
 2026-12-26: Ivan requested an independent project and beam plugin audit using the current GPU Engineering approach, from ALU registers through multi-GPU exchanges, and a Bayesian execution selector adapted from BFS.

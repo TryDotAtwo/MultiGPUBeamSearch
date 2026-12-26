@@ -1,3 +1,8 @@
+## 2026-12-26 - Remote-only project operation
+
+- Use GitHub and Hugging Face through remote environments only. Preserve existing data and verify the public copy before releasing its source.
+- Added separate opt-ins in NativeOptions for Stream 3 routing and Stream 5 reuse. Bind them to the planning environment, cache and resident identity. The public partition evidence is in test_results/owner-exchange-20261226.
+
 ## 2026-12-26 - Stable owner routing and bounded Stream 5
 
 - Add optional stable tile routing after Stream 3 deduplication and one reusable Stream 5 send slot. Receive into the retired local pending slab when it fits. Keep the same owner hash, original candidate IDs and exact global selection.
