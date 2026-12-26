@@ -52,9 +52,10 @@ Search defaults to strict `backend="native"` after `enable_native`.
 pre-launch capability fallback. `beam_mode` keeps CayleyPy's algorithm meaning;
 our adapter supports simple search. Importing the adapter alone changes nothing.
 
-Inference implementation is selected automatically: T4 uses LibTorch; newer
-supported GPUs use CUTLASS. A mixed set containing T4 uses LibTorch for the whole
-job. `inference_backend` is an optional diagnostic override, separate from search
+The automatic executor uses one implementation across the cohort.
+If a supported rank is below SM80, the job uses LibTorch. Otherwise it
+uses the common CUTLASS route. GPU names appear in diagnostics only.
+`inference_backend` is an optional diagnostic override, separate from search
 `backend`. MLPs and ensembles calibrate the selected executor when `autotune=True`:
 native MLPs measure CUDA Graph replay, LibTorch MLPs measure the eager path,
 and ensembles measure their actual ordered readout. Other registered families
@@ -482,15 +483,12 @@ microbatch using repeated slowest-rank measurements. Cache identity includes the
 exact requested beam; a 10M profile does not certify 100M. It then asks the native
 planner to admit that beam on every selected GPU, measures Stream3, concurrent
 Stream4 jobs, final union and NCCL transport at those exact buffer capacities,
-and derives a bounded shortlist from arrival/service and memory constraints.
-The shortlist also tests a doubled outer dispatch batch and an alternative
-number of concurrent sort lanes, while the inference microbatch stays frozen.
-It compares a latency-oriented flush batch with a larger throughput-oriented
-batch at the same admitted shard capacity. An independent staging-only candidate
-keeps the flush batch fixed. Selection minimizes summed measured downstream
-service work; the frozen inference cost is excluded from the improvement
-threshold. The maximum of stage estimates is retained only as a diagnostic.
-This avoids hiding extra sorting work behind a transport-dominated envelope.
+and builds proposals from arrival rates, measured service and memory
+constraints. Outer dispatch batching, staging slots, shard counts, flush
+sizes and concurrent sort lanes can vary with a fixed inference microbatch.
+The Python scheduler prices each additional measurement before it launches.
+Component-only mode compares the measured service proxy. Full mode can
+switch only after measuring complete layers.
 Every proposal must admit the same effective frontier on all ranks. Native
 component probes share persistent per-GPU processes and use an allocation
 acknowledgement barrier before entering transport collectives.
@@ -531,8 +529,8 @@ grows the ordinary native search to the requested beam, then measures five
 complete saturated steps after one warmup step. Incomplete growth, an early
 solution or an exhausted time budget cannot certify a complete frontier.
 Isolated Stream1 calibration is a separate workload, not a same-state comparison.
-Full-frontier verification is optional and can take minutes on a maximum beam:
-its growth and repeated full steps are included in the reported total
+Full-frontier verification is optional for a numeric beam and required for
+`beam_width="max"`. Its growth and full steps are included in the reported
 calibration duration. The default component calibration does not generate those
 large frontier files. Small beams need not benefit from more GPUs: dispatch,
 collectives and final selection can dominate a very fast inference pass.
@@ -541,10 +539,9 @@ materialized. This end-of-depth tail cannot all overlap inference of the same
 depth. A communication stage slower than Stream1 also cannot be hidden merely
 by allocating more rings. Diagnose the actual topology and full-depth trace
 before attributing a large matched gap to the inference batch.
-For effective frontiers up to 1,048,576, this full check also compares a proxy
-winner against the exact-frontier baseline and retains the baseline unless a
-stable material speedup is measured. Larger frontiers keep the bounded service
-selection; a full timing receipt certifies execution, not global optimality.
+An optional comparison at any width must be justified by estimated useful
+work, the measurement cost and the time remaining. A reference timing
+alone cannot establish that a challenger is better.
 
 `beam_width="max"` searches native memory admission across shard counts 1–128
 with two staging slots and one active sort slot. This is the largest admitted
@@ -562,10 +559,23 @@ explicit workspace capacity; an earlier admitted batch does not restrict a new
 calibration workspace. A changed batch or
 memory reserve triggers re-admission; an unstable capacity/batch cycle fails
 explicitly instead of accepting the small-beam cache as a maximum profile.
-Its receipt remains `full_step_verified=False` until the optional full-frontier
-check actually completes. GPU topology, graph, model, precision and selected
-device cohort remain part of the evidence; 128-GPU planning is not hardware
-validation.
+The first inference curve spans the caller's maximum permitted batch on every
+rank. The adapter recalibrates at the actual admitted width. A numeric width
+never enters the working-width comparison.
+
+For `max`, distinguish the admitted memory ceiling, the full-step boundary and
+the chosen working width. [FrontierCalibration](../../ARCHITECTURE_NEED.md#L467-L481)
+requires a fresh half-width run with the same profile and at least one full
+model microbatch per rank. Starting at the full-step boundary, retain the
+larger width if its parents per second are at least four fifths of the
+smaller run. Otherwise compare again starting at the smaller width. The
+contract allows at most three comparisons and reports failure if none passes.
+
+Read the individual times, time ratio, throughput ratio and timing sensitivity
+in `maximum_beam.working_capacity.comparisons` on the Python adapter. The
+[decision note](../../docs/validation/beam-pipeline-audit.md#what-the-working-width-rule-measures)
+explains what the ratio can tell you. It provides no estimate of solve rate.
+A layout for 128 GPUs has no corresponding physical acceptance here.
 
 ```python
 import cayleypy
@@ -658,36 +668,24 @@ matching hardware/model/runtime/width and fresh all-rank memory admission.
 Changing the width requires its own measured profile. No hidden reduction is
 allowed when the requested width cannot be admitted.
 
-### Adaptive downstream search (local candidate)
+### Adaptive downstream search in the Python adapter
 
-With `calibration_full_frontier=True`, the existing tuner builds its candidate
-domain from actual GPU SM count, reported L2 size when available, native VRAM
-budget, GPU count, exact beam, graph move/state sizes and the measured inference
-batch. Model, precision and topology remain part of the calibration identity;
-measured transport/service latency supplies staging and flush proposals.
+The tuner derives candidates from the GPU cohort, native memory limits,
+graph dimensions, requested beam, measured inference batch, stage work and
+transport times. Each distinct execution environment enters pricing once.
+Name order and a fixed downstream percentage have no role in eligibility.
+The trace separates analytical job counts from actual component and
+full-depth observations. A coarse improvement can open another neighborhood.
+Refinement stops when the candidate set is exhausted, costs exceed expected
+savings, time expires or there is no separated improvement. Unmeasured
+settings carry no performance claim.
 
-The coarse domain is pruned to at most four complementary component challengers
-using measured downstream service pressure. When isolated downstream work is at
-most 5% of inference time, component work/memory ranking supplies one full-step
-challenger plus the baseline; otherwise it supplies up to two. This ratio is a
-proposal heuristic, not proof that all downstream work overlaps inference.
-Smaller flush thresholds are omitted because they repeatedly sort survivor
-buffers. Outer batching, staging, sort lanes and shards remain subject to native
-memory admission. The trace includes analytical per-rank job counts (outer
-dispatch, model forwards and gross sorting), not measured CUDA kernel counts.
-If the coarse full comparison does not improve baseline, refinement stops.
-Otherwise up to two refinement rounds probe neighboring parameters around
-the measured full-step winner and compare at most two new full-step candidates
-per round. The 2% statistical improvement gate, time budget, no-new-neighbor
-condition and round bound provide explicit stopping conditions. This is the
-best measured profile in a bounded domain, not a global optimum guarantee.
-
-`pipeline_calibration.adaptive_search` records context, bounds, pruning, rounds
-and stopping reason; `full_tested` lists the profiles actually timed end to end.
-A time-budget or failed-neighbor-measurement stop preserves the measured result
-but cannot populate a completed-search cache. Cache identity includes a 256 MiB
-available-budget bucket, and every reuse still requires fresh native admission.
-Default component-only calibration remains explicitly unverified for full steps.
+`pipeline_calibration.adaptive_search` reports the domain, pruning, reason
+for stopping and acquisition decisions. Inspect the selector's
+`reference_source` to distinguish a previous control from a live trial.
+A reused control requires fresh admission at identical physical geometry.
+A partial grid cannot populate the completed-profile cache. Component-only
+timings do not certify full layers.
 
 #### Bayesian scheduling of optional full steps
 
@@ -705,15 +703,15 @@ search = result.native_metadata["profile"]["pipeline_calibration"]["adaptive_sea
 print(search.get("selector"), search["stop_reason"])
 ```
 
-For a new full comparison, the baseline is mandatory. The selector prices
-additional measurements against the maximum number of full-width steps left in
-this request. It updates its beliefs after each usable cohort. A profile can
-win only on measured full steps under the existing statistical rule. If an
-optional trial is deferred, the winner remains usable for this call and the
-partial grid is excluded from the completed-search cache. Full-profile cache
-identity includes the policy version and forward depth limit. This policy also
-applies to the full calibration requested by `beam_width="max"` and leaves the
-separate capacity and reference checks in place.
+A new full comparison requires a live reference. After a matching completed
+search, a stored reference can be used to **decide whether to compare**.
+The first potential switch pays for a live refresh plus the challenger.
+The selector reprices the challenger after the refresh. A cached control by
+itself cannot select another profile. Earlier terminal calls at the same
+input and execution conditions supply the expected full-layer count. The
+maximum possible depth is only an upper bound. Without an exposure history
+the scheduler keeps the required reference. It can also work with older
+full-step-only runners, using whole-layer costs and a schedule model.
 
 See the [audit and model assumptions](../../docs/validation/beam-pipeline-audit.md).
 

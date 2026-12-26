@@ -41,6 +41,12 @@ pub struct WorkingSelection {
     pub comparisons: Vec<Value>,
     pub scope: String,
 }
+// FrontierCalibration in ARCHITECTURE_NEED.md specifies at most three
+// comparisons and a four-fifths efficiency floor. This describes throughput.
+const MAX_COMPARISONS: usize = 3;
+const RETAINED: f64 = 4.;
+const TOTAL: f64 = 5.;
+
 pub fn choose(
     beam: u64,
     pipeline: Value,
@@ -53,7 +59,7 @@ pub fn choose(
         .filter(|n| *n > 0)
         .ok_or_else(|| Error::Message("invalid saturated working comparison".into()))?;
     let (mut current, mut pipeline, mut comparisons) = (beam, pipeline, vec![]);
-    for _ in 0..3 {
+    for _ in 0..MAX_COMPARISONS {
         let upper = require_full_step(current, world, &pipeline)?;
         let width = current / 2;
         if width < minimum {
@@ -62,6 +68,11 @@ pub fn choose(
             ));
         }
         let reference = measure(width, &pipeline)?;
+        if reference["cache_hit"] != false {
+            return Err(Error::Message(
+                "working comparison requires a fresh half-width cohort".into(),
+            ));
+        }
         if reference["environment"] != pipeline["environment"] {
             return Err(Error::Message(
                 "working reference changed the frozen execution profile".into(),
@@ -69,10 +80,19 @@ pub fn choose(
         }
         let lower = require_full_step(width, world, &reference)?;
         let retention = lower.median / upper.median;
-        let near_linear = retention >= 0.8;
+        let near_linear = TOTAL * lower.median >= RETAINED * upper.median;
+        let sensitive = TOTAL * lower.low < RETAINED * upper.high
+            && TOTAL * lower.high >= RETAINED * upper.low;
         comparisons.push(json!({"tested_beam":current,"reference_beam":width,
             "seconds_per_parent":upper.median,"reference_seconds_per_parent":lower.median,
             "throughput_retention":retention,"near_linear":near_linear,
+            "full_step_seconds":upper.median * current as f64,
+            "reference_full_step_seconds":lower.median * width as f64,
+            "full_step_time_ratio":(current as f64 / width as f64) / retention,
+            "required_retention":RETAINED / TOTAL,
+            "retention_range":[lower.low / upper.high, lower.high / upper.low],
+            "decision_sensitive_to_timing":sensitive,
+            "reference_source":"fresh_half_width","quality_measured":false,
             "policy":"retain at least 80% of smaller measured-width throughput"}));
         if near_linear {
             return Ok(WorkingSelection {

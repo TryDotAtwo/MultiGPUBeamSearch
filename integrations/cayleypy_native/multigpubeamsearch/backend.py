@@ -189,10 +189,11 @@ def prepare_runtime(contract, model, options, run_dir, devices, *,
         raise NativeUnavailable("this native FP16 MLP backend uses SM75+ TensorOp kernels; older GPU executors need a separate adapter")
     executor = options.inference_backend
     if executor == "auto":
-        # One runner implementation per job. A mixed T4/newer set uses
-        # LibTorch on all ranks; never send a T4 to the newer-only route.
-        older_ensemble = model.backend == "ensemble" and any(sm < 80 for sm in architectures)
-        executor = "libtorch" if older_ensemble or any("T4" in torch.cuda.get_device_name(d).split() for d in devices) else "cutlass"
+        # One executor for every rank. The common automatic CUTLASS path
+        # includes SM80 ensemble kernels. Keep pre-SM80 cohorts on the
+        # portable route, even when a runtime rewrites the product name.
+        # Explicit SM75 FP16 MLP CUTLASS remains available.
+        executor = "libtorch" if any(sm < 80 for sm in architectures) else "cutlass"
     if model.backend == "ensemble" and executor == "cutlass" and any(sm < 80 for sm in architectures):
         raise NativeUnavailable("ensemble CUTLASS requires SM80+ on every selected GPU")
     options = replace(options, inference_backend=executor)
@@ -569,7 +570,10 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if not options.autotune:raise NativeUnavailable('maximum beam requires autotuning')
         from .working_capacity import maximum_options
         options=maximum_options(options)
-        beam_width=1_048_576  # Bounded inference curve; capacity uses actual native plans below.
+        # The initial curve needs room for the caller's entire inference
+        # domain on each rank. The native planner supplies the real width,
+        # and refine_maximum calibrates that exact width before dispatch.
+        beam_width=options.calibration_max_batch * len(devices)
     if contract.replay(()):
         return NativeOutcome((), 0.0, None, None, {"already_solved": True, "replay_valid": True})
     if max_steps == 0:

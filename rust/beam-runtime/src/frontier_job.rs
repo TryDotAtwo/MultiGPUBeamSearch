@@ -41,6 +41,19 @@ pub struct Request {
     pub execution: Execution,
 }
 impl Request {
+    /// Start with one complete caller-bounded inference batch on each rank.
+    /// Only the subsequent native admission determines the running width.
+    pub fn initial_inference_width(&self) -> Result<u64> {
+        match self.beam_width {
+            BeamWidth::Exact(n) => Ok(n),
+            BeamWidth::Maximum => self.inference.signature["world_size"]
+                .as_u64()
+                .and_then(|n| n.checked_mul(self.inference.options.calibration_max_batch))
+                .filter(|n| *n > 0)
+                .ok_or_else(|| Error::Message("invalid inference bootstrap size".into())),
+        }
+    }
+
     pub fn capacity_ceiling(&self) -> Result<FrontierCeiling> {
         let world = self.inference.signature["world_size"]
             .as_u64()
@@ -130,11 +143,8 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
     let result: Result<Value> = (|| {
         owner.verify()?;
         let maximum = request.beam_width == BeamWidth::Maximum;
-        let initial_width = match request.beam_width {
-            BeamWidth::Exact(n) => n,
-            BeamWidth::Maximum => 1_048_576,
-        };
-        let initial = owner.inference(initial_width, maximum, "initial")?;
+        let initial_width = request.initial_inference_width()?;
+        let initial = owner.inference(initial_width, "initial")?;
         let (beam, inference, mut capacity) = if maximum {
             let seed = inference_admission::capacity_seed(
                 &initial,
@@ -145,7 +155,7 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
                 capacity,
                 seed,
                 request.inference.options.calibration_max_batch,
-                |width, index| owner.inference(width, false, &format!("maximum-inference-{index}")),
+                |width, index| owner.inference(width, &format!("maximum-inference-{index}")),
                 |chosen, index| owner.discover(chosen, true, &format!("maximum-capacity-{index}")),
             )?;
             (

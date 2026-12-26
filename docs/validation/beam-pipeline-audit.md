@@ -86,8 +86,10 @@ matter for this implementation.
   pricing specialization and validating compatibility. A tuning guide should
   connect a lane's dependency chain to registers, local traffic, bank conflicts,
   resident blocks, contention and finally the slowest-rank layer time. Device
-  names alone cannot establish these properties. The [T4 name check](../../integrations/cayleypy_native/multigpubeamsearch/backend.py#L190-L197)
-  remains a policy exception in this revision.
+  names alone cannot establish these properties. The original audit found
+  a product-name exception. The current [automatic route](../../integrations/cayleypy_native/multigpubeamsearch/backend.py)
+  selects the common SM80+ implementation only when all ranks support it.
+  Explicit executor overrides retain their own capability checks.
 
 ## What the Bayesian selector decides
 
@@ -305,6 +307,65 @@ long prior work. Those sizes set no policy constants. The explicit
 [diagnostic sweep](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51990098422)
 uses the supplied candidate set and deadline. It has no fixed proposal or
 round quota. It is separate from the automatic purchase decision.
+
+### What the working-width rule measures
+
+The [frontier contract](../../ARCHITECTURE_NEED.md#L467-L481) distinguishes
+memory admission, full-step execution and a working-width policy. The
+automatic choice starts from inference. One full caller-bounded batch
+per rank covers the bootstrap curve. Use the fastest verified inference
+cohort for admission and recalibrate on the admitted width. The separate
+low-level capacity-only probe is unsuitable for selecting that initial
+winner because it can stop after the first admissible small batch.
+
+For a full layer let T(K) be the median slowest-rank duration and let
+h = floor(K/2). The legacy policy compares parents per second,
+R = (K/h) T(h)/T(K). It keeps K when R ≥ 4/5. At even K this is exactly
+T(K) ≤ 2.5 T(h). The factor follows from a throughput requirement.
+Timing observations alone cannot derive a solve-quality threshold.
+
+The [older paired measurement](working-frontier-20261026.json) used a
+trained MLP with CUTLASS on two RTX 3060s. The inference batch was 5,120.
+
+| Parents | Median full layer | Parents/s |
+| ---: | ---: | ---: |
+| 19,994,624 | 33.6795 s | 593,673 |
+| 39,989,248 | 68.3022 s | 585,475 |
+
+Here T(K)/T(h) = 2.0280 and R = 0.98619. Any floor below that retention
+would make the same decision. The observation does not distinguish 80%,
+90% or 95%. Total calibration took 1,177.89 s, including other work.
+There is no paired solve probability in this record.
+
+A general width decision needs a stated objective.
+
+- To maximize the number of states that can actually be carried, return
+  the largest admitted width with a verified full layer at the chosen
+  inference batch. A large throughput loss is useful information and
+  need not disqualify that width.
+- To solve within a wall budget, compare the probability of a replay-valid
+  solution by the deadline, including setup, execution and failures. Use
+  the same start population and charge any calibration a caller would pay.
+  Wider beams can keep additional parents whose children later displace
+  the narrower beam's path. Solve quality need not increase with K.
+- With timings only, report the measured width and time pairs. A choice
+  about success probability would require outcome evidence or an explicit
+  model of the missing relationship. For a first search, the final depth
+  and result are unavailable at the moment of choice.
+
+The shipped `max` contract still uses the four-fifths floor. Each comparison
+requires a fresh half-width cohort under the frozen profile. A cached
+smaller width cannot authorize this decision. The reported retention
+range divides the smaller timing band's endpoints by the opposite
+endpoints of the larger band. It shows whether the decision could change
+inside the measured bands. No joint probability or quality assurance is
+implied. Numeric beam widths bypass the policy completely.
+
+[Python adapter checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51991443119)
+exercise a misleading cached result, the half-width launch, equality and a
+changed profile. [Rust and Python checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51992246727)
+cover the inference bootstrap size, device capability routing and the
+working boundary. The 128-rank case validates arithmetic on a CPU.
 
 ### Observed GPU search and control-path validation
 

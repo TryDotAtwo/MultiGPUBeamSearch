@@ -5,6 +5,13 @@ import math
 from pathlib import Path
 
 
+# ARCHITECTURE_NEED.md, FrontierCalibration. This legacy working-width
+# contract sets the throughput floor and the comparison count. Neither is
+# evidence about the chance that beam search will return a solution.
+_WORKING_NUMERATOR, _WORKING_DENOMINATOR = 4, 5
+_MAX_COMPARISONS = 3
+
+
 def maximum_options(options):
     """Freeze capacity policy before admission, calibration and final search.
 
@@ -57,23 +64,27 @@ def assess_efficiency(beam,seconds_per_parent,reference):
         result['reason']='no comparable smaller full-step receipt'
         return result
     retention=reference['seconds_per_parent']/seconds_per_parent
-    near_linear=retention>=.8
+    # Compare the two costs directly, avoiding a rounded quotient at equality.
+    near_linear=(_WORKING_DENOMINATOR * reference['seconds_per_parent']
+                 >= _WORKING_NUMERATOR * seconds_per_parent)
     result.update(efficiency_verified=True,reference=reference,
         throughput_retention=retention,near_linear=near_linear,
+        reference_full_step_seconds=reference['beam']*reference['seconds_per_parent'],
+        full_step_time_ratio=(beam/reference['beam'])/retention,
+        required_retention=_WORKING_NUMERATOR/_WORKING_DENOMINATOR,
         efficient_working_beam=beam if near_linear else reference['beam'],
         efficiency_policy='retain at least 80% of smaller measured-width throughput')
     return result
 
 
 def record_evidence(capacity,pipeline,inference,cache_dir):
-    """Read only validated cache receipts for an identical execution cohort."""
+    """Historical scaling diagnostic. Never authorizes the working width."""
     from .pipeline_cache import valid_receipt
     beam=capacity['effective_beam'];value=require_full_step(beam,pipeline)
     signature=inference['signature'];matches=[]
     identity_keys=('graph','models','inference_backend','runner','probe','gpu_uuids',
         'world_size','torch','cuda','precision','topology_sha256','hardware_sha256')
-    for path in sorted((Path(cache_dir)/'pipeline-profiles').glob('*.json'),
-                       key=lambda p:p.stat().st_mtime,reverse=True)[:256]:
+    for path in sorted((Path(cache_dir)/'pipeline-profiles').glob('*.json')):
         try:
             row=json.loads(path.read_text());identity=row['cache_identity'];other=identity['signature']
             if not identity.get('full_frontier') or not valid_receipt(row,identity):continue
@@ -86,7 +97,7 @@ def record_evidence(capacity,pipeline,inference,cache_dir):
                 profile=row['selection'],receipt=path.name))
         except (OSError,ValueError,KeyError,TypeError):continue
     reference=max(matches,key=lambda r:r['beam']) if matches else None
-    return assess_efficiency(beam,value,reference)
+    return dict(assess_efficiency(beam,value,reference), source='historical_diagnostic')
 
 
 def measure_reference(contract,model,runtime,options,devices,runner,environment,
@@ -130,23 +141,49 @@ def measure_reference(contract,model,runtime,options,devices,runner,environment,
     return result
 
 
-def choose_working_capacity(capacity,pipeline,inference,cache_dir,*,measure,max_rounds=3):
-    """Largest tested width retaining 80% throughput; never a numeric-width path."""
-    current=capacity['effective_beam'];history=[]
+def _comparison(current, pipeline, width, reference):
+    """Report the observed scaling boundary separately from the policy choice."""
+    larger = require_full_step(current, pipeline)
+    smaller = require_full_step(width, reference)
+    result = assess_efficiency(current, larger,
+        dict(beam=width, seconds_per_parent=smaller, profile=reference['selection'],
+             receipt='working-reference-'+str(width)))
+    a, b = pipeline['estimate'], reference['estimate']
+    result.update(reference_source='fresh_half_width', quality_measured=False)
+    # Rectangular sensitivity range from the existing median bands. The
+    # endpoints have no joint coverage or independence interpretation.
+    if all(0 < e.get('low', 0) <= e['median'] <= e.get('high', 0) < math.inf
+           for e in (a, b)):
+        result['retention_range'] = [b['low'] / a['high'], b['high'] / a['low']]
+        result['decision_sensitive_to_timing'] = (
+            _WORKING_DENOMINATOR * b['low'] < _WORKING_NUMERATOR * a['high']
+            and _WORKING_DENOMINATOR * b['high'] >= _WORKING_NUMERATOR * a['low'])
+    return result
+
+
+def choose_working_capacity(capacity, pipeline, inference, cache_dir, *, measure,
+                            max_rounds=_MAX_COMPARISONS):
+    """Compare a fresh half-width launch under the same plan for each max decision."""
+    # Keep cache_dir for existing callers. An earlier terminal search, even
+    # at exactly half width, cannot fulfill the fresh comparison contract.
+    if type(max_rounds) is not int or not 1 <= max_rounds <= _MAX_COMPARISONS:
+        raise ValueError('comparison count outside FrontierCalibration contract')
+    current = capacity['effective_beam']
+    history = []
+    min_width = inference['parent_batch'] * inference['signature']['world_size']
     for _ in range(max_rounds):
-        evidence=record_evidence({'effective_beam':current},pipeline,inference,cache_dir)
-        if evidence['efficiency_verified'] and evidence['near_linear']:
-            return current,pipeline,dict(evidence,comparisons=history)
-        width=current//2
-        if width<inference['parent_batch']*inference['signature']['world_size']:
+        require_full_step(current, pipeline)
+        width = current // 2
+        if width < min_width:
             raise ValueError('working boundary has no smaller saturated comparison')
-        reference=measure(width,pipeline)
-        lower=require_full_step(width,reference)
-        evidence=assess_efficiency(current,require_full_step(current,pipeline),
-            dict(beam=width,seconds_per_parent=lower,profile=reference['selection'],
-                 receipt='working-reference-'+str(width)))
+        frozen = dict(pipeline['environment'])
+        reference = measure(width, pipeline)
+        if (reference.get('cache_hit') is not False or reference.get('environment') != frozen or
+                pipeline['environment'] != frozen):
+            raise ValueError('working comparison requires a fresh half width with the same profile')
+        evidence = _comparison(current, pipeline, width, reference)
         history.append(evidence)
         if evidence['near_linear']:
-            return current,pipeline,dict(evidence,comparisons=history.copy())
-        current,pipeline=width,reference
+            return current, pipeline, dict(evidence, comparisons=history.copy())
+        current, pipeline = width, reference
     raise ValueError('bounded working-frontier comparison did not find stable scaling')

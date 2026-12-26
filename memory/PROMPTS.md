@@ -1,3 +1,5 @@
+2026-12-26: Ivan questioned whether retaining 80% throughput is an appropriate width criterion. Evaluate the objective and observed evidence without assuming a new threshold or silently changing the working-width contract.
+
 2026-12-26: Ivan resumed development after the first direct GitHub to Hugging Face publication. Continue the general selector work within the existing dual RTX 3060 campaign. Keep execution remote and the separate training work paused.
 
 2026-12-26: Ivan authorized using the signed-in laptop and Codex to configure project publishing autonomously. Keep measurements and computation remote. Preserve the current spending limits.

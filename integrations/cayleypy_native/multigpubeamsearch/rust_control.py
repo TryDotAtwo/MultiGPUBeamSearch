@@ -525,9 +525,9 @@ def calibrate_frontier(contract, model, runtime, options, devices, beam_width,
     """Transfer one job; Rust owns all admission, calibration and width loops."""
     import torch
     from .models import verify_prepared_model
-    initial = 1_048_576 if beam_width == 'max' else beam_width
+    initial = options.calibration_max_batch * len(devices) if beam_width == 'max' else beam_width
     inference = _inference_request(contract, model, runtime, options, devices, initial,
-        run_dir, environment, capacity_bootstrap=beam_width == 'max')
+        run_dir, environment)
     hardware = [torch.cuda.get_device_properties(device) for device in devices]
     execution = dict(runner=dict(path=str(Path(runner).resolve()),
             sha256=runtime.build_metadata['binary_sha256'], bytes=None),
