@@ -718,13 +718,20 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     work = None
     if calibrate:
         from .pipeline_autotune import tune_downstream
-        if runtime.build_metadata.get("component_calibration_protocol") == "exact-capacity-v1":
-            from .forward_work import workload
-            work = workload(contract, model, runtime, options, devices, beam_width, forward_depth_limit, env)
-        prior = {"prior_work": work.read()} if work is not None else {}
+        from .forward_work import workload
+
+        def current_work():
+            if runtime.build_metadata.get("component_calibration_protocol") == "exact-capacity-v1":
+                return workload(contract, model, runtime, options, devices, beam_width,
+                                forward_depth_limit, env, signature=calibration.get("signature", {}))
+
+        def prior_work():
+            # Admission can replace a batch that failed at the requested K.
+            admitted = current_work()
+            return {"prior_work": admitted.read()} if admitted is not None else {}
         if maximum_requested:
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit, **prior)
+                run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit, **prior_work())
         else:
             from .inference_admission import admit_inference
             calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
@@ -732,7 +739,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             try:
                 downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                     run_dir,env,runner,calibration,planning_session=planning_session,
-                    forward_depth_limit=forward_depth_limit, **prior)
+                    forward_depth_limit=forward_depth_limit, **prior_work())
             finally:
                 planning_session.close()
             microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
@@ -800,7 +807,12 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                BEAM_SOLVE_BUCKET_EXTRA_DEPTHS=str(options.collect_extra_depths),
                BEAM_SOLVE_BUCKET_MAX_SOLUTIONS=str(options.max_collected_solutions),
                BEAM_SOLVE_BUCKET_RESULT_TSV='collected-solutions.tsv')
-    if calibrate:env['BEAM_RUNTIME_DEPTH_TIMING']='1'
+    if calibrate:
+        # A working-maximum comparison may have changed K, and a measured
+        # geometry can change the dispatched outer batch. Attribute only the
+        # observed terminal result to that final execution.
+        work = current_work()
+        env['BEAM_RUNTIME_DEPTH_TIMING']='1'
     log = run_dir / "native.log"
     process_log = log
     log_metadata = {}
@@ -849,7 +861,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         from .runtime_report import observed_depths
         exposure = {}
         reports=observed_depths(log.read_text(errors='replace'),len(devices),effective,
-            calibration['estimate']['median'], exposure=exposure, solved=path is not None)
+            calibration['estimate']['median'], exposure=exposure, solved=path is not None, depth_limit=forward_depth_limit)
         runtime.profile['observed_saturated_depths']=reports
         if reports and options.report_calibration:
             row=reports[0]

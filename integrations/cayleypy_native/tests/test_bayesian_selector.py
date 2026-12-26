@@ -74,6 +74,9 @@ def test_public_search_prices_probes_and_applies_measured_environment(
         out = dict(parent_batch=4, reserve_bytes=10, phase="inference_verified",
                    estimate=dict(median=.001, low=.001))
         if deferred:
+            # The first proposal does not fit. Both calls execute batch 4.
+            # A pre-admission forecast would miss the first observation.
+            out["parent_batch"] = 4 if calls else 8
             # Exercise the real cache key, including all-rank inference evidence.
             out.update(signature=dict(world_size=1, requested_beam_width=16,
                 hardware_sha256="hardware", topology_sha256="topology", gpu_uuids=["gpu"],
@@ -96,7 +99,13 @@ def test_public_search_prices_probes_and_applies_measured_environment(
             ownership.append("closed")
 
     monkeypatch.setattr(plan_session, "NativePlanSession", fresh_session)
-    monkeypatch.setattr(inference_admission, "admit_inference", lambda *a, **kw: (a[-1], session))
+    def admit(*args, **kwargs):
+        env, calibration = args[-3], args[-1]
+        assert calibration["parent_batch"] == (8 if deferred and not calls else 4)
+        calibration["parent_batch"] = 4
+        env.update(BEAM_B_MICRO="4", BEAM_ENSEMBLE_INFERENCE_MICRO="4")
+        return calibration, session
+    monkeypatch.setattr(inference_admission, "admit_inference", admit)
     monkeypatch.setattr(adaptive_profiles, "context", lambda *a: {})
     monkeypatch.setattr(shared_profiles, "lookup", lambda *a: None)
     batch_key = "BEAM_STREAM4_BATCH_CANDIDATES"
@@ -152,6 +161,7 @@ def test_public_search_prices_probes_and_applies_measured_environment(
 
     def run(command, *, env, log_path, **kw):
         assert command[2:4] == [str(steps-2), "16"]
+        assert env["BEAM_ENSEMBLE_INFERENCE_MICRO"] == "4"
         assert int(env[batch_key]) == (expected[-1] if calls else 1024)
         long = previously_full and not calls
         timing = "".join(f"runtime_depth_start={d} frontier_size={min(3**d,16)}\n"

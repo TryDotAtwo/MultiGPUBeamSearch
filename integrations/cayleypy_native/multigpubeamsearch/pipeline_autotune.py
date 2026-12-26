@@ -87,9 +87,12 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             not getattr(options,'calibration_discover_capacity',False)) else {}
         if routes:
             adaptive_context['owner_modes']=routes
-            if grow and environment.get('BEAM_TEST_CSV'):
-                from hashlib import sha256
-                adaptive_context['owner_start']=sha256(Path(environment['BEAM_TEST_CSV']).read_bytes()).hexdigest()
+        if grow and options.calibration_full_frontier:
+            # Natural growth depends on the actual root even with a single
+            # GPU or an explicitly pinned routing policy.
+            from hashlib import sha256
+            root = json.dumps(list(map(int, contract.start)), separators=(",", ":")).encode()
+            adaptive_context['natural_start'] = sha256(root).hexdigest()
         def choose_route(data,cached=False):
             # The baseline and its profile identity remain separate from the
             # exact full-step routing comparison. Never accept flags from disk.
@@ -148,8 +151,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         control_cache = prior_control = None
         if options.calibration_full_frontier and grow and selector and identity is not None:
             from .reference_cache import reference_cache
-            control_cache = reference_cache(options.cache_dir, identity, initial_plans,
-                                            contract.start, actual.repeats)
+            control_cache = reference_cache(options.cache_dir, identity, initial_plans, actual.repeats)
             if control_cache and selector.history.completed:
                 prior_control = control_cache.read()
         if options.calibration_full_frontier and prior_control is None:

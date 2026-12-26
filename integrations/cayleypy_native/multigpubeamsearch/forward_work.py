@@ -67,9 +67,16 @@ class Workload:
             return False
 
 
-def workload(contract, model, runtime, options, devices, width, depth, environment):
+def workload(contract, model, runtime, options, devices, width, depth, environment, *, signature=None):
     """Bind the distribution to the start, scoring, geometry contract and stop policy."""
-    identity = (contract.graph_hash, tuple(map(int, contract.start)), model.artifact_hash,
+    # Earlier rows were keyed before admission, even when the final width
+    # or numerical batch differed. Leave those rows intact but segregated.
+    signature = signature or {}
+    platform = tuple((k, signature.get(k)) for k in (
+        "gpu_uuids", "hardware_sha256", "topology_sha256", "cuda", "torch",
+        "inference_backend", "precision"))
+    identity = ("executed-plan-v2", platform,
+                contract.graph_hash, tuple(map(int, contract.start)), model.artifact_hash,
                 runtime.build_metadata.get("binary_sha256"), tuple(devices), width, depth,
                 options.solution_mode, options.collect_extra_depths, options.max_collected_solutions,
                 options.touch_bfs_radius, options.touch_bfs_max_entries,

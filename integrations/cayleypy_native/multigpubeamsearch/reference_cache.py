@@ -56,7 +56,7 @@ class ReferenceCache:
                 pass  # A cache failure must never invalidate an admitted search.
 
 
-def reference_cache(root, identity, plans, start, repeats):
+def reference_cache(root, identity, plans, repeats):
     """Bind actual rank geometry after admission, ignoring only unused memory headroom."""
     if not identity or not identity.get("full_frontier"):
         return None
@@ -73,7 +73,9 @@ def reference_cache(root, identity, plans, start, repeats):
     # field remain in the key. A memory rejection precedes this lookup.
     geometry = [{k: v for k, v in plan.items() if k != "gpu_budget_bytes"} for plan in plans]
     context = {k: v for k, v in identity["adaptive_context"].items() if k != "budget_bytes"}
-    key = dict(identity, adaptive_context=context, plans=geometry, start=list(map(int, start)),
+    if not context.get("natural_start"):
+        return None
+    key = dict(identity, adaptive_context=context, plans=geometry,
                repeats=repeats, measurement="natural-growth-v1")
     digest = sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return ReferenceCache(Path(root) / "pipeline-references" / (digest + ".json"),

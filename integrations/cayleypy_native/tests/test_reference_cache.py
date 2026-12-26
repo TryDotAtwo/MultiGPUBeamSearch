@@ -17,15 +17,16 @@ def test_exact_admitted_geometry_start_and_complete_evidence(tmp_path):
                   SHARD_COUNT=1, B_MICRO=4, BEAM_WIDTH_ALIGNMENT=1,
                   STREAM4_BATCH_ALIGNMENT=8, gpu_budget_bytes=100,
                   estimated_required_device_bytes=20) for k in range(2)]
-    def entry(start=(0, 1)):
-        return reference_cache(tmp_path, identity, plans, start, 6)
+    def entry(start="start-a"):
+        identity["adaptive_context"]["natural_start"] = start
+        return reference_cache(tmp_path, identity, plans, 6)
     control = entry()
     rows = [Measurement("baseline", 16, (.7, .8), True, True)] * 5
     control.save(rows, 6.)
     plans[1]["gpu_budget_bytes"] += 1
     identity["adaptive_context"]["budget_bytes"] += 1
     assert entry().read()[1] == 6.
-    assert entry((1, 0)).read() is None
+    assert entry("start-b").read() is None
     plans[1]["STREAM3_RING_SLOTS"] = 2
     assert entry().read() is None
     del plans[1]["STREAM3_RING_SLOTS"]
