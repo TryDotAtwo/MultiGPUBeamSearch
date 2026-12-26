@@ -16,7 +16,7 @@ jobs:
         run: |
           python - <<'PY'
           import json, os, urllib.request
-          targets = (51996585220,51996876994,51998887055,51998983810,)
+          targets = (51996585220,51998887055,51998983810,)
           req = urllib.request.Request("https://console.vast.ai/api/v0/instances/",
               headers={"Authorization": "Bearer " + os.environ["VAST_API_KEY"]})
           with urllib.request.urlopen(req, timeout=30) as f:
