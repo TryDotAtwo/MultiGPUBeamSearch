@@ -31,7 +31,10 @@ def test_hardware_width_and_budget_change_admissible_domain():
     assert {key(e) for _,e in rows}!={key(e) for _,e in fast}
     assert len(low)<len(rows) and low_trace['pruned']
     assert all(e['BEAM_ENSEMBLE_INFERENCE_MICRO']=='256' for _,e in rows)
-    assert len({key(e) for _,e in rows})==len(rows)<=16
+    assert len({key(e) for _,e in rows})==len(rows)
+    assert not trace["truncated"]
+    assert {int(env["BEAM_STREAM3_RING_SLOTS"]) for _,env in rows} >= {1,2,3,5,6,7,8}
+    assert any(int(env["BEAM_SHARD_COUNT"]) > 16 for _,env in rows)
 
 
 def test_refinement_follows_measured_center_and_deduplicates():

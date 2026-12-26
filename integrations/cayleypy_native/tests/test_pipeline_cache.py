@@ -120,7 +120,7 @@ def test_full_cache_rejects_unmeasured_grid_bad_timings_and_wrong_winner():
         corrupt=copy.deepcopy(data);mutation(corrupt)
         assert not valid_receipt(corrupt,identity)
 
-@pytest.mark.parametrize('policy',['hardware-coarse-fine-v1','service-guided-shortlist-v2'])
+@pytest.mark.parametrize('policy',['hardware-coarse-fine-v1','service-guided-shortlist-v2','work-priced-components-v3'])
 def test_adaptive_cache_binds_search_trace_and_measured_subset(tmp_path,policy):
     identity,data,plans=full_receipt()
     identity.update(policy=policy,adaptive_context={'budget_bytes':1024})

@@ -718,8 +718,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     work = None
     if calibrate:
         from .pipeline_autotune import tune_downstream
-        if (getattr(options, "calibration_full_frontier", False)
-                and runtime.build_metadata.get("component_calibration_protocol") == "exact-capacity-v1"):
+        if runtime.build_metadata.get("component_calibration_protocol") == "exact-capacity-v1":
             from .forward_work import workload
             work = workload(contract, model, runtime, options, devices, beam_width, forward_depth_limit, env)
         prior = {"prior_work": work.read()} if work is not None else {}

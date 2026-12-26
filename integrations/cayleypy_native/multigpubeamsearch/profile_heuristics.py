@@ -1,8 +1,7 @@
-"""Measured service pressure narrows experiments; it never certifies overlap."""
+"""Schedule estimates for distinct profiles. Only measurements may choose a winner."""
 import math
 
-POLICY = 'service-guided-shortlist-v2'
-MAX_COMPONENT_CHALLENGERS = 4
+POLICY = 'work-priced-components-v3'
 
 
 def job_counts(parents, moves, outer_parents, inference_parents, staging, shards, flush):
@@ -28,52 +27,37 @@ def job_counts(parents, moves, outer_parents, inference_parents, staging, shards
 
 
 def narrow(proposals, baseline, estimate, *, plan=None, moves=None):
-    """Keep complementary experiments, not a Cartesian hardware sweep.
-
-    At low isolated service pressure, test dispatch amortization and reduced
-    concurrency before shard reshaping. Small flushes repeatedly sort the same
-    C-sized survivor buffers, so never propose them solely from arrival latency.
-    Full-step comparison remains mandatory: service pressure omits interference.
-    """
+    """Eliminate duplicates only. Pressure is reported, never bucketed."""
     inference = estimate.get('inference_seconds', 0)
     downstream = estimate.get('downstream_service_work_seconds', -1)
-    valid = (math.isfinite(inference) and inference > 0
-             and math.isfinite(downstream) and downstream >= 0)
-    ratio = downstream / inference if valid else None
-    if valid and ratio <= .05:
-        regime = 'inference_dominated'
-        priority = ('outer-', 'staging-', 'lanes-', 'bulk', 'shards-', 'service')
-    elif valid and estimate.get('stream4_seconds', 0) >= downstream / 2:
-        regime = 'sort_pressure'
-        priority = ('bulk', 'shards-', 'lanes-', 'outer-', 'staging-', 'service')
-    else:
-        regime = 'transport_or_mixed' if valid else 'unknown'
-        priority = ('outer-', 'staging-', 'bulk', 'shards-', 'lanes-', 'service')
-    def order(row):
-        return next((i for i, prefix in enumerate(priority) if row[0].startswith(prefix)), len(priority))
-    selected = []; omitted = []; families = set()
-    for name, env in sorted(proposals, key=order):
-        if int(env['BEAM_STREAM4_BATCH_CANDIDATES']) < int(baseline['BEAM_STREAM4_BATCH_CANDIDATES']):
-            omitted.append(dict(name=name, reason='smaller flush repeats survivor sorting'))
+    valid = (math.isfinite(inference) and inference > 0 and
+             math.isfinite(downstream) and downstream >= 0)
+    seen = {tuple(sorted(baseline.items()))}
+    selected, omitted = [], []
+    for name, env in proposals:
+        if env.get('BEAM_ENSEMBLE_INFERENCE_MICRO') != baseline.get('BEAM_ENSEMBLE_INFERENCE_MICRO'):
+            raise ValueError('proposal changes frozen inference')
+        key = tuple(sorted(env.items()))
+        if key in seen:
+            omitted.append(dict(name=name, reason='duplicate execution settings'))
             continue
-        family = next((prefix for prefix in priority if name.startswith(prefix)), name)
-        if family in families or len(selected) >= MAX_COMPONENT_CHALLENGERS:
-            omitted.append(dict(name=name, reason='bounded complementary shortlist'))
-            continue
-        selected.append((name, env)); families.add(family)
-    schedules={}
+        seen.add(key)
+        selected.append((name, env))
+    schedules = {}
     if plan is not None:
-        row_factor=int(baseline['BEAM_B_MICRO'])//plan['B_MICRO']
-        for name,env in [('baseline',baseline)]+selected:
-            schedules[name]=job_counts(plan['frontier_state_capacity'],moves,
-                int(env['BEAM_B_MICRO'])//row_factor,
+        row_factor = int(baseline['BEAM_B_MICRO']) // plan['B_MICRO']
+        for name, env in [('baseline', baseline)] + selected:
+            schedules[name] = job_counts(plan['frontier_state_capacity'], moves,
+                int(env['BEAM_B_MICRO']) // row_factor,
                 int(env['BEAM_ENSEMBLE_INFERENCE_MICRO']),
-                int(env['BEAM_STREAM3_RING_SLOTS']),int(env['BEAM_SHARD_COUNT']),
+                int(env['BEAM_STREAM3_RING_SLOTS']), int(env['BEAM_SHARD_COUNT']),
                 int(env['BEAM_STREAM4_BATCH_CANDIDATES']))
-    return selected, dict(policy=POLICY, regime=regime, schedule_estimates=schedules,
-        isolated_downstream_to_inference=ratio, selected=[n for n, _ in selected],
-        omitted=omitted, scope='proposal heuristic only; full-step measurement required')
+    return selected, dict(policy=POLICY, schedule_estimates=schedules,
+        isolated_downstream_to_inference=downstream / inference if valid else None,
+        selected=[name for name, _ in selected], omitted=omitted,
+        scope='distinct proposals, subject to pricing and native admission')
 
 
 def full_challengers(trace):
-    return 1 if trace.get('regime') == 'inference_dominated' else 2
+    """Legacy reporting helper. Execution uses the priced candidate iterator."""
+    return len(trace['selected'])

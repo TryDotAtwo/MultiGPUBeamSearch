@@ -32,7 +32,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     directory=Path(run_dir)/'pipeline-calibration';directory.mkdir()
     deadline=time.monotonic()+options.calibration_pipeline_seconds
     if session is not None:session.set_deadline(deadline)
-    search_deadline=deadline-min(30.0,options.calibration_pipeline_seconds*.1)
+    search_deadline=deadline
     world=len(devices);storage=runtime.build_metadata['shape']['storage_len']
     micro=inference['parent_batch']
     baseline={'BEAM_B_MICRO':str(micro),'BEAM_ENSEMBLE_INFERENCE_MICRO':str(micro)}
@@ -61,22 +61,29 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     actual.planning_session=session
     # Failure to admit the real requested beam is an execution error, never a
     # reason to benchmark a smaller beam and silently run that instead.
+    admission_started=time.monotonic()
     try:initial_plans=actual.admit(baseline)
     except ValueError as error:
         raise NativeBackendError('requested beam failed all-rank native admission') from error
+    admission_wall=time.monotonic()-admission_started
     if runtime.build_metadata.get('component_calibration_protocol')=='exact-capacity-v1':
         from .pipeline_cache import cache_identity,cache_path,read_profile,write_profile
         from . import adaptive_profiles as adaptive
         adaptive_context=adaptive.context(devices,initial_plans,inference)
         adaptive_context["outer_rows_per_parent"]=(contract.move_count if native_single and model.manifest["output_dim"]==1 else 1)
+        adaptive_context['native_bounds'] = {
+            'min_shards': int(environment.get('BEAM_MIN_SHARD_COUNT', 1)),
+            'max_shards': int(environment.get('BEAM_MAX_SHARD_COUNT', 128)),
+            'min_slots': int(environment.get('BEAM_MIN_STREAM3_RING_SLOTS', 1)),
+            'max_slots': int(environment.get('BEAM_MAX_STREAM3_RING_SLOTS', 8))}
         selector=None
-        if getattr(options,'calibration_full_frontier',False) and forward_depth_limit is not None:
+        if forward_depth_limit is not None:
             from .bayesian_selector import FullStepSelector, POLICY
             selector=FullStepSelector(initial_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
                 contract.move_count,forward_depth_limit,history=prior_work)
             adaptive_context['selector']=dict(policy=POLICY,forward_depth_limit=forward_depth_limit)
         from .owner_calibration import adapt_owner, alternatives
-        routes=alternatives(options,environment) if (selector and world>1 and
+        routes=alternatives(options,environment) if (selector and options.calibration_full_frontier and world>1 and
             not getattr(options,'calibration_discover_capacity',False)) else {}
         if routes:
             adaptive_context['owner_modes']=routes
@@ -149,7 +156,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     f"inference time {cost['predicted_inference_seconds']:.0f}s versus "
                     f"remaining calibration budget {cost['budget_seconds']:.0f}s; "
                     "no full-frontier benchmark started and no smaller beam substituted")
-        from .beam_geometry import Shape,memory_shortlist,ring_pool_limit
+        from .beam_geometry import Shape,ring_pool_limit
         from .component_autotune import tune_components
         initial=initial_plans[0]
         baseline.update(BEAM_SHARD_COUNT=str(initial['SHARD_COUNT']),
@@ -158,16 +165,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             BEAM_STREAM4_BATCH_CANDIDATES=str(initial['STREAM4_BATCH_CANDIDATES']))
         shape=Shape.from_environment(beam_width,world,int(initial.get('B_MICRO',baseline['BEAM_B_MICRO'])),
             contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment)
-        rows=memory_shortlist(shape,effective_beam=initial['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
-            staging_slots=initial['STREAM3_RING_SLOTS'],sort_slots=initial['STREAM4_ACTIVE_SORT_SLOTS'],
-            flush_floor=initial['STREAM4_BATCH_CANDIDATES'],
-            budget_bytes=min(p['gpu_budget_bytes'] for p in initial_plans),
-            physical_ring_limit=ring_pool_limit(environment))
-        candidates=[('shards-'+str(r['shards']),dict(baseline,BEAM_SHARD_COUNT=str(r['shards'])))
-            for r in rows if r['shards']!=initial['SHARD_COUNT']][:2]
-        if len(candidates)<2:
-            ring=4 if initial['STREAM3_RING_SLOTS']!=4 else 2
-            candidates.append(('staging-'+str(ring),dict(baseline,BEAM_STREAM3_RING_SLOTS=str(ring))))
+        pending=[]
         search_trace=dict(context=adaptive_context,rounds=[],stop_reason=None)
         def candidate_factory(rows,plan,service):
             from .component_autotune import service_envelope
@@ -179,16 +177,42 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             proposed,heuristic=narrow(proposed,baseline,pressure,plan=plan,moves=contract.move_count)
             search_trace['heuristic']=heuristic
             search_trace['coarse']=trace
-            return [('coarse-'+name,env) for name,env in proposed]
-        data=tune_components(actual,session,initial_plans,baseline,candidates,
+            choices=[('coarse-'+name,env) for name,env in proposed]
+            if selector is None:
+                search_trace["component_purchase"] = {"stop_reason": "unknown_forward_depth"}
+                return []
+            pending.extend(choices)
+            return []  # Launch each optional probe only after its acquisition decision.
+        component_started=time.monotonic()
+        data=tune_components(actual,session,initial_plans,baseline,[],
             moves=contract.move_count,inference=inference,candidate_factory=candidate_factory)
+        component_wall=admission_wall+time.monotonic()-component_started
         data['adaptive_search']=search_trace
         data['search_policy']=adaptive.POLICY
         if session is not None:session.close()
         actual.planning_session=None
         verify_prepared_model(model,contract)
         data['requested_beam_width']=beam_width
-        if path is not None and not options.calibration_full_frontier:
+        purchase=None
+        if selector is not None:
+            from .component_purchase import ComponentPurchase, component_samples
+            purchase=ComponentPurchase(shape,inference,selector,actual,deadline,component_wall,
+                row_factor=adaptive_context["outer_rows_per_parent"], ring_limit=ring_pool_limit(environment))
+            search_trace["component_purchase"]=purchase.trace
+            search_trace["selector"]=selector.trace
+            if not options.calibration_full_frontier and pending:
+                from .calibration_stats import select
+                control=next(row for row in data["tested"] if row["name"]=="baseline")
+                proxy=component_samples(control,contract.move_count,inference)
+                # Component-only calls have an explicit proxy objective.
+                for _ in purchase.acquire(pending,control,proxy,data,full=False):
+                    raise AssertionError("unexpected full-step pilot")
+                leader,failed=select(proxy,baseline="baseline")
+                picked=next(row for row in data["tested"] if row["name"]==leader.profile)
+                data.update(selection=leader.profile,selection_rejections=failed,
+                    estimate=picked["estimate"],environment=picked["environment"])
+        if (path is not None and not options.calibration_full_frontier
+                and not (purchase and purchase.trace.get("stop_reason"))):
             write_profile(path,identity,data)
         (directory/'selection.json').write_text(json.dumps(data,indent=2))
         if options.calibration_full_frontier:
@@ -196,10 +220,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             from .calibration_stats import select
             # Component timings propose the finite grid. Only full-depth times
             # select its winner, at every width (including widths above 1M).
-            from .profile_heuristics import full_challengers
-            eligible=adaptive.shortlist(data['tested'],
-                count=full_challengers(search_trace.get('heuristic',{})))
-            search_trace['coarse_full_candidates']=[r['name'] for r in eligible]
+            eligible=adaptive.shortlist(data['tested'])
+            search_trace['coarse_full_candidates']=[r['name'] for r in eligible]+[n for n,_ in pending]
             search_trace['coarse_full_tested']=[]
             base=next(r for r in eligible if r['name']=='baseline')
             final_plans=base['plans']
@@ -220,7 +242,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     selector.observe(row,cohort,time.monotonic()-started)
                 return cohort
             from itertools import chain
-            for row in chain([base],optional([r for r in eligible if r is not base])):
+            acquired=purchase.acquire(pending,base,samples,data,full=True) if purchase else ()
+            for row in chain([base],optional([r for r in eligible if r is not base]),acquired):
                 if rank_frontier_counts(row['plans']) != rank_frontier_counts(final_plans):
                     raise NativeBackendError('full comparison changed exact frontier')
                 try:
@@ -243,8 +266,10 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             if winner.profile=='baseline' and search_trace['stop_reason'] is None:
                 search_trace['stop_reason']='no_statistically_separated_gain'
             seen={adaptive.key(r['environment']) for r in data['tested'] if 'environment' in r}
+            seen.update(adaptive.key(env) for _,env in pending)
             from .component_autotune import service_envelope
-            for round_index in range(adaptive.MAX_ROUNDS):
+            from itertools import count
+            for round_index in count():
                 if search_trace['stop_reason'] is not None:break
                 center=next(r for r in eligible if r['name']==winner.profile)
                 proposed,trace=adaptive.proposals(shape,center['environment'],adaptive_context,
@@ -252,25 +277,33 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 trace.update(center=winner.profile,tested=[],full_tested=[])
                 search_trace['rounds'].append(trace)
                 fine_rows=[]
-                for name,env in proposed:
-                    if time.monotonic()>=deadline:
-                        search_trace['stop_reason']='time_budget';break
-                    name=f'fine-{round_index+1}-'+name
-                    seen.add(adaptive.key(env))
-                    try:
-                        target=actual.admit(env)
-                        if rank_frontier_counts(target)!=rank_frontier_counts(final_plans):
-                            raise NativeBackendError('adaptive refinement changed exact frontier')
-                        component_rows=actual.measure_components(env,target,move_count=contract.move_count)
-                        estimate=service_envelope(component_rows,target[0],moves=contract.move_count,
-                            inference_seconds=inference['estimate']['median'],parent_batch=micro)
-                        row=dict(name=name,environment=env,plans=target,
-                            rank_measurements=component_rows,estimate=estimate)
-                        fine_rows.append(row);data['tested'].append(row);trace['tested'].append(name)
-                    except ValueError as error:
-                        data['tested'].append(dict(name=name,rejected=str(error)))
+                def neighbors():
+                    for name,env in proposed:
+                        if time.monotonic()>=deadline:
+                            search_trace['stop_reason']='time_budget'
+                            return
+                        try:
+                            target=actual.admit(env)
+                            if rank_frontier_counts(target)!=rank_frontier_counts(final_plans):
+                                raise NativeBackendError('adaptive refinement changed exact frontier')
+                            component_rows=actual.measure_components(env,target,move_count=contract.move_count)
+                            estimate=service_envelope(component_rows,target[0],moves=contract.move_count,
+                                inference_seconds=inference['estimate']['median'],parent_batch=micro)
+                            row=dict(name=name,environment=env,plans=target,
+                                rank_measurements=component_rows,estimate=estimate)
+                            data['tested'].append(row)
+                            yield row
+                        except ValueError as error:
+                            data['tested'].append(dict(name=name,rejected=str(error)))
+                proposed=[(f'fine-{round_index+1}-'+name,env) for name,env in proposed
+                          if adaptive.key(env) not in seen]
+                seen.update(adaptive.key(env) for _,env in proposed)
                 previous=winner.profile
-                for row in optional(adaptive.shortlist(fine_rows,baseline=False,count=adaptive.FULL_PER_ROUND)):
+                attempts=(purchase.acquire(proposed,center,samples,data,full=True)
+                          if purchase else neighbors())
+                for row in attempts:
+                    fine_rows.append(row)
+                    trace['tested'].append(row['name'])
                     if time.monotonic()>=deadline:
                         search_trace['stop_reason']='time_budget';break
                     try:
@@ -291,9 +324,10 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 local_winner,_=select(samples,baseline=previous)
                 if local_winner.profile==previous:
                     search_trace['stop_reason']='no_statistically_separated_gain';break
-            if search_trace['stop_reason'] is None:search_trace['stop_reason']='round_limit'
+            if purchase and purchase.trace.get("stop_reason"):
+                search_trace['stop_reason']=purchase.trace["stop_reason"]
             search_trace['search_complete']=search_trace['stop_reason'] in {
-                'round_limit','no_new_admissible_neighbors','no_statistically_separated_gain'}
+                'no_new_admissible_neighbors','no_statistically_separated_gain'}
             search_trace['scope']='best statistically separated measured profile in bounded hardware-derived domain'
             data['full_tested']=[r['name'] for r in eligible]
             chosen=next(r for r in eligible if r['name']==winner.profile)
@@ -304,6 +338,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 selection_objective='fastest statistically separated full step in hardware-adaptive coarse-to-fine search',
                 full_grid_complete=not (search_trace.get('coarse_full_rejected')
                     or (selector and selector.trace.get('stop_reason'))
+                    or (purchase and (purchase.trace.get('stop_reason')
+                        or purchase.trace.get('incomplete_full_grid')))
                     or any(r.get('full_rejected') for r in search_trace['rounds'])),
                 full_comparison_rejections=rejections,
                 estimate=winner.__dict__,

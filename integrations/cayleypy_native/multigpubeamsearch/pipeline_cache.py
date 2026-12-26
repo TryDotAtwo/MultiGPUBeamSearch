@@ -92,7 +92,7 @@ def _valid_receipt_python(data,identity):
             if data.get('measurement_scope')!='full_requested_frontier' or data.get('full_grid_complete') is not True:return False
             samples=[Measurement(**r) for r in data['full_comparison_measurements']]
             names={r['name'] for r in data['tested'] if 'plans' in r and 'environment' in r}
-            if identity.get('policy') in {'hardware-coarse-fine-v1','service-guided-shortlist-v2'}:
+            if identity.get('policy') in {'hardware-coarse-fine-v1','service-guided-shortlist-v2','work-priced-components-v3'}:
                 search=data['adaptive_search']
                 if search['context']!=identity['adaptive_context']:return False
                 if search['stop_reason'] not in {'round_limit','no_new_admissible_neighbors','no_statistically_separated_gain'}:return False

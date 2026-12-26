@@ -6,34 +6,25 @@ BASE = dict(BEAM_B_MICRO='256', BEAM_ENSEMBLE_INFERENCE_MICRO='256',
             BEAM_STREAM4_BATCH_CANDIDATES='8192')
 
 
-def test_low_pressure_avoids_tiny_flush_and_keeps_interference_probes():
-    rows = [(name, dict(BASE, **changes)) for name, changes in (
-        ('service-batch', {'BEAM_STREAM4_BATCH_CANDIDATES':'1024'}),
-        ('shards-1', {}), ('lanes-1', {}), ('staging-2', {}),
-        ('outer-512', {'BEAM_B_MICRO':'512'}),
-        ('bulk', {'BEAM_STREAM4_BATCH_CANDIDATES':'16384'}))]
-    selected, trace = narrow(rows, BASE, dict(inference_seconds=10,
-        downstream_service_work_seconds=.05, stream4_seconds=.03,
-        stream3_seconds=.01, transport_seconds=.01, union_seconds=0))
-    assert [name for name, _ in selected] == ['outer-512','staging-2','lanes-1','bulk']
-    assert trace['regime']=='inference_dominated'
-    assert full_challengers(trace)==1
-    assert all(env['BEAM_ENSEMBLE_INFERENCE_MICRO']=='256' for _,env in selected)
+def test_proposals_are_independent_of_labels_quota_and_pressure_boundary():
+    changes = [1024, 2048, 4096, 5120, 6144, 16384, 32768]
+    def proposals(reverse, ratio):
+        values = changes[::-1] if reverse else changes
+        rows = [('outer-'+str(i) if reverse else 'lanes-'+str(i),
+                 dict(BASE, BEAM_STREAM4_BATCH_CANDIDATES=str(v))) for i,v in enumerate(values)]
+        rows.extend([("duplicate", dict(rows[0][1])), ("same", dict(BASE))])
+        chosen, trace = narrow(rows, BASE, dict(inference_seconds=1.,
+            downstream_service_work_seconds=ratio))
+        assert full_challengers(trace)==len(changes) and len(trace["omitted"])==2
+        return {int(env['BEAM_STREAM4_BATCH_CANDIDATES']) for _,env in chosen}
+    assert proposals(False,.049999)==proposals(True,.050001)==set(changes)
 
 
-def test_sort_pressure_prioritizes_bulk_and_shards():
-    rows=[(name,dict(BASE)) for name in ['outer-512','lanes-1','shards-8','staging-2','bulk']]
-    selected,trace=narrow(rows,BASE,dict(inference_seconds=1,
-        downstream_service_work_seconds=2,stream4_seconds=1.8,
-        stream3_seconds=.1,transport_seconds=.1,union_seconds=0))
-    assert [x[0] for x in selected][:3]==['bulk','shards-8','lanes-1']
-    assert len(selected)==4 and full_challengers(trace)==2
-
-
-def test_missing_or_nonfinite_evidence_never_claims_low_pressure():
-    for estimate in ({},dict(inference_seconds=float('nan'),downstream_service_work_seconds=.1)):
-        _,trace=narrow([('lanes-1',dict(BASE))],BASE,estimate)
-        assert trace['regime']=='unknown' and full_challengers(trace)==2
+def test_pressure_is_diagnostic_only():
+    for item in ({},dict(inference_seconds=float('nan'),downstream_service_work_seconds=.1)):
+        rows=[('late',dict(BASE, BEAM_B_MICRO='512'))]
+        selected,trace=narrow(rows,BASE,item)
+        assert selected == rows and trace['isolated_downstream_to_inference'] is None
 
 
 def test_jobs_distinguish_outer_dispatch_from_inference_and_sort_work():

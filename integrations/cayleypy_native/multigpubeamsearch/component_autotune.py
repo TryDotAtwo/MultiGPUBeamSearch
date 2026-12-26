@@ -43,13 +43,14 @@ def service_geometry(rows,plan,*,moves,inference):
     from .beam_geometry import round_up,staging_from_release_latency
     median=inference['estimate']['median'];world=plan['WORLD_SIZE']
     arrival=moves/(median*world)
-    sort=max(statistics.median(r['stream4_group_seconds'])/r['sort_jobs_concurrent'] for r in rows)
-    native_floor=math.ceil(plan['frontier_state_capacity']*moves/plan['SHARD_COUNT']/4)
-    desired=min(plan['SHARD_CAPACITY_CANDIDATES'],native_floor,max(1,math.ceil(arrival*sort/.8)))
-    trigger=round_up(desired,plan['STREAM4_BATCH_ALIGNMENT'])
-    release=max(sorted(r['stream3_seconds'])[4]+(
-        sorted(r['transport'][-1]['seconds'])[4] if r['transport'] else 0) for r in rows)
+    sort=max(max(r['stream4_group_seconds'])/r['sort_jobs_concurrent'] for r in rows)
+    # One measured service interval of gross arrivals, rounded to the ABI.
+    desired=max(1,math.ceil(arrival*sort))
+    trigger=min(plan['SHARD_CAPACITY_CANDIDATES'],round_up(desired,plan['STREAM4_BATCH_ALIGNMENT']))
+    release=max(max(r['stream3_seconds'])+(
+        max(r['transport'][-1]['seconds']) if r['transport'] else 0) for r in rows)
     producer=inference['parent_batch']*world*median
+    # The automatic native search domain has eight staging slots by default.
     ring=min(8,staging_from_release_latency(release,producer))
     return {'BEAM_STREAM4_BATCH_CANDIDATES':str(trigger),'BEAM_STREAM3_RING_SLOTS':str(ring)}
 
@@ -115,7 +116,7 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
                 # Close all native memory owners before measuring another profile.
                 from .plan_session import NativePlanSession
                 from contextlib import nullcontext
-                owner=(nullcontext(session) if persistent else NativePlanSession(probe.runner,probe.environment,
+                owner=(nullcontext(session) if persistent or not proposed else NativePlanSession(probe.runner,probe.environment,
                     probe.world,probe.directory/'service-plans',deadline=probe.deadline))
                 with owner as planner:
                     for next_name,next_env in proposed:
@@ -203,5 +204,5 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
             'selection':best['name'],'estimate':best['estimate'],
             'selection_rejections':rejected,
             'selection_objective':'minimize summed downstream service work after frozen inference; proxy only, not full-step wall time',
-            'search_policy':'baseline plus at most six exact-capacity candidates; frozen inference microbatch',
+            'search_policy':'exact-capacity components with frozen inference microbatch',
             'baseline_retry':baseline_retry}

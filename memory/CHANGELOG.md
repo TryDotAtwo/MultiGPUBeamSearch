@@ -1,3 +1,8 @@
+## 2026-12-26 - Price the component observation before paying for it
+
+- Retain distinct geometry proposals on either side of the old service ratio cutoff, including smaller flushes. Rank by the projected value of observing a component cohort, charging admission, measurement and a contingent full pilot. Preserve fixed inference, hardware capacity and the calibration deadline.
+- Keep cold or incomplete searches out of complete profile reuse. Exercise timing reversals, the cost of a follow-up full trial and the ABI of the Python adapter.
+
 ## 2026-12-26 - Match Rust profile selection and cached replay
 
 - Share the interval-only rule between live inference, component tuning, full-step ranking and both receipt readers. Update the declared policy. The separate paired release-promotion API keeps its pre-existing contract.
