@@ -1,0 +1,30 @@
+name: Charge pipeline preparation and working references to one deadline
+on:
+  push:
+    branches: [codex/check-bound-pipeline-budget]
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p beam-runtime --test frontier_policy
+  adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q pytest numpy cayleypy==0.2.0
+      - working-directory: integrations/cayleypy_native
+        run: python -m pytest -q tests/test_working_capacity.py tests/test_pipeline_autotune.py tests/test_bayesian_selector.py -k "observed_exposure or planner_startup or full_frontier_rejects or cached_full_profile or public"

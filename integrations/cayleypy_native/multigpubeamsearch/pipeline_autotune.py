@@ -14,24 +14,33 @@ from .errors import NativeBackendError
 
 def tune_downstream(contract, model, runtime, options, devices, beam_width,
                     run_dir, environment, runner, inference, *, planning_session=None,
-                    forward_depth_limit=None, prior_work=None):
+                    forward_depth_limit=None, prior_work=None, deadline=None, reference_reserve=0.):
+    if deadline is None:
+        deadline = time.monotonic() + options.calibration_pipeline_seconds
+    if time.monotonic() >= deadline:
+        raise NativeBackendError("pipeline calibration budget exhausted before planning")
+
+    def tune(session):
+        return _tune_downstream(contract, model, runtime, options, devices, beam_width,
+            run_dir, environment, runner, inference, session, forward_depth_limit, prior_work,
+            deadline=deadline, optional_deadline=deadline-reference_reserve)
+
     if planning_session is not None:
-        return _tune_downstream(contract,model,runtime,options,devices,beam_width,
-            run_dir,environment,runner,inference,planning_session,forward_depth_limit,prior_work)
+        return tune(planning_session)
     if runtime.build_metadata.get('plan_calibration_protocol')=='json-session-v1':
         from .plan_session import NativePlanSession
         with NativePlanSession(runner,environment,len(devices),Path(run_dir)/'plan-session',
-                deadline=time.monotonic()+options.calibration_pipeline_seconds) as session:
-            return _tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,environment,runner,inference,session,forward_depth_limit,prior_work)
-    return _tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,environment,runner,inference,None,forward_depth_limit,prior_work)
+                               deadline=deadline) as session:
+            return tune(session)
+    return tune(None)
 
 
 def _tune_downstream(contract, model, runtime, options, devices, beam_width,
-                    run_dir, environment, runner, inference, session, forward_depth_limit, prior_work=None):
+                    run_dir, environment, runner, inference, session, forward_depth_limit,
+                    prior_work, *, deadline, optional_deadline):
+    if time.monotonic() >= deadline:
+        raise NativeBackendError("pipeline calibration budget exhausted during planning startup")
     directory=Path(run_dir)/'pipeline-calibration';directory.mkdir()
-    deadline=time.monotonic()+options.calibration_pipeline_seconds
     if session is not None:session.set_deadline(deadline)
     search_deadline=deadline
     world=len(devices);storage=runtime.build_metadata['shape']['storage_len']
@@ -96,7 +105,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             data.pop('owner_environment',None)
             if not routes:return {}
             try:
-                return adapt_owner(data,actual,options,environment,selector,deadline,cached=cached)
+                return adapt_owner(data,actual,options,environment,selector,optional_deadline,cached=cached)
             except (ValueError,KeyError,TypeError,TimeoutError) as error:
                 data['owner_fallback']=str(error)
                 return {}
@@ -153,8 +162,10 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 prior_control = control_cache.read()
         if options.calibration_full_frontier and prior_control is None:
             from .working_capacity import verification_cost
-            cost=verification_cost(beam_width,inference,max(.001,deadline-time.monotonic()),
-                                   include_reference=False)
+            remaining=deadline-time.monotonic()
+            if remaining <= 0:
+                raise NativeBackendError('pipeline calibration budget exhausted before full verification')
+            cost=verification_cost(beam_width,inference,remaining,include_reference=False)
             (directory/'verification-budget.json').write_text(json.dumps(cost,indent=2))
             if not cost['fits']:
                 raise NativeBackendError(
@@ -207,7 +218,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         purchase=None
         if selector is not None:
             from .component_purchase import ComponentPurchase, component_samples
-            purchase=ComponentPurchase(shape,inference,selector,actual,deadline,component_wall,
+            purchase=ComponentPurchase(shape,inference,selector,actual,optional_deadline,component_wall,
                 row_factor=adaptive_context["outer_rows_per_parent"], ring_limit=ring_pool_limit(environment))
             purchase.trace["admission_startup_seconds"] = admission_wall + getattr(session, "startup_seconds", 0.)
             search_trace["component_purchase"]=purchase.trace
@@ -246,7 +257,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             if selector:
                 search_trace['selector']=selector.trace
             def optional(rows):
-                return selector.optional(rows,samples,deadline) if selector else rows
+                return selector.optional(rows,samples,optional_deadline) if selector else rows
             def live_measure(row, seconds):
                 started=time.monotonic()
                 with trial_window(actual, seconds):
@@ -410,7 +421,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         return data
     try:
         selection=tune_pipeline(micro, baseline, plans=plans, probe=probe, admit=probe.admit,
-            measure=probe.measure, deadline=search_deadline, tune_outer=not native_single,
+            measure=probe.measure, deadline=optional_deadline, tune_outer=not native_single,
             contract=contract, storage=storage, devices=devices, inference=inference,
             environment=environment, forward_depth_limit=forward_depth_limit, history=prior_work,
             admission_seconds=admission_wall + getattr(session, "startup_seconds", 0.))

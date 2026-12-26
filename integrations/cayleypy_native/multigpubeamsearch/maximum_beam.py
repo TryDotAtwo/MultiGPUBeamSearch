@@ -47,7 +47,15 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
     raise RuntimeError('maximum frontier/inference calibration did not converge')
 
 
-def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,seconds,working=False):
+def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
+                      seconds=None,working=False,deadline=None):
+    started=time.monotonic()
+    if deadline is None:
+        if seconds is None:
+            raise ValueError('capacity planning requires a time budget')
+        deadline=started+seconds
+    elif seconds is not None:
+        deadline=min(deadline,started+seconds)
     import torch
     if runtime.build_metadata.get('plan_calibration_protocol')!='json-session-v1':
         raise RuntimeError('maximum beam requires the verified persistent native planner')
@@ -64,7 +72,8 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,seco
         excluded.add(tuple(contract.center[index] for index in inverse))
     ceiling=min(ceiling,max(0,state_bound-len(excluded)))
     alignment=int(environment.get('BEAM_STREAM4_BATCH_ALIGNMENT','1024'))
-    deadline=time.monotonic()+seconds;started=time.monotonic()
+    if deadline <= time.monotonic():
+        raise TimeoutError('capacity planning deadline expired')
     best=None;memory_best=None;probes=0;complete=True;rejections=[]
     with NativePlanSession(runner,environment,world,Path(run_dir)/'capacity-session',deadline=deadline) as session:
         for shards in range(1,129):

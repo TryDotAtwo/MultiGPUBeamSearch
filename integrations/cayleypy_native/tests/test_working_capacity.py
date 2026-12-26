@@ -135,19 +135,35 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
                     estimate=dict(median=.001, low=.001))
     monkeypatch.setattr(autotune, "tune_inference", inference)
     monkeypatch.setattr(maximum_beam, "capacity_seed", lambda c:c)
-    monkeypatch.setattr(maximum_beam, "discover_capacity", lambda *a, **kw:
-                        dict(effective_beam=32, profile={"BEAM_B_MICRO":"4"}))
+    clock = [100.]
+    deadlines = []
+    monkeypatch.setattr(backend, "time", SimpleNamespace(monotonic=lambda:clock[0]))
+    def discovery(*args, deadline, **kw):
+        deadlines.append(deadline)
+        clock[0] += options.calibration_pipeline_seconds / 3
+        return dict(effective_beam=32, profile={"BEAM_B_MICRO":"4"})
+    monkeypatch.setattr(maximum_beam, "discover_capacity", discovery)
     monkeypatch.setattr(maximum_beam, "refine_maximum", lambda cap, cal, **kw: (cap, cal))
     monkeypatch.setattr(inference_admission, "admit_inference",
                         lambda *a, **kw: (a[-1], SimpleNamespace(close=lambda: None)))
     def measured(width):
         return dict(full(width, .01), environment={"BEAM_B_MICRO":"4", "BEAM_ENSEMBLE_INFERENCE_MICRO":"4"})
     prior = []
-    def tune(*args, prior_work, **kw):
+    def tune(*args, prior_work, deadline, **kw):
+        if not prior:
+            deadlines.append(deadline)
+            assert kw['reference_reserve'] == pytest.approx(6 * 16 * .001)
+            clock[0] += options.calibration_pipeline_seconds / 3
         prior.append((args[5], prior_work.completed, prior_work.full_layers))
         return measured(args[5])
     monkeypatch.setattr(pipeline_autotune, "tune_downstream", tune)
-    monkeypatch.setattr(working_capacity, "choose_working_capacity", lambda *a, **kw:(16, measured(16), {}))
+    def reference(*args, deadline):
+        deadlines.append(deadline)
+        clock[0] += 1.
+        row = measured(args[-2])
+        row['estimate']['median'] = .005
+        return dict(row, selection='working-reference', cache_hit=False)
+    monkeypatch.setattr(working_capacity, "measure_reference", reference)
     def launch(args, *, env, log_path, **kw):
         width = int(args[3])
         timing = "".join(f"runtime_depth_start={d} frontier_size={min(3**d,width)}\n"
@@ -158,6 +174,7 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     monkeypatch.setattr(backend, "run_process", launch)
     for i, width in enumerate(("max", 32, 16)):
         backend.run_native(contract, model, options, width, 6, tmp_path / str(i), [0])
+    assert deadlines == [100. + options.calibration_pipeline_seconds] * 4
     assert bootstrap == [options.calibration_max_batch, 32, 16]
     assert prior == [(32, 0, 0), (32, 0, 0), (16, 1, 3)]
 
@@ -199,3 +216,23 @@ def test_maximum_uses_fresh_half_width_even_when_history_looks_efficient(tmp_pat
         with pytest.raises(ValueError, match='fresh half width'):
             working.choose_working_capacity({'effective_beam': 64}, boundary, inference,
                 tmp_path, measure=lambda w, p: dict(row(w, .01, .01, .01), **mismatch))
+
+
+def test_planner_startup_cannot_renew_the_pipeline_deadline(tmp_path, monkeypatch):
+    from multigpubeamsearch import pipeline_autotune as tune, plan_session
+    from multigpubeamsearch.errors import NativeBackendError
+    now = [10.]
+    monkeypatch.setattr(tune, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    class Startup:
+        def __init__(self, *args, deadline):
+            assert deadline == 17.
+            now[0] = deadline
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            pass
+    monkeypatch.setattr(plan_session, 'NativePlanSession', Startup)
+    runtime = SimpleNamespace(build_metadata=dict(plan_calibration_protocol='json-session-v1'))
+    with pytest.raises(NativeBackendError, match='during planning startup'):
+        tune.tune_downstream(None, None, runtime, NativeOptions(calibration_pipeline_seconds=7.),
+                             [0], 64, tmp_path, {}, 'runner', {})

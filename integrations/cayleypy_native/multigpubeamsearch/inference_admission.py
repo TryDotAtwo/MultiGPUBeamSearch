@@ -67,17 +67,20 @@ def select_admitted(calibration, admit):
 
 
 def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environment,runner,calibration,
-                    *, retain_session=False):
+                    *, retain_session=False, deadline=None):
     """Fresh native memory snapshots use each batch's own calibrated reserve."""
     from .plan_session import NativePlanSession
     from .models import verify_prepared_model
     verify_prepared_model(model,contract)
     root=Path(run_dir)/"inference-admission"
     root.mkdir()
-    deadline=time.monotonic()+min(60.0,options.calibration_pipeline_seconds*.25)
+    if deadline is None:
+        deadline=time.monotonic()+options.calibration_pipeline_seconds
     multiplier=contract.move_count if model.backend=="mlp" and model.manifest["output_dim"]==1 else 1
     retained=[]
     def try_layout(candidate, shared):
+        if time.monotonic() >= deadline:
+            raise NativeBackendError("inference admission deadline expired")
         env=dict(environment,BEAM_B_MICRO=str(candidate["parent_batch"]*multiplier),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(candidate["parent_batch"]),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(candidate["reserve_bytes"]))
