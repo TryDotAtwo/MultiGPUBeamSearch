@@ -1,0 +1,55 @@
+name: Read the actual limiting regions at both maximum widths
+on:
+  push:
+    branches: [codex/owner-capacity-layout-evidence]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  phases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51951527936
+          name: owner-hamming-4
+          path: cube
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51951530067
+          name: owner-hamming-5
+          path: lrx
+      - name: Extract native phase sizes and the first failing reservation
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, tarfile
+          keys = ("RING_COUNT STREAM3_RING_SLOTS B_MICRO SHARD_COUNT STREAM5_SLOT_COUNT "
+                  "STREAM5_RECV_SLOT_CANDIDATES STREAM5_SEND_SLOT_CANDIDATES "
+                  "gpu_budget_bytes current_frontier_bytes scratch_pool_bytes static_allocation_bytes "
+                  "layout_phase1_streams_bytes layout_phase2_select_bytes layout_phase3_materialize_bytes "
+                  "layout_final_budget_bytes gpu_free_after_all_allocations_bytes SHARD_CAPACITY_CANDIDATES "
+                  "FINAL_MATERIALIZE_EXCHANGE_CANDIDATES").split()
+          for name in ("cube", "lrx"):
+              results = {}
+              with tarfile.open(pathlib.Path(name)/"remote-evidence.tar.gz") as tf:
+                  for f in tf:
+                      m = re.fullmatch(r"test_results/(fail-\d+/)?owner/shared-([01])/workers/native/attempt_0/([01])/(stdout|stderr)\.log", f.name)
+                      if not m or not f.isfile() or f.size > 2**20: continue
+                      failed,mode,rank,stream=m.groups()
+                      log=tf.extractfile(f).read().decode(errors='replace')
+                      if stream=='stderr':
+                          if 'production_runner_error=cudaGraphInstantiate: out of memory' in log:
+                              print('GRAPH_OOM',name,mode,rank)
+                          continue
+                      fields={k:int(v) for k,v in re.findall(r'^([a-zA-Z0-9_]+)=(\d+)$',log,re.M) if k in keys}
+                      if not fields: continue
+                      key=('unbounded' if failed else 'bounded')+'-'+mode
+                      results.setdefault(key,[]).append(fields)
+              for key, rows in sorted(results.items()):
+                  print("PHASE",name,key,json.dumps(rows[0],sort_keys=True),len(rows))
+                  if key.startswith('bounded'):
+                      assert len(rows)==2 and all(rows[0][k]==rows[1][k] for k in keys if k not in ('gpu_budget_bytes','gpu_free_after_all_allocations_bytes'))
+          PY
