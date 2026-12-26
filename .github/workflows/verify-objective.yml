@@ -1,0 +1,40 @@
+name: Inventory active decisions and native limits before profiling
+on:
+  push:
+    branches: [codex/review-active-decisions-20261226]
+    paths: [.github/workflows/verify-objective.yml]
+permissions:
+  contents: read
+jobs:
+  paths:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Trace branches, limits and candidate selection in shipped sources
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, re, json
+          from collections import Counter
+          all_files=subprocess.check_output(['git','ls-files','-z']).decode().strip('\0').split('\0')
+          start = ('src/','cuda/','rust/','native/','integrations/','tools/','cmake/','scripts/','python/','include/')
+          ext={'.py','.rs','.cu','.cpp','.cc','.c','.hpp','.cuh','.h','.cmake'}
+          skip={'test','tests','examples','assets','fixtures','test_results','archive','vendor','third_party','target'}
+          print("TOP", dict(Counter(f.split('/')[0] for f in all_files if Path(f).suffix in ext)))
+          for path in all_files:
+              f=Path(path)
+              if path!='CMakeLists.txt' and (f.suffix not in ext or not path.startswith(start)): continue
+              if skip.intersection(f.parts) or f.stem.startswith(('test_', 'benchmark_')) or f.stem.endswith(('_tests','_test')): continue
+              lines=f.read_text(errors='replace').splitlines()
+              print("SRC",len(lines),path)
+              if f.parts[0]=='tools' and not re.search(r'runner|stream|dispatcher|device|kernel|inference|mlp|cube.*libtorch|graph|worker|calibrat|topolog|binding|policy|runtime|session|capacity|selector|transport|adaptive|launch|native|profile|beam_search|owner_exchange|hardware|estimate|partition|parallel',f.stem): continue
+              for i,l in enumerate(lines,1):
+                  l=l.strip()
+                  if not l or len(l)>360 or l.startswith(('# ', '///','//','* ','#include','/*')): continue
+                  if re.search(r'password|api.?key|access.?token|bearer|secret|://',l,re.I):continue
+                  if re.search(r'(\b(128|64|256|512|1024|4096|65536|8192|16384|32768|1[02]0|[1-9][0-9]_[0-9_]+)\b|[0-9]*[.][0-9]+|(?<!\w)[0-9]+[%]|shard_count|slot[s_]+(count|limit|capacity)|\bRT[Xx]|\b[AHVBL]\d0{1,2}\b|[sS][mM][_\-]?\d\d|[pP]ancake|[Cc]ube\d+|\b[Ll][Rr][Xx]\b|[Mm]in_[A-Za-z_]+|[Mm]ax_[A-Za-z_]+|[Ff]orward_depth_limit|BEAM_MAX_|MAX_SHARD|MAX_.*SLOT|capability|topology|fallback.*(if|else)|[Ff]ull[Ss]tep[Ss]elector|narrow\(|working_capacity|[Ss]top_reason|_heuristic|[Cc]hoose[_A-Za-z]*\(|_budget|calibration_max_[A-Za-z_]*|window_[a-z_]*\b|profile_.*\d|align(ment)? *[=><]+ [0-9]|\bwarpSize\b|[Pp]rior.*[0-9]|wrap.*(limit|capacity)|\bmin\(|\bmax\(|\.clamp\(|>\s*[248]\b|<=?\s*[248]\b)',l):
+                      if len(l)>196: l=l[:194]+".."
+                      print("RULE",path,i,l)
+          PY
