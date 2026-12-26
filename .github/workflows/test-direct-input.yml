@@ -1,0 +1,25 @@
+name: Compare native categorical inputs in all consumer dtypes
+on:
+  push:
+    branches: [codex/check-direct-categorical-input]
+permissions:
+  contents: read
+jobs:
+  libtorch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+      - run: |
+          set -euo pipefail
+          read -r root abi <<<"$(python -c 'import torch, pathlib; print(pathlib.Path(torch.__file__).parent, int(torch.compiled_with_cxx11_abi()))')"
+          c++ -std=c++17 -D_GLIBCXX_USE_CXX11_ABI="$abi" -I"$root/include" \
+            tests/stream1_categorical_input_tests.cpp -L"$root/lib" -Wl,-rpath,"$root/lib" \
+            -ltorch_cpu -lc10 -o "$RUNNER_TEMP/inputs"
+          "$RUNNER_TEMP/inputs"
