@@ -749,14 +749,18 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             return {"prior_work": admitted.read()}
         if maximum_requested:
             from .working_capacity import verification_cost
-            # Preserve time for the required half-width reference before
-            # pricing any optional work. This isolated estimate excludes
-            # growth and setup, so fitting it is no guarantee of success.
-            half = verification_cost(beam_width//2, calibration, pipeline_left(), include_reference=False)
-            capacity['working_reference_forecast'] = half
+            # Only a throughput decision uses the half-width measurement.
+            # A width request keeps the full-step and admission checks.
+            objective = options.maximum_objective
+            capacity['maximum_objective'] = objective
+            reference_reserve = 0.
+            if objective == "working":
+                half = verification_cost(beam_width//2, calibration, pipeline_left(), include_reference=False)
+                capacity['working_reference_forecast'] = half
+                reference_reserve = half['predicted_inference_seconds']
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                 run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit,
-                deadline=pipeline_deadline, reference_reserve=half['predicted_inference_seconds'],
+                deadline=pipeline_deadline, reference_reserve=reference_reserve,
                 **admitted_inputs())
         else:
             from .inference_admission import admit_inference
@@ -789,7 +793,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             from .working_capacity import choose_working_capacity,measure_reference
             try:
                 selected_width,downstream,working=choose_working_capacity(
-                    capacity,downstream,calibration,options.cache_dir,
+                    capacity,downstream,calibration,options.cache_dir,objective=objective,
                     measure=lambda width,profile:measure_reference(contract,model,runtime,
                         options,devices,runner,env,profile,width,run_dir,deadline=pipeline_deadline))
                 capacity['full_step_boundary_beam']=beam_width
@@ -807,7 +811,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
                 raise NativeBackendError(str(error)) from error
             capacity['full_step_verified']=True
-            capacity['capacity_scope']='full-step verified; efficiency has a separate evidence flag'
+            capacity['capacity_scope']=working['scope']
             (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
         if options.report_calibration:
             report=downstream.get('matched_stream1',{})

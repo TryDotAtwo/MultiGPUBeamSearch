@@ -63,6 +63,8 @@ class NativeOptions:
     # duplicate tie breaks. Keep both opt-in for ordinal callers.
     single_frontier: bool | None = None
     final_birth_placement: bool | None = None
+    # Only for beam_width="max". Both objectives require a verified full layer.
+    maximum_objective: str = "working"
 
     def __post_init__(self):
         for name in ("source_dir", "cache_dir", "cutlass_dir", "runner_path"):
@@ -75,6 +77,8 @@ class NativeOptions:
             if getattr(self, name) is not None and type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean or None")
 
+        if type(self.maximum_objective) is not str or self.maximum_objective not in ("working", "width"):
+            raise ValueError("maximum_objective must be working or width")
         from .rust_control import validate_options
 
         if validate_options(self):

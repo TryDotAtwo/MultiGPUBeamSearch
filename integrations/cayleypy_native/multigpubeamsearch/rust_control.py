@@ -50,6 +50,8 @@ def options_descriptor(options):
         values.pop(name, None)
     # Omission is also the Rust default, and keeps OFF requests readable by a
     # previously installed Rust extension that predates the experimental key.
+    if values.get("maximum_objective") == "working":
+        values.pop("maximum_objective")
     if values['experimental_index_sort'] is False:
         values.pop('experimental_index_sort')
     return {name: str(value) if isinstance(value, Path) else value
