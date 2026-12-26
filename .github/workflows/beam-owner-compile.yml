@@ -1,0 +1,32 @@
+name: Compile owner tests for RTX 3060 before GPU rental
+on:
+  push:
+    branches: [codex/beam-owner-kernel-sm86]
+permissions:
+  contents: read
+jobs:
+  owners:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check skewed waves before compilation
+        run: |
+          g++ -O2 -Wall -Wextra -std=c++17 -Isrc tests/owner_exchange_tests.cpp -o "$RUNNER_TEMP/waves"
+          "$RUNNER_TEMP/waves"
+          python3 -m py_compile tools/benchmark_owner.py tools/owner_evidence.py
+      - name: Compile paired production owner kernels for SM86
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-key.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/cuda-key.deb"
+          sudo apt-get -qq update -o Acquire::Retries=3
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8
+          /usr/local/cuda-12.8/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Isrc -Icuda -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=32 -DBEAM_MOVE_COUNT=30 cuda/stream3.cu tests/owner_cuda_ab.cu -ldl -o owner_ab
+          ldd owner_ab
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-ab-sm86
+          path: owner_ab
+          retention-days: 2

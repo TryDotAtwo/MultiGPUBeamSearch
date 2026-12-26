@@ -1,0 +1,290 @@
+"""Two-rank Cube555 A/B for tiled owner grouping plus shared Stream5 slots.
+
+Based on codex/single-frontier-chunks at 15317a4c. Each pair uses the same
+binary, puzzle, weights and scheduling geometry. A separate trace build
+checks ordered state bytes and records candidate counts and CUDA event times.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import threading
+import time
+
+from owner_evidence import (
+    compare_snapshots, completed_depths, read_worker, replay, trace_flow,
+    require_matched_pair, summarize_performance,
+)
+
+
+def write_json(path, record):
+    path.write_text(json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+
+
+class VramSampler:
+    """Observed device-used high water, including native cudaMalloc allocations."""
+
+    def __init__(self, devices, interval=0.02):
+        import pynvml
+
+        self.nvml = pynvml
+        self.interval = interval
+        self.handles = [pynvml.nvmlDeviceGetHandleByIndex(device) for device in devices]
+        self.stop = threading.Event()
+        self.peaks = [0] * len(devices)
+        self.samples = 0
+        self.error = None
+
+    def sample(self):
+        for index, handle in enumerate(self.handles):
+            self.peaks[index] = max(self.peaks[index], self.nvml.nvmlDeviceGetMemoryInfo(handle).used)
+        self.samples += 1
+
+    def poll(self):
+        try:
+            while not self.stop.wait(self.interval):
+                self.sample()
+        except Exception as error:
+            self.error = error
+
+    def __enter__(self):
+        self.sample()
+        self.idle = list(self.peaks)
+        self.thread = threading.Thread(target=self.poll, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.thread.join()
+        self.sample()
+        if self.error is not None:
+            raise RuntimeError("VRAM observer failed") from self.error
+
+    def report(self):
+        return {"peak_used_bytes": self.peaks, "idle_used_bytes": self.idle,
+                "samples": self.samples, "interval_seconds": self.interval,
+                "scope": "device used memory sampled over the complete native search"}
+
+
+class Experiment:
+    def __init__(self, root, args):
+        import cayleypy as cp
+        import multigpubeamsearch as beam
+        import multigpubeamsearch.backend as backend
+        import multigpubeamsearch.build as build
+        from multigpubeamsearch.contracts import GraphContract
+        from tools.cube555.export import export_native_models
+
+        self.beam, self.backend, self.build = beam, backend, build
+        self.root, self.args = root, args
+        self.output = root / "test_results" / "owner"
+        self.output.mkdir(parents=True, exist_ok=False)
+        info_path = next((root / "inputs").rglob("puzzle_info.json"))
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+        moves = info["generators"]
+        self.graph = cp.CayleyGraph(cp.CayleyGraphDef.create(
+            list(moves.values()), generator_names=list(moves), central_state=info["central_state"]),
+            device="cpu", random_seed=42)
+        self.contract = GraphContract.from_graph(self.graph, info["central_state"])
+        csv = next(path for path in (root / "inputs").rglob("test.csv") if path.parent.name == "competition")
+        starts = beam.read_states(csv, id_column="initial_state_id", state_column="initial_state")
+        self.start = starts[1020] if 1020 in starts else starts["1020"]
+        model_root = info_path.parent
+        members = export_native_models(
+            model_root / "q555_f1_bell2k.pt", model_root / "q555_2k_BEST.pt",
+            model_root / "piece_layout_555.json", info_path, root / "models", contract=self.contract)
+        self.predictor = beam.NativeEnsemble(members, (0.8, 0.2))
+        self.mode, self.snapshot_dir, self.trace = 0, None, False
+        self.fixed = {}
+        self.original_env = backend.child_environment
+        self.original_configure = build.configure_command
+        backend.child_environment = self.child_environment
+        build.configure_command = self.configure_command
+
+    def child_environment(self, *args, **kwargs):
+        # The public adapter intentionally strips caller BEAM_* variables.
+        # Inject only inside this benchmark's actual native-launch boundary.
+        env = self.original_env(*args, **kwargs)
+        env.update(self.fixed)
+        env.update(BEAM_STREAM3_OWNER_TILED=str(self.mode), BEAM_STREAM5_SHARED_SLOT=str(self.mode),
+                   BEAM_RUNTIME_DEPTH_TIMING="1", BEAM_DEPTH_LOG_EVERY="1",
+                   NCCL_SOCKET_IFNAME="lo", NCCL_DEBUG="WARN")
+        if self.snapshot_dir is not None:
+            env["BEAM_DEBUG_FRONTIER_DUMP_DIR"] = str(self.snapshot_dir)
+        return env
+
+    def configure_command(self, *args, **kwargs):
+        command = self.original_configure(*args, **kwargs)
+        diagnostic = ("BEAM_DEBUG_DEPTH_FLOW_TRACE", "BEAM_ENABLE_DEPTH_LOGS", "BEAM_DEBUG_STREAM_TIMING")
+        command = [flag for flag in command if not any(flag.startswith("-D" + key + "=") for key in diagnostic)]
+        command.extend("-D" + key + "=" + ("ON" if self.trace else "OFF") for key in diagnostic)
+        return command
+
+    def prepare(self, trace):
+        self.trace = trace
+        name = "trace" if trace else "release"
+        options = self.beam.NativeOptions(
+            source_dir=self.root / "source", cutlass_dir=self.root / "cutlass",
+            cache_dir=self.root / ("cache-" + name), devices=(0, 1),
+            inference_backend="libtorch", autotune=False, build_jobs=self.args.build_jobs,
+            timeout_seconds=self.args.search_timeout, build_timeout_seconds=1800)
+        prepared = self.beam.prepare_native(self.graph, predictor=self.predictor, native_options=options)
+        build = json.loads((prepared.options.runner_path.parent / "native-build.json").read_text())
+        write_json(self.output / (name + "-build.json"), dict(build, frontier_trace_compiled=trace))
+        for path in prepared.preparation_dir.glob("*.log"):
+            shutil.copy2(path, self.output / (name + "-" + path.name))
+        return prepared
+
+    def run(self, prepared, *, mode, case, start, width, depth):
+        from multigpubeamsearch.results import resolve_move_path
+
+        directory = self.output / f"{case}-mode{mode}"
+        directory.mkdir()
+        self.mode = mode
+        self.snapshot_dir = directory / "frontier" if self.trace else None
+        if self.trace:
+            self.snapshot_dir.mkdir()
+        options = prepared.options
+        runs = options.cache_dir / "runs"
+        before = set(runs.glob("*"))
+        print(f"OWNER_START {case=} {mode=} {width=} {depth=}", flush=True)
+        try:
+            with VramSampler(range(2)) as sampler:
+                result = self.beam.beam_search(
+                    self.graph, native_options=options, start_state=start, predictor=prepared.model,
+                    beam_width=width, max_steps=depth, beam_mode="simple", use_child_scores=True, return_path=True)
+        except Exception:
+            for run in set(runs.glob("*")) - before:
+                for source in run.rglob("*.log"):
+                    target = directory / "failure" / run.name / source.relative_to(run)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+            raise
+        meta = result.native_metadata
+        if meta["devices"] != [0, 1] or meta["effective_beam_width"] != width:
+            raise ValueError("Native runtime changed devices or width")
+        if not meta.get("worker_logs_complete"):
+            raise ValueError("Incomplete worker logs")
+        ranks = {}
+        for item in meta["worker_streams"]:
+            path = Path(item)
+            rank = int(path.parent.name)
+            shutil.copy2(path, directory / f"rank-{rank}-{path.name}")
+            if path.name == "stdout.log":
+                if str(rank) in ranks:
+                    raise ValueError("Duplicate rank stdout")
+                ranks[str(rank)] = read_worker(path.read_text(errors="replace"), rank, mode, self.trace)
+        require_solution = case == "replay"
+        snapshots = self.trace
+        shutil.copy2(meta["log_path"], directory / "native.log")
+        found = bool(result.path_found)
+        path = list(resolve_move_path(self.graph, result.path)) if found else None
+        moves = [list(move) for move in self.contract.generators]
+        initial = list(map(int, start))
+        target = list(self.contract.center)
+        if found and not replay(initial, target, moves, path):
+            raise ValueError("Returned native path failed independent permutation replay")
+        for solution in result.solutions:
+            if not replay(initial, target, moves, list(solution)):
+                raise ValueError("Collected native path failed independent permutation replay")
+        if require_solution and not found:
+            raise ValueError("The three-move replay fixture did not produce a solution")
+        row = {"mode": mode, "case": case, "binary_sha256": meta["build"]["binary_sha256"],
+               "graph_hash": meta["graph_hash"], "model_hash": meta["model_artifact_hash"],
+               "beam_width": width, "devices": meta["devices"], "max_steps": depth,
+               "start_state": initial, "target_state": target, "path": path, "path_found": found,
+               "replay_valid": True if found else None, "status": meta["status"],
+               "elapsed_seconds": meta["elapsed_seconds"], "ranks": ranks, "vram": sampler.report(),
+               "execution_parameters": ranks["0"]["geometry"],
+               "snapshot_dir": str(self.snapshot_dir) if snapshots else None,
+               "shape": meta["build"]["shape"]}
+        completed_depths(row)
+        write_json(directory / "result.json", row)
+        print("OWNER_TRIAL", json.dumps({key: row[key] for key in
+              ("case", "mode", "devices", "status", "replay_valid", "elapsed_seconds")}), flush=True)
+        return row
+
+    def pair(self, prepared, *, case, start, width, depth):
+        self.fixed = {}
+        args = dict(case=case, start=start, width=width, depth=depth)
+        a = self.run(prepared, mode=0, **args)
+        # Fix the same legal scheduling choices. The changed staging and shard
+        # capacities are part of the implementation under test.
+        for key in ("STREAM3_RING_SLOTS", "SHARD_COUNT", "STREAM4_BATCH_CANDIDATES",
+                    "STREAM4_ACTIVE_SORT_SLOTS"):
+            self.fixed["BEAM_" + key] = str(a["execution_parameters"][key])
+        b = self.run(prepared, mode=1, **args)
+        require_matched_pair(a, b)
+        return a, b
+
+    def check(self, prepared, case):
+        if case == "replay":
+            start = list(self.contract.center)
+            for move in (0, 10, 20):
+                start = [start[i] for i in self.contract.generators[move]]
+            width, depth = 8192, 6
+        else:
+            start, width, depth = self.start, 131072, 8
+        a, b = self.pair(prepared, case=case, start=start, width=width, depth=depth)
+        depths = completed_depths(a)
+        if case == "frontier" and len(depths) != depth:
+            raise ValueError("Incomplete frontier trace")
+        layers = compare_snapshots(Path(a["snapshot_dir"]), Path(b["snapshot_dir"]),
+            ranks=2, state_len=a["shape"]["state_len"], storage_len=a["shape"]["storage_len"], depths=depths)
+        if case == "frontier" and not any(r["states"] == width for r in layers):
+            raise ValueError("Trace did not saturate the requested beam")
+        return dict(case=case, width=width, ordered_layers=layers, path=a["path"],
+                    independent_replay=a["replay_valid"], baseline=trace_flow(a, layers),
+                    proposed=trace_flow(b, layers))
+
+    def close(self):
+        self.backend.child_environment = self.original_env
+        self.build.configure_command = self.original_configure
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--beam-width", type=int, default=262144)
+    parser.add_argument("--depth", type=int, default=10)
+    parser.add_argument("--search-timeout", type=int, default=900)
+    parser.add_argument("--build-jobs", type=int, default=4)
+    args = parser.parse_args()
+    import pynvml
+
+    pynvml.nvmlInit()
+    if pynvml.nvmlDeviceGetCount() != 2:
+        raise RuntimeError("Expected two physical GPUs")
+    experiment = Experiment(args.root.resolve(), args)
+    report = dict(status="running", source_sha=os.environ["SOURCE_SHA"], correctness=[],
+        input="Cube555 1020, transformer 0.8 + residual MLP 0.2",
+        timing="Untraced full-layer wall seconds by slowest rank. Exclude first full layer.",
+        trace="Candidate payload per direction, excluding control/finalization. CUDA event totals in trace build only.")
+    path = experiment.output / "report.json"
+    try:
+        trace = experiment.prepare(True)
+        for case in ("replay", "frontier"):
+            report["correctness"].append(experiment.check(trace, case))
+            write_json(path, report)
+            print("OWNER_TRACE_PASS", case, flush=True)
+        release = experiment.prepare(False)
+        a, b = experiment.pair(release, case="performance", start=experiment.start,
+                               width=args.beam_width, depth=args.depth)
+        report["performance"] = performance = summarize_performance(a, b)
+        report["status"] = "passed"
+        print("OWNER_SUMMARY", json.dumps(performance), flush=True)
+    except Exception as exc:
+        report.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        raise
+    finally:
+        write_json(path, report)
+        experiment.close()
+        pynvml.nvmlShutdown()
+
+
+if __name__ == "__main__":
+    main()

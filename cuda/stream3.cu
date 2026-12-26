@@ -7,6 +7,7 @@
 #include "nvtx_ranges.hpp"
 #include "score_sort_bits.cuh"
 
+#include <cub/block/block_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_merge_sort.cuh>
 #include <cub/device/device_reduce.cuh>
@@ -514,13 +515,10 @@ __global__ void stream3_scatter_owner_kernel(
     }
 }
 
-#if BEAM_EXPERIMENTAL_OWNER_RADIX
-__global__ void stream3_owner_radix_check_capacity_kernel(
-    const std::uint32_t* count, std::uint32_t capacity,
+__device__ void stream3_owner_overflow(
+    std::uint32_t required, std::uint32_t capacity,
     std::uint32_t* fatal_error_flag, std::uint64_t* fatal_error_trace) {
     if (blockIdx.x != 0 || threadIdx.x != 0 || *fatal_error_flag != 0U) return;
-    const auto required = *count;
-    if (required <= capacity) return;
     for (std::uint32_t i = 0; i < STREAM_FATAL_TRACE_WORDS; ++i) fatal_error_trace[i] = 0;
     fatal_error_trace[FatalTraceCode] = STREAM_FATAL_STREAM3_OWNER_COUNT_OVERFLOW;
     fatal_error_trace[FatalTraceRawCount] = required;
@@ -528,6 +526,168 @@ __global__ void stream3_owner_radix_check_capacity_kernel(
     *fatal_error_flag = STREAM_FATAL_STREAM3_OWNER_COUNT_OVERFLOW;
 }
 
+__global__ void stream3_owner_check_capacity_kernel(
+    const std::uint32_t* count, std::uint32_t capacity,
+    std::uint32_t* fatal_error_flag, std::uint64_t* fatal_error_trace) {
+    if (*count > capacity)
+        stream3_owner_overflow(*count, capacity, fatal_error_flag, fatal_error_trace);
+}
+
+struct OwnerTiles {
+    const Hash128* keys;
+    const std::uint32_t* count;
+    std::uint32_t* routes;
+    std::uint32_t* offsets;
+    std::uint32_t capacity;
+    std::uint32_t world;
+    std::uint16_t rank;
+    std::uint32_t* fatal;
+    std::uint64_t* trace;
+};
+
+// No separate validation launch. On overflow only the reporting lane touches
+// fatal; all CTAs write zero counts, including tiles beyond the valid prefix.
+__device__ std::uint32_t stream3_owner_valid_count(const OwnerTiles& t) {
+    const auto count = *t.count;
+    if (count > t.capacity) {
+        stream3_owner_overflow(count, t.capacity, t.fatal, t.trace);
+        return 0;
+    }
+    return *t.fatal == 0U ? count : 0U;
+}
+
+// Two ranks need one bit per candidate and only one count per tile. A local
+// position is its input index minus the number of preceding remote candidates.
+__global__ void stream3_owner_binary_tiles_kernel(OwnerTiles t) {
+    using Scan = cub::BlockScan<std::uint32_t, 256, cub::BLOCK_SCAN_WARP_SCANS>;
+    __shared__ typename Scan::TempStorage storage;
+    const auto count = stream3_owner_valid_count(t);
+    const auto base = blockIdx.x * blockDim.x;
+    if (base >= count) {
+        if (threadIdx.x == 0) t.offsets[blockIdx.x] = 0;
+        return;
+    }
+    const auto i = base + threadIdx.x;
+    const std::uint32_t remote = i < count && owner_from_hash128_stream3_device(t.keys[i], 2U) != t.rank;
+    std::uint32_t preceding, total;
+    Scan(storage).ExclusiveSum(remote, preceding, total);
+    if (threadIdx.x == 0) t.offsets[blockIdx.x] = total;
+    if (i < count) t.routes[i] = (preceding << 1U) | remote;
+}
+
+// Each warp writes exactly one population per present owner. A peer lane
+// converts its column into exclusive warp offsets in input order. The result
+// is independent of CTA scheduling and never needs an atomic reservation.
+template<unsigned Threads>
+__global__ void stream3_owner_tiles_kernel(OwnerTiles t) {
+    constexpr unsigned warps = Threads / 32U;
+    extern __shared__ std::uint32_t warp_counts[];
+    const auto count = stream3_owner_valid_count(t);
+    const auto tid = threadIdx.x;
+    const auto base = blockIdx.x * Threads;
+    const auto cell = tid * gridDim.x + blockIdx.x;
+    if (base >= count) {
+        if (tid < t.world) t.offsets[cell] = 0;
+        return;
+    }
+    const auto i = base + tid;
+    const auto lane = tid & 31U;
+    const bool valid = i < count;
+    const unsigned owner = valid ? owner_from_hash128_stream3_device(t.keys[i], t.world) : 0U;
+    const unsigned live = __ballot_sync(0xffffffffU, valid);
+    unsigned group = live;
+#if __CUDA_ARCH__ >= 700
+    if (valid) group = __match_any_sync(live, owner);
+#else
+    for (unsigned bit = 1; bit < 256U; bit <<= 1U) {
+        const auto mask = __ballot_sync(0xffffffffU, owner & bit);
+        group &= (owner & bit) ? mask : ~mask;
+    }
+#endif
+    for (unsigned j = tid; j < warps * t.world; j += Threads) warp_counts[j] = 0;
+    __syncthreads();
+    const auto slot = (tid >> 5U) * t.world + owner;
+    const auto prior = __popc(group & ((1U << lane) - 1U));
+    if (valid && prior == 0) warp_counts[slot] = __popc(group);
+    __syncthreads();
+    if (tid < t.world) {
+        unsigned sum = 0;
+#pragma unroll
+        for (unsigned w = 0; w < warps; ++w) {
+            const auto j = w * t.world + tid;
+            const auto n = warp_counts[j];
+            warp_counts[j] = sum;
+            sum += n;
+        }
+        t.offsets[cell] = sum;
+    }
+    __syncthreads();
+    if (valid) t.routes[i] = (owner << 16U) | (warp_counts[slot] + prior);
+}
+
+// Scanning [owner][tile] yields an absolute position in a stable permutation.
+// Removing the local interval gives the wire layout; its own positions become
+// zero-based indices in local_pending. Metadata is constructed only once.
+template<bool Binary>
+__global__ void stream3_owner_direct_scatter_kernel(
+    OwnerTiles t, const std::uint64_t* values, const std::uint64_t* parent_base,
+    CandidateMeta* local, std::uint32_t* local_count, CandidateMeta* remote,
+    std::uint32_t* send_count, std::uint32_t* send_offset, std::uint32_t candidates_per_slot) {
+    const auto count = *t.fatal == 0U ? *t.count : 0U;
+    if (blockIdx.x != 0 && blockIdx.x * blockDim.x >= count) return;
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto route = i < count ? t.routes[i] : 0U;
+    unsigned owner, out;
+    if constexpr (Binary) {
+        const auto nonlocal = route & 1U;
+        const auto preceding = t.offsets[blockIdx.x] + (route >> 1U);
+        owner = t.rank ^ nonlocal;
+        out = nonlocal ? preceding : i - preceding;
+        if (i == (count ? count - 1U : 0U)) {
+            const auto total = preceding + nonlocal;
+            *local_count = count - total;
+            send_count[t.rank] = 0;
+            send_count[t.rank ^ 1U] = total;
+            send_offset[0] = 0;
+            send_offset[1] = t.rank == 0 ? 0U : total;
+            send_offset[2] = total;
+        }
+    } else {
+        const auto tiles = gridDim.x;
+        const auto first = t.offsets[t.rank * tiles];
+        const auto last = t.rank + 1U < t.world ? t.offsets[(t.rank + 1U) * tiles] : count;
+        const auto nlocal = last - first;
+        owner = route >> 16U;
+        const auto absolute = t.offsets[owner * tiles + blockIdx.x] + (route & 0xffffU);
+        out = absolute - (owner == t.rank ? first : (owner > t.rank ? nlocal : 0U));
+        const auto peer = threadIdx.x;
+        const bool report = blockIdx.x == 0 && peer < t.world;
+        const auto begin = report ? t.offsets[peer * tiles] : 0U;
+        const auto end = report && peer + 1U < t.world ? t.offsets[(peer + 1U) * tiles] : count;
+        // For B < W there is one CTA and the scan borrows send_offset.
+        if (tiles == 1U) __syncthreads();
+        if (report) {
+            send_count[peer] = peer == t.rank ? 0U : end - begin;
+            send_offset[peer] = begin - (peer > t.rank ? nlocal : 0U);
+            if (peer == t.rank) {
+                *local_count = nlocal;
+                send_offset[t.world] = count - nlocal;
+            }
+        }
+    }
+    if (i >= count) return;
+    const auto value = values[i];
+    const auto payload = static_cast<std::uint32_t>(value);
+    const auto within = payload % candidates_per_slot;
+    const auto parent = (parent_base ? parent_base[payload / candidates_per_slot] : 0ULL) +
+                        within / static_cast<std::uint32_t>(MOVE_COUNT);
+    const auto move = static_cast<std::uint8_t>(within % static_cast<std::uint32_t>(MOVE_COUNT));
+    (owner == t.rank ? local : remote)[out] = CandidateMeta{
+        t.keys[i], parent, static_cast<std::uint32_t>(value >> 32U),
+        pack_route_stream3_device(t.rank, static_cast<std::uint8_t>(owner), move)};
+}
+
+#if BEAM_EXPERIMENTAL_OWNER_RADIX
 __global__ void stream3_owner_radix_fill_kernel(
     const Hash128* unique_key, const std::uint64_t* unique_val,
     const std::uint32_t* unique_count, const std::uint64_t* parent_base,
@@ -1440,6 +1600,61 @@ void stream3_restore_owner_split_cuda(
         true);
 }
 
+void stream3_restore_owner_tiled_cuda(
+    const Hash128* unique_key, const std::uint64_t* unique_val,
+    const std::uint32_t* unique_count, const std::uint64_t* parent_base,
+    CandidateMeta* local_pending_buffer, std::uint32_t* local_pending_count,
+    CandidateMeta* remote_send_buffer, std::uint32_t* send_count, std::uint32_t* send_offset,
+    std::uint32_t* owner_scratch, std::uint32_t* tile_offsets,
+    std::uint16_t local_rank, std::uint32_t world_size, std::uint32_t b_micro,
+    std::uint32_t max_candidates, cudaStream_t stream,
+    void* cub_temp_storage, std::size_t cub_temp_storage_bytes,
+    std::uint32_t* fatal_error_flag, std::uint64_t* fatal_error_trace) {
+    NvtxRange range("Stream3_restore_owner_tiled_launch");
+    if (!world_size || world_size > 256U || local_rank >= world_size || !b_micro ||
+        b_micro > UINT32_MAX / MOVE_COUNT || !max_candidates ||
+        max_candidates > static_cast<std::uint32_t>(INT_MAX))
+        throw std::invalid_argument("stream3 owner tiled geometry is outside supported bounds");
+    if (!unique_key || !unique_val || !unique_count || !local_pending_buffer ||
+        !local_pending_count || !send_count || !send_offset || !fatal_error_flag || !fatal_error_trace)
+        throw std::invalid_argument("stream3 owner tiled requires input, count and fatal-trace buffers");
+    const auto threads = stream3_owner_tile_size(world_size);
+    const auto tiles = 1U + (max_candidates - 1U) / threads;
+    if (world_size == 1U) {
+        stream3_owner_check_capacity_kernel<<<1, 1, 0, stream>>>(
+            unique_count, max_candidates, fatal_error_flag, fatal_error_trace);
+        stream3_restore_single_owner_kernel<<<tiles, threads, 0, stream>>>(unique_key, unique_val,
+            unique_count, parent_base, local_pending_buffer, local_pending_count,
+            send_count, send_offset, local_rank, b_micro, fatal_error_flag);
+        return;
+    }
+    if (!remote_send_buffer || !owner_scratch || !tile_offsets || !cub_temp_storage)
+        throw std::invalid_argument("stream3 owner tiled requires disjoint fixed workspace");
+    const auto items = stream3_owner_tiled_scan_items(max_candidates, world_size);
+    auto* offsets = items > max_candidates ? send_offset : tile_offsets;
+    const OwnerTiles t{unique_key, unique_count, owner_scratch, offsets,
+                       max_candidates, world_size, local_rank, fatal_error_flag, fatal_error_trace};
+    const auto shared_bytes = (threads / 32U) * world_size * sizeof(std::uint32_t);
+    if (world_size == 2U)
+        stream3_owner_binary_tiles_kernel<<<tiles, 256, 0, stream>>>(t);
+    else if (threads == 256U)
+        stream3_owner_tiles_kernel<256><<<tiles, 256, shared_bytes, stream>>>(t);
+    else
+        stream3_owner_tiles_kernel<512><<<tiles, 512, shared_bytes, stream>>>(t);
+    check_cub(cub::DeviceScan::ExclusiveSum(cub_temp_storage, cub_temp_storage_bytes,
+                  offsets, offsets, static_cast<int>(items), stream),
+              "cub::DeviceScan::ExclusiveSum stream3 owner tiles");
+    const auto per_slot = b_micro * static_cast<std::uint32_t>(MOVE_COUNT);
+    if (world_size == 2U)
+        stream3_owner_direct_scatter_kernel<true><<<tiles, threads, 0, stream>>>(
+            t, unique_val, parent_base, local_pending_buffer, local_pending_count,
+            remote_send_buffer, send_count, send_offset, per_slot);
+    else
+        stream3_owner_direct_scatter_kernel<false><<<tiles, threads, 0, stream>>>(
+            t, unique_val, parent_base, local_pending_buffer, local_pending_count,
+            remote_send_buffer, send_count, send_offset, per_slot);
+}
+
 #if BEAM_EXPERIMENTAL_OWNER_RADIX
 void stream3_restore_owner_radix_cuda(
     const Hash128* unique_key, const std::uint64_t* unique_val,
@@ -1461,7 +1676,7 @@ void stream3_restore_owner_radix_cuda(
         throw std::invalid_argument("stream3 owner radix requires input, count and fatal-trace buffers");
     if (world_size == 1U) {
         const auto blocks = max_candidates / 256U + (max_candidates % 256U != 0U);
-        stream3_owner_radix_check_capacity_kernel<<<1, 1, 0, stream>>>(
+        stream3_owner_check_capacity_kernel<<<1, 1, 0, stream>>>(
             unique_count, max_candidates, fatal_error_flag, fatal_error_trace);
         stream3_restore_single_owner_kernel<<<blocks, 256, 0, stream>>>(unique_key, unique_val,
             unique_count, parent_base, local_pending_buffer, local_pending_count,
@@ -1483,7 +1698,7 @@ void stream3_restore_owner_radix_cuda(
         throw std::runtime_error("CUB stream3 owner radix scratch required=" + std::to_string(required) +
                                  " available=" + std::to_string(cub_temp_storage_bytes));
     const auto blocks = max_candidates / 256U + (max_candidates % 256U != 0U);
-    stream3_owner_radix_check_capacity_kernel<<<1, 1, 0, stream>>>(
+    stream3_owner_check_capacity_kernel<<<1, 1, 0, stream>>>(
         unique_count, max_candidates, fatal_error_flag, fatal_error_trace);
     stream3_owner_radix_fill_kernel<<<blocks, 256, 0, stream>>>(unique_key, unique_val,
         unique_count, parent_base, owner_key_a, owner_val_a, local_rank,

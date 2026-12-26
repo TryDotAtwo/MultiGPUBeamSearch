@@ -126,6 +126,34 @@ void stream3_restore_owner_split_cuda(
     std::uint32_t max_candidates,
     cudaStream_t stream);
 
+// One CTA per contiguous input tile. At least twice as many lanes as owners
+// keeps the owner-major histogram within B words whenever B >= world_size.
+inline constexpr std::uint32_t stream3_owner_tile_size(std::uint32_t world_size) {
+    return world_size <= 128U ? 256U : 512U;
+}
+
+inline constexpr std::uint32_t stream3_owner_tiled_scan_items(
+    std::uint32_t max_candidates, std::uint32_t world_size) {
+    if (!max_candidates || world_size <= 1U) return 0U;
+    const auto tiles = 1U + (max_candidates - 1U) / stream3_owner_tile_size(world_size);
+    return world_size == 2U ? tiles : tiles * world_size;
+}
+
+// Stable direct scatter. owner_scratch and tile_offsets each borrow B uint32s
+// until this stream finishes the partition. All inputs, scratch and outputs
+// must be disjoint. CUB storage is for an in-place uint32 ExclusiveSum of the
+// size above. send_offset[W+1] doubles as the prefix array only when B < W.
+void stream3_restore_owner_tiled_cuda(
+    const Hash128* unique_key, const std::uint64_t* unique_val,
+    const std::uint32_t* unique_count, const std::uint64_t* parent_base,
+    CandidateMeta* local_pending_buffer, std::uint32_t* local_pending_count,
+    CandidateMeta* remote_send_buffer, std::uint32_t* send_count, std::uint32_t* send_offset,
+    std::uint32_t* owner_scratch, std::uint32_t* tile_offsets,
+    std::uint16_t local_rank, std::uint32_t world_size, std::uint32_t b_micro,
+    std::uint32_t max_candidates, cudaStream_t stream,
+    void* cub_temp_storage, std::size_t cub_temp_storage_bytes,
+    std::uint32_t* fatal_error_flag, std::uint64_t* fatal_error_trace);
+
 // Stable owner partition. Key/value A/B and CUB scratch are borrowed until
 // all enqueued work completes; they must not alias the input or either output.
 // The caller may then reuse them in the same stream. The one-owner path avoids
