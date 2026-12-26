@@ -1,5 +1,6 @@
 """Persistent all-rank exact native memory planning with explicit ownership."""
 from pathlib import Path
+import time
 import uuid
 from .calibration_session import InferenceSession
 from .beam_capacity import CapacityRejected
@@ -8,6 +9,7 @@ from .pipeline_profiles import validate_rank_plans
 
 class NativePlanSession:
     def __init__(self, runner, environment, world, directory, *, deadline, puzzle_id=0):
+        started=time.monotonic()
         self.sessions=[]
         self.supports_components=False
         self.inference_micro=environment.get('BEAM_ENSEMBLE_INFERENCE_MICRO')
@@ -29,6 +31,7 @@ class NativePlanSession:
                 capabilities.append(ready.get('component_protocol')=='persistent-exact-capacity-v1')
             if any(capabilities) and not all(capabilities):raise RuntimeError('mixed native component service cohort')
             self.supports_components=all(capabilities)
+            self.startup_seconds=time.monotonic()-started
         except BaseException as error:
             logs=[Path(session.log.name) for session in self.sessions if hasattr(session,'log')]
             self.close()
@@ -57,7 +60,6 @@ class NativePlanSession:
     def set_deadline(self, deadline):
         """Rebind the retained owner to the downstream phase's bounded budget."""
         import math
-        import time
         if not math.isfinite(deadline) or deadline <= time.monotonic():
             raise ValueError('planning phase deadline must be finite and in the future')
         for session in self.sessions:session.deadline=deadline

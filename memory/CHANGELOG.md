@@ -1,3 +1,8 @@
+## 2026-12-26 - Include native process ownership in component pricing
+
+- Add measured planner startup to the retained baseline and time optional admission, allocation, component service and teardown as one transaction. Give up the planner before running full steps. Respect the caller's absolute budget and keep failed component searches out of profile reuse.
+- Cover public calls with identical candidate settings and different past work or startup costs. Exercise the actual component scheduler, owner lifecycle and dispatch, with synthetic native timings.
+
 ## 2026-12-26 - Price the component observation before paying for it
 
 - Retain distinct geometry proposals on either side of the old service ratio cutoff, including smaller flushes. Rank by the projected value of observing a component cohort, charging admission, measurement and a contingent full pilot. Preserve fixed inference, hardware capacity and the calibration deadline.

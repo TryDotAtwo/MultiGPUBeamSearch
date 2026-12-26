@@ -74,45 +74,46 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
                            'rank_measurements':rows,'estimate':estimate})
             if name=='baseline':
                 proposal=service_geometry(rows,target[0],moves=moves,inference=inference)
-                proposed=[('service-batch',dict(baseline,
-                    BEAM_STREAM4_BATCH_CANDIDATES=proposal['BEAM_STREAM4_BATCH_CANDIDATES']))]
-                # The service-latency batch is not a throughput upper bound:
-                # repeated C-sized merges can dominate at very large beams.
-                # Compare a bounded larger flush batch at the exact same C.
-                from .beam_geometry import round_up
-                bulk=round_up(min(target[0]['SHARD_CAPACITY_CANDIDATES'],
-                    math.ceil(target[0]['frontier_state_capacity']*moves/target[0]['SHARD_COUNT']/4)),
-                    target[0]['STREAM4_BATCH_ALIGNMENT'])
-                if bulk>int(proposal['BEAM_STREAM4_BATCH_CANDIDATES']):
-                    proposed.append(('throughput-batch',dict(baseline,
-                        BEAM_STREAM4_BATCH_CANDIDATES=str(bulk))))
-                if candidates:
-                    candidate_name,candidate_env=candidates[0]
-                    proposed.append((candidate_name,dict(candidate_env,**proposal)))
-                else:
-                    proposed.append(('service-staging',dict(baseline,**proposal)))
-                if proposal['BEAM_STREAM3_RING_SLOTS']!=baseline['BEAM_STREAM3_RING_SLOTS']:
-                    # Do not let a smaller flush batch mask a staging gain.
-                    proposed.append(('staging-only',dict(baseline,
-                        BEAM_STREAM3_RING_SLOTS=proposal['BEAM_STREAM3_RING_SLOTS'])))
-                # Keep the inference winner frozen while testing amortization
-                # of dispatch/transport over two inference batches. Admission
-                # must preserve the exact frontier; no rounded smaller proxy.
-                outer=int(baseline['BEAM_B_MICRO'])
-                if outer*2<=target[0]['frontier_state_capacity']:
-                    # Keep the existing flush batch: changing it as well can
-                    # reject or slow this candidate for an unrelated reason.
-                    # Halve staging to preserve its producer-buffer footprint.
-                    staging=max(2,(int(baseline['BEAM_STREAM3_RING_SLOTS'])+1)//2)
-                    proposed.append(('outer-double',dict(baseline,
-                        BEAM_B_MICRO=str(outer*2),BEAM_STREAM3_RING_SLOTS=str(staging))))
-                lanes=int(baseline['BEAM_STREAM4_ACTIVE_SORT_SLOTS'])
-                alternative=min(target[0]['SHARD_COUNT'],lanes*2) if lanes==1 else max(1,lanes//2)
-                if alternative!=lanes:
-                    proposed.append(('sort-lanes-'+str(alternative),dict(baseline,
-                        BEAM_STREAM4_ACTIVE_SORT_SLOTS=str(alternative))))
                 if candidate_factory is not None:
                     proposed=candidate_factory(rows,target[0],proposal)
+                else:
+                    proposed=[('service-batch',dict(baseline,
+                        BEAM_STREAM4_BATCH_CANDIDATES=proposal['BEAM_STREAM4_BATCH_CANDIDATES']))]
+                    # The service-latency batch is not a throughput upper bound:
+                    # repeated C-sized merges can dominate at very large beams.
+                    # Compare a bounded larger flush batch at the exact same C.
+                    from .beam_geometry import round_up
+                    bulk=round_up(min(target[0]['SHARD_CAPACITY_CANDIDATES'],
+                        math.ceil(target[0]['frontier_state_capacity']*moves/target[0]['SHARD_COUNT']/4)),
+                        target[0]['STREAM4_BATCH_ALIGNMENT'])
+                    if bulk>int(proposal['BEAM_STREAM4_BATCH_CANDIDATES']):
+                        proposed.append(('throughput-batch',dict(baseline,
+                            BEAM_STREAM4_BATCH_CANDIDATES=str(bulk))))
+                    if candidates:
+                        candidate_name,candidate_env=candidates[0]
+                        proposed.append((candidate_name,dict(candidate_env,**proposal)))
+                    else:
+                        proposed.append(('service-staging',dict(baseline,**proposal)))
+                    if proposal['BEAM_STREAM3_RING_SLOTS']!=baseline['BEAM_STREAM3_RING_SLOTS']:
+                        # Do not let a smaller flush batch mask a staging gain.
+                        proposed.append(('staging-only',dict(baseline,
+                            BEAM_STREAM3_RING_SLOTS=proposal['BEAM_STREAM3_RING_SLOTS'])))
+                    # Keep the inference winner frozen while testing amortization
+                    # of dispatch/transport over two inference batches. Admission
+                    # must preserve the exact frontier; no rounded smaller proxy.
+                    outer=int(baseline['BEAM_B_MICRO'])
+                    if outer*2<=target[0]['frontier_state_capacity']:
+                        # Keep the existing flush batch: changing it as well can
+                        # reject or slow this candidate for an unrelated reason.
+                        # Halve staging to preserve its producer-buffer footprint.
+                        staging=max(2,(int(baseline['BEAM_STREAM3_RING_SLOTS'])+1)//2)
+                        proposed.append(('outer-double',dict(baseline,
+                            BEAM_B_MICRO=str(outer*2),BEAM_STREAM3_RING_SLOTS=str(staging))))
+                    lanes=int(baseline['BEAM_STREAM4_ACTIVE_SORT_SLOTS'])
+                    alternative=min(target[0]['SHARD_COUNT'],lanes*2) if lanes==1 else max(1,lanes//2)
+                    if alternative!=lanes:
+                        proposed.append(('sort-lanes-'+str(alternative),dict(baseline,
+                            BEAM_STREAM4_ACTIVE_SORT_SLOTS=str(alternative))))
                 # Close all native memory owners before measuring another profile.
                 from .plan_session import NativePlanSession
                 from contextlib import nullcontext

@@ -1,6 +1,7 @@
 """Price component evidence before launching it, including any later full pilot."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 import math
 import time
@@ -147,10 +148,12 @@ class ComponentPurchase:
             name, env, predicted = pending.pop(best[1])
             started = time.monotonic()
             try:
-                plans = self.probe.admit(env)
-                if rank_frontier_counts(plans) != rank_frontier_counts(center["plans"]):
-                    raise ValueError("component proposal changed the requested frontier")
-                rows = self.probe.measure_components(env, plans, move_count=self.shape.moves)
+                transaction = getattr(self.probe, "component_transaction", None)
+                with transaction(env) if transaction else nullcontext():
+                    plans = self.probe.admit(env)
+                    if rank_frontier_counts(plans) != rank_frontier_counts(center["plans"]):
+                        raise ValueError("component proposal changed the requested frontier")
+                    rows = self.probe.measure_components(env, plans, move_count=self.shape.moves)
                 value = service_envelope(rows, plans[0], moves=self.shape.moves,
                     inference_seconds=self.inference["estimate"]["median"],
                     parent_batch=self.inference["parent_batch"])
@@ -160,6 +163,7 @@ class ComponentPurchase:
                 estimate(name, cohort)
             except (ValueError, TimeoutError) as error:
                 self.charge = max(self.charge, time.monotonic()-started)
+                self.trace["incomplete_components"] = True
                 data["tested"].append(dict(name=name, rejected=str(error)))
                 continue
             self.observe(predicted, value["service_work_seconds"], time.monotonic()-started)

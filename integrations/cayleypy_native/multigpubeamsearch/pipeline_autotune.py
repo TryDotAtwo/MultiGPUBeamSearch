@@ -186,11 +186,16 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         component_started=time.monotonic()
         data=tune_components(actual,session,initial_plans,baseline,[],
             moves=contract.move_count,inference=inference,candidate_factory=candidate_factory)
-        component_wall=admission_wall+time.monotonic()-component_started
         data['adaptive_search']=search_trace
         data['search_policy']=adaptive.POLICY
+        # A retained planning session already paid for its CUDA/NCCL startup.
+        # Price the next transaction with that startup and release its memory
+        # before a complete step. Cold one-shot probes include their own start.
+        actual.reopen_components=bool(session is not None and session.supports_components)
         if session is not None:session.close()
         actual.planning_session=None
+        component_wall=(admission_wall + (time.monotonic()-component_started)
+                        + getattr(session, "startup_seconds", 0.))
         verify_prepared_model(model,contract)
         data['requested_beam_width']=beam_width
         purchase=None
@@ -212,7 +217,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 data.update(selection=leader.profile,selection_rejections=failed,
                     estimate=picked["estimate"],environment=picked["environment"])
         if (path is not None and not options.calibration_full_frontier
-                and not (purchase and purchase.trace.get("stop_reason"))):
+                and not (purchase and (purchase.trace.get("stop_reason")
+                                       or purchase.trace.get("incomplete_components")))):
             write_profile(path,identity,data)
         (directory/'selection.json').write_text(json.dumps(data,indent=2))
         if options.calibration_full_frontier:
@@ -339,6 +345,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 full_grid_complete=not (search_trace.get('coarse_full_rejected')
                     or (selector and selector.trace.get('stop_reason'))
                     or (purchase and (purchase.trace.get('stop_reason')
+                        or purchase.trace.get('incomplete_components')
                         or purchase.trace.get('incomplete_full_grid')))
                     or any(r.get('full_rejected') for r in search_trace['rounds'])),
                 full_comparison_rejections=rejections,

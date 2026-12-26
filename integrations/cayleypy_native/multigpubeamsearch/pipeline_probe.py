@@ -1,5 +1,6 @@
 """Native rank-plan and full-frontier adapters for downstream calibration."""
 from __future__ import annotations
+from contextlib import contextmanager
 import math
 import json
 import os
@@ -75,7 +76,6 @@ class NativePipelineProbe:
             raise TypeError('independent pipeline correctness verifier is required')
         self.verify = verify
         self.counter = 0
-        self.fastest_measure_wall_seconds = None
         if type(puzzle_id) is not int or puzzle_id < 0:
             raise ValueError('calibration puzzle ID must be nonnegative')
         self.puzzle_id = puzzle_id
@@ -85,14 +85,9 @@ class NativePipelineProbe:
         from .backend import _stop_process_tree
         if time.monotonic() >= self.deadline:
             raise ValueError('pipeline calibration budget expired')
-        # A failed candidate must not consume the whole search. After a valid
-        # baseline, use four times its wall time as the candidate budget.
-        # Keep startup allowance and the overall deadline as hard bounds.
-        allowance = max(30.0, 2.0*self.world) if planning else (
-            max(30.0, 4.0*self.fastest_measure_wall_seconds)
-            if self.fastest_measure_wall_seconds is not None else None)
-        run_deadline = self.deadline if allowance is None else min(
-            self.deadline, time.monotonic()+allowance)
+        # The caller prices the whole trial. The user's deadline also
+        # bounds failed trials, including process startup on a new rank set.
+        run_deadline = self.deadline
         self.counter += 1
         directory = self.directory / str(self.counter)
         directory.mkdir()
@@ -129,7 +124,7 @@ class NativePipelineProbe:
             texts = []
             for process, log, path in processes:
                 try:
-                    code = process.wait(timeout=max(.1, run_deadline-time.monotonic()))
+                    code = process.wait(timeout=max(0., run_deadline-time.monotonic()))
                 except subprocess.TimeoutExpired as error:
                     raise ValueError('native calibration timed out: '+str(directory)) from error
                 log.close()
@@ -143,6 +138,29 @@ class NativePipelineProbe:
                 if process.poll() is None:
                     _stop_process_tree(process)
                 log.close()
+
+    @contextmanager
+    def component_transaction(self, environment):
+        """Use one fresh all-rank owner for admission and the component cohort.
+
+        No planner may own memory while a full pipeline runs. Older binaries
+        without persistent components use their existing one-shot protocol.
+        """
+        if not getattr(self, "reopen_components", False):
+            yield
+            return
+        from .plan_session import NativePlanSession
+        root = self.directory / ("component-owner-" + uuid.uuid4().hex)
+        env = dict(self.environment, **environment)
+        with NativePlanSession(self.runner, env, self.world, root,
+                               deadline=self.deadline, puzzle_id=self.puzzle_id) as owner:
+            if not owner.supports_components:
+                raise ValueError("component session capability changed")
+            self.planning_session = owner
+            try:
+                yield
+            finally:
+                self.planning_session = None
 
     def measure_components(self, environment, plans, *, move_count):
         with CalibrationTelemetry() as telemetry:
@@ -192,7 +210,6 @@ class NativePipelineProbe:
         for rank, path in enumerate(() if self.grow else self.fixtures):
             if path.stat().st_size != rank_frontier_counts(plans)[rank] * self.physical_bytes:
                 raise ValueError('fixture must fill the exact admitted rank frontier')
-        started = time.monotonic()
         with CalibrationTelemetry() as telemetry:
             texts = self._run(environment, planning=False)
         (self.directory/str(self.counter)/'gpu-telemetry.json').write_text(
@@ -203,9 +220,6 @@ class NativePipelineProbe:
             raise ValueError('natural search did not complete the saturated frontier cohort')
         seconds = [parse_depths(text, rank_frontier_counts(plans)[rank], self.repeats)
                    for rank, text in enumerate(texts)]
-        wall_seconds = time.monotonic()-started
-        self.fastest_measure_wall_seconds = min(wall_seconds,
-            self.fastest_measure_wall_seconds if self.fastest_measure_wall_seconds is not None else wall_seconds)
         parents = sum(rank_frontier_counts(plans))
         # First complete depth is warmup. No mean-of-means or summed GPU rates.
         return [Measurement('', parents, tuple(row[index] for row in seconds), True, True,

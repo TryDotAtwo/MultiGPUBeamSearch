@@ -1,4 +1,5 @@
 """CPU tests of the execution policy. No GPU speed claims from fixture timings."""
+from contextlib import contextmanager
 from types import SimpleNamespace
 import time
 
@@ -44,13 +45,16 @@ def test_condition_once_on_accepted_slowest_rank_and_charge_all_launches():
     assert selector.trace["stop_reason"] == "time_budget"
 
 
-@pytest.mark.parametrize("steps,previously_full,expected", [
-    (5, False, [1024]), (132, False, [1024]), (132, True, [1024, 2048])])
-def test_public_search_prices_probes_and_applies_measured_environment(monkeypatch, tmp_path, steps, previously_full, expected):
+@pytest.mark.parametrize("steps,previously_full,expected,setup", [
+    (5, False, [1024], None), (132, False, [1024], None), (132, True, [1024, 2048], None),
+    (132, False, [1024], .1), (132, True, [1024, 2048], .1), (132, True, [1024], 600.)])
+def test_public_search_prices_probes_and_applies_measured_environment(
+        monkeypatch, tmp_path, steps, previously_full, expected, setup):
+    deferred = setup is not None
     from cayleypy import CayleyGraph, PermutationGroups
     from multigpubeamsearch import (NativeOptions, adaptive_profiles, autotune, backend,
         beam_search, bootstrap, build, component_autotune, dispatch, inference_admission,
-        pipeline_autotune, shared_profiles)
+        pipeline_autotune, plan_session, shared_profiles)
 
     graph = CayleyGraph(PermutationGroups.lrx(5), device="cpu", random_seed=42)
     model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
@@ -68,26 +72,55 @@ def test_public_search_prices_probes_and_applies_measured_environment(monkeypatc
         monkeypatch.setattr(module, "verify_prepared_model", lambda *a: None)
     monkeypatch.setattr(autotune, "tune_inference", lambda *a: dict(parent_batch=4, reserve_bytes=10,
         phase="inference_verified", estimate=dict(median=.001, low=.001)))
-    session = SimpleNamespace(close=lambda: None, set_deadline=lambda t: None, supports_components=False)
+    session = SimpleNamespace(close=lambda: None, set_deadline=lambda t: None,
+                              supports_components=deferred, startup_seconds=setup or 0.)
+    ownership = []
+
+    @contextmanager
+    def fresh_session(*args, **kwargs):
+        ownership.append("open")
+        try:
+            yield SimpleNamespace(supports_components=True)
+        finally:
+            ownership.append("closed")
+
+    monkeypatch.setattr(plan_session, "NativePlanSession", fresh_session)
     monkeypatch.setattr(inference_admission, "admit_inference", lambda *a, **kw: (a[-1], session))
     monkeypatch.setattr(adaptive_profiles, "context", lambda *a: {})
-    monkeypatch.setattr(adaptive_profiles, "proposals", lambda *a, **kw: ([], {}))
     monkeypatch.setattr(shared_profiles, "lookup", lambda *a: None)
     batch_key = "BEAM_STREAM4_BATCH_CANDIDATES"
-    launched = []
+    launched, component_calls = [], []
 
-    class Probe:
-        def __init__(self, *a, **kw):
-            self.deadline = kw["deadline"]
+    def alternatives(shape, baseline, context, **kw):
+        if not deferred or kw.get("fine"):
+            return [], {}
+        return [("alternative", dict(baseline, BEAM_SHARD_COUNT="1",
+                                      BEAM_STREAM4_BATCH_CANDIDATES="2048"))], {}
+
+    monkeypatch.setattr(adaptive_profiles, "proposals", alternatives)
+
+    class Probe(pipeline_autotune.NativePipelineProbe):
 
         def admit(self, env):
             return [dict(frontier_state_capacity=16, GLOBAL_BEAM_WIDTH_EFFECTIVE=16,
-                SHARD_COUNT=4, STREAM3_RING_SLOTS=2, STREAM4_ACTIVE_SORT_SLOTS=1,
+                LOCAL_RANK=0, B_MICRO=4, SHARD_CAPACITY_CANDIDATES=2048,
+                SHARD_COUNT=int(env.get("BEAM_SHARD_COUNT", 4)),
+                STREAM3_RING_SLOTS=2, STREAM4_ACTIVE_SORT_SLOTS=1,
                 STREAM4_BATCH_CANDIDATES=int(env.get(batch_key, 1024)), STREAM4_BATCH_ALIGNMENT=1024,
                 gpu_budget_bytes=10**9, estimated_required_device_bytes=100, WORLD_SIZE=1)]
 
+        def measure_components(self, env, plans, *, move_count):
+            assert self.planning_session is not None
+            component_calls.append(int(env[batch_key]))
+            return [dict(outer_candidates=4*2*move_count, shard_capacity=2048,
+                sort_jobs_concurrent=1, stream3_seconds=[.01]*5, stream4_group_seconds=[.3]*5,
+                union_seconds=[.01]*5, transport=[], rank=0, correctness_passed=True,
+                full_step_verified=False)]
+
         def measure(self, env, plans):
             batch = int(env[batch_key])
+            assert self.planning_session is None
+            assert not ownership or ownership[-1] == "closed"
             launched.append(batch)
             return [Measurement("", 16, ({1024: 1., 2048: .6}[batch],), True, True)] * 5
 
@@ -115,7 +148,8 @@ def test_public_search_prices_probes_and_applies_measured_environment(monkeypatc
         return .1
 
     monkeypatch.setattr(pipeline_autotune, "NativePipelineProbe", Probe)
-    monkeypatch.setattr(component_autotune, "tune_components", components)
+    if not deferred:
+        monkeypatch.setattr(component_autotune, "tune_components", components)
     monkeypatch.setattr(backend, "run_process", run)
 
     def search():
@@ -124,9 +158,14 @@ def test_public_search_prices_probes_and_applies_measured_environment(monkeypatc
                                          report_calibration=False, touch_bfs_radius=2),
             beam_width=16, max_steps=steps, return_path=True)
 
-    cold = search().native_metadata["profile"]["pipeline_calibration"]["adaptive_search"]["selector"]
+    first = search().native_metadata["profile"]["pipeline_calibration"]["adaptive_search"]
+    cold = first["selector"]
     assert launched == [1024] and cold["prior_calls"] == 0
-    if steps > 5:
+    if deferred:
+        assert component_calls == [1024]
+        assert first["component_purchase"]["stop_reason"] == "unknown_remaining_work"
+        component_calls.clear()
+    elif steps > 5:
         assert cold["expected_full_steps"] is None and cold["stop_reason"] == "unknown_remaining_work"
         assert cold["decisions"][0]["candidates"][0]["net_seconds_at_limit"] > 0
     launched.clear()
@@ -139,7 +178,18 @@ def test_public_search_prices_probes_and_applies_measured_environment(monkeypatc
     assert trace["prior_calls"] == 1
     assert trace["expected_full_steps"] == (127 * .75 if previously_full else 0)
     assert receipt["full_grid_complete"] == (len(expected) == 2)
-    if len(expected) == 1:
+    if deferred:
+        assert component_calls == expected
+        purchase = receipt["adaptive_search"]["component_purchase"]
+        assert purchase["baseline_component_seconds"] >= setup
+        if len(expected) == 2:
+            assert ownership == ["open", "closed"]
+            assert purchase["decisions"][0]["best"]["net_expected_seconds"] > 0
+            assert receipt["selection"] == "coarse-alternative"
+        else:
+            assert not ownership
+            assert purchase["stop_reason"] == ("time_budget" if previously_full else "no_exposed_full_steps")
+    elif len(expected) == 1:
         assert trace["stop_reason"] == "no_profitable_probe"
     else:
         assert receipt["selection"] == "alternative"
