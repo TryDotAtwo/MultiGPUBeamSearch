@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
-      - name: Read only the project cohorts
+      - name: Inspect the delayed finalization trial and current lease count
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
         run: |
