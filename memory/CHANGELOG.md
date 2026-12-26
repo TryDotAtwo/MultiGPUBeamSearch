@@ -1,3 +1,7 @@
+## 2026-12-26 - Bound the live finalization prefix in Python geometry
+
+- Include selected references, exact filter flags, block counts and local candidate metadata that precede bank retirement. Check the optimal lower bound and the physical ring cap independently of a historic third-ranked shard count.
+
 ## 2026-12-26 - Reuse survivor records after exact selection
 
 - Keep the final control prefix, union and exact selection live through the last read of both banks. Materialization may overwrite a bounded suffix of already consumed records after synchronization. Counters and thresholds stay outside this alias. BEAM_REUSE_RETIRED_SURVIVORS=0 selects the disjoint control layout.

@@ -101,7 +101,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     current_frontier=local*shape.state_bytes
     survivors=64*shards*capacity # two A/B physical copies, CandidateMeta32
     histograms=16*shards*307201 # two uint32 bins on each A/B physical shard
-    # Prefix/final layouts overlay; persistent survivors/histograms follow max.
+    # The selected prefix and the final flags are live until filtering ends.
     # Two persistent uint32 arrays (logical map and free slots) and two
     # temporary arrays (grouped children and next map) replace one state slab.
     # The native planner additionally accounts for the snapshot and CUB.
@@ -109,8 +109,15 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     materialize=8*local if shape.single_frontier else current_frontier
     # Survivors outlive union and the exact selection. The phase-3 state or
     # index suffix can share retired records, but never the histogram tail.
-    active=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union)
-    scratch_named=max(active+survivors,materialize)
+    records=survivors//32
+    selected=32*(min(effective,records) if shape.gpus>1 else local)
+    select_prefix=selected+4*records+8*ceil_div(records,256)
+    # A second local candidate array is live during multi-rank assembly.
+    # Omit the per-rank exchange slots, solve gather, alignment and CUB.
+    publish_prefix=selected+(32*local if shape.gpus>1 else 0)
+    active=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union,
+               select_prefix,publish_prefix)
+    scratch_named=max(active+survivors,publish_prefix+materialize)
     lower=current_frontier+persistent_map+scratch_named+histograms
     return dict(requested_beam=shape.requested_beam,effective_beam=effective,
         padding=aligned-effective,local_parents=local,shards=shards,
@@ -124,6 +131,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         frontier_map_bytes=persistent_map,materialization_state_or_map_bytes=materialize,
         ring_network_bytes=prefix_ring_network,sort_named_bytes=prefix_sort,
         union_named_bytes=prefix_union,survivor_bytes=survivors,
+        selection_prefix_bytes=select_prefix,publication_prefix_bytes=publish_prefix,
         histogram_bytes=histograms,named_memory_lower_bound_bytes=lower,
         native_admission_verified=False,performance_verified=False)
 

@@ -14,7 +14,16 @@ def test_large_frontier_pool_bound_keeps_logical_capacity():
     budget=bounded['named_memory_lower_bound_bytes']
     rows=memory_shortlist(shape,staging_slots=2,sort_slots=1,
         effective_beam=bounded['effective_beam'],budget_bytes=budget,physical_ring_limit=16)
-    assert any(row['shards']==3 for row in rows)
+    # Retiring A/B can change the three lowest-cost shard counts. Check the
+    # exact minimum and the physical ring limit without fixing that ordering.
+    expected=min(geometry(shape,s,2,1,physical_ring_limit=16)['named_memory_lower_bound_bytes']
+                 for s in range(1,129))
+    assert rows and rows[0]['named_memory_lower_bound_bytes']==expected
+    assert all(row['ring_count']==16 and row['named_memory_lower_bound_bytes']<=budget
+               and row['effective_beam']==shape.requested_beam for row in rows)
+    assert not memory_shortlist(shape,staging_slots=2,sort_slots=1,physical_ring_limit=16,
+                                effective_beam=bounded['effective_beam'],budget_bytes=expected-1)
+    assert legacy['named_memory_lower_bound_bytes']>budget
     assert not any(row['shards']==3 for row in memory_shortlist(shape,staging_slots=2,
         sort_slots=1,effective_beam=bounded['effective_beam'],budget_bytes=budget))
 
@@ -90,3 +99,9 @@ def test_single_frontier_placement_and_rust_options_boundary():
     info = geometry(shape, 8, physical_ring_limit=16)
     assert info['frontier_map_bytes'] == info['materialization_state_or_map_bytes'] == 8 * info['local_parents']
     assert info['effective_beam'] == 3_000_000_000
+    selected_records = min(info['survivor_bytes'] // 32, info['effective_beam'])
+    assert info['selection_prefix_bytes'] >= selected_records * 32 + info['survivor_bytes'] // 8
+    assert info['publication_prefix_bytes'] == 32 * (selected_records + info['local_parents'])
+    assert info['named_memory_lower_bound_bytes'] >= (
+        info['current_frontier_bytes'] + info['frontier_map_bytes'] + info['histogram_bytes']
+        + info['survivor_bytes'] + max(info['selection_prefix_bytes'], info['publication_prefix_bytes']))
