@@ -1,12 +1,39 @@
 """Keep the requested frontier and admit the fastest measured inference batch."""
 from __future__ import annotations
 from collections import defaultdict
+import math
 import time
 from pathlib import Path
 from .calibration_stats import Measurement, estimate
 from .beam_capacity import CapacityRejected
 from .errors import NativeBackendError
 from .calibration_telemetry import verified_telemetry
+
+
+def bind_folded_input(environment, calibration, world):
+    """Bind the admitted batch's rank-local native projection to all later launches."""
+    key = "BEAM_STREAM1_FOLDED_PROFILE"
+    environment.pop(key, None)
+    batch = calibration.get("parent_batch")
+    rows = [row for row in calibration.get("records", ()) if row.get("batch") == batch]
+    if not any(row.get("folded_input") is not None for row in rows):
+        return  # Non-native or single-row kernels and older helpers.
+    if (type(batch) is not int or batch <= 0 or len(rows) != world or
+            any(type(r.get("device")) is not int for r in rows) or
+            {r["device"] for r in rows} != set(range(world))):
+        raise NativeBackendError("incomplete folded input rank cohort")
+    mask = []
+    for row in sorted(rows, key=lambda r: r["device"]):
+        obs = row.get("folded_input")
+        if not isinstance(obs, dict):
+            raise NativeBackendError("missing folded input observation")
+        packed, reference = obs.get("packed_ms"), obs.get("reference_ms")
+        if (any(type(t) not in (float, int) or not math.isfinite(t) or t < 0
+                for t in (packed, reference)) or
+                obs.get("packed") is not (0 < packed < reference)):
+            raise NativeBackendError("invalid folded input decision")
+        mask.append("1" if obs["packed"] else "0")
+    environment[key] = f"{batch}:" + "".join(mask)
 
 
 def measured_candidates(calibration):

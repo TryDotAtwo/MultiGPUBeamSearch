@@ -101,6 +101,7 @@ impl<'a> Owner<'a> {
             ("BEAM_ENSEMBLE_INFERENCE_MICRO".into(), micro.to_string()),
             ("BEAM_ENSEMBLE_RESERVE_BYTES".into(), reserve.to_string()),
         ]);
+        inference_admission::bind_folded_input(&mut env, inference, self.world as usize)?;
         Ok(env)
     }
     /// Start one pipeline budget after initial inference. The previous

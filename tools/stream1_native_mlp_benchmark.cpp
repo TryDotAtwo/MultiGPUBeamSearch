@@ -85,6 +85,42 @@ int main(int argc, char** argv) {
     return error;
     };
     auto error=check_oracle();
+    cudaEvent_t begin,end;BEAM_CUDA_CHECK(cudaEventCreate(&begin));BEAM_CUDA_CHECK(cudaEventCreate(&end));
+    nlohmann::json projection=nullptr;
+    constexpr unsigned warmups=3;  // Existing total, including one graph replay.
+    unsigned graph_warmups=warmups;
+    const auto rows=beam::folded_rows_per_block(network.dims.hidden1,true);
+    if(rows>1 && (batch>1 || (model.output_dim==1 && beam::MOVE_COUNT>1))) {
+        // Replace two warmups with paired input projections on the same
+        // resident states, preloaded kernels and scratch. The seven timed
+        // full passes below run only the resulting graph, including tails.
+        beam::stream1_load_packed_projection();
+        cudaEvent_t split;
+        BEAM_CUDA_CHECK(cudaEventCreate(&split));
+        auto project=[&](bool packed) {
+            network.pack_folded_rows=packed;
+            beam::stream1_project_input_cuda(
+                reinterpret_cast<beam::State128*>(states.data_ptr<std::uint8_t>()),
+                reinterpret_cast<std::uint64_t*>(base.data_ptr<std::int64_t>()),
+                reinterpret_cast<std::uint32_t*>(count.data_ptr<int>()),
+                indices.data_ptr<std::uint8_t>(),network,scratch.hidden1,batch,stream,nullptr);
+            BEAM_CUDA_CHECK(cudaGetLastError());
+        };
+        BEAM_CUDA_CHECK(cudaEventRecord(begin,stream));
+        project(true);
+        BEAM_CUDA_CHECK(cudaEventRecord(split,stream));
+        project(false);
+        BEAM_CUDA_CHECK(cudaEventRecord(end,stream));
+        BEAM_CUDA_CHECK(cudaEventSynchronize(end));
+        float packed_ms=0.f, reference_ms=0.f;
+        BEAM_CUDA_CHECK(cudaEventElapsedTime(&packed_ms,begin,split));
+        BEAM_CUDA_CHECK(cudaEventElapsedTime(&reference_ms,split,end));
+        BEAM_CUDA_CHECK(cudaEventDestroy(split));
+        network.pack_folded_rows=packed_ms>0.f && packed_ms<reference_ms;
+        projection={{"packed_ms",packed_ms},{"reference_ms",reference_ms},
+                    {"packed",network.pack_folded_rows},{"candidate_rows",rows}};
+        graph_warmups-=2;
+    }
     cudaGraph_t graph;cudaGraphExec_t executable;
     BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
     BEAM_CUDA_CHECK(cudaStreamBeginCapture(stream,cudaStreamCaptureModeGlobal));
@@ -95,10 +131,9 @@ int main(int argc, char** argv) {
         if(n!=current_count){count.fill_(n);current_count=n;}
         BEAM_CUDA_CHECK(cudaGraphLaunch(executable,stream));
     };
-    for(int i=0;i<3;++i)replay(batch);
+    for(unsigned i=0;i<graph_warmups;++i)replay(batch);
     BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
     error=std::max(error,check_oracle());
-    cudaEvent_t begin,end;BEAM_CUDA_CHECK(cudaEventCreate(&begin));BEAM_CUDA_CHECK(cudaEventCreate(&end));
     nlohmann::json seconds=nlohmann::json::array();
     for(int repeat=0;repeat<7;++repeat){
         BEAM_CUDA_CHECK(cudaEventRecord(begin,stream));
@@ -109,7 +144,8 @@ int main(int argc, char** argv) {
     std::cout<<nlohmann::json({{"batch",batch},{"parents",parents},{"device",device},
         {"seconds",seconds},{"correctness_passed",true},{"numeric_error",0},
         {"backbone_oracle_max_key_error",error},{"torch_reserved_peak_bytes",0},
-        {"native_scalar_score_offset",score_offset},
+        {"native_scalar_score_offset",score_offset},{"folded_input",projection},
+        {"graph_warmups",graph_warmups},
         {"model_count",1},{"executor","native_cuda_graph"},{"oracle_parent_chunk",128},
         {"score_input","graph_states"}}).dump()<<std::endl;
     BEAM_CUDA_CHECK(cudaGraphExecDestroy(executable));BEAM_CUDA_CHECK(cudaGraphDestroy(graph));
