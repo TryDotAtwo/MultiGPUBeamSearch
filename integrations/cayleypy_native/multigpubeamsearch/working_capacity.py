@@ -129,6 +129,9 @@ def measure_reference(contract,model,runtime,options,devices,runner,environment,
         return True
     probe=NativePipelineProbe(runner,env,beam,world,directory/'probe',fixtures,
         storage,deadline=deadline,verify=verify,grow=grow)
+    calibration = getattr(runtime, 'profile', {}).get('inference_calibration', {})
+    probe.telemetry_signature = dict(calibration.get('signature', {}), world_size=world,
+                                     device_indices=list(devices))
     profile=dict(pipeline['environment']);plans=probe.admit(profile)
     fixture=dict(kind='native-natural-growth-v1', requested_beam=beam) if grow else write_frontiers(contract,rank_frontier_counts(plans),storage,
         directory/'frontiers',deadline=deadline,max_states=beam)

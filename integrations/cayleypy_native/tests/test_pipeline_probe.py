@@ -2,6 +2,11 @@ import pytest
 from multigpubeamsearch.pipeline_probe import parse_plan, parse_depths
 
 
+def sampled(world):
+    rows = [dict(index=i, uuid=f"GPU-{i}", throttled=False) for i in range(world)]
+    return dict(samples=[rows, rows], throttled=False, errors=[])
+
+
 def test_native_plan_rejects_conflicting_values():
     assert parse_plan('GLOBAL_BEAM_WIDTH_EFFECTIVE=8192\nB_MICRO=32\n')['B_MICRO']==32
     with pytest.raises(ValueError,match='changes'):
@@ -33,7 +38,7 @@ def test_component_receipt_uses_native_parent_batch_not_scalar_row_budget(
         throttled=False
         def __enter__(self):return self
         def __exit__(self,*args):pass
-        def receipt(self):return {'throttled':False}
+        def receipt(self):return sampled(1)
     monkeypatch.setattr(module,'CalibrationTelemetry',Telemetry)
     row=dict(rank=0,correctness_passed=True,full_step_verified=False,
         shard_capacity=8192,outer_candidates=outer,
@@ -109,7 +114,7 @@ def test_natural_growth_requires_saturated_cohort_without_fixture(tmp_path, monk
         throttled=False
         def __enter__(self):return self
         def __exit__(self,*args):pass
-        def receipt(self):return {}
+        def receipt(self):return sampled(2)
     monkeypatch.setattr(module,'CalibrationTelemetry',Telemetry)
     probe=module.NativePipelineProbe('runner',{},8192,2,tmp_path,
         [tmp_path/'missing-0',tmp_path/'missing-1'],16,
@@ -123,6 +128,13 @@ def test_natural_growth_requires_saturated_cohort_without_fixture(tmp_path, monk
     plans=[dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=8192,frontier_state_capacity=4096)]*2
     if complete:
         assert len(probe.measure({},plans))==5
+        probe.telemetry_signature = dict(world_size=2, gpu_uuids=['GPU-0','GPU-other'])
+        with pytest.raises(ValueError, match='missing complete GPU telemetry'):
+            probe.measure({}, plans)
+        monkeypatch.setattr(Telemetry, 'receipt', lambda self: dict(sampled(2), throttled=True))
+        with pytest.raises(ValueError, match='thermal or power-brake'):
+            probe.measure({}, plans)
+        assert (tmp_path / str(probe.counter) / 'gpu-telemetry.json').is_file()
     else:
         with pytest.raises(ValueError,match='saturated frontier'):
             probe.measure({},plans)

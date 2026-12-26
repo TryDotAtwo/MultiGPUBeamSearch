@@ -15,7 +15,7 @@ from benchmark_owner import Experiment, write_json
 from owner_evidence import read_worker_depths, replay
 
 
-def summarize_workers(meta, directory, width, policy):
+def summarize_workers(meta, directory, width, policy, *, rows_per_parent=1):
     tables = {}
     geometry = {}
     keys = ("B_MICRO", "SHARD_COUNT", "STREAM3_RING_SLOTS", "STREAM4_ACTIVE_SORT_SLOTS",
@@ -36,8 +36,13 @@ def summarize_workers(meta, directory, width, policy):
     if set(tables) != {0, 1} or tables[0].keys() != tables[1].keys() or geometry[0] != geometry[1]:
         raise ValueError("Missing or conflicting two-rank evidence")
     for key, value in policy.items():
-        if key.startswith("BEAM_") and key[5:] in keys and int(value) != geometry[0][key[5:]]:
-            raise ValueError(f"Control did not reach workers: {key}")
+        if key.startswith("BEAM_") and key[5:] in keys:
+            actual = geometry[0][key[5:]]
+            if key == "BEAM_B_MICRO":
+                # Runner prints parents. The scalar input budget counts child rows.
+                actual *= rows_per_parent
+            if int(value) != actual:
+                raise ValueError(f"Control did not reach workers: {key}")
     depths = []
     for d in tables[0]:
         counts = [tables[r][d]["parents"] for r in (0, 1)]

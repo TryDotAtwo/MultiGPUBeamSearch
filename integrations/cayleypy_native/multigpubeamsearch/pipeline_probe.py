@@ -12,7 +12,7 @@ import uuid
 
 from .calibration_stats import Measurement
 from .pipeline_profiles import validate_rank_plans, rank_frontier_counts
-from .calibration_telemetry import CalibrationTelemetry
+from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
 
 def parse_plan(text):
@@ -80,6 +80,7 @@ class NativePipelineProbe:
         self.environment = dict(environment)
         self.beam = beam_width
         self.world = world_size
+        self.telemetry_signature = dict(world_size=world_size, device_indices=list(range(world_size)))
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.fixtures = tuple(Path(x) for x in fixtures)
@@ -178,6 +179,15 @@ class NativePipelineProbe:
             finally:
                 self.planning_session = None
 
+    def _check_telemetry(self, telemetry, stage):
+        receipt = telemetry.receipt()
+        (self.directory / str(self.counter) / 'gpu-telemetry.json').write_text(
+            json.dumps(receipt, indent=2))
+        if receipt.get('throttled') is True:
+            raise ValueError(f'{stage} calibration observed thermal or power-brake event')
+        if not verified_telemetry(receipt, self.telemetry_signature):
+            raise ValueError(f'{stage} calibration missing complete GPU telemetry')
+
     def measure_components(self, environment, plans, *, move_count):
         with CalibrationTelemetry() as telemetry:
             if self.planning_session is not None and self.planning_session.supports_components:
@@ -209,9 +219,7 @@ class NativePipelineProbe:
                 if len(samples)<5 or any(not math.isfinite(v) or v<=0 for v in samples):
                     raise ValueError('invalid component timing cohort')
             rows.append(row)
-        if telemetry.throttled:raise ValueError('component calibration GPU throttled')
-        (self.directory/str(self.counter)/'gpu-telemetry.json').write_text(
-            json.dumps(telemetry.receipt(),indent=2))
+        self._check_telemetry(telemetry, 'component')
         return rows
 
     def admit(self, environment):
@@ -228,8 +236,7 @@ class NativePipelineProbe:
                 raise ValueError('fixture must fill the exact admitted rank frontier')
         with CalibrationTelemetry() as telemetry:
             texts = self._run(environment, planning=False)
-        (self.directory/str(self.counter)/'gpu-telemetry.json').write_text(
-            json.dumps(telemetry.receipt(), indent=2))
+        self._check_telemetry(telemetry, 'full-step')
         if self.verify(texts, plans) is not True:
             raise ValueError('full-pipeline correctness verification failed')
         if self.grow and any(f'calibration_saturated_steps={self.repeats}' not in text.splitlines() for text in texts):
@@ -238,7 +245,6 @@ class NativePipelineProbe:
                    for rank, text in enumerate(texts)]
         parents = sum(rank_frontier_counts(plans))
         # First complete depth is warmup. No mean-of-means or summed GPU rates.
-        return [Measurement('', parents, tuple(row[index] for row in seconds), True, True,
-                            throttled=telemetry.throttled)
+        return [Measurement('', parents, tuple(row[index] for row in seconds), True, True)
                 for index in range(1, self.repeats)]
 

@@ -41,3 +41,11 @@ def test_torch_bare_uuid_matches_nvml_gpu_prefix_without_index_guessing():
     assert verified_telemetry(receipt,signature)
     sample[0]['uuid']='GPU-e538a8fd-9699-e5f5-9eda-3323027e9a42'
     assert not verified_telemetry(receipt,signature)
+
+
+def test_temperature_is_finite_and_may_be_fractional():
+    line = '0, GPU-abc, 51.25, Not Active, Not Active, Not Active'
+    assert parse_telemetry(line)[0]['temperature'] == 51.25
+    for value in ('NaN', 'inf', 'N/A'):
+        with pytest.raises(ValueError):
+            parse_telemetry(line.replace('51.25', value))
