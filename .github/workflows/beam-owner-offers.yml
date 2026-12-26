@@ -1,0 +1,32 @@
+name: Two RTX 3060 offers and benchmark inputs
+on:
+  push:
+    branches: [codex/beam-owner-quote-20261226]
+permissions:
+  contents: read
+jobs:
+  quote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Read offers without creating leases
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          from urllib.request import Request,urlopen
+          import json,os,math
+          q=dict(gpu_name={"in":["RTX 3060","RTX_3060"]},num_gpus={"eq":2},rentable={"eq":True},rented={"eq":False},verified={"eq":True},type="on-demand",allocated_storage=45,limit=400,order=[["dph_total","asc"]])
+          req=Request("https://console.vast.ai/api/v0/bundles/",method="POST",data=json.dumps(q).encode(),headers={"Authorization":"Bearer "+os.environ["VAST_API_KEY"],"Content-Type":"application/json"})
+          rows=json.load(urlopen(req,timeout=30))["offers"]
+          print("OFFERS",len(rows))
+          n=0
+          for r in rows:
+              if r["gpu_name"].replace("_"," ")!="RTX 3060" or int(r["num_gpus"])!=2: continue
+              if any(float(r.get(k) or 0)<v for k,v in dict(gpu_ram=10600,inet_down=120,disk_space=45,cuda_max_good=12.8,reliability2=.94,cpu_ram=23000,duration=7500).items()): continue
+              print("QUOTE", {k:r.get(k) for k in ("id","dph_total","storage_cost","inet_down_cost","inet_up_cost","inet_down","cpu_ram","cuda_max_good","reliability2","direct_port_count")})
+              n+=1
+              if n==10:break
+          PY
+      - name: Check release input availability
+        run: curl -fsSLI --retry 2 -o /dev/null 'https://github.com/TryDotAtwo/MultiGPUBeamSearch/releases/download/cube555-inputs-20261001/cube555-inputs.zip'
