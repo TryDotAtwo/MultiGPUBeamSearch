@@ -8,26 +8,61 @@ TUNABLE_KEYS=frozenset({'BEAM_B_MICRO','BEAM_STREAM3_RING_SLOTS','BEAM_SHARD_COU
     'BEAM_STREAM4_BATCH_CANDIDATES','BEAM_STREAM4_ACTIVE_SORT_SLOTS'})
 
 
-def pipeline_candidates(inference_micro, baseline, *, max_outer=65536, tune_outer=True):
-    if type(inference_micro) is not int or inference_micro<=0:
-        raise ValueError('inference microbatch must be positive')
-    if max_outer<inference_micro:raise ValueError('outer capacity cannot truncate model microbatch')
-    fixed=dict(baseline,BEAM_ENSEMBLE_INFERENCE_MICRO=str(inference_micro))
-    fixed['BEAM_B_MICRO']=str(max(inference_micro,int(fixed.get('BEAM_B_MICRO',inference_micro))))
-    candidates=[('baseline',fixed)]
-    def add(name,key,value):
-        if key not in TUNABLE_KEYS:raise ValueError('attempt to tune a semantic or capacity policy')
-        candidates.append((name,dict(fixed,**{key:str(value)})))
-    for multiple in ((2,4,8) if tune_outer else ()):
-        if inference_micro*multiple<=max_outer:add(f'outer-{multiple}x','BEAM_B_MICRO',inference_micro*multiple)
-    for ring in (1,2,4,8):add(f'ring-{ring}','BEAM_STREAM3_RING_SLOTS',ring)
-    for shards in (4,8,16,32,64,128):add(f'shards-{shards}','BEAM_SHARD_COUNT',shards)
-    for batch in (8192,16384,32768,65536,131072):add(f'sort-batch-{batch}','BEAM_STREAM4_BATCH_CANDIDATES',batch)
-    for slots in (1,2,4,8):add(f'sort-slots-{slots}','BEAM_STREAM4_ACTIVE_SORT_SLOTS',slots)
-    seen=set();result=[]
-    for name,environment in candidates:
-        identity=tuple(sorted(environment.items()))
-        if identity not in seen:seen.add(identity);result.append((name,environment))
+def _scales(minimum, maximum):
+    """Integral doubling scales, plus an exact partial endpoint."""
+    if minimum <= 0 or maximum < minimum:
+        return
+    value = minimum
+    while value < maximum:
+        yield value
+        value *= 2
+    yield maximum
+
+
+def pipeline_candidates(inference_micro, baseline, *, max_outer=None, tune_outer=True, plan=None):
+    """Explicit diagnostic sweep. Normal calls use the workload-priced selectors."""
+    from .adaptive_profiles import native_bounds
+
+    if type(inference_micro) is not int or inference_micro <= 0:
+        raise ValueError("inference microbatch must be positive")
+    cap = (1 << 32) - 1  # BEAM_B_MICRO is a native uint32 row budget.
+    if max_outer is not None:
+        if type(max_outer) is not int or max_outer < inference_micro:
+            raise ValueError("outer capacity cannot truncate model microbatch")
+        cap = min(cap, max_outer)
+    plan = plan or {}
+    if "frontier_state_capacity" in plan:
+        cap = min(cap, plan["frontier_state_capacity"])
+    fixed = dict(baseline, BEAM_ENSEMBLE_INFERENCE_MICRO=str(inference_micro))
+    fixed["BEAM_B_MICRO"] = str(max(inference_micro, int(fixed.get("BEAM_B_MICRO", inference_micro))))
+    result = [("baseline", fixed)]
+    seen = {tuple(sorted(fixed.items()))}
+
+    def add(name, key, value):
+        if key not in TUNABLE_KEYS:
+            raise ValueError("attempt to tune a semantic or capacity policy")
+        env = dict(fixed, **{key: str(value)})
+        identity = tuple(sorted(env.items()))
+        if identity not in seen:
+            result.append((name, env))
+            seen.add(identity)
+
+    if tune_outer:
+        for multiple in _scales(1, cap // inference_micro):
+            add(f"outer-{multiple}x", "BEAM_B_MICRO", inference_micro * multiple)
+    bounds = native_bounds(baseline)
+    for ring in range(bounds["min_slots"], bounds["max_slots"] + 1):
+        add(f"ring-{ring}", "BEAM_STREAM3_RING_SLOTS", ring)
+    for count in _scales(bounds["min_shards"], bounds["max_shards"]):
+        add(f"shards-{count}", "BEAM_SHARD_COUNT", count)
+    alignment = plan.get("STREAM4_BATCH_ALIGNMENT")
+    capacity = plan.get("SHARD_CAPACITY_CANDIDATES")
+    if alignment and capacity:
+        for units in _scales(1, capacity // alignment):
+            add(f"sort-batch-{units * alignment}", "BEAM_STREAM4_BATCH_CANDIDATES", units * alignment)
+    shards = int(fixed.get("BEAM_SHARD_COUNT", plan.get("SHARD_COUNT", bounds["max_shards"])))
+    for slots in _scales(1, shards):
+        add(f"sort-slots-{slots}", "BEAM_STREAM4_ACTIVE_SORT_SLOTS", slots)
     return result
 
 
@@ -125,7 +160,7 @@ def validate_rank_plans(plans):
 
 
 def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
-                  max_outer=65536, rounds=2, tune_outer=True, candidate_profiles=None,
+                  max_outer=None, rounds=None, tune_outer=True, candidate_profiles=None,
                   finish_planning=None):
     """Coordinate search with native rank admission and full-step measurements.
 
@@ -136,8 +171,9 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
     import time
     from dataclasses import replace
     from .calibration_stats import select
-    if type(rounds) is not int or not 1 <= rounds <= 4:
-        raise ValueError('pipeline search rounds must be in [1,4]')
+    from itertools import count
+    if rounds is not None and (type(rounds) is not int or rounds < 1):
+        raise ValueError('pipeline search rounds must be positive')
     if not callable(admit) or not callable(measure):
         raise TypeError('native admission and full-step measurement are required')
     if candidate_profiles is not None:
@@ -148,6 +184,10 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
     validate_rank_plans(plans)
     effective = plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']
     world = len(plans)
+    if tune_outer:
+        local = max(rank_frontier_counts(plans))
+        max_outer = max(inference_micro, local if max_outer is None else min(local, max_outer))
+    measured_plans = {'baseline': plans[0]}
     profiles = {'baseline': fixed}
     samples = [replace(row, profile='baseline') for row in measure(dict(fixed), plans)]
     if not samples or any(len(row.seconds_by_rank) != world for row in samples):
@@ -158,9 +198,10 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
     winner, rejected = select(samples, baseline='baseline')
     current = fixed
     seen = {tuple(sorted(fixed.items()))}
-    for round_index in range(rounds):
+    for round_index in (count() if rounds is None else range(rounds)):
         previous = winner.profile
-        for name, environment in pipeline_candidates(inference_micro, current, max_outer=max_outer, tune_outer=tune_outer):
+        for name, environment in pipeline_candidates(inference_micro, current, max_outer=max_outer,
+                                                         tune_outer=tune_outer, plan=measured_plans[previous]):
             identity = tuple(sorted(environment.items()))
             if identity in seen:
                 continue
@@ -180,6 +221,7 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
                 rejected[label] = str(error)
                 continue
             profiles[label] = environment
+            measured_plans[label] = plans[0]
             samples.extend(replace(row, profile=label) for row in rows)
         winner, statistical_rejections = select(samples, baseline='baseline')
         rejected.update(statistical_rejections)
@@ -193,15 +235,14 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
 
 
 def _tune_shortlist(micro,baseline,candidates,admit,measure,deadline,finish_planning):
-    """Admit at most three exact-frontier profiles, then release planning owners."""
+    """Admit the caller's explicit profiles within the deadline, then release planning owners."""
     import time
     from dataclasses import replace
     from .calibration_stats import select
-    candidates=list(candidates)
-    if len(candidates)>2:raise ValueError('fast downstream search permits baseline plus two candidates')
+    from itertools import chain
     profiles={};plans_by_profile={};rejected={};effective=None
     try:
-        for name,env in [('baseline',dict(baseline))]+candidates:
+        for name,env in chain([('baseline',dict(baseline))], candidates):
             if name in profiles:raise ValueError('duplicate profile name')
             if env.get('BEAM_ENSEMBLE_INFERENCE_MICRO')!=str(micro):
                 raise ValueError('downstream cannot change measured inference microbatch')

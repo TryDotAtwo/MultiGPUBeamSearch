@@ -193,3 +193,21 @@ def test_rank_plan_validation_preserves_legacy_zero_alignment_acceptance():
     for row in plans:
         row['BEAM_WIDTH_ALIGNMENT']=0
     assert pipeline_profiles.validate_rank_plans(plans) is True
+
+
+def test_explicit_diagnostic_list_has_no_hidden_two_plan_quota():
+    control = {"BEAM_ENSEMBLE_INFERENCE_MICRO":"32", "BEAM_B_MICRO":"32"}
+    closed = []
+    def admit(env):
+        assert not closed
+        return [dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=4096, BEAM_WIDTH_ALIGNMENT=1024,
+                     SHARD_COUNT=4, B_MICRO=32, WORLD_SIZE=1, STREAM4_BATCH_ALIGNMENT=1024,
+                     estimated_required_device_bytes=10, gpu_budget_bytes=11)]
+    def measure(env, plans):
+        assert closed == [True]
+        t = 1 / int(env.get("BEAM_STREAM3_RING_SLOTS", 1))
+        return [Measurement("", 4096, (t,), True, True)] * 5
+    supplied = [(str(i), dict(control, BEAM_STREAM3_RING_SLOTS=str(i))) for i in (2,3,4,5)]
+    result = tune_pipeline(32, control, admit=admit, measure=measure, deadline=float("inf"),
+                           candidate_profiles=supplied, finish_planning=lambda:closed.append(True))
+    assert result["estimate"]["profile"] == "5"
