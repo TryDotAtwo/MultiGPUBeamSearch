@@ -11,6 +11,7 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_reduce.cuh>
 #include <cuda_runtime.h>
+#include <cuda/atomic>
 
 #include <stdexcept>
 #include <climits>
@@ -111,7 +112,8 @@ __global__ void stream4_finalize_score_histogram_kernel(
     std::uint32_t* processing_flag) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         *shard_score_hist_active_index = (*shard_score_hist_active_index ^ 1U) & 1U;
-        *processing_flag = 0;
+        cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device>(*processing_flag)
+            .store(0U, cuda::memory_order_release);
     }
 }
 

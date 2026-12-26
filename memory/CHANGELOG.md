@@ -1,3 +1,9 @@
+## 2026-12-26 - Stable owner routing and bounded Stream 5
+
+- Add optional stable tile routing after Stream 3 deduplication and one reusable Stream 5 send slot. Receive into the retired local pending slab when it fits. Keep the same owner hash, original candidate IDs and exact global selection.
+- Exchange counts and receiver credits before bounded, source-ordered waves. Validate collective geometry across ranks on a single node too. Publish the dirty count after the entire warp group has finished scattering and acquire S4 completion before calculating available space.
+- Add CPU skew and overflow tests, a CUDA partition comparison against a host oracle, and a two-rank Cube555 harness separating traced replay from timed full layers.
+
 ## 2026-12-26 - Bayesian full-step calibration and pipeline audit
 
 - Schedule optional full-frontier pilots from the forward depth budget, measured slowest-rank times and launch costs. Preserve native admission, the mandatory baseline and statistical winner rule. Deliberately deferred grids do not populate completed-search caches.

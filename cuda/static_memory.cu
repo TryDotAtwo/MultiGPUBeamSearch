@@ -286,6 +286,16 @@ std::size_t stream3_partition_cub_temp_bytes(std::uint32_t max_candidates, std::
 std::size_t stream3_total_cub_temp_bytes(const RuntimeConfig& config, std::uint32_t partition_capacity) {
     auto bytes = std::max(stream3_cub_temp_bytes(config.stream3_batch_candidates),
                           stream3_partition_cub_temp_bytes(partition_capacity, config.shard_count));
+    if (config.stream3_owner_tiled && config.world_size > 1U) {
+        const auto n = stream3_owner_tiled_scan_items(config.stream3_batch_candidates, config.world_size);
+        if (n) {
+            std::size_t scan = 0;
+            std::uint32_t* ptr = nullptr;
+            const auto status = cub::DeviceScan::ExclusiveSum(nullptr, scan, ptr, ptr, static_cast<int>(n));
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            bytes = std::max(bytes, align_up_size(scan, 256));
+        }
+    }
 #if BEAM_EXPERIMENTAL_OWNER_RADIX
     if (config.world_size > 1U) {
         // This query uses the owner count including its sentinel and the same
@@ -516,7 +526,7 @@ std::size_t bytes_streams(const RuntimeConfig& config, const DerivedConfig& deri
     const std::uint64_t ring_slots = static_cast<std::uint64_t>(config.ring_count) * derived.ring_slot_count;
     const std::uint64_t ring_candidates = ring_slots * config.b_micro * MOVE_COUNT;
     const std::uint64_t stream3 = config.stream3_batch_candidates;
-    const std::uint64_t stream5_slots = config.world_size > 1U ? config.ring_count : 1U;
+    const std::uint64_t stream5_slots = config.world_size > 1U && !config.stream5_shared_slot ? config.ring_count : 1U;
     const std::uint64_t stream5_send = stream3 * stream5_slots;
     const std::uint64_t stream5_recv_slot = std::max<std::uint64_t>(
         stream3,
@@ -574,10 +584,11 @@ std::size_t bytes_streams(const RuntimeConfig& config, const DerivedConfig& deri
     cursor.take<CandidateMeta>(stream3);
     cursor.take<std::uint32_t>(1);
     cursor.take<CandidateMeta>(stream5_send);
-    cursor.take<CandidateMeta>(stream5_recv);
+    if (!config.stream5_shared_slot || stream5_recv_slot > stream3)
+        cursor.take<CandidateMeta>(stream5_recv);
     cursor.take<std::uint32_t>(config.world_size);
     cursor.take<std::uint32_t>(static_cast<std::uint64_t>(config.world_size) + 1ULL);
-    cursor.take<std::uint32_t>(config.world_size);
+    cursor.take<std::uint32_t>(static_cast<std::uint64_t>(config.world_size) * config.world_size);
     cursor.take<std::uint32_t>(static_cast<std::uint64_t>(config.world_size) + 1ULL);
     cursor.take<std::uint64_t>(1);
     cursor.take<std::uint64_t>(1);
@@ -751,7 +762,7 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     plan.parent_base_count = static_cast<std::uint64_t>(config.ring_count) * derived.ring_slot_count;
     plan.ring_count_count = plan.parent_base_count;
     plan.stream3_count = config.stream3_batch_candidates;
-    plan.stream5_slot_count = config.world_size > 1U ? config.ring_count : 1U;
+    plan.stream5_slot_count = config.world_size > 1U && !config.stream5_shared_slot ? config.ring_count : 1U;
     plan.stream5_send_slot_capacity = plan.stream3_count;
     plan.stream5_recv_slot_capacity = std::max<std::uint64_t>(
         plan.stream3_count,
@@ -913,11 +924,15 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
     memory.streams.local_pending_count = streams.take<std::uint32_t>(1);
     memory.streams.remote_send_buffer =
         streams.take<CandidateMeta>(plan.stream5_slot_count * plan.stream5_send_slot_capacity);
-    memory.streams.remote_recv_buffer =
+    // Stream3 has consumed local_pending before receives start. No new
+    // Stream3 graph may write it until the last receive wave drains.
+    memory.streams.remote_recv_buffer = plan.config.stream5_shared_slot &&
+        plan.stream5_recv_slot_capacity <= plan.stream3_count ? memory.streams.local_pending_buffer :
         streams.take<CandidateMeta>(plan.stream5_slot_count * plan.stream5_recv_slot_capacity);
     memory.streams.send_count = streams.take<std::uint32_t>(plan.config.world_size);
     memory.streams.send_offset = streams.take<std::uint32_t>(static_cast<std::uint64_t>(plan.config.world_size) + 1ULL);
-    memory.streams.recv_count = streams.take<std::uint32_t>(plan.config.world_size);
+    memory.streams.recv_count = streams.take<std::uint32_t>(
+        static_cast<std::uint64_t>(plan.config.world_size) * plan.config.world_size);
     memory.streams.recv_offset = streams.take<std::uint32_t>(static_cast<std::uint64_t>(plan.config.world_size) + 1ULL);
     memory.streams.stream5_local_round_count = streams.take<std::uint64_t>(1);
     memory.streams.stream5_global_round_count = streams.take<std::uint64_t>(1);

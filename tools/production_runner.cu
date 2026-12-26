@@ -3737,8 +3737,8 @@ int run_production_runner(int argc, char** argv) {
         if(component_memory) free_static_device_memory(*component_memory);
         return 0;
     }
-    const bool cluster_search = world_size > 1U &&
-        (placement.local_world_size < world_size || env_bool("BEAM_CLUSTER_LAUNCH", false));
+    // Even a single-node pair must agree on the collective sequence and credits.
+    const bool cluster_search = world_size > 1U;
     std::size_t planning_free = free_before;
     if (cluster_search) {
         for (const auto& row : gather_cluster_fields<1>({free_before}, world_size, nccl_runtime.comm))
@@ -3759,12 +3759,13 @@ int run_production_runner(int argc, char** argv) {
     // This is a result contract, including release CLI/torchrun launches.
     std::cout << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << plan.derived.global_beam_width_effective << "\n";
     if (cluster_search) {
-        const std::array<std::uint64_t, 22> protocol{
+        const std::array<std::uint64_t, 24> protocol{
             cli_puzzle_id, cli_depth_limit, beam, plan.derived.global_beam_width_effective,
             config.shard_count, config.stream4_batch_alignment, config.b_micro, config.ring_count,
             config.stream3_batch_candidates, config.stream4_batch_candidates,
             config.stream4_active_sort_slots, config.global_threshold_update_period_shards,
             plan.stream5_slot_count, plan.stream5_send_slot_capacity, plan.stream5_recv_slot_capacity,
+            config.stream3_owner_tiled, config.stream5_shared_slot,
             plan.final_materialize_chunk_capacity, plan.final_materialize_exchange_capacity,
             static_cast<std::uint64_t>(solve_bucket_mode), static_cast<std::uint64_t>(repair_resident_mode),
             solve_bucket_extra_depths, solve_bucket_stop_depth, solve_bucket_max_solutions};
@@ -3804,6 +3805,8 @@ int run_production_runner(int argc, char** argv) {
     std::cout << "FINAL_MATERIALIZE_CHUNK_CANDIDATES=" << config.final_materialize_chunk_candidates << "\n";
     std::cout << "FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM=" << config.final_materialize_exchange_scale_ppm << "\n";
     std::cout << "STREAM5_SLOT_COUNT=" << plan.stream5_slot_count << "\n";
+    std::cout << "STREAM3_OWNER_TILED=" << static_cast<unsigned>(config.stream3_owner_tiled) << "\n";
+    std::cout << "STREAM5_SHARED_SLOT=" << static_cast<unsigned>(config.stream5_shared_slot) << "\n";
     std::cout << "STREAM5_SEND_SLOT_CANDIDATES=" << plan.stream5_send_slot_capacity << "\n";
     std::cout << "STREAM5_RECV_SLOT_CANDIDATES=" << plan.stream5_recv_slot_capacity << "\n";
     std::cout << "FINAL_MATERIALIZE_EXCHANGE_CANDIDATES=" << plan.final_materialize_exchange_capacity << "\n";

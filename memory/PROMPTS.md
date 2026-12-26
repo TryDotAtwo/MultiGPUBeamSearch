@@ -1,3 +1,5 @@
+2026-12-26: Ivan authorized parallel development and testing of substantial pipeline improvements on dual RTX 3060 Vast hosts. Total cap for this task is USD 30 across all hosts.
+
 2026-12-26: Ivan requested an independent project and beam plugin audit using the current GPU Engineering approach, from ALU registers through multi-GPU exchanges, and a Bayesian execution selector adapted from BFS.
 
 2026-11-19: Ivan authorized installing the repository Actions secret `VAST_API_KEY`. The current hosted Actions environment has already authenticated with this secret; the existing value must not be exposed in code, command arguments, or logs.
