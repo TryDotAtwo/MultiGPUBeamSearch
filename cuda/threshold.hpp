@@ -1,5 +1,6 @@
 #pragma once
 
+#include "history_backpointer.hpp"
 #include "types.hpp"
 
 #include <nccl.h>
@@ -99,7 +100,8 @@ void final_filter_load_balance_cuda(
     std::uint32_t shard_count,
     std::uint32_t shard_capacity_candidates,
     std::uint32_t stream4_batch_candidates,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    HistoryBackpointerLayout history_layout = {});
 
 void final_filter_load_balance_exact_cuda(
     const CandidateMeta* survivor_shard,

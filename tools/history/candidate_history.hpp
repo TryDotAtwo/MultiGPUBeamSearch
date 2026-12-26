@@ -64,8 +64,18 @@ struct CpuCandidateHistory {
         std::vector<HistoryEntry> ram_data;
     };
 
+    struct HistoryInput {
+        const void* records;
+        HistoryBackpointerLayout layout;
+
+        HistoryEntry operator[](std::uint64_t index) const {
+            const auto backpointer = layout.load(records, index);
+            return {backpointer.parent_idx, backpointer.route_packed, 0U};
+        }
+    };
+
     struct Slot {
-        CandidateMeta* host = nullptr;
+        void* host = nullptr;
         std::size_t registered_bytes = 0;
         std::vector<HistoryEntry> staging;
         std::uint32_t capacity = 0;
@@ -74,6 +84,7 @@ struct CpuCandidateHistory {
         std::filesystem::path path;
         HistoryStorageLocation location = HistoryStorageLocation::None;
         std::uint64_t offset_entries = 0;
+        cudaEvent_t copy_start = nullptr;
         cudaEvent_t copy_done = nullptr;
         bool copy_pending = false;
         bool free = true;
@@ -115,6 +126,11 @@ struct CpuCandidateHistory {
     HistoryBudgetEstimate budget_estimate{};
     HistoryPlan static_plan;
     std::uint32_t worker_count = 1;
+    HistoryBackpointerLayout gpu_layout{};
+
+    std::size_t gpu_entry_bytes() const {
+        return gpu_layout.entry_bytes();
+    }
     bool prune_enabled = true;
     std::vector<Slot> slots;
     cudaStream_t copy_stream = nullptr;
@@ -153,7 +169,9 @@ struct CpuCandidateHistory {
         std::uint32_t stream2_suffix_radius,
         std::uint64_t history_ram_budget_bytes = 0,
         std::uint64_t history_disk_budget_bytes = 0,
-        const std::filesystem::path& history_disk_path = {}) {
+        const std::filesystem::path& history_disk_path = {},
+        HistoryBackpointerLayout requested_layout = {},
+        bool profile_copy = false) {
         if (copy_stream != nullptr) {
             throw std::runtime_error("candidate history already initialized");
         }
@@ -161,16 +179,18 @@ struct CpuCandidateHistory {
             throw std::runtime_error("candidate history capacity, slot count, and worker count must be nonzero");
         }
         mode = selected_mode;
+        // The v1 Rust callback consumes CandidateMeta arrays.
+        gpu_layout = rust_history ? HistoryBackpointerLayout{} : requested_layout;
         worker_count = selected_worker_count;
         std::filesystem::create_directories(dir);
 
         const std::uint64_t capacity_entries = static_cast<std::uint64_t>(capacity);
         const std::uint64_t slot_entries = static_cast<std::uint64_t>(slot_count);
         if (slot_entries > std::numeric_limits<std::uint64_t>::max() / capacity_entries ||
-            slot_entries * capacity_entries > std::numeric_limits<std::uint64_t>::max() / sizeof(CandidateMeta)) {
+            slot_entries * capacity_entries > std::numeric_limits<std::uint64_t>::max() / gpu_entry_bytes()) {
             throw std::overflow_error("candidate history pinned slot bytes overflow");
         }
-        bytes_pinned_slots = slot_entries * capacity_entries * sizeof(CandidateMeta);
+        bytes_pinned_slots = slot_entries * capacity_entries * gpu_entry_bytes();
         const std::uint64_t staging_entries_per_slot =
             std::min<std::uint64_t>(capacity_entries, kWriteChunkEntries);
         if (slot_entries > std::numeric_limits<std::uint64_t>::max() / staging_entries_per_slot ||
@@ -279,7 +299,7 @@ struct CpuCandidateHistory {
         for (Slot& slot : slots) {
             slot.capacity = capacity;
             if(!rust_history) slot.staging.resize(static_cast<std::size_t>(staging_entries_per_slot));
-            const std::size_t host_bytes = static_cast<std::size_t>(capacity) * sizeof(CandidateMeta);
+            const std::size_t host_bytes = static_cast<std::size_t>(capacity) * gpu_entry_bytes();
             if (env_u32("BEAM_HISTORY_CHUNKED_PIN", 0) != 0) {
 #if defined(__linux__)
                 // Startup only. Keep one contiguous host address range; some hosts
@@ -289,7 +309,7 @@ struct CpuCandidateHistory {
                 const std::size_t bytes = (host_bytes + page - 1) / page * page;
                 void* base = nullptr;
                 if (posix_memalign(&base, page, bytes) != 0) throw std::bad_alloc();
-                slot.host = static_cast<CandidateMeta*>(base);
+                slot.host = base;
                 while (slot.registered_bytes < bytes) {
                     const std::size_t count = std::min(chunk, bytes - slot.registered_bytes);
                     const cudaError_t rc = cudaHostRegister(
@@ -309,39 +329,37 @@ struct CpuCandidateHistory {
 #endif
             } else {
                 BEAM_CUDA_CHECK(cudaHostAlloc(
-                    reinterpret_cast<void**>(&slot.host), host_bytes, cudaHostAllocPortable));
+                    &slot.host, host_bytes, cudaHostAllocPortable));
             }
-            BEAM_CUDA_CHECK(cudaEventCreateWithFlags(&slot.copy_done, cudaEventDisableTiming));
+            if (profile_copy) BEAM_CUDA_CHECK(cudaEventCreate(&slot.copy_start));
+            BEAM_CUDA_CHECK(cudaEventCreateWithFlags(
+                &slot.copy_done, profile_copy ? cudaEventDefault : cudaEventDisableTiming));
         }
     }
 
-    static HistoryEntry compress_candidate(const CandidateMeta& candidate) {
-        return HistoryEntry{candidate.parent_idx, candidate.route_packed, 0U};
-    }
-
     static std::vector<HistoryEntry> materialize_depth_ram_vector(
-        const CandidateMeta* host,
+        HistoryInput host,
         std::uint32_t count) {
         std::vector<HistoryEntry> entries(static_cast<std::size_t>(count));
         for (std::uint32_t i = 0; i < count; ++i) {
-            entries[static_cast<std::size_t>(i)] = compress_candidate(host[i]);
+            entries[static_cast<std::size_t>(i)] = host[i];
         }
         return entries;
     }
 
     static void fill_history_staging(
         HistoryEntry* staging,
-        const CandidateMeta* host,
+        HistoryInput host,
         std::uint64_t begin,
         std::uint32_t count) {
         for (std::uint32_t i = 0; i < count; ++i) {
-            staging[i] = compress_candidate(host[begin + i]);
+            staging[i] = host[begin + i];
         }
     }
 
     static void write_depth_file(
         const std::filesystem::path& path,
-        const CandidateMeta* host,
+        HistoryInput host,
         std::uint32_t count,
         HistoryEntry* staging,
         std::uint32_t staging_capacity) {
@@ -365,7 +383,7 @@ struct CpuCandidateHistory {
 
     void write_static_disk(
         std::uint64_t offset_entries,
-        const CandidateMeta* host,
+        HistoryInput host,
         std::uint32_t count,
         HistoryEntry* staging,
         std::uint32_t staging_capacity) {
@@ -389,13 +407,13 @@ struct CpuCandidateHistory {
         }
     }
 
-    void write_static_ram(std::uint64_t offset_entries, const CandidateMeta* host, std::uint32_t count) {
+    void write_static_ram(std::uint64_t offset_entries, HistoryInput host, std::uint32_t count) {
         if (ram_arena == nullptr || offset_entries + count > ram_arena_entries) {
             throw std::runtime_error("static history RAM arena write exceeds capacity");
         }
         HistoryEntry* out = ram_arena + offset_entries;
         for (std::uint32_t i = 0; i < count; ++i) {
-            out[i] = compress_candidate(host[i]);
+            out[i] = host[i];
         }
     }
 
@@ -427,7 +445,7 @@ struct CpuCandidateHistory {
     MaterializeResult materialize_depth(
         CandidateHistoryMode selected_mode,
         const std::filesystem::path& path,
-        const CandidateMeta* host,
+        HistoryInput host,
         std::uint32_t count,
         std::uint32_t depth_index,
         HistoryStorageLocation location,
@@ -436,7 +454,7 @@ struct CpuCandidateHistory {
         std::uint32_t staging_capacity) {
         MaterializeResult result{depth_index, location, offset_entries, {}};
         if(rust_history) {
-            rust_history.write(depth_index,host,count);
+            rust_history.write(depth_index,static_cast<const CandidateMeta*>(host.records),count);
             return result;
         }
         if (selected_mode == CandidateHistoryMode::Ram) {
@@ -602,9 +620,16 @@ struct CpuCandidateHistory {
                     const cudaError_t status = wait_all ? cudaEventSynchronize(slot.copy_done) : cudaEventQuery(slot.copy_done);
                     if (status == cudaSuccess) {
                         slot.copy_pending = false;
+                        if (slot.copy_start != nullptr) {
+                            float elapsed_ms = 0.0F;
+                            BEAM_CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, slot.copy_start, slot.copy_done));
+                            std::cout << "history_d2h depth=" << slot.depth_index
+                                      << " bytes=" << static_cast<std::uint64_t>(slot.count) * gpu_entry_bytes()
+                                      << " ms=" << elapsed_ms << '\n';
+                        }
                         const CandidateHistoryMode selected_mode = mode;
                         const std::filesystem::path path = slot.path;
-                        const CandidateMeta* host = slot.host;
+                        const HistoryInput host{slot.host, gpu_layout};
                         const std::uint32_t count = slot.count;
                         const std::uint32_t depth_index = slot.depth_index;
                         const HistoryStorageLocation location = slot.location;
@@ -743,7 +768,7 @@ struct CpuCandidateHistory {
             ram_ready.push_back(false);
             prune_dirty.push_back(false);
         }
-        bytes_received += static_cast<std::uint64_t>(count) * sizeof(CandidateMeta);
+        bytes_received += static_cast<std::uint64_t>(count) * gpu_entry_bytes();
         bytes_stored += static_cast<std::uint64_t>(count) * sizeof(HistoryEntry);
         if (mode == CandidateHistoryMode::Ram) {
             bytes_stored_ram += static_cast<std::uint64_t>(count) * sizeof(HistoryEntry);
@@ -767,6 +792,10 @@ struct CpuCandidateHistory {
         for(auto& slot : slots) if(slot.writer.valid()) slot.writer.wait();
         for(auto& job : prune_jobs) if(job.worker.valid()) job.worker.wait();
         for (Slot& slot : slots) {
+            if (slot.copy_start != nullptr) {
+                cudaEventDestroy(slot.copy_start);
+                slot.copy_start = nullptr;
+            }
             if (slot.copy_done != nullptr) {
                 cudaEventDestroy(slot.copy_done);
                 slot.copy_done = nullptr;

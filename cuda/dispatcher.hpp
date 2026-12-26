@@ -1,5 +1,6 @@
 #pragma once
 
+#include "history_backpointer.hpp"
 #include "static_memory.hpp"
 #include "stream1.hpp"
 #include "stream2.hpp"
@@ -87,6 +88,10 @@ struct DispatcherNetwork {
 
 struct DispatcherCollective {
     ncclComm_t comm = nullptr;
+    // Present only for the permutation birth-placement mode. Owned by the
+    // rank runner and shared by the finalization control collectives.
+    std::uint32_t* final_placement_control = nullptr;
+    std::vector<std::uint32_t> final_node_ids{};
 };
 
 enum class DepthDispatchStopStage : std::uint8_t {
@@ -343,6 +348,12 @@ DepthDispatchState run_depth_cuda_graphs(
 // Phase boundary: all producer/collector/Stream4 writers must be drained, as
 // guaranteed by a successful full run_depth_cuda_graphs(). Final union reuses
 // their temporary arena before exact global selection and materialization.
+struct FinalHistoryCopyOptions {
+    void* compact_host = nullptr;
+    cudaEvent_t copy_started = nullptr;
+    HistoryBackpointerLayout layout{};
+};
+
 FinalizeDepthState finalize_depth_single_gpu(
     const StaticMemoryPlan& plan,
     StaticDeviceMemory& memory,
@@ -355,6 +366,7 @@ FinalizeDepthState finalize_depth_single_gpu(
     cudaEvent_t history_copy_done = nullptr,
     const Hash128* tracked_prefinal_hash = nullptr,
     const DispatcherCollective* collective = nullptr,
-    const std::vector<std::uint32_t>* final_clean_counts = nullptr);
+    const std::vector<std::uint32_t>* final_clean_counts = nullptr,
+    FinalHistoryCopyOptions history_options = {});
 
 } // namespace beam

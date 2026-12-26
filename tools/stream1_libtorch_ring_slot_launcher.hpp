@@ -20,6 +20,7 @@ struct RingSlotLauncherConfig {
     std::uint32_t b_micro = 0;
     std::uint32_t move_count = 0;
     const State128* current_frontier_states = nullptr;
+    const std::uint32_t* frontier_logical_to_physical = nullptr;
     const std::uint64_t* parent_base = nullptr;
     const std::uint32_t* count = nullptr;
     std::uint32_t* score_ring = nullptr;
