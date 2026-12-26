@@ -7,6 +7,7 @@ checks ordered state bytes and records candidate counts and CUDA event times.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -115,8 +116,7 @@ class Experiment:
         # Inject only inside this benchmark's actual native-launch boundary.
         env = self.original_env(*args, **kwargs)
         env.update(self.fixed)
-        env.update(BEAM_STREAM3_OWNER_TILED=str(self.mode), BEAM_STREAM5_SHARED_SLOT=str(self.mode),
-                   BEAM_RUNTIME_DEPTH_TIMING="1", BEAM_DEPTH_LOG_EVERY="1",
+        env.update(BEAM_RUNTIME_DEPTH_TIMING="1", BEAM_DEPTH_LOG_EVERY="1",
                    NCCL_SOCKET_IFNAME="lo", NCCL_DEBUG="WARN")
         if self.snapshot_dir is not None:
             env["BEAM_DEBUG_FRONTIER_DUMP_DIR"] = str(self.snapshot_dir)
@@ -154,7 +154,7 @@ class Experiment:
         self.snapshot_dir = directory / "frontier" if self.trace else None
         if self.trace:
             self.snapshot_dir.mkdir()
-        options = prepared.options
+        options = replace(prepared.options, stream3_owner_tiled=bool(mode), stream5_shared_slot=bool(mode))
         runs = options.cache_dir / "runs"
         before = set(runs.glob("*"))
         print(f"OWNER_START {case=} {mode=} {width=} {depth=}", flush=True)
