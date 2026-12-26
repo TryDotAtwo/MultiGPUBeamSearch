@@ -1,0 +1,42 @@
+name: Verify HF authentication APIs for the beam publisher
+on:
+  push:
+    branches: [codex/beam-hub-bootstrap-abi]
+permissions:
+  contents: read
+jobs:
+  api:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check the public Hub schema and installed auth library
+        run: |
+          python - <<'PY'
+          import json, urllib.request
+          try:
+              with urllib.request.urlopen("https://huggingface.co/.well-known/openapi.json",timeout=30) as r:
+                  api=json.load(r)
+          except Exception as e:
+              print("API_SCHEMA", type(e).__name__)
+              api={}
+          print("DESTINATIONS", [p for p in api.get("paths",{}) if "trusted-publishers" in p])
+          for path, obj in api.get("paths",{}).items():
+              if 'trusted-publishers' not in path or 'organizations' in path or 'post' not in obj:
+                  continue
+              print("DESTINATION",path)
+              body=obj["post"]["requestBody"]["content"]["application/json"]["schema"]
+              print("PARAMS",json.dumps(body)[:3500])
+              print("REPLY",json.dumps(obj.get("get",{}).get("responses",{}).get("200",{}))[:1650])
+          PY
+          python -m pip install -q -U "huggingface_hub>=1.19,<3"
+          python - <<'PY'
+          import inspect, huggingface_hub as hf, huggingface_hub.constants as constants
+          print("HUB_VERSION",hf.__version__)
+          print("AUTH", [a for a in dir(constants) if "OIDC" in a or "DEVICE_CODE" in a])
+          from huggingface_hub.utils._oauth_device import request_device_code, poll_device_token
+          print("AUTH_API",inspect.signature(request_device_code),inspect.signature(poll_device_token))
+          print("PUBLISHERS", [a for a in dir(hf.HfApi) if "publisher" in a])
+          PY
