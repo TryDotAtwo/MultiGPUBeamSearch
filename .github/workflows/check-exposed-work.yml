@@ -1,0 +1,32 @@
+name: Verify the work forecast, public beam selector and native selection rule
+on:
+  push:
+    branches: [codex/owner-check-selector-v3-native]
+permissions:
+  contents: read
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q pytest numpy cayleypy==0.2.0
+      - name: Build and import the matching PyO3 module
+        run: |
+          PYO3_PYTHON="$(command -v python)" cargo build --locked -p beam-python
+          cp target/debug/lib_beam_runtime.so integrations/cayleypy_native/multigpubeamsearch/_beam_runtime.abi3.so
+          PYTHONPATH=integrations/cayleypy_native python -c "from multigpubeamsearch import _beam_runtime as n; assert n.INFERENCE_GAIN_POLICY == 'separated-v1'"
+          git grep -nE 'upper-first-stable-reference-v3|0\.05\)\?|0\.02\)\?' -- rust/ integrations/cayleypy_native/multigpubeamsearch/ | cut -c1-180 | sed 's/^/POLICY_SITE /' || true
+      - name: Exercise selector through the public adapter
+        working-directory: integrations/cayleypy_native
+        run: |
+          python -m pytest -q tests/test_bayesian_selector.py tests/test_rust_inference_selection.py tests/test_inference_refinement.py tests/test_pipeline_cache.py tests/test_runtime_report.py tests/test_component_autotune.py \
+            $(find tests -maxdepth 1 -type f \( -name 'test_owner_calibration*.py' -o -name 'test_calibration_stats*.py' -o -name 'test_pipeline_autotune*.py' \))
