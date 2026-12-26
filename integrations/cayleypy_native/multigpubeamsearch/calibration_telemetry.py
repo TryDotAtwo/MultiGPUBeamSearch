@@ -2,6 +2,7 @@
 from __future__ import annotations
 import csv
 import io
+import math
 import subprocess
 import threading
 
@@ -14,7 +15,10 @@ def parse_telemetry(text):
         index, uuid, temperature, *events = (value.strip() for value in values)
         if any(event not in ('Active', 'Not Active') for event in events):
             raise ValueError('GPU throttling telemetry unavailable')
-        rows.append(dict(index=int(index), uuid=uuid, temperature=int(temperature),
+        celsius = float(temperature)
+        if not uuid or not math.isfinite(celsius):
+            raise ValueError('missing GPU identity or nonfinite temperature')
+        rows.append(dict(index=int(index), uuid=uuid, temperature=celsius,
                          throttled=any(event == 'Active' for event in events)))
     if not rows or len({row['index'] for row in rows}) != len(rows):
         raise ValueError('missing or duplicate GPU telemetry')

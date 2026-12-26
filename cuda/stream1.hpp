@@ -38,7 +38,23 @@ struct Stream1NetworkView {
     const half* output_weight;
     const half* output_bias;
     Stream1NetworkDims dims;
+    bool pack_folded_rows = false;
 };
+
+// The reference CTA has 128 lanes, each maintaining four independent sums.
+// Subdivide it into complete row groups only when several rows fit.
+// Rounds up the lane group to a divisor of the original block size.
+inline constexpr std::uint32_t folded_input_threads = 128U;
+inline constexpr std::uint32_t folded_values_per_lane = 4U;
+inline constexpr std::uint32_t folded_rows_per_block(std::uint32_t hidden, bool pack) {
+    if (!pack || !hidden) return 1U;
+    std::uint32_t rows = 1U;
+    while (rows < folded_input_threads &&
+           hidden <= (folded_input_threads / (2U * rows)) * folded_values_per_lane) {
+        rows *= 2U;
+    }
+    return rows;
+}
 
 struct Stream1CutlassScratch {
     half* hidden1;
@@ -155,6 +171,17 @@ void stream1_inference_custom_cuda(
     std::uint32_t b_micro,
     cudaStream_t stream,
     const std::uint32_t* frontier_logical_to_physical = nullptr);
+
+void stream1_project_input_cuda(
+    const State128* current_frontier_states,
+    const std::uint64_t* parent_base,
+    const std::uint32_t* count,
+    const std::uint8_t* generators,
+    const Stream1NetworkView& network,
+    half* projected,
+    std::uint32_t b_micro,
+    cudaStream_t stream,
+    const std::uint32_t* frontier_logical_to_physical);
 
 void stream1_inference_cutlass_cuda(
     const State128* current_frontier_states,
