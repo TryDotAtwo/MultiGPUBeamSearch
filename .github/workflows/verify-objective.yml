@@ -1,0 +1,39 @@
+name: Release a disconnected finalization lease
+on:
+  push:
+    branches: [codex/release-offline-52011202670]
+    paths: [.github/workflows/verify-objective.yml]
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.run_attempt == '1' && github.event.before == 'cde6c26343bece6ea8661b4c0f67f96337913602'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Release only the offline owned guest and retain both normal cleanup checks
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+          label = 'mgb-owner-52011202670'
+          def api(method, suffix):
+              req = urllib.request.Request('https://console.vast.ai/api/v0/instances/'+suffix,
+                  method=method, headers={'Authorization':'Bearer '+os.environ['VAST_API_KEY']})
+              with urllib.request.urlopen(req, timeout=25) as f:
+                  return json.load(f)
+          def owned():
+              return [r for r in api('GET','')['instances'] if r.get('label')==label]
+          rows=owned()
+          if not rows:
+              print("RELEASED already absent")
+          elif len(rows)!=1 or rows[0].get('actual_status')!='offline':
+              print("RETAIN controller still owns an unconfirmed or live guest")
+          else:
+              row=rows[0]
+              assert row.get('num_gpus')==2 and row.get('gpu_name','').replace('_',' ')=='RTX 3060'
+              api('DELETE',str(int(row['id']))+'/')
+              while owned():
+                  time.sleep(5)
+              print("RELEASED verified absent after disconnection")
+          PY
