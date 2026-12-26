@@ -18,7 +18,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 3131764cc8aaf4e63fa2ab1604e152c912122189
-          for c in 0a5937d4 fded6ed3 23935395 3a51604d 362d5b67 d01f53ee 24f3f03e 67d3b2ef 222741f0; do
+          for c in 0a5937d4 fded6ed3 23935395 362d5b67 d01f53ee 24f3f03e 67d3b2ef 222741f0; do
             echo PORT "$c"
             git merge-base --is-ancestor "$c" 15317a4cd385b8ff9250b1a556619f2213ae0cb2
             git diff "$c^" "$c" -- cuda src tools/production_runner.cu tools/history tools/pipeline_component_probe.cuh tools/stream1_libtorch_ring_slot_launcher.cpp tools/stream1_libtorch_ring_slot_launcher.hpp tests/final_placement_test.cpp tests/history_backpointer32_test.cpp > /tmp/port
