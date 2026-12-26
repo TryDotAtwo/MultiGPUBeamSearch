@@ -98,6 +98,7 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
     .into();
     let mut environment = request.environment.clone();
     environment.extend(overrides.clone());
+    crate::inference_admission::bind_folded_input(&mut environment, &inference, world as usize)?;
     // Calibration has no solved-neighborhood shortcuts. Ordinary search keeps
     // its own original environment and exact requested semantics.
     for key in [

@@ -121,3 +121,59 @@ pub fn select_admitted(
         "no measured inference batch admits requested frontier {beam}"
     )))
 }
+
+/// Project the admitted cohort into logical rank order before computing the
+/// pipeline identity. Per-device choices cannot be reused at a different B.
+pub(crate) fn bind_folded_input(
+    env: &mut crate::calibration::Environment,
+    data: &Value,
+    world: usize,
+) -> Result<()> {
+    const KEY: &str = "BEAM_STREAM1_FOLDED_PROFILE";
+    env.remove(KEY);
+    let Some(rows) = data["records"].as_array() else {
+        return Ok(());
+    };
+    let selected = || rows.iter().filter(|r| r["batch"] == data["parent_batch"]);
+    if !selected().any(|r| !r["folded_input"].is_null()) {
+        return Ok(());
+    }
+    let invalid = || Error::Message("invalid folded input cohort".into());
+    let batch = data["parent_batch"].as_u64().filter(|v| *v > 0).ok_or_else(invalid)?;
+    let mut mask = vec![None; world];
+    for row in selected() {
+        let rank = row["device"].as_u64().filter(|v| *v < world as u64).ok_or_else(invalid)?;
+        let obs = &row["folded_input"];
+        let ms = |key: &str| {
+            obs[key].as_f64().filter(|v| v.is_finite() && *v >= 0.).ok_or_else(invalid)
+        };
+        let packed = ms("packed_ms")?;
+        let reference = ms("reference_ms")?;
+        let use_packed = packed > 0. && packed < reference;
+        if obs["packed"].as_bool() != Some(use_packed)
+            || mask[rank as usize].replace(if use_packed { '1' } else { '0' }).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    let bits = mask.into_iter().collect::<Option<String>>().ok_or_else(invalid)?;
+    env.insert(KEY.into(), format!("{batch}:{bits}"));
+    Ok(())
+}
+
+#[test]
+fn folded_input_uses_the_admitted_rank_order_and_rejects_missing_rows() {
+    let mut env = crate::calibration::Environment::new();
+    let slow = json!({"packed_ms": 2.0, "reference_ms": 2.0, "packed": false});
+    let fast = json!({"packed_ms": 1.0, "reference_ms": 2.0, "packed": true});
+    let mut data = json!({"parent_batch": 12, "records": [
+        {"batch": 24, "device": 0, "folded_input": slow},
+        {"batch": 12, "device": 1, "folded_input": slow},
+        {"batch": 12, "device": 0, "folded_input": fast}
+    ]});
+    bind_folded_input(&mut env, &data, 2).unwrap();
+    assert_eq!(env["BEAM_STREAM1_FOLDED_PROFILE"], "12:10");
+    data["records"][2]["device"] = json!(1);
+    assert!(bind_folded_input(&mut env, &data, 2).is_err());
+    assert!(!env.contains_key("BEAM_STREAM1_FOLDED_PROFILE"));
+}

@@ -262,6 +262,26 @@ bool env_bool(const char* name, bool default_value) {
         std::strcmp(value, "ON") == 0;
 }
 
+bool folded_projection_for_rank(std::uint32_t rank, std::uint32_t world, std::uint32_t parents) {
+    // Only low-level A/B tools pin this override. The public adapter passes
+    // an ordered vector of measured choices for the admitted parent batch.
+    if (env_present("BEAM_STREAM1_PACK_FOLDED_ROWS")) {
+        return env_bool("BEAM_STREAM1_PACK_FOLDED_ROWS", false);
+    }
+    const char* raw = std::getenv("BEAM_STREAM1_FOLDED_PROFILE");
+    if (raw == nullptr) return false;
+    const std::string profile(raw);
+    const auto sep = profile.find(':');
+    if (sep == std::string::npos || sep == 0 ||
+        profile.find_first_not_of("0123456789") != sep ||
+        profile.size() - sep - 1 != world || rank >= world ||
+        profile.find_first_not_of("01", sep + 1) != std::string::npos) {
+        throw std::runtime_error("invalid folded projection profile");
+    }
+    // A changed outer geometry has no paired result for this launch.
+    return profile.substr(0, sep) == std::to_string(parents) && profile[sep + 1 + rank] == '1';
+}
+
 std::filesystem::path env_path(const char* name, const char* default_value) {
     const char* value = std::getenv(name);
     if (value == nullptr || value[0] == '\0') {
@@ -3707,6 +3727,19 @@ int run_production_runner(int argc, char** argv) {
         }
     }
     const DispatcherCollective* collective_ptr = world_size > 1U ? &collective : nullptr;
+    // Own the move table for the same lifetime as the captured graphs.
+    // Reserve it before the free-memory snapshot on planning and live ranks.
+    std::uint32_t* stream2_delta = nullptr;
+    beam::native::ScopeExit changes_owner([&] { if (stream2_delta) cudaFree(stream2_delta); });
+    if (env_bool("BEAM_STREAM2_SHARE_PARENT_HASH", false)) {
+        const auto table = stream2_changes(host_generators.data());
+        const auto bytes = table.size() * sizeof(std::uint32_t);
+        BEAM_CUDA_CHECK(cudaMalloc(&stream2_delta, bytes));
+        BEAM_CUDA_CHECK(cudaMemcpy(stream2_delta, table.data(), bytes, cudaMemcpyHostToDevice));
+        std::cout << "stream2_changed_positions="
+                  << std::accumulate(table.begin(), table.begin() + MOVE_COUNT, std::uint64_t{0})
+                  << "\nstream2_change_table_bytes=" << bytes << "\n";
+    }
     std::size_t free_before = 0;
     std::size_t total_before = 0;
     BEAM_CUDA_CHECK(cudaMemGetInfo(&free_before, &total_before));
@@ -4252,6 +4285,9 @@ int run_production_runner(int argc, char** argv) {
             device_weights.output_weight,
             device_weights.output_bias,
             dims};
+        network.mlp_view.pack_folded_rows = folded_projection_for_rank(rank, world_size, config.b_micro);
+        std::cout << "STREAM1_FOLDED_ROWS_PER_BLOCK="
+                  << folded_rows_per_block(dims.hidden1, network.mlp_view.pack_folded_rows) << "\n";
         network.mlp_scratch_lanes.reserve(config.inference_parallelism);
         for (std::uint32_t lane = 0; lane < config.inference_parallelism; ++lane) {
             network.mlp_scratch_lanes.push_back(
@@ -4304,6 +4340,9 @@ int run_production_runner(int argc, char** argv) {
         stream2_suffix.device_table(),
         memory.solved_suffix_list,
         solve_bucket_mode ? 0U : 1U};
+    solved.changes = stream2_delta;
+    solved.central_hash = hash_state(host_target, host_zobrist);
+    std::cout << "STREAM2_SHARE_PARENT_HASH=" << (stream2_delta ? 1 : 0) << "\n";
     const bool skip_native_ring_slot_templates = use_libtorch_stream1_executor || use_native_eager_stream1_executor;
 #if BEAM_HAS_LIBTORCH_STREAM1
     std::unique_ptr<stream1_libtorch::RingSlotLauncher> libtorch_stream1_launcher;

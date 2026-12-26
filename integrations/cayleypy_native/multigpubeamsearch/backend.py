@@ -740,8 +740,11 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             return workload(contract, model, runtime, options, devices, beam_width,
                             forward_depth_limit, env, signature=calibration.get("signature", {}))
 
-        def prior_work():
+        def admitted_inputs():
             # Admission can replace a batch that failed at the requested K.
+            # Bind its projection before identifying prior work or a pipeline.
+            from .inference_admission import bind_folded_input
+            bind_folded_input(env, calibration, len(devices))
             admitted = current_work()
             return {"prior_work": admitted.read()}
         if maximum_requested:
@@ -754,7 +757,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                 run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit,
                 deadline=pipeline_deadline, reference_reserve=half['predicted_inference_seconds'],
-                **prior_work())
+                **admitted_inputs())
         else:
             from .inference_admission import admit_inference
             calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
@@ -763,7 +766,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             try:
                 downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                     run_dir,env,runner,calibration,planning_session=planning_session,
-                    forward_depth_limit=forward_depth_limit, deadline=pipeline_deadline, **prior_work())
+                    forward_depth_limit=forward_depth_limit, deadline=pipeline_deadline, **admitted_inputs())
             finally:
                 planning_session.close()
             microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),

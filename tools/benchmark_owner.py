@@ -160,7 +160,12 @@ class Experiment:
         if bank is not None:
             self.fixed["BEAM_REUSE_RETIRED_SURVIVORS"] = str(mode)
             self.fixed["BEAM_SHARD_COUNT"] = str(self.args.bank_shards)
-        layout = 1 if (wire or reuse or bank is not None) else mode
+        fold = getattr(self.args, "folded_rows", False)
+        delta = getattr(self.args, "delta_hash", False)
+        if fold or delta:
+            self.fixed["BEAM_STREAM1_PACK_FOLDED_ROWS"] = str(mode if fold else 1)
+            self.fixed["BEAM_STREAM2_SHARE_PARENT_HASH"] = str(mode if delta else 0)
+        layout = 1 if (wire or reuse or fold or delta or bank is not None) else mode
         options = replace(prepared.options, stream3_owner_tiled=bool(layout), stream5_shared_slot=bool(layout),
                           stream5_compact_wire=bool(mode) if wire else reuse,
                           single_frontier=bool(mode) if reuse else None,
@@ -196,7 +201,22 @@ class Experiment:
             if path.name == "stdout.log":
                 if str(rank) in ranks:
                     raise ValueError("Duplicate rank stdout")
-                ranks[str(rank)] = read_worker(path.read_text(errors="replace"), rank, layout, self.trace,
+                output = path.read_text(errors="replace")
+                if fold or delta:
+                    rows = next(int(line.split("=", 1)[1]) for line in output.splitlines()
+                                if line.startswith("STREAM1_FOLDED_ROWS_PER_BLOCK="))
+                    if (rows > 1) != bool(mode or delta):
+                        raise ValueError("Folded projection layout missing on a worker")
+                    changed = int(mode if delta else 0)
+                    if f"STREAM2_SHARE_PARENT_HASH={changed}" not in output.splitlines():
+                        raise ValueError("Unexpected hash mode")
+                    if delta and mode:
+                        change_count = next(int(line.split("=",1)[1]) for line in output.splitlines()
+                                            if line.startswith("stream2_changed_positions="))
+                        table_bytes = next(int(line.split("=",1)[1]) for line in output.splitlines()
+                                           if line.startswith("stream2_change_table_bytes="))
+                    print("FOLD_WORKER", case, mode, rank, rows, changed, flush=True)
+                ranks[str(rank)] = read_worker(output, rank, layout, self.trace,
                     compact=bool(mode) if wire else (True if reuse or bank is not None else None),
                     single=bank if bank is not None else (mode if reuse else None), banks=mode if bank is not None else None)
         require_solution = case == "replay"
@@ -223,6 +243,11 @@ class Experiment:
                "execution_parameters": ranks["0"]["geometry"],
                "snapshot_dir": str(self.snapshot_dir) if snapshots else None,
                "shape": meta["build"]["shape"]}
+        if fold or delta:
+            row["folded_rows_per_block"] = rows
+            if delta and mode:
+                row["changed_positions"] = change_count
+                row["change_table_bytes"] = table_bytes
         completed_depths(row)
         write_json(directory / "result.json", row)
         print("OWNER_TRIAL", json.dumps({key: row[key] for key in
@@ -283,11 +308,17 @@ def main():
     parser.add_argument("--trace-requested-only", action="store_true",
                         help="Compare ordered bytes on the requested width/depth, with no release timings.")
     layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--delta-hash", action="store_true",
+                        help="Compare per-child recomputation with parent hash sharing at fixed projection.")
+    layout.add_argument("--folded-rows", action="store_true",
+                        help="Compare one and multiple rows per folded-input CTA at fixed routing.")
     layout.add_argument("--frontier-only", action="store_true",
                         help="Compare two buffers with one at fixed birth placement and compact exchange.")
     layout.add_argument("--wire-only", action="store_true",
                         help="Hold tiled routing and shared staging fixed. Compare 32 and 24 bytes.")
     args = parser.parse_args()
+    if (args.folded_rows or args.delta_hash) and not args.hamming:
+        parser.error("The built-in native MLP for this test is selected with --hamming")
     if args.trace_requested_only and not 0 < args.beam_width <= 2 * 1048576:
         parser.error("Ordered snapshots support at most 1,048,576 states per rank")
     import pynvml
@@ -303,6 +334,25 @@ def main():
     path = experiment.output / "report.json"
     try:
         trace = experiment.prepare(True)
+        if args.delta_hash:
+            import subprocess
+
+            build, = (trace.options.cache_dir / "builds").glob("*/CMakeCache.txt")
+            target = "stream2_cuda_tests"
+            subprocess.run(["cmake", "--build", str(build.parent), "--target", target], check=True)
+            for flags in ([], ["--changes"]):
+                subprocess.run([str(build.parent / target), *flags], check=True)
+            report["hash_checks"] = ["full", "delta"]
+        if args.folded_rows:
+            import subprocess
+
+            build, = (trace.options.cache_dir / "builds").glob("*/CMakeCache.txt")
+            target = "stream1_folded_rows_cuda_tests"
+            subprocess.run(["cmake", "--build", str(build.parent), "--target", target], check=True)
+            oracle = subprocess.check_output([str(build.parent / target)], text=True)
+            report["projection_cases"] = [list(map(int, line.split()[1:]))
+                for line in oracle.splitlines() if line.startswith("FOLD_CASE ")]
+            print(oracle, flush=True)
         for case in (("frontier",) if args.trace_requested_only else ("replay", "frontier")):
             report["correctness"].append(experiment.check(trace, case))
             write_json(path, report)
@@ -315,6 +365,36 @@ def main():
         a, b = experiment.pair(release, case="performance", start=experiment.start,
                                width=args.beam_width, depth=args.depth)
         report["performance"] = performance = summarize_performance(a, b)
+        if args.folded_rows or args.delta_hash:
+            import subprocess
+            from statistics import median
+            report["projection_rows"] = [a["folded_rows_per_block"], b["folded_rows_per_block"]]
+            report["trace"] = "One versus multiple rows per folded block. Same downstream geometry."
+            if args.delta_hash:
+                report["trace"] = "Full hash versus parent delta. Same input projection and downstream geometry."
+                report["changed_positions"] = b["changed_positions"]
+                report["change_table_bytes"] = b["change_table_bytes"]
+                report["storage_positions"] = b["shape"]["storage_len"]
+                report["moves"] = experiment.contract.move_count
+            # Keep all warmed depths and both devices' durations beside the
+            # historical first-three-depth comparison.
+            measured = []
+            for d in completed_depths(a):
+                key = str(d)
+                if sum(r["depths"][key]["parents"] for r in a["ranks"].values()) == args.beam_width:
+                    measured.append(dict(depth=d, seconds=[
+                        [row["ranks"][str(rank)]["depths"][key]["seconds"] for rank in (0, 1)]
+                        for row in (a, b)]))
+            report["all_full"] = measured
+            report["warmed_medians"] = [
+                median(max(r["seconds"][arm]) for r in measured[1:]) for arm in (0, 1)]
+            if shutil.which("cuobjdump"):
+                dump = subprocess.run(["cuobjdump", "--dump-resource-usage", str(release.options.runner_path)],
+                                       capture_output=True, text=True)
+                if dump.returncode == 0:
+                    report["compiled_folded"] = [part.splitlines()[:2] for part in dump.stdout.split("Function ")
+                        if part and any(name in part.splitlines()[0] for name in
+                                        ("folded_input", "stream2_hash_goal", "stream2_delta"))]
         if args.wire_only:
             from owner_evidence import paired_traffic
             report["wire"] = paired_traffic(a, b)
