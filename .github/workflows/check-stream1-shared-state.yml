@@ -1,4 +1,4 @@
-name: Compile the wide-state MLP and inspect kernel resources
+name: Inspect generated SM86 code for Stream 2 parent access
 on:
   push:
     branches: [codex/check-stream1-shared-state]
@@ -13,18 +13,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Prepare CUDA 12.8 and pinned CUTLASS
+      - name: Prepare CUDA 12.8
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-key.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i "$RUNNER_TEMP/cuda-key.deb"
           sudo apt-get -qq update -o Acquire::Retries=3
-          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8
-          mkdir "$RUNNER_TEMP/cutlass"
-          curl -fsSL --retry 3 https://codeload.github.com/NVIDIA/cutlass/tar.gz/7107b05535f8977f5ecb9d01ee203205b1fd9bc4 | tar xz -C "$RUNNER_TEMP/cutlass" --strip-components=1
-      - name: Compile the production translation unit
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 cuda-cuobjdump-12-8
+      - name: Compare by-value with read-only reference at the same shape
         run: |
-          /usr/local/cuda-12.8/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xptxas=-v \
-            --expt-relaxed-constexpr -DBEAM_HAS_CUTLASS=1 -DBEAM_STATE_LOGICAL_BYTES=150 \
-            -DBEAM_STATE_PHYSICAL_BYTES=160 -DBEAM_STATE_ALIGNMENT=32 -DBEAM_MOVE_COUNT=30 \
-            -Icuda -Isrc -I"$RUNNER_TEMP/cutlass/include" -I"$RUNNER_TEMP/cutlass/tools/util/include" \
-            -c cuda/stream1.cu -o "$RUNNER_TEMP/stream1.o"
+          export PATH="/usr/local/cuda-12.8/bin:$PATH"
+          sed 's/const State128 parent = current_frontier_states/const State128\& parent = current_frontier_states/g' cuda/stream2.cu > "$RUNNER_TEMP/ref.cu"
+          test "$(grep -c 'const State128& parent = current_frontier_states' "$RUNNER_TEMP/ref.cu")" = 2
+          for file in cuda/stream2.cu "$RUNNER_TEMP/ref.cu"; do
+            echo "Source $file"
+            nvcc -std=c++17 -O3 -arch=sm_86 -Xptxas=-v --expt-relaxed-constexpr \
+              -DBEAM_STATE_LOGICAL_BYTES=150 -DBEAM_STATE_PHYSICAL_BYTES=160 \
+              -DBEAM_STATE_ALIGNMENT=32 -DBEAM_MOVE_COUNT=30 -Icuda -Isrc \
+              -c "$file" -o "$RUNNER_TEMP/out.o"
+            cuobjdump -sass "$RUNNER_TEMP/out.o" | awk '
+              /Function :/ {kernel=$3}
+              / (LDL|STL|LDG|STG)[. ]/ {
+                if(match($0,/(LDL|STL|LDG|STG)[. ]/)) n[kernel,substr($0,RSTART,3)]++
+              }
+              END {for (i in n) {split(i,a,SUBSEP);print substr(a[1],1,55),a[2],n[i]}}'
+          done
