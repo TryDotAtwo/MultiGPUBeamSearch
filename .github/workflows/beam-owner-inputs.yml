@@ -1,0 +1,52 @@
+name: Stage offline CUDA and Cube555 inputs on hosted Linux
+on:
+  push:
+    branches: [codex/beam-owner-prep-20261226]
+permissions:
+  contents: read
+jobs:
+  inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Fetch CUDA and Python packages before renting the GPU host
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$temp/keyring.deb" \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$temp/keyring.deb"
+          sudo apt-get -qq update -o Acquire::Retries=3
+          packages=(cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-nvrtc-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8)
+          mapfile -t cuda_deps < <(
+            apt-cache depends --recurse --important "${packages[@]}" |
+              awk '/^(cuda-|libcu[^ ]*-12-8$)/ {print $1}' |
+              sort -u
+          )
+          nccl_version="$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]8 / && !found {print $3; found=1}')"
+          test -n "$nccl_version"
+          mkdir "$temp/cuda-debs"
+          (
+            cd "$temp/cuda-debs"
+            apt-get -q -o Acquire::Retries=3 download "${cuda_deps[@]}" \
+              "libnccl2=$nccl_version" "libnccl-dev=$nccl_version"
+          )
+          mkdir "$temp/wheelhouse"
+          python3 -m pip --timeout 150 --retries 4 download --only-binary=:all: \
+            --dest "$temp/wheelhouse" --index-url https://pypi.org/simple \
+            --extra-index-url https://download.pytorch.org/whl/cu128 \
+            torch==2.7.1+cu128 cayleypy==0.2.0 nvidia-ml-py==12.575.51
+          curl -fsSL --retry 3 -o "$temp/inputs.zip" https://github.com/TryDotAtwo/MultiGPUBeamSearch/releases/download/cube555-inputs-20261001/cube555-inputs.zip
+          echo "49d61a127540cd197db9bf75aacad5712a7ab54d3fbcb39bf2da9ae9bb477286  $temp/inputs.zip" | sha256sum -c
+          curl -fsSL --retry 3 -o "$temp/cutlass.tgz" https://codeload.github.com/NVIDIA/cutlass/tar.gz/7107b05535f8977f5ecb9d01ee203205b1fd9bc4
+          tar -cf "$RUNNER_TEMP/frontier-cuda-debs.tar" -C "$temp" cuda-debs wheelhouse inputs.zip cutlass.tgz
+          ls -lh "$RUNNER_TEMP/frontier-cuda-debs.tar"
+      - uses: actions/upload-artifact@v4
+        id: cuda-bundle
+        with:
+          name: staged-frontier-cuda-packages
+          path: ${{ runner.temp }}/frontier-cuda-debs.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
