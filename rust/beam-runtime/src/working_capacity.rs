@@ -110,8 +110,8 @@ pub fn select(
         let lower = require_full_step(width, world, &reference)?;
         let retention = lower.median / upper.median;
         let near_linear = TOTAL * lower.median >= RETAINED * upper.median;
-        let sensitive = TOTAL * lower.low < RETAINED * upper.high
-            && TOTAL * lower.high >= RETAINED * upper.low;
+        let sensitive =
+            TOTAL * lower.low < RETAINED * upper.high && TOTAL * lower.high >= RETAINED * upper.low;
         comparisons.push(json!({"tested_beam":current,"reference_beam":width,
             "seconds_per_parent":upper.median,"reference_seconds_per_parent":lower.median,
             "throughput_retention":retention,"near_linear":near_linear,
