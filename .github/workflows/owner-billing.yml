@@ -1,0 +1,38 @@
+name: Reconcile charges on completed beam trials
+on:
+  push:
+    branches: [codex/owner-billing-v2]
+permissions: {}
+jobs:
+  billing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Match only this campaign
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json,time,os,urllib.parse,urllib.request,collections
+          ids={68105895,68106182,68107014,68107448,68112430,68112437,68114193,68114207,68120211,68120212,68123277,68126825,68128045,68128386,68128223,68129742,68131192,68131905,68133074,68134150}
+          def get(path):
+              req=urllib.request.Request("https://console.vast.ai/api/v0/"+path,headers={"Authorization":"Bearer "+os.environ["VAST_API_KEY"]})
+              return json.load(urllib.request.urlopen(req,timeout=30))
+          print('ACTIVE_OWNED', [r['id'] for r in get("instances/")["instances"] if int(r["id"]) in ids])
+          start=1798284210//86400*86400
+          params=dict(select_filters=json.dumps({"day":{"gte":start,"lte":int(time.time())},"type":{"in":["instance"]}}),limit=500)
+          total=0
+          pending=set(ids)
+          amounts=collections.defaultdict(float)
+          while True:
+              data=get("charges?"+urllib.parse.urlencode(params))
+              for row in data['results']:
+                  if row.get("source") not in {"instance-"+str(i) for i in ids}:continue
+                  n=int(row["source"].split("-")[1]);pending.discard(n)
+                  total+=float(row["amount"])
+                  for item in row.get("items",[]):amounts[item["type"]]+=float(item["amount"])
+                  print("BILL_ROW",n,row["amount"])
+              if not data.get("next_token"):break
+              params["after_token"]=data["next_token"]
+          print("BILL_TOTAL",round(total,6),dict(amounts),"PENDING",sorted(pending))
+          PY
