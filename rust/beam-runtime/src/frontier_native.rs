@@ -215,7 +215,7 @@ impl<'a> Owner<'a> {
             alignment,
             world: self.world,
             outer: parse("BEAM_B_MICRO", 1)?,
-            minimum_flush: parse("BEAM_STREAM4_BATCH_CANDIDATES", alignment.saturating_mul(8))?,
+            minimum_flush: parse("BEAM_STREAM4_BATCH_CANDIDATES", 0)?,
         };
         let budget = self.remaining()?;
         let deadline = self.deadline;
@@ -236,10 +236,10 @@ impl<'a> Owner<'a> {
         beam: u64,
         inference: &Value,
         env: &Environment,
-        maximum: bool,
+        legacy_comparison: bool,
     ) -> Result<Value> {
         let mut options = self.request.inference.options.clone();
-        options.calibration_full_frontier |= maximum;
+        options.calibration_full_frontier |= legacy_comparison;
         options.calibration_pipeline_seconds = options
             .calibration_pipeline_seconds
             .min(self.remaining()?.as_secs_f64());

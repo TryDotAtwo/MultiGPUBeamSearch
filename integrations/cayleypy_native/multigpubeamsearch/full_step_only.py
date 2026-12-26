@@ -122,7 +122,8 @@ def tune_pipeline(micro, baseline, *, plans, probe, admit, measure, deadline, tu
     factor, remainder = divmod(int(control["BEAM_B_MICRO"]), first["B_MICRO"])
     if remainder or factor < 1:
         return finish("unresolved_parent_row_mapping")
-    context.update(outer_rows_per_parent=factor, native_bounds=adaptive.native_bounds(environment))
+    context.update(outer_rows_per_parent=factor, native_bounds=adaptive.native_bounds(environment),
+                   outer_may_group_forwards=tune_outer)
     shape = Shape.from_environment(width, world, first["B_MICRO"], contract.move_count,
         storage, alignment=first["STREAM4_BATCH_ALIGNMENT"], environment=environment)
     limit = ring_pool_limit(environment)

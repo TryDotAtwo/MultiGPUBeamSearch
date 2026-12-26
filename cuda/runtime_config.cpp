@@ -3,6 +3,7 @@
 #include "../tools/stream1_weight_io.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
@@ -323,6 +324,9 @@ void set_global_spill_capacity(RuntimeConfig& config) {
     }
 }
 
+// Model the scheduling order directly. Multiplying job counts by large
+// decimal weights overflowed on wide requests and silently changed the order.
+using ScheduleOrder = std::array<std::uint64_t, 9>;
 struct RuntimeConfigCandidate {
     RuntimeConfig config;
     StaticMemoryPlan plan;
@@ -337,7 +341,7 @@ struct RuntimeConfigCandidate {
     std::uint64_t stream4_jobs_per_depth = 0;
     std::uint64_t stream4_waves_per_depth = 0;
     std::uint64_t stream4_sort_work_units = 0;
-    std::uint64_t score = std::numeric_limits<std::uint64_t>::max();
+    ScheduleOrder score{};
     std::uint64_t estimated_required_device_bytes = 0;
 };
 
@@ -448,8 +452,6 @@ bool try_make_candidate(
     std::uint32_t target_stream4_jobs_per_shard,
     std::uint32_t target_shards_per_sort_slot,
     std::uint32_t stream4_flow_scale_ppm,
-    std::uint64_t gpu_budget_bytes,
-    std::uint64_t non_static_bytes,
     RuntimeConfigCandidate& out) {
     RuntimeConfig config = base;
     config.shard_count = shard_count;
@@ -473,12 +475,9 @@ bool try_make_candidate(
         return false;
     }
 
-    const StaticMemoryPlan plan = make_static_memory_plan(config);
-    const std::uint64_t required =
-        static_cast<std::uint64_t>(plan.total_device_bytes) + non_static_bytes;
-    if (required > gpu_budget_bytes) {
+    // A/B must also fit a single signed CUB union, even if pressure is rare.
+    if (config.shard_capacity_candidates > std::numeric_limits<int>::max() / 2U)
         return false;
-    }
 
     const std::uint64_t local_capacity = local_frontier_capacity(config);
     const std::uint64_t logical_shard = ceil_div_u64(local_capacity, shard_count);
@@ -510,19 +509,12 @@ bool try_make_candidate(
             static_cast<std::uint64_t>(target_shards_per_sort_slot) * config.stream4_active_sort_slots);
     const std::uint64_t shard_balance =
         shard_count > target_shards ? shard_count - target_shards : target_shards - shard_count;
-    const std::uint64_t score =
-        stream4_waves * 1'000'000'000'000ULL +
-        stream4_jobs * 1'000'000'000ULL +
-        stream3_jobs * 10'000'000ULL +
-        (stream4_sort_work / 1024ULL) * 10'000ULL +
-        (stream3_sort_work / 1024ULL) * 1'000ULL +
-        stream4_batch_units * 100'000ULL +
-        job_balance * 1'000ULL +
-        shard_balance * 10ULL +
-        config.ring_count;
-
+    // Cold order only. First minimize serialized waves and submissions,
+    // then estimated work. Only equal-work schedules consult locality goals.
+    const ScheduleOrder score{stream4_waves, stream4_jobs, stream3_jobs,
+                              stream4_sort_work, stream3_sort_work, stream4_batch_units,
+                              job_balance, shard_balance, config.ring_count};
     out.config = config;
-    out.plan = plan;
     out.ring_slot_count = ring_slot_count;
     out.local_frontier_capacity = local_capacity;
     out.logical_shard_size = logical_shard;
@@ -535,7 +527,6 @@ bool try_make_candidate(
     out.stream4_waves_per_depth = stream4_waves;
     out.stream4_sort_work_units = stream4_sort_work;
     out.score = score;
-    out.estimated_required_device_bytes = required;
     return true;
 }
 
@@ -781,7 +772,8 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     const std::vector<std::uint32_t> ring_slots_options = ring_slot_count_candidates();
 
     RuntimeConfigCandidate best;
-    bool found = false;
+    RuntimeConfigCandidate preferred;
+    bool found = false, have_preference = false;
     const std::uint32_t requested_sort_slots = config.stream4_active_sort_slots;
     for (std::uint32_t sort_slots = requested_sort_slots; sort_slots >= 1U;) {
         RuntimeConfig base = config;
@@ -791,6 +783,9 @@ RuntimeConfigBuild build_runtime_config_from_budget(
             const std::uint64_t local_capacity = local_frontier_capacity(base);
             const std::uint64_t logical_shard = ceil_div_u64(local_capacity, shard_count);
             for (std::uint32_t ring_slot_count : ring_slots_options) {
+                // With shard/ring geometry fixed, a larger trigger affects
+                // static storage only if it changes the physical slab.
+                std::uint32_t rejected_capacity = 0;
                 for (std::uint32_t batch : stream4_batch_candidates(base, logical_shard, ring_slot_count)) {
                     RuntimeConfigCandidate candidate;
                     if (!try_make_candidate(
@@ -802,11 +797,38 @@ RuntimeConfigBuild build_runtime_config_from_budget(
                             target_stream4_jobs_per_shard,
                             target_shards_per_sort_slot,
                             stream4_flow_scale_ppm,
-                            build.gpu_budget_bytes,
-                            build.estimated_non_static_device_bytes,
                             candidate)) {
                         continue;
                     }
+                    // Track the very same ordinary scheduler before VRAM filtering.
+                    // This also distinguishes batching (jobs per ring) from
+                    // independent Stream1 lanes and overlapping physical rings.
+                    if (sort_slots == requested_sort_slots &&
+                        (!have_preference || candidate.score < preferred.score)) {
+                        preferred = candidate;
+                        have_preference = true;
+                    }
+                    if (found && candidate.score > best.score) continue;
+                    const auto slab = candidate.config.shard_capacity_candidates;
+                    if (slab == rejected_capacity) continue;
+                    // These allocations coexist during expansion. No device
+                    // query can make a plan smaller than this named subset.
+                    const auto per_rank = ceil_div_u64(beam, world_size);
+                    const auto words = static_cast<std::uint64_t>(shard_count) * slab;
+                    if (per_rank > build.gpu_budget_bytes / sizeof(State128) ||
+                        words > (build.gpu_budget_bytes - per_rank * sizeof(State128)) /
+                                    (2ULL * sizeof(CandidateMeta))) {
+                        rejected_capacity = slab;
+                        continue;
+                    }
+                    candidate.plan = make_static_memory_plan(candidate.config);
+                    const auto arena = static_cast<std::uint64_t>(candidate.plan.total_device_bytes);
+                    if (arena > build.gpu_budget_bytes ||
+                        build.estimated_non_static_device_bytes > build.gpu_budget_bytes - arena) {
+                        rejected_capacity = slab;
+                        continue;
+                    }
+                    candidate.estimated_required_device_bytes = arena + build.estimated_non_static_device_bytes;
                     if (!found || candidate.score < best.score ||
                         (candidate.score == best.score &&
                          candidate.estimated_required_device_bytes < best.estimated_required_device_bytes)) {
@@ -832,6 +854,9 @@ RuntimeConfigBuild build_runtime_config_from_budget(
             " free_before=" + std::to_string(free_before_bytes) +
             " headroom=" + std::to_string(build.gpu_headroom_bytes));
     }
+    build.preferred_sort_slots = requested_sort_slots;
+    build.preferred_ring_count = have_preference ? preferred.config.ring_count : best.config.ring_count;
+    build.preferred_staging_slots = have_preference ? preferred.ring_slot_count : best.ring_slot_count;
     build.config = best.config;
     build.plan = best.plan;
     build.stream3_ring_slots = best.ring_slot_count;

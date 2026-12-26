@@ -56,7 +56,7 @@ def run_max(exp, args, report):
         return choose(*inputs, objective=objective, measure=measure, **kw)
 
     options = exp.beam.NativeOptions(
-        maximum_objective=args.objective,
+        maximum_objective=args.objective, calibration_full_frontier=args.diagnostic_half,
         source_dir=exp.root / "source", cutlass_dir=exp.root / "cutlass",
         cache_dir=exp.root / "cache-width", devices=(0, 1),
         build_jobs=args.build_jobs, timeout_seconds=args.search_timeout,
@@ -88,20 +88,41 @@ def run_max(exp, args, report):
     width = cap["effective_beam"]
     inf = profile["inference_calibration"]
     chosen = profile["pipeline_calibration"]
-    if (not cap["full_step_verified"] or not chosen["pipeline_verified"]
-            or chosen["requested_beam_effective"] != width):
-        raise ValueError("No full-step evidence for the deployed width")
+    measured = args.diagnostic_half or args.objective == "working"
+    if measured:
+        if (not cap["full_step_verified"] or not chosen["pipeline_verified"]
+                or chosen["requested_beam_effective"] != width):
+            raise ValueError("No full-step evidence for the deployed width")
+    else:
+        if (chosen.get("pipeline_verified") or cap["full_step_source"] != "live_search"
+                or not cap["observed_full_layers"] or policy is not None):
+            raise ValueError("Ordinary automatic width needs live evidence, no forced full trials")
+        fields = ("B_MICRO","STREAM4_ACTIVE_SORT_SLOTS","STREAM3_RING_SLOTS","SHARD_COUNT",
+                  "RING_COUNT","STREAM1_CONCURRENCY","preferred_sort_slots","preferred_ring_count",
+                  "preferred_staging_slots","estimated_required_device_bytes","gpu_budget_bytes")
+        admission = inf["inference_admission"]
+        if admission["requested_beam"] != width:
+            raise ValueError("Resolved K did not reach ordinary admission")
+        from multigpubeamsearch.maximum_beam import parallel_plan
+        if not parallel_plan(admission["plans"]):
+            raise ValueError("Fresh admission lost parallelism")
+        report["ordinary_plans"] = [{k: row[k] for k in fields} for row in admission["plans"]]
+        report["sizing_path"] = cap["sizing_checks"]
+        report["width_probe_seconds"] = cap["wall_seconds"]
+        report["first_observation"] = cap["first_observed_layer"]
+        report["observed_layers"] = cap["observed_full_layers"]
+        report["phase"] = chosen["phase"]
     report["objective"] = cap["maximum_objective"]
     if report["objective"] != args.objective:
         raise ValueError("Requested objective did not reach the planner")
     if args.objective == "width":
-        if (policy["efficiency_verified"] or policy["comparisons"] or
+        if ((policy and (policy["efficiency_verified"] or policy["comparisons"])) or
                 cap["full_step_boundary_beam"] != width or "working_reference_forecast" in cap or
                 any(options.cache_dir.rglob("working-reference-*"))):
             raise ValueError("Unrequested downshift or reference")
     elif not policy["efficiency_verified"] or policy["efficient_working_beam"] != width:
         raise ValueError("No working comparison for the deployed width")
-    for row in policy["comparisons"]:
+    for row in (policy or {}).get("comparisons", ()):
         if (row["reference_source"] != "fresh_half_width"
                 or row["reference"]["beam"] != row["tested_beam"] // 2):
             raise ValueError("Missing fresh paired measurement")
@@ -119,6 +140,12 @@ def run_max(exp, args, report):
     output_dim = json.loads((prepared.model.weights_dir / "manifest.json").read_text())["output_dim"]
     verify_deployment(report, meta, exp.output, chosen, inf, args.verify_projection,
                       exp.contract.move_count if output_dim == 1 else 1)
+    if not measured:
+        geometry = report["search"]["geometry"]
+        if (len(report["search"]["full_depths"]) != report["observed_layers"] or
+                geometry["STREAM4_ACTIVE_SORT_SLOTS"] < report["ordinary_plans"][0]["preferred_sort_slots"]
+                or geometry["RING_COUNT"] < report["ordinary_plans"][0]["preferred_ring_count"]):
+            raise ValueError("Workers did not preserve ordinary parallelism")
     if result.path_found:
         moves = list(resolve_move_path(exp.graph, result.path))
         if not replay(list(map(int, exp.start)), list(exp.contract.center), exp.contract.generators, moves):

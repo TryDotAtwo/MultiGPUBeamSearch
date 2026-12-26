@@ -726,11 +726,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         microbatch_metadata.update(configured_row_budget=calibration['parent_batch']*rows_per_parent,
             derived_parent_batch=calibration['parent_batch'],
             derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
-        beam_width=capacity['effective_beam'];env.update(capacity['profile'])
+        # Only the integer crosses the sizing boundary. A diagnostic profile
+        # must never pin the fresh fixed-width admission or routing policy.
+        beam_width=capacity['effective_beam']
         runtime.profile['maximum_beam']=capacity
         if options.report_calibration:
-            print(f"[MultiGPUBeamSearch] largest admitted frontier {beam_width:,}; "
-                f"capacity search {capacity['wall_seconds']:.2f}s; full-step verification pending",flush=True)
+            print(f"[MultiGPUBeamSearch] automatic frontier {beam_width:,}; "
+                f"capacity search {capacity['wall_seconds']:.2f}s; tuning at this width",flush=True)
     work = None
     if calibrate:
         from .pipeline_autotune import tune_downstream
@@ -747,40 +749,37 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             bind_folded_input(env, calibration, len(devices))
             admitted = current_work()
             return {"prior_work": admitted.read()}
+        from .inference_admission import admit_inference
+        reference_reserve=0.
+        objective=options.maximum_objective if maximum_requested else None
         if maximum_requested:
-            from .working_capacity import verification_cost
-            # Only a throughput decision uses the half-width measurement.
-            # A width request keeps the full-step and admission checks.
-            objective = options.maximum_objective
-            capacity['maximum_objective'] = objective
-            reference_reserve = 0.
-            if objective == "working":
-                half = verification_cost(beam_width//2, calibration, pipeline_left(), include_reference=False)
-                capacity['working_reference_forecast'] = half
-                reference_reserve = half['predicted_inference_seconds']
+            capacity['maximum_objective']=objective
+            if objective=='working':
+                from .working_capacity import verification_cost
+                half=verification_cost(beam_width//2,calibration,pipeline_left(),include_reference=False)
+                capacity['working_reference_forecast']=half
+                reference_reserve=half['predicted_inference_seconds']
+        # Identical admission, retained session, workload and controls for
+        # both integer and automatically resolved widths.
+        calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
+            beam_width,run_dir,env,runner,calibration,retain_session=True,
+            deadline=pipeline_deadline)
+        try:
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit,
-                deadline=pipeline_deadline, reference_reserve=reference_reserve,
-                **admitted_inputs())
-        else:
-            from .inference_admission import admit_inference
-            calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
-                beam_width,run_dir,env,runner,calibration,retain_session=True,
-                deadline=pipeline_deadline)
-            try:
-                downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
-                    run_dir,env,runner,calibration,planning_session=planning_session,
-                    forward_depth_limit=forward_depth_limit, deadline=pipeline_deadline, **admitted_inputs())
-            finally:
-                planning_session.close()
-            microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
-                derived_parent_batch=calibration['parent_batch'],
-                derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
+                run_dir,env,runner,calibration,planning_session=planning_session,
+                forward_depth_limit=forward_depth_limit,deadline=pipeline_deadline,
+                reference_reserve=reference_reserve,**admitted_inputs())
+        finally:
+            planning_session.close()
+        runtime.profile['inference_calibration']=calibration
+        microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
+            derived_parent_batch=calibration['parent_batch'],
+            derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
         measured=downstream.get('phase')=='pipeline_measured'
         selected=measured or downstream.get('phase')=='component_calibrated'
         if selected:
             env.update(downstream['environment'])
-            if measured and not maximum_requested:
+            if measured and objective!='working':
                 env.update(downstream.get('owner_environment',{}))
             microbatch_metadata['configured_row_budget']=int(env['BEAM_B_MICRO'])
             microbatch_metadata['derived_parent_batch']=int(env['BEAM_B_MICRO'])//rows_per_parent
@@ -790,6 +789,10 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             pipeline_calibration=downstream,calibration_total_wall_seconds=time.monotonic()-calibration_started)
         if maximum_requested:
             if selected:capacity['execution_profile']=dict(downstream['environment'])
+            capacity.update(full_step_verified=False, full_step_source=None,
+                capacity_scope='native memory admission only', working_capacity=None)
+            (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
+        if maximum_requested and options.calibration_full_frontier:
             from .working_capacity import choose_working_capacity,measure_reference
             try:
                 selected_width,downstream,working=choose_working_capacity(
@@ -810,7 +813,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     working_capacity_failure=str(error))
                 (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
                 raise NativeBackendError(str(error)) from error
-            capacity['full_step_verified']=True
+            capacity.update(full_step_verified=True,full_step_source='explicit_calibration')
             capacity['capacity_scope']=working['scope']
             (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
         if options.report_calibration:
@@ -894,6 +897,10 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         reports=observed_depths(log.read_text(errors='replace'),len(devices),effective,
             calibration['estimate']['median'], exposure=exposure, solved=path is not None, depth_limit=forward_depth_limit)
         runtime.profile['observed_saturated_depths']=reports
+        if maximum_requested and effective==beam_width:
+            from .working_capacity import record_width_observation
+            record_width_observation(capacity, reports)
+            (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
         if reports and options.report_calibration:
             row=reports[0]
             print(f"[MultiGPUBeamSearch] observed full step {row['full_step_seconds']:.6f}s; "

@@ -1,3 +1,7 @@
+2026-12-26: Ivan clarified that max means choosing the largest frontier the ordinary search can handle quickly and efficiently. Preserve useful parallelism when selecting width. Natural increases in global top-K work are acceptable. After resolving the integer, run the same scheduling and execution path used for explicit K.
+
+2026-12-26: Ivan reiterated that the program must adapt on unfamiliar graphs, operations, GPU cohorts, topology, memory and workloads. Derive candidate limits from semantics, resources or evidence. Use previous results before a new experiment, include discovery, compilation and rental in decisions, and skip marginal tuning.
+
 2026-12-26: Ivan requested a one-time review of the complete active stack, including choices before measurements. Trace which alternatives are excluded by graph, model, topology and machine assumptions. Separate resource and semantic constraints from heuristics. Optimize complete time including discovery. The existing budget may also cover other GPU types when that would distinguish a portability hypothesis. No test grid or mandatory repeats.
 
 2026-12-26: Ivan asked where the 80% throughput rule originated and what purpose it serves. Trace the original change and judge it against the maximum-width objective. Keep a numeric width unchanged.

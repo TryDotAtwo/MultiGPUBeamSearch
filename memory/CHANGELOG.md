@@ -1,3 +1,10 @@
+## 2026-12-26 - Resolve automatic K before ordinary admission
+
+- The [old throughput rule](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/72f3ac0d02c448623f679c98b871ca836fa5779c) compared against half-width. No solve objective or measured loss budget justified that fraction. Keep it solely as an explicit historical experiment. Drop automatic full-width calibration, forced shared receives and sizing-only pins on the default path.
+- The scheduler records pre-budget sort lanes and physical rings. Size K against native all-rank plans and the measured inference reserve. Bound permutation states by position orbits and label counts. Only the integer enters ordinary admission. Record completed live layers separately from optional synthetic calibration. Numeric and automatic widths use the same owner policy and prior-work identity.
+- Replace the overflowing scalar cold-order weights with a scheduling tuple. Generate joint sizing proposals in Python from named storage, job transitions and CUB limits. Reject unpriced optional trials before materializing that domain. Preserve the measured launch of a single native MLP when grouping forwards is unsupported.
+- [Adapter and Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52013919845) passed eight Python cases and two Rust cases before rustfmt reported two files. [Follow-up](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52014416823) passed formatting, the changed Rust refinement check and 37 Python checks. The bracket is a verified admission estimate. Dynamic geometry prevents a general optimality claim.
+
 ## 2026-12-26 - Measure projection packing on the admitted batch and reuse parent hash terms
 
 - [Source](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/2391d9fee5e70ce836da9aa1fbc8c2dca0266c69). Preserve the input accumulation sequence. Measure possible row packing inside the native warmup allocation and bind the decision by batch and rank through Python and Rust. Keep the warp-per-parent hash alternative under a direct runner flag. It preserves candidate positions and the direct full-state goal check.

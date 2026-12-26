@@ -535,9 +535,8 @@ grows the ordinary native search to the requested beam, then measures five
 complete saturated steps after one warmup step. Incomplete growth, an early
 solution or an exhausted time budget cannot certify a complete frontier.
 Isolated Stream1 calibration is a separate workload, not a same-state comparison.
-Full-frontier verification is optional for a numeric beam and required for
-`beam_width="max"`. Its growth and full steps are included in the reported
-calibration duration. The default component calibration does not generate those
+Full-frontier calibration is optional for both numeric and automatic
+widths. When requested, growth and full steps count towards calibration time. The default component calibration does not generate those
 large frontier files. Small beams need not benefit from more GPUs: dispatch,
 collectives and final selection can dominate a very fast inference pass.
 The globally selected next frontier must be known before its states can be
@@ -549,36 +548,38 @@ An optional comparison at any width must be justified by estimated useful
 work, the measurement cost and the time remaining. A reference timing
 alone cannot establish that a challenger is better.
 
-`beam_width="max"` searches native memory admission across shard counts 1–128
-with two staging slots and one active sort slot. This is the largest admitted
-beam within that policy, not a universal maximum over every allocation policy.
-Admission also depends on the free-memory snapshot after caller allocations and
-NCCL initialization, less the measured model reserve and GPU headroom. Closing
-other CUDA owners can increase the admitted frontier without changing the batch.
-A fresh plan-only maximum is not a full-step performance certificate.
-Inference throughput takes priority: first measure stable all-rank inference
-candidates and reserve memory for the fastest verified cohort, then size the
-frontier using remaining memory. Repeat inference calibration keyed by the
-actual admitted width. If its winner requires more memory, shrink the frontier
-rather than downgrading the batch to retain the old width. The helper uses an
-explicit workspace capacity; an earlier admitted batch does not restrict a new
-calibration workspace. A changed batch or
-memory reserve triggers re-admission; an unstable capacity/batch cycle fails
-explicitly instead of accepting the small-beam cache as a maximum profile.
-The first inference curve spans the caller's maximum permitted batch on every
-rank. The adapter recalibrates at the actual admitted width. A numeric width
-never enters the working-width comparison.
+`beam_width="max"` asks the scheduler to supply K. With the default
+`maximum_objective="width"`, **only K** flows into the ordinary
+integer-width admission, tuning and search. Owner layout, single-frontier
+storage, the inference reserve, cache rules, the prior-work key and the
+choice to measure extra full layers follow the same rules at that K.
 
-The `maximum_objective` option applies only to `beam_width="max"`.
-The default `NativeOptions(maximum_objective="width")` requests the largest
-full-step-verified width found by that search. It uses the same inference,
-memory admission and full-step verification. It spends no time comparing
-with half the width. Inspect `maximum_beam.search_complete` for coverage of
-the planner domain. The memory ceiling at the minimum flush can be higher
-than the admitted boundary under the execution profile. If that boundary
-lacks full-step evidence the request fails. The returned working record
-has `efficiency_verified=False` and no comparisons. The mode provides no
-claim about throughput retention or solution probability.
+Sizing uses the verified inference batch. The graph bound counts the
+arrangements of the start labels within each position orbit. Coupled moves
+can make that bound loose. The storage bound charges one current state and
+both live metadata banks per parent. Each proposed K still needs native
+admission with CUB scratch, NCCL, the model reserve and GPU headroom.
+All planner ranks use the minimum memory snapshot, like the workers.
+
+The ordinary scheduler tracks the sort lanes and physical rings it would
+prefer before applying the memory budget. Width proposals that lose either
+are discarded. Inference concurrency is preserved independently. The count
+of sequential submissions per ring may change. It is a batching parameter.
+There is no requirement that a larger top-K cost the same per parent.
+
+The resolver closes an integer bracket. It never rounds K to a multiple of
+the shard alignment. Automatic schedules can switch with K, so a closed
+bracket (`search_complete`) only describes the proposals tested.
+`global_optimum_proven` is true only on reaching the independent upper
+bound. A changed inference batch or reserve triggers fresh sizing. A
+repeated unresolved state or exhausted deadline fails explicitly.
+
+The normal search reports `maximum_beam.observed_full_layers` and
+`first_observed_layer` when a completed depth expanded K parents across all
+ranks. An early solution is valid without a full layer. The source of
+`full_step_verified` distinguishes a live observation from an explicit
+full calibration. Component estimates alone cannot set this flag. No
+smaller reference trial or throughput ratio is required.
 
 For historical comparisons, `maximum_objective="working"` distinguishes the admitted
 memory ceiling, the full-step boundary and the chosen working width.
@@ -871,7 +872,7 @@ a known forward depth, the tuner reuses the winning geometry's measurements
 and compares admitted routing variants when the remaining work can amortize
 a full cohort. The slowest rank determines layer time. Component timing alone
 does not measure owner routing. Short searches retain the admitted mode.
-Maximum-width discovery retains its chosen layout when comparing widths.
+Only an explicitly requested historical paired comparison freezes the layout.
 
 ```python
 options = NativeOptions(num_gpus=2, stream3_owner_tiled=True, stream5_shared_slot=True)

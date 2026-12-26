@@ -63,7 +63,7 @@ class NativeOptions:
     # duplicate tie breaks. Keep both opt-in for ordinal callers.
     single_frontier: bool | None = None
     final_birth_placement: bool | None = None
-    # Only for beam_width="max". Both objectives require a verified full layer.
+    # "width" resolves K only. "working" opts into the legacy paired experiment.
     maximum_objective: str = "width"
 
     def __post_init__(self):

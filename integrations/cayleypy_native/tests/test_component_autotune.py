@@ -59,7 +59,12 @@ def test_service_proposal_is_bounded_by_release_and_native_capacity():
         SHARD_CAPACITY_CANDIDATES=400000,STREAM4_BATCH_ALIGNMENT=1024)
     result=service_geometry([row]*2,plan,moves=3,
         inference={'estimate':{'median':1e-7},'parent_batch':2048})
-    assert 2<=int(result['BEAM_STREAM3_RING_SLOTS'])<=8
+    import math
+    assert int(result['BEAM_STREAM3_RING_SLOTS'])==1+math.ceil(.0005/(2048*2*1e-7))
+    row['stream3_seconds']=[.005]*5
+    longer=service_geometry([row]*2,plan,moves=3,
+        inference={'estimate':{'median':1e-7},'parent_batch':2048})
+    assert int(longer['BEAM_STREAM3_RING_SLOTS'])==1+math.ceil(.0053/(2048*2*1e-7))
     assert int(result['BEAM_STREAM4_BATCH_CANDIDATES'])%1024==0
     assert int(result['BEAM_STREAM4_BATCH_CANDIDATES'])<=plan['SHARD_CAPACITY_CANDIDATES']
 

@@ -5,7 +5,8 @@ use crate::{
     inference_admission, inference_job, profile_cache, working_capacity, Error, Result,
 };
 use beam_core::{
-    capacity::{frontier_ceiling, BeamWidth, FrontierCeiling},
+    capacity::{search_ceiling, BeamWidth, FrontierCeiling},
+    config::MaximumObjective,
     profile_policy::Hardware,
 };
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,7 @@ impl Request {
             .filter(|n| *n > 0 && *n <= 65535)
             .ok_or_else(|| Error::Message("invalid capacity cohort".into()))?
             as u32;
-        Ok(frontier_ceiling(
+        Ok(search_ceiling(
             &self.inference.graph,
             world,
             self.execution.physical_bytes,
@@ -82,10 +83,15 @@ pub fn validate(request: &Request) -> Result<()> {
         || execution.gpu_memory_bytes.len() != prepared.world as usize
         || execution.gpu_memory_bytes.contains(&0)
         || execution.frontier_ceiling == Some(0)
-        || (request.beam_width == BeamWidth::Maximum && !execution.grow)
+        || (request.beam_width == BeamWidth::Maximum
+            && (request.inference.options.calibration_full_frontier
+                || request.inference.options.maximum_objective == MaximumObjective::Working)
+            && !execution.grow)
         || (matches!(request.beam_width, BeamWidth::Exact(0)))
     {
-        return Err(Error::Message("invalid frontier calibration contract; maximum requires native natural-growth verification".into()));
+        return Err(Error::Message(
+            "invalid frontier calibration contract or unsupported full trial".into(),
+        ));
     }
     Ok(())
 }
@@ -97,11 +103,20 @@ pub fn refine_maximum(
     mut discover: impl FnMut(&Value, usize) -> Result<Value>,
 ) -> Result<(Value, Value)> {
     let mut history = vec![];
-    for round in 0..3 {
+    let mut visited = std::collections::BTreeSet::new();
+    loop {
+        let round = history.len();
         let beam = capacity["effective_beam"]
             .as_u64()
             .filter(|n| *n > 0)
             .ok_or_else(|| Error::Message("missing admitted maximum width".into()))?;
+        if !visited.insert((
+            beam,
+            previous["parent_batch"].to_string(),
+            previous["reserve_bytes"].to_string(),
+        )) {
+            return Err(Error::Message("maximum inference/admission cycle".into()));
+        }
         let measured = tune(beam, round)?;
         if measured["signature"]["requested_beam_width"].as_u64() != Some(beam) {
             return Err(Error::Message(
@@ -132,9 +147,6 @@ pub fn refine_maximum(
         }
         previous = calibration;
     }
-    Err(Error::Message(
-        "maximum frontier/inference calibration did not converge".into(),
-    ))
 }
 pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
     validate(request)?;
@@ -177,28 +189,26 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
             } else {
                 Value::Null
             };
-            (
-                initial_width,
-                owner.admit_fixed(initial_width, &initial)?,
-                capacity,
-            )
+            (initial_width, initial, capacity)
         };
+        // No geometry from sizing may override an ordinary integer request.
+        let inference = owner.admit_fixed(beam, &inference)?;
+        let options = &request.inference.options;
+        let paired = maximum && options.maximum_objective == MaximumObjective::Working;
+        if maximum {
+            capacity["maximum_objective"] = json!(options.maximum_objective);
+        }
         artifacts::atomic_json(&owner.root.join("capacity.json"), &capacity)?;
         let mut environment = owner.environment(&inference)?;
-        if maximum {
-            environment.extend(serde_json::from_value::<crate::calibration::Environment>(
-                capacity["profile"].clone(),
-            )?);
-        }
-        let mut pipeline = owner.downstream(beam, &inference, &environment, maximum)?;
+        let mut pipeline = owner.downstream(beam, &inference, &environment, paired)?;
         let mut width = beam;
         let mut working = Value::Null;
-        if maximum {
+        if maximum && (paired || options.calibration_full_frontier) {
             working_capacity::require_full_step(beam, owner.world, &pipeline)?;
             capacity["full_step_boundary_beam"] = json!(beam);
             capacity["full_step_verified"] = json!(true);
-            let objective = request.inference.options.maximum_objective;
-            capacity["maximum_objective"] = json!(objective);
+            let objective = options.maximum_objective;
+            capacity["full_step_source"] = json!("explicit_calibration");
             capacity["capacity_scope"] = json!("full-step verified; selection pending");
             artifacts::atomic_json(&owner.root.join("capacity.json"), &capacity)?;
             let selection = working_capacity::select(
@@ -217,6 +227,7 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
             capacity["effective_beam"] = json!(width);
             capacity["capacity_scope"] = working["scope"].clone();
             capacity["working_capacity"] = working.clone();
+            artifacts::atomic_json(&owner.root.join("capacity.json"), &capacity)?;
         }
         environment.extend(serde_json::from_value::<crate::calibration::Environment>(
             pipeline["environment"].clone(),

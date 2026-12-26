@@ -5,20 +5,13 @@ from multigpubeamsearch.options import NativeOptions
 from multigpubeamsearch.working_capacity import maximum_options, assess_efficiency, require_full_step
 
 
-def test_maximum_requires_full_frontier_without_mutating_fixed_width_options():
-    options=NativeOptions()
-    assert maximum_options(options).calibration_full_frontier is True
-    assert options.calibration_full_frontier is False
+def test_width_resolution_preserves_exact_options_and_ownership():
     from multigpubeamsearch.options import owner_environment
-    from multigpubeamsearch.owner_calibration import alternatives
-    selected = maximum_options(options)
-    assert owner_environment(options, 2) == {}
-    assert owner_environment(selected, 1) == {}
-    active = owner_environment(selected, 2)
-    assert active == {"BEAM_STREAM5_SHARED_SLOT": "1"}
-    assert alternatives(selected, active) == {}
-    pinned = NativeOptions(stream3_owner_tiled=True, stream5_shared_slot=False)
-    assert owner_environment(maximum_options(pinned), 2) == {"BEAM_STREAM3_OWNER_TILED": "1"}
+    for options in (NativeOptions(), NativeOptions(stream3_owner_tiled=True, stream5_shared_slot=False),
+                    NativeOptions(single_frontier=True), NativeOptions(calibration_full_frontier=True)):
+        assert maximum_options(options) is options
+    experiment = maximum_options(NativeOptions(maximum_objective="working"))
+    assert experiment.calibration_full_frontier and owner_environment(experiment, 2) == {}
 
 
 def test_large_frontier_verification_is_budgeted_before_full_benchmark():
@@ -54,11 +47,11 @@ def test_efficiency_distinguishes_missing_reference_and_throughput_collapse():
     assert slow['tested_beam']==4096  # no silent execution-width change
 
 
-def test_backend_applies_maximum_verification_policy(tmp_path,monkeypatch):
+def test_backend_keeps_ordinary_options_for_automatic_width(tmp_path,monkeypatch):
     from multigpubeamsearch import backend
     class Prepared(Exception):pass
     def prepare(contract,model,options,*args,**kwargs):
-        assert options.calibration_full_frontier
+        assert not options.calibration_full_frontier and options.stream5_shared_slot is None
         raise Prepared
     monkeypatch.setattr(backend,'prepare_runtime',prepare)
     monkeypatch.setattr(backend,'validate_touch_bfs_contract',lambda *a:1)
@@ -109,8 +102,8 @@ def test_working_selection_reduces_only_max_candidate_after_measured_collapse(tm
     assert evidence['near_linear'] and len(evidence['comparisons'])==2
 
 
-@pytest.mark.parametrize("objective", ["working", "width"])
-def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path, monkeypatch, objective):
+@pytest.mark.parametrize("objective,full_trial", [("working", True), ("width", True), ("width", False)])
+def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path, monkeypatch, objective, full_trial):
     """Exercise the adapter's forecast and terminal recording on different K."""
     from multigpubeamsearch import backend, build, autotune, maximum_beam, working_capacity
     from multigpubeamsearch import pipeline_autotune, inference_admission
@@ -120,7 +113,7 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     graph = CayleyGraph(PermutationGroups.lrx(5), device="cpu", random_seed=42)
     contract = GraphContract.from_graph(graph, [1, 0, 2, 3, 4])
     request = {"maximum_objective": objective} if objective == "working" else {}
-    options = NativeOptions(cache_dir=tmp_path, calibration_full_frontier=True, report_calibration=False,
+    options = NativeOptions(cache_dir=tmp_path, calibration_full_frontier=full_trial, report_calibration=False,
                             calibration_max_batch=48, **request)
     assert options.maximum_objective == objective
     model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
@@ -145,11 +138,15 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     def discovery(*args, deadline, **kw):
         deadlines.append(deadline)
         clock[0] += options.calibration_pipeline_seconds / 3
-        return dict(effective_beam=32, profile={"BEAM_B_MICRO":"4"})
+        return dict(effective_beam=32, profile={"BEAM_SHARD_COUNT":"99"})
     monkeypatch.setattr(maximum_beam, "discover_capacity", discovery)
     monkeypatch.setattr(maximum_beam, "refine_maximum", lambda cap, cal, **kw: (cap, cal))
-    monkeypatch.setattr(inference_admission, "admit_inference",
-                        lambda *a, **kw: (a[-1], SimpleNamespace(close=lambda: None)))
+    admissions = []
+    def integer_admission(*args, **kw):
+        assert "BEAM_SHARD_COUNT" not in args[7]
+        admissions.append(args[5])
+        return args[-1], SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(inference_admission, "admit_inference", integer_admission)
     def measured(width):
         return dict(full(width, .01), environment={"BEAM_B_MICRO":"4", "BEAM_ENSEMBLE_INFERENCE_MICRO":"4"})
     prior = []
@@ -159,7 +156,11 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
             assert kw['reference_reserve'] == pytest.approx(6 * 16 * .001 if objective == 'working' else 0.)
             clock[0] += options.calibration_pipeline_seconds / 3
         prior.append((args[5], prior_work.completed, prior_work.full_layers))
-        return measured(args[5])
+        assert kw["planning_session"] is not None
+        row = measured(args[5])
+        if not full_trial:
+            row.update(phase="component_calibrated",pipeline_verified=False)
+        return row
     monkeypatch.setattr(pipeline_autotune, "tune_downstream", tune)
     def reference(*args, deadline):
         assert objective == 'working', "Width request should not buy a half-width trial"
@@ -184,8 +185,16 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     assert cap['maximum_objective'] == objective
     assert cap['full_step_verified'] and cap['full_step_boundary_beam'] == 32
     assert cap['effective_beam'] == (16 if working else 32)
-    assert cap['working_capacity']['efficiency_verified'] is working
-    assert bool(cap['working_capacity']['comparisons']) is working
+    assert admissions == [32, 32, 16]
+    if full_trial:
+        assert cap['working_capacity']['efficiency_verified'] is working
+        assert bool(cap['working_capacity']['comparisons']) is working
+        assert cap['full_step_source'] == 'explicit_calibration'
+    else:
+        assert cap['working_capacity'] is None
+        assert cap['full_step_source'] == 'live_search'
+        assert cap['first_observed_layer'] == dict(depth=4, parents=32, seconds=1.)
+        assert cap['observed_full_layers'] == 2
     assert ('working_reference_forecast' in cap) is working
     assert deadlines == [100. + options.calibration_pipeline_seconds] * (4 if working else 2)
     assert bootstrap == [options.calibration_max_batch, 32, 16]
@@ -283,3 +292,34 @@ def test_planner_startup_cannot_renew_the_pipeline_deadline(tmp_path, monkeypatc
     with pytest.raises(NativeBackendError, match='during planning startup'):
         tune.tune_downstream(None, None, runtime, NativeOptions(calibration_pipeline_seconds=7.),
                              [0], 64, tmp_path, {}, 'runner', {})
+
+
+def test_sizing_rejects_queue_and_lane_cuts_without_pinning_a_geometry():
+    from multigpubeamsearch.maximum_beam import size_regular
+    from multigpubeamsearch.working_capacity import record_width_observation
+    from multigpubeamsearch.beam_capacity import CapacityRejected
+    def admit(k, env):
+        assert not env
+        if k > 81:
+            raise CapacityRejected("native memory")
+        return [dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=k, WORLD_SIZE=2, LOCAL_RANK=r, B_MICRO=3,
+                SHARD_COUNT=5, BEAM_WIDTH_ALIGNMENT=160, STREAM4_BATCH_ALIGNMENT=16,
+                STREAM4_ACTIVE_SORT_SLOTS=2 if k>63 else 3, preferred_sort_slots=3,
+                preferred_ring_count=7, RING_COUNT=6 if k>43 else 7,
+                STREAM3_RING_SLOTS=3, STREAM1_CONCURRENCY=2, preferred_staging_slots=5,
+                estimated_required_device_bytes=k, gpu_budget_bytes=81) for r in range(2)]
+    cap=size_regular(200,admit=admit,deadline=float('inf'))
+    assert cap['effective_beam']==43 and cap['upper_rejected_beam']==44
+    assert cap['search_complete'] and not cap['global_optimum_proven']
+    record_width_observation(cap,[])
+    assert not cap['full_step_verified'] and cap['observed_full_layers']==0
+    with pytest.raises(RuntimeError,match='worker failure'):
+        size_regular(200,admit=lambda *_: (_ for _ in ()).throw(RuntimeError('worker failure')),
+                     deadline=float('inf'))
+
+
+def test_coupled_orbits_bound_counts_repeated_labels_and_fixed_coordinates():
+    from multigpubeamsearch.maximum_beam import orbit_bound
+    contract=SimpleNamespace(state_len=6, start=(4,4,1,7,9,7),
+        generators=((1,2,0,4,3,5),))
+    assert orbit_bound(contract)==(6,[3,2,1])

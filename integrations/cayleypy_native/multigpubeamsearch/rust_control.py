@@ -544,6 +544,10 @@ def calibrate_frontier(contract, model, runtime, options, devices, beam_width,
         physical_bytes=runtime.build_metadata['shape']['storage_len'], puzzle_id=0,
         grow=runtime.build_metadata.get('frontier_calibration_protocol') == 'natural-growth-v1',
         fixtures=[], cwd=str(Path.cwd()), gpu_memory_bytes=[p.total_memory for p in hardware])
+    if contract is not None and (beam_width == "max" or options.calibration_discover_capacity):
+        from .maximum_beam import orbit_bound
+        bound, _ = orbit_bound(contract)
+        execution["frontier_ceiling"] = min(bound, (1 << 64) - 1)
     try:
         result = json.loads(extension().FrontierCalibration(json.dumps(dict(
             beam_width=beam_width, inference=inference, execution=execution))).run())
