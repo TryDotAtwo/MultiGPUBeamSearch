@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace beam;
@@ -46,7 +47,8 @@ Generator swap23_generator() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool use_changes = argc == 2 && std::string(argv[1]) == "--changes";
     std::filesystem::create_directories("test_results");
     std::ofstream report("test_results/stream2_cuda_tests_2026-05-20.md");
     report << "# Stream2 CUDA Tests 2026-05-20\n\n";
@@ -125,6 +127,18 @@ int main() {
     solved.solved_depth_list = d_solved_depth;
     solved.solved_result_capacity = 4;
     solved.solved_suffix_list = d_solved_suffix;
+    std::uint32_t *changes = nullptr;
+    auto bind = [&](const std::vector<std::uint8_t>& moves) {
+        if (!use_changes) return;
+        auto table = stream2_changes(moves.data());
+        if (changes) BEAM_CUDA_CHECK(cudaFree(changes));
+        BEAM_CUDA_CHECK(cudaMalloc(&changes, table.size() * sizeof(*changes)));
+        BEAM_CUDA_CHECK(cudaMemcpy(changes, table.data(), table.size() * sizeof(*changes),
+                                   cudaMemcpyHostToDevice));
+        solved.changes = changes;
+        solved.central_hash = hash_state(central, zobrist);
+    };
+    bind(flat_generators);
 
     stream2_hash_goal_cuda(
         d_frontier,
@@ -164,6 +178,47 @@ int main() {
     require(solved_suffix == 0U, "stream2 direct suffix id failed");
     report << "- hash_matches_cpu=pass\n";
     report << "- goal_sets_flags=pass\n";
+    for (std::size_t m = 0; m < MOVE_COUNT; ++m) {
+        require(hashes[m] == hash_state(apply_move(start, generators[m]), zobrist),
+                "wrong hash or candidate order");
+    }
+    if (use_changes) {
+        // Nonzero captured job, nonidentity logical index, deliberately equal
+        // table terms. Only the actual solved permutation can publish.
+        const std::uint32_t slots[]{0, 1};
+        const std::uint64_t bases[]{0, 1};
+        const std::uint32_t mapping[]{1, 0};
+        std::uint32_t *counts = nullptr, *map = nullptr;
+        std::uint64_t* offsets = nullptr;
+        Hash128* ring = nullptr;
+        BEAM_CUDA_CHECK(cudaMalloc(&counts, sizeof(slots)));
+        BEAM_CUDA_CHECK(cudaMalloc(&map, sizeof(mapping)));
+        BEAM_CUDA_CHECK(cudaMalloc(&offsets, sizeof(bases)));
+        BEAM_CUDA_CHECK(cudaMalloc(&ring, 2 * MOVE_COUNT * sizeof(Hash128)));
+        BEAM_CUDA_CHECK(cudaMemcpy(counts, slots, sizeof(slots), cudaMemcpyHostToDevice));
+        BEAM_CUDA_CHECK(cudaMemcpy(map, mapping, sizeof(mapping), cudaMemcpyHostToDevice));
+        BEAM_CUDA_CHECK(cudaMemcpy(offsets, bases, sizeof(bases), cudaMemcpyHostToDevice));
+        BEAM_CUDA_CHECK(cudaMemset(ring, 0xff, 2 * MOVE_COUNT * sizeof(Hash128)));
+        BEAM_CUDA_CHECK(cudaMemset(d_zobrist, 0, flat_zobrist.size() * sizeof(Hash128)));
+        BEAM_CUDA_CHECK(cudaMemset(d_flags, 0, sizeof(flags)));
+        solved.central_hash = Hash128{};
+        stream2_hash_goal_graph_job_cuda(d_frontier, offsets, counts, counts + 1, d_generators,
+            d_central, d_zobrist, ring, 1, 9, 0, solved, nullptr, map);
+        BEAM_CUDA_CHECK(cudaGetLastError());
+        BEAM_CUDA_CHECK(cudaMemcpy(flags, d_flags, sizeof(flags), cudaMemcpyDeviceToHost));
+        BEAM_CUDA_CHECK(cudaMemcpy(&solved_meta, d_solved_meta, sizeof(solved_meta), cudaMemcpyDeviceToHost));
+        require(flags[2] == 1 && flags[3] == 0 && solved_meta.parent_idx == 1 &&
+                unpack_move(solved_meta.route_packed) == 1, "goal mismatch on equal hashes");
+        std::vector<Hash128> hits(2 * MOVE_COUNT);
+        BEAM_CUDA_CHECK(cudaMemcpy(hits.data(), ring, hits.size() * sizeof(Hash128), cudaMemcpyDeviceToHost));
+        for (std::size_t i = 0; i < MOVE_COUNT; ++i) {
+            require(hits[i] == Hash128{~0ULL,~0ULL} && hits[MOVE_COUNT+i] == Hash128{},
+                    "incorrect job hash offset");
+        }
+        BEAM_CUDA_CHECK(cudaMemcpy(d_zobrist, flat_zobrist.data(), flat_zobrist.size() * sizeof(Hash128),
+                                   cudaMemcpyHostToDevice));
+        cudaFree(counts); cudaFree(map); cudaFree(offsets); cudaFree(ring);
+    }
 
     BEAM_CUDA_CHECK(cudaMemset(d_flags, 0, 4 * sizeof(std::uint32_t)));
     std::vector<Generator> identity_generators(MOVE_COUNT, swap01_generator());
@@ -180,6 +235,7 @@ int main() {
         flat_identity_generators.size(),
         cudaMemcpyHostToDevice));
 
+    bind(flat_identity_generators);
     const Hash128 neighborhood_hash = hash_state(start, zobrist);
     constexpr std::uint32_t bucket_count = 4;
     std::vector<std::uint32_t> neighborhood_fingerprints(
@@ -264,6 +320,7 @@ int main() {
     BEAM_CUDA_CHECK(cudaMemset(d_flags, 0, 4 * sizeof(std::uint32_t)));
     BEAM_CUDA_CHECK(cudaMemset(d_solved_suffix, 0, 4 * sizeof(std::uint32_t)));
 
+    bind(flat_k2_generators);
     const Hash128 central_hash = hash_state(central, zobrist);
     std::fill(neighborhood_fingerprints.begin(), neighborhood_fingerprints.end(), 0U);
     std::fill(neighborhood_hashes.begin(), neighborhood_hashes.end(), Hash128{});
@@ -379,6 +436,7 @@ int main() {
     cudaFree(d_neighborhood_hashes);
     cudaFree(d_frontier);
     cudaFree(d_central);
+    if (changes) cudaFree(changes);
     cudaFree(d_generators);
     cudaFree(d_zobrist);
     cudaFree(d_hash_ring);
