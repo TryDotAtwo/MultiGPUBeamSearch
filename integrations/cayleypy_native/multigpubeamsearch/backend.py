@@ -715,11 +715,17 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if options.report_calibration:
             print(f"[MultiGPUBeamSearch] largest admitted frontier {beam_width:,}; "
                 f"capacity search {capacity['wall_seconds']:.2f}s; full-step verification pending",flush=True)
+    work = None
     if calibrate:
         from .pipeline_autotune import tune_downstream
+        if (getattr(options, "calibration_full_frontier", False)
+                and runtime.build_metadata.get("component_calibration_protocol") == "exact-capacity-v1"):
+            from .forward_work import workload
+            work = workload(contract, model, runtime, options, devices, beam_width, forward_depth_limit, env)
+        prior = {"prior_work": work.read()} if work is not None else {}
         if maximum_requested:
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit)
+                run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit, **prior)
         else:
             from .inference_admission import admit_inference
             calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
@@ -727,7 +733,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             try:
                 downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                     run_dir,env,runner,calibration,planning_session=planning_session,
-                    forward_depth_limit=forward_depth_limit)
+                    forward_depth_limit=forward_depth_limit, **prior)
             finally:
                 planning_session.close()
             microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
@@ -842,8 +848,9 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         path, effective, terminal_metadata = resident_session.terminal_result(log, contract, max_steps=max_steps)
     if calibrate and effective is not None:
         from .runtime_report import observed_depths
+        exposure = {}
         reports=observed_depths(log.read_text(errors='replace'),len(devices),effective,
-            calibration['estimate']['median'])
+            calibration['estimate']['median'], exposure=exposure, solved=path is not None)
         runtime.profile['observed_saturated_depths']=reports
         if reports and options.report_calibration:
             row=reports[0]
@@ -868,5 +875,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     max_collected_solutions=options.max_collected_solutions)
     outcome = NativeOutcome(path, elapsed, effective, run_dir, metadata)
     _persist_native_outcome(run_dir, outcome)
+    if work is not None and effective == beam_width and exposure.get("complete"):
+        from .bayesian_selector import full_step_limit
+        work.record(len(reports), full_step_limit(effective, contract.move_count, forward_depth_limit))
     return outcome
 

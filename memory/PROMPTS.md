@@ -1,3 +1,5 @@
+2026-12-26: Ivan requires expected remaining work in Bayesian decisions, an explicit basis for thresholds and priors, and specialization on the current workload. Apply that to the ordinary beam selector and distinguish memory evidence from timing decisions.
+
 2026-12-26: Ivan requires public GitHub and Hugging Face repositories for this project. Migrate and verify existing work first. Use only remote services with no operations or transfers through his computer. Preserve confidential and third-party material outside public repositories.
 
 2026-12-26: Ivan authorized parallel development and testing of substantial pipeline improvements on dual RTX 3060 Vast hosts. Total cap for this task is USD 30 across all hosts.

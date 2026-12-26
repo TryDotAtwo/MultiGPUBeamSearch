@@ -1,3 +1,9 @@
+## 2026-12-26 - Charge optional pilots to expected useful work
+
+- Replace maximum-depth purchases with a conditional forecast from completed matching public requests. A cold request with no exposure observations keeps its measured reference. Record only completed full inputs on all ranks after terminal validation. Treat solver early exits separately from missing logs.
+- Price geometry and routing comparisons using one warmup, observed cohort length, launch overhead and the observed timing band. Keep an optimistic depth bound for diagnostics. Remove the implicit 2 percent switching hurdle in Python and Rust and the corresponding component-only 5 percent hurdle. A separated interval remains required.
+- Exercise the public adapter on two consecutive searches with a short or long earlier request, uncertainty masking, and both Rust inference selectors.
+
 ## 2026-12-26 - Record real dual-GPU transport and frontier comparisons
 
 - Added the 2,097,152-wide ordered state comparison, matched logical byte counts and timings, and the two natural full-layer capacity results with compact transport. Separate the measurement of asymmetric threshold admission from tests of ordered equality.

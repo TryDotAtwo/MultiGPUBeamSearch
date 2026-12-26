@@ -24,11 +24,15 @@ def test_noisy_baseline_cannot_accept_throttled_fallback():
         module.select_inference(samples,baseline='256')
 
 
-def test_stable_reference_still_requires_material_gain():
+def test_separated_one_percent_gain_and_no_switch_on_overlap():
     from multigpubeamsearch.calibration_stats import Measurement
     samples=[Measurement(name,100,(value,),True,True)
              for name,value in (('256',1.),('8192',.99)) for _ in range(7)]
     chosen,_=module.select_inference(samples,baseline='256')
+    assert chosen.profile=='8192'
+    noisy=[Measurement(name,100,(value,),True,True) for name in ('256','8192')
+           for value in (1.,.99,1.,1.01,1.)]
+    chosen,_=module.select_inference(noisy,baseline='256')
     assert chosen.profile=='256'
 
 

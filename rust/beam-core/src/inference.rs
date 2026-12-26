@@ -300,7 +300,7 @@ fn compatible_select(
             .then_with(|| left.profile.cmp(&right.profile))
     });
     for candidate in valid {
-        if candidate.high < chosen.low * (1.0 - 0.02) {
+        if candidate.high < chosen.low {
             chosen = candidate;
             break;
         }
@@ -395,7 +395,7 @@ pub fn select_inference(
     };
     // Preserve the existing microbatch-selection threshold. Kernel promotion is
     // the separate paired full-step 5% / memory gate, never this component test.
-    let (winner, other) = select(samples, &baseline, 0.02)?;
+    let (winner, other) = select(samples, &baseline, 0.0)?;
     rejected.extend(other);
     Ok((winner, rejected))
 }

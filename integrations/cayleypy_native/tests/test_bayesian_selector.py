@@ -6,6 +6,7 @@ import pytest
 
 from multigpubeamsearch.bayesian_selector import FullStepSelector, full_step_limit
 from multigpubeamsearch.calibration_stats import Measurement
+from multigpubeamsearch.forward_work import WorkHistory
 
 
 def test_condition_once_on_accepted_slowest_rank_and_charge_all_launches():
@@ -15,7 +16,7 @@ def test_condition_once_on_accepted_slowest_rank_and_charge_all_launches():
     def cohort(name, slow, throttled=False):
         return [Measurement(name, 16, (.1, slow), True, True, throttled)] * 5
 
-    selector = FullStepSelector(16, 3, 200)
+    selector = FullStepSelector(16, 3, 200, history=WorkHistory(1, 1, 190))
     assert selector.limit == 197
     assert full_step_limit(3_000_000_000, 1, 200) == 0
     samples = cohort("baseline", 1.)
@@ -43,8 +44,9 @@ def test_condition_once_on_accepted_slowest_rank_and_charge_all_launches():
     assert selector.trace["stop_reason"] == "time_budget"
 
 
-@pytest.mark.parametrize("steps,expected", [(5, [1024]), (132, [1024, 2048])])
-def test_public_search_prices_probes_and_applies_measured_environment(monkeypatch, tmp_path, steps, expected):
+@pytest.mark.parametrize("steps,previously_full,expected", [
+    (5, False, [1024]), (132, False, [1024]), (132, True, [1024, 2048])])
+def test_public_search_prices_probes_and_applies_measured_environment(monkeypatch, tmp_path, steps, previously_full, expected):
     from cayleypy import CayleyGraph, PermutationGroups
     from multigpubeamsearch import (NativeOptions, adaptive_profiles, autotune, backend,
         beam_search, bootstrap, build, component_autotune, dispatch, inference_admission,
@@ -97,25 +99,45 @@ def test_public_search_prices_probes_and_applies_measured_environment(monkeypatc
                 estimate=dict(service_work_seconds=work, downstream_service_work_seconds=work-.1)))
         return dict(tested=rows, requested_beam_effective=16)
 
+    calls = []
+
     def run(command, *, env, log_path, **kw):
         assert command[2:4] == [str(steps-2), "16"]
-        assert int(env[batch_key]) == expected[-1]
-        log_path.write_text("GLOBAL_BEAM_WIDTH_EFFECTIVE=16\n"
-            "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m2\n")
+        assert int(env[batch_key]) == (expected[-1] if calls else 1024)
+        long = previously_full and not calls
+        timing = "".join(f"runtime_depth_start={d} frontier_size={min(3**d,16)}\n"
+                         f"runtime_depth_done={d} depth_sec=1.0\n"
+                         for d in range(steps-2)) if long else "runtime_depth_start=0 frontier_size=1\n"
+        terminal = ("puzzle_solved=0 puzzle_id=0 seconds=130 solution_length=-1 solution=\n"
+                    if long else "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m2\n")
+        log_path.write_text("GLOBAL_BEAM_WIDTH_EFFECTIVE=16\n" + timing + terminal)
+        calls.append(True)
         return .1
 
     monkeypatch.setattr(pipeline_autotune, "NativePipelineProbe", Probe)
     monkeypatch.setattr(component_autotune, "tune_components", components)
     monkeypatch.setattr(backend, "run_process", run)
-    result = beam_search(graph, backend="native", start_state=[1, 0, 2, 3, 4],
-        native_options=NativeOptions(cache_dir=tmp_path, calibration_full_frontier=True,
-                                     report_calibration=False, touch_bfs_radius=2),
-        beam_width=16, max_steps=steps, return_path=True)
+
+    def search():
+        return beam_search(graph, backend="native", start_state=[1, 0, 2, 3, 4],
+            native_options=NativeOptions(cache_dir=tmp_path, calibration_full_frontier=True,
+                                         report_calibration=False, touch_bfs_radius=2),
+            beam_width=16, max_steps=steps, return_path=True)
+
+    cold = search().native_metadata["profile"]["pipeline_calibration"]["adaptive_search"]["selector"]
+    assert launched == [1024] and cold["prior_calls"] == 0
+    if steps > 5:
+        assert cold["expected_full_steps"] is None and cold["stop_reason"] == "unknown_remaining_work"
+        assert cold["decisions"][0]["candidates"][0]["net_seconds_at_limit"] > 0
+    launched.clear()
+    result = search()
     assert result.path == [2] and result.native_metadata["replay_valid"]
     assert launched == expected
     receipt = result.native_metadata["profile"]["pipeline_calibration"]
     trace = receipt["adaptive_search"]["selector"]
     assert trace["full_step_limit"] == steps - 2 - 3
+    assert trace["prior_calls"] == 1
+    assert trace["expected_full_steps"] == (127 * .75 if previously_full else 0)
     assert receipt["full_grid_complete"] == (len(expected) == 2)
     if len(expected) == 1:
         assert trace["stop_reason"] == "no_profitable_probe"
@@ -149,3 +171,22 @@ def test_reference_update_keeps_phase_changes_and_does_not_clip_far_ratios():
     with pytest.raises(ValueError, match="workload"):
         selector.observe(row("wrong", .9), samples("wrong", .7, 31), wall=9.)
     assert selector.counts == [1, 1, 1]
+
+
+def test_exposure_can_reverse_purchase_and_noise_can_hide_a_true_gain():
+    def estimate(work):
+        return {"estimate": {"service_work_seconds": work}}
+
+    control = dict(estimate(1.), name="baseline")
+    proposal = dict(estimate(.5), name="challenger")
+    samples = [Measurement("baseline", 16, (1.,), True, True)] * 5
+    short = FullStepSelector(16, 3, 200, history=WorkHistory(2, 1, 10))
+    short.observe(control, samples, 6.)
+    assert not list(short.optional([proposal], samples, time.monotonic() + 100.))
+    price = short.trace["decisions"][0]["candidates"][0]
+    assert short.expected == 5 and price["net_seconds_at_limit"] > 0 > price["net_expected_seconds"]
+    noisy = [Measurement("baseline", 16, (t,), True, True) for t in (.93, .98, 1., 1.02, 1.07)]
+    long = FullStepSelector(16, 3, 10000, history=WorkHistory(2, 2, 12000))
+    long.observe(control, noisy, 6.)
+    assert not list(long.optional([dict(estimate(.96), name="small")], noisy, time.monotonic() + 100.))
+    assert long.trace["decisions"][0]["candidates"][0]["separated_mass"] == 0

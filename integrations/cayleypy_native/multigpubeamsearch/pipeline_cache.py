@@ -103,7 +103,7 @@ def _valid_receipt_python(data,identity):
                 names=set(measured)
             if {r.profile for r in samples}!=names:return False
             if any(r.parents!=data['requested_beam_effective'] or len(r.seconds_by_rank)!=world for r in samples):return False
-            winner,_=select(samples,baseline='baseline',min_improvement=.02)
+            winner,_=select(samples,baseline='baseline')
             if winner.profile!=data['selection'] or winner.__dict__!=data['estimate']:return False
             if data['measurements']!=[r for r in data['full_comparison_measurements'] if r['profile']==winner.profile]:return False
         return True

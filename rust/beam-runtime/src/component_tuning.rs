@@ -286,7 +286,7 @@ fn run(
             Err(error) => return Err(error),
         }
     }
-    let (winner, mut rejections) = select(&samples, "baseline", 0.05)?;
+    let (winner, mut rejections) = select(&samples, "baseline", 0.0)?;
     for trial in &tested {
         if let Some(reason) = &trial.rejected {
             rejections.insert(trial.name.clone(), reason.clone());

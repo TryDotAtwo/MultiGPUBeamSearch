@@ -193,7 +193,7 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
             'estimate':retry_estimate.__dict__}
         baseline_result['baseline_retry']=baseline_retry
         samples=[row for row in samples if row.profile!='baseline']+retry_samples
-    winner,rejected=select(samples,baseline='baseline',min_improvement=.05)
+    winner,rejected=select(samples,baseline='baseline')
     best=next(r for r in valid if r['name']==winner.profile)
     return {'phase':'component_calibrated','environment':best['environment'],
             'requested_beam_effective':plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],

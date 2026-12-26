@@ -3,7 +3,7 @@ import math
 import re
 
 
-def observed_depths(text,world,effective_beam,seconds_per_global_parent):
+def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, exposure=None, solved=False):
     rank=0;starts={};done={}
     for line in text.splitlines():
         marker=re.fullmatch(r'\[rank (\d+) stdout.log\]',line)
@@ -32,4 +32,15 @@ def observed_depths(text,world,effective_beam,seconds_per_global_parent):
         reports.append({'depth':depth,'parents':parents,'full_step_seconds':full,
             'stream1_reference_seconds':reference,'throughput_loss_fraction':1-reference/full,
             'measurement_scope':'observed full depth versus normalized inference curve; not matched frontier inference'})
+    if exposure is not None:
+        # Terminal parsing succeeded. Early solution detection can stop after
+        # expansion and before publication, so that last step earns no credit.
+        levels = {d for d, _ in starts}
+        complete = bool(levels) and min(levels) == 0 and max(levels) + 1 == len(levels)
+        if complete:
+            expected = {(d, r) for d in levels for r in range(world)}
+            without_tail = expected - {(max(levels), r) for r in range(world)}
+            complete = (starts.keys() == expected and
+                        (done.keys() == expected or (solved and done.keys() == without_tail)))
+        exposure["complete"] = complete
     return reports

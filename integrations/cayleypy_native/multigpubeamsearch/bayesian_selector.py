@@ -4,10 +4,11 @@ from __future__ import annotations
 from math import exp, fsum, isfinite, log
 import time
 
-from .calibration_stats import MIN_IMPROVEMENT, estimate, select
+from .calibration_stats import estimate, select
+from .forward_work import WorkHistory
 
 
-POLICY = "bayesian-full-step-v2"
+POLICY = "bayesian-full-step-v3"
 _DIRECTIONS = (-1, 0, 1)  # reversed, unresolved, aligned with service work
 # Multinomial Jeffreys reference measure. A *cohort*, never an individual
 # rank or depth in that cohort, supplies one categorical observation.
@@ -39,13 +40,23 @@ class FullStepSelector:
     or a probability that a particular unmeasured runner will win.
     """
 
-    def __init__(self, width, moves, depth):
+    def __init__(self, width, moves, depth, *, history=None):
         self.width = width
+        self.moves, self.depth = moves, depth
         self.limit = full_step_limit(width, moves, depth)
+        evidence = history or WorkHistory()
+        try:
+            self.expected = evidence.forecast(self.limit)
+        except ValueError:
+            evidence = WorkHistory()
+            self.expected = evidence.forecast(self.limit)
+        self.history = evidence
         self.counts = [0, 0, 0]
         self.effects = []
         self.overhead = 0.
         self.trace = dict(policy=POLICY, full_step_limit=self.limit,
+                          expected_full_steps=self.expected, prior_calls=evidence.completed,
+                          prior_positive_calls=evidence.positive, prior_full_steps=evidence.full_layers,
                           directions=_DIRECTIONS, prior=self.weights,
                           observations=[], decisions=[])
 
@@ -80,19 +91,20 @@ class FullStepSelector:
                 raise ValueError("full-step repeat count changed")
             x = _proxy(row) - self.anchor
             if x:
-                faster = timing.high < self.reference.low * (1 - MIN_IMPROVEMENT)
-                slower = self.reference.high < timing.low * (1 - MIN_IMPROVEMENT)
+                faster = timing.high < self.reference.low
+                slower = self.reference.high < timing.low
                 direction = (int(slower) - int(faster)) * (1 if x > 0 else -1)
                 self.counts[direction + 1] += 1
                 # Keep the observed effect size instead of fitting an arbitrary
                 # time spread or projecting a tiny service difference to infinity.
                 self.effects.append((direction, abs(log(seconds) - log(self.seconds))))
         self.overhead = max(self.overhead, wall - launches * seconds)
+        self.high_ratio = max(getattr(self, "high_ratio", 1.), timing.high / timing.median)
         self.trace["observations"].append(dict(name=name, seconds=seconds,
             wall_seconds=wall, observed_direction=direction, launches=launches,
             posterior=self.weights))
 
-    def _price(self, row, best, remaining):
+    def _price(self, row, incumbent, remaining):
         x = _proxy(row) - self.anchor
         sign = (x > 0) - (x < 0)
         # Before observations, compare proportional service, overlap, and
@@ -101,19 +113,47 @@ class FullStepSelector:
         scenarios = [(_HALF, direction * x) for direction in _DIRECTIONS]
         scenarios += [(1., direction * sign * size) for direction, size in self.effects]
         total = fsum(p for p, _ in scenarios)
-        upper_log = log(self.seconds) + max(y for _, y in scenarios)
+        return self.price_scenarios(row["name"], incumbent, remaining,
+                                    [(p / total, y) for p, y in scenarios], self.seconds)
+
+    def price_scenarios(self, name, incumbent, remaining, scenarios, anchor):
+        """Pool outcomes by the observation that permits switching.
+
+        Predicted timing bands reuse the widest relative upper half-band seen
+        on this request. Only trials whose projected interval clears the
+        incumbent's lower endpoint earn credit, at the gap between endpoints.
+        The measured selector decides again after the real cohort arrives.
+        """
+        upper_log = log(anchor) + max(y for _, y in scenarios) + log(self.high_ratio)
         if remaining <= self.overhead or upper_log > log(remaining - self.overhead) - log(self.launches):
-            return dict(name=row["name"], fits=False, net_seconds_at_limit=None,
-                        reason="largest_scenario_exceeds_remaining_time")
-        times = [(p / total, exp(log(self.seconds) + y)) for p, y in scenarios]
-        saving = fsum(p * (best - t) for p, t in times if t < (1 - MIN_IMPROVEMENT) * best)
+            return dict(name=name, fits=False, net_seconds_at_limit=None,
+                        net_expected_seconds=None, reason="largest_scenario_exceeds_remaining_time")
+        times = [(p, exp(log(anchor) + y)) for p, y in scenarios]
+        low = incumbent.low * self.width
+        eligible = [(p, low - t * self.high_ratio) for p, t in times if t * self.high_ratio < low]
+        probability = fsum(p for p, _ in eligible)
+        saving = fsum(p * gap for p, gap in eligible)
         cost = self.overhead + self.launches * fsum(p * t for p, t in times)
-        upper = self.overhead + self.launches * max(t for _, t in times)
-        return dict(name=row["name"], expected_probe_seconds=cost,
-                    max_scenario_seconds=upper, fits=upper <= remaining,
-                    expected_saving_per_step=saving,
+        upper = self.overhead + self.launches * max(t for _, t in times) * self.high_ratio
+        net = None if self.expected is None else self.expected * saving - cost
+        return dict(name=name, expected_probe_seconds=cost, max_scenario_seconds=upper,
+                    fits=upper <= remaining, separated_mass=probability,
+                    expected_saving_per_step=saving, net_expected_seconds=net,
                     break_even_full_steps=cost / saving if saving > 0 else None,
                     net_seconds_at_limit=self.limit * saving - cost)
+
+    @staticmethod
+    def worthwhile(price):
+        net = price["net_expected_seconds"]
+        return price["fits"] and net is not None and net > 0
+
+    def stop(self, prices):
+        if self.limit and any(not p["fits"] for p in prices):
+            return "time_budget"
+        upper = any((p["net_seconds_at_limit"] or 0) > 0 for p in prices)
+        if upper and self.expected is None:
+            return "unknown_remaining_work"
+        return "no_profitable_probe"
 
     def optional(self, rows, samples, deadline):
         """Resume after the caller has observed the preceding launch, if valid."""
@@ -121,16 +161,15 @@ class FullStepSelector:
         while pending:
             winner, _ = select(samples, baseline="baseline")
             remaining = max(0., deadline - time.monotonic())
-            prices = [self._price(r, winner.median * self.width, remaining)
+            prices = [self._price(r, winner, remaining)
                       for r in pending.values()]
-            affordable = [p for p in prices if p["fits"] and p["net_seconds_at_limit"] > 0]
-            choice = max(affordable, key=lambda p: (p["net_seconds_at_limit"],
+            affordable = [p for p in prices if self.worthwhile(p)]
+            choice = max(affordable, key=lambda p: (p["net_expected_seconds"],
                          -_proxy(pending[p["name"]])), default=None)
             self.trace["decisions"].append(dict(leader=winner.profile,
                 remaining_seconds=remaining, candidates=prices,
                 probe=choice["name"] if choice else None))
             if choice is None:
-                blocked = self.limit > 0 and any(not p["fits"] for p in prices)
-                self.trace["stop_reason"] = "time_budget" if blocked else "no_profitable_probe"
+                self.trace["stop_reason"] = self.stop(prices)
                 return
             yield pending.pop(choice["name"])

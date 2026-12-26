@@ -13,22 +13,22 @@ from .errors import NativeBackendError
 
 def tune_downstream(contract, model, runtime, options, devices, beam_width,
                     run_dir, environment, runner, inference, *, planning_session=None,
-                    forward_depth_limit=None):
+                    forward_depth_limit=None, prior_work=None):
     if planning_session is not None:
         return _tune_downstream(contract,model,runtime,options,devices,beam_width,
-            run_dir,environment,runner,inference,planning_session,forward_depth_limit)
+            run_dir,environment,runner,inference,planning_session,forward_depth_limit,prior_work)
     if runtime.build_metadata.get('plan_calibration_protocol')=='json-session-v1':
         from .plan_session import NativePlanSession
         with NativePlanSession(runner,environment,len(devices),Path(run_dir)/'plan-session',
                 deadline=time.monotonic()+options.calibration_pipeline_seconds) as session:
             return _tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,environment,runner,inference,session,forward_depth_limit)
+                run_dir,environment,runner,inference,session,forward_depth_limit,prior_work)
     return _tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,environment,runner,inference,None,forward_depth_limit)
+                run_dir,environment,runner,inference,None,forward_depth_limit,prior_work)
 
 
 def _tune_downstream(contract, model, runtime, options, devices, beam_width,
-                    run_dir, environment, runner, inference, session, forward_depth_limit):
+                    run_dir, environment, runner, inference, session, forward_depth_limit, prior_work=None):
     directory=Path(run_dir)/'pipeline-calibration';directory.mkdir()
     deadline=time.monotonic()+options.calibration_pipeline_seconds
     if session is not None:session.set_deadline(deadline)
@@ -73,7 +73,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         if getattr(options,'calibration_full_frontier',False) and forward_depth_limit is not None:
             from .bayesian_selector import FullStepSelector, POLICY
             selector=FullStepSelector(initial_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
-                contract.move_count,forward_depth_limit)
+                contract.move_count,forward_depth_limit,history=prior_work)
             adaptive_context['selector']=dict(policy=POLICY,forward_depth_limit=forward_depth_limit)
         from .owner_calibration import adapt_owner, alternatives
         routes=alternatives(options,environment) if (selector and world>1 and
@@ -237,7 +237,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 samples.extend(measured);completed.append(row)
                 search_trace['coarse_full_tested'].append(row['name'])
             eligible=completed
-            winner,rejections=select(samples,baseline='baseline',min_improvement=.02)
+            winner,rejections=select(samples,baseline='baseline')
             if selector and selector.trace.get('stop_reason'):
                 search_trace['stop_reason']=selector.trace['stop_reason']
             if winner.profile=='baseline' and search_trace['stop_reason'] is None:
@@ -279,7 +279,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                         trace.setdefault('full_rejected',[]).append(dict(name=row['name'],reason=str(error)))
                         continue
                     samples.extend(measured);eligible.append(row);trace['full_tested'].append(row['name'])
-                winner,rejections=select(samples,baseline='baseline',min_improvement=.02)
+                winner,rejections=select(samples,baseline='baseline')
                 trace['winner']=winner.profile
                 if selector and selector.trace.get('stop_reason'):
                     search_trace['stop_reason']=selector.trace['stop_reason'];break
@@ -288,7 +288,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     search_trace['stop_reason']='no_valid_neighbor_measurements';break
                 if not proposed or not fine_rows:
                     search_trace['stop_reason']='no_new_admissible_neighbors';break
-                local_winner,_=select(samples,baseline=previous,min_improvement=.02)
+                local_winner,_=select(samples,baseline=previous)
                 if local_winner.profile==previous:
                     search_trace['stop_reason']='no_statistically_separated_gain';break
             if search_trace['stop_reason'] is None:search_trace['stop_reason']='round_limit'
@@ -312,6 +312,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             # Preserve the measured winner and the explicit finite-search stop reason.
             (directory/'selection.json').write_text(json.dumps(data,indent=2))
         delta=choose_route(data)
+        if data.get("owner_calibration", {}).get("stop"):
+            data["full_grid_complete"] = False
         if path is not None and options.calibration_full_frontier:
             write_profile(path,identity,data)
         if delta:data['owner_environment']=delta

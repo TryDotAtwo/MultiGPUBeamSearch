@@ -3,7 +3,8 @@ from dataclasses import asdict, replace
 from itertools import product
 import time
 
-from .calibration_stats import MIN_IMPROVEMENT as _MIN_GAIN, Measurement, select
+from .calibration_stats import Measurement, select
+from .bayesian_selector import FullStepSelector
 from .options import _OWNER_FLAGS
 from .pipeline_profiles import rank_frontier_counts
 
@@ -62,7 +63,7 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
         return {}
     width = reference[0]["GLOBAL_BEAM_WIDTH_EFFECTIVE"]
     samples = _cohort(data["measurements"], data["selection"], width, world)
-    leader, _ = select(samples, baseline=data["selection"], min_improvement=_MIN_GAIN)
+    leader, _ = select(samples, baseline=data["selection"])
     if cached:
         # Never restore arbitrary flags from a file. Reconstruct the winner
         # from its measurements, then repeat admission on today's free VRAM.
@@ -71,7 +72,7 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
             if name not in arms:
                 raise ValueError("unknown cached owner mode")
             samples.extend(_cohort(rows, name, width, world))
-        leader, _ = select(samples, baseline=data["selection"], min_improvement=_MIN_GAIN)
+        leader, _ = select(samples, baseline=data["selection"])
         if leader.profile != record.get("winner", data["selection"]):
             raise ValueError("cached owner selection does not match measurements")
         if leader.profile in arms:
@@ -79,35 +80,49 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
         return arms.get(leader.profile, {})
 
     report = data["owner_calibration"] = dict(cohorts={}, rejected={}, winner=leader.profile)
-    # No component measurements of owner work exist. Use the observed full
-    # cohort wall cost (including launch) and price a minimum useful gain.
-    # The remaining number of full layers is an upper bound for one root.
-    observations = selector.trace["observations"]
-    if not observations:
+    # Components omit the owner variant. The measured exposed service sets
+    # the scale of an extra pass, its reciprocal and complete masking. This
+    # is a sensitivity model, not a measured transfer or a promised speedup.
+    current = next(row for row in data["tested"] if row["name"] == data["selection"])
+    times = current.get("estimate", {})
+    work = times.get("service_work_seconds", 0.)
+    observed = next((o for o in selector.trace["observations"] if o["name"] == data["selection"]), None)
+    if not observed or not work:
+        report["stop"] = "missing_owner_service_evidence"
         return {}
-    cost = max(obs["wall_seconds"] for obs in observations)
-    pending = dict(arms)
-    while pending:
-        if min(deadline - time.monotonic(), selector.limit * leader.median * width * _MIN_GAIN) <= cost:
-            report["stop"] = "insufficient time or remaining full steps"
-            break
-        # With limited time, compare the joint change first. Keep the
-        # single-factor alternatives available even if it loses.
-        name = max(pending, key=lambda key: len(pending[key]))
-        delta = pending.pop(name)
+    # Geometry observations have a different intervention. Reuse its measured
+    # leader as the reference without treating those observations as votes.
+    trial = FullStepSelector(width, selector.moves, selector.depth, history=selector.history)
+    control = [replace(row, profile="baseline") for row in samples]
+    trial.observe(dict(name="baseline", estimate=times), control, observed["wall_seconds"])
+    trial.overhead = max(trial.overhead, selector.overhead)
+    report["selector"] = trial.trace
+    pending = []
+    for name, delta in arms.items():
+        affected = sum(times.get(component, 0.) for key, component in
+                       zip(_KEYS, ("stream3_seconds", "transport_seconds")) if key in delta)
+        if affected > 0:
+            pending.append(dict(name=name, estimate=dict(service_work_seconds=work + affected)))
+        else:
+            report["rejected"][name] = "unpriced owner component"
+    for row in trial.optional(pending, control, deadline):
+        name = row["name"]
+        delta = arms[name]
         started = time.monotonic()
         try:
             plans = _admit(probe, reference, environment, geometry, delta)
             cohort = [replace(m, profile=name) for m in probe.measure(dict(geometry, **delta), plans)]
             records = [asdict(m) for m in cohort]
-            trial = _cohort(records, name, width, world)
-            candidate, _ = select(samples + trial, baseline=data["selection"], min_improvement=_MIN_GAIN)
+            accepted = _cohort(records, name, width, world)
+            candidate, _ = select(samples + accepted, baseline=data["selection"])
+            trial.observe(row, accepted, time.monotonic() - started)
         except (ValueError, TimeoutError) as error:
             report["rejected"][name] = str(error)
             continue
-        samples.extend(trial)
+        samples.extend(accepted)
+        control.extend(accepted)
         report["cohorts"][name] = records
-        leader = candidate
-        report["winner"] = leader.profile
-        cost = max(cost, time.monotonic() - started)
-    return arms.get(leader.profile, {})
+        report["winner"] = candidate.profile
+    if trial.trace.get("stop_reason") or report["rejected"]:
+        report["stop"] = trial.trace.get("stop_reason", "incomplete_owner_cohort")
+    return arms.get(report["winner"], {})
