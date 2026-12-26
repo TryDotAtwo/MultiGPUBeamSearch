@@ -1,4 +1,5 @@
 #pragma once
+#include "stream1_categorical_input.hpp"
 #include "stream1_transformer_libtorch_backend.hpp"
 #include "../cuda/stream1_blend_readout.hpp"
 #include "../third_party/picosha2/picosha2.h"
@@ -100,7 +101,7 @@ struct Cube444Blend {
     torch::Tensor mlp_features(const torch::Tensor& states) const {
         auto labels=states.narrow(1,0,96).to(torch::kLong);
         // Bounded 576-column encoding, never [B,96,1536] gathered embeddings.
-        auto encoded=torch::one_hot(labels,6).flatten(1).to(dtype);
+        auto encoded=categorical_input(labels,6,dtype);
         auto h=torch::matmul(encoded,at("mlp/input_w"));
         h=at::relu(bn(h+at("mlp/input_b"),"mlp/input_bn"));
         h=at::relu(bn(affine(h,"mlp/hidden"),"mlp/hidden_bn"));

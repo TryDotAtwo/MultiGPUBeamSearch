@@ -1,4 +1,5 @@
 #pragma once
+#include "stream1_categorical_input.hpp"
 #include "stream1_transformer_libtorch_backend.hpp"
 
 namespace beam::stream1_libtorch {
@@ -60,7 +61,7 @@ struct MlpLibTorch {
     }
     torch::Tensor features(const torch::Tensor& states) const {
         auto labels = states.narrow(1, 0, state_len).to(torch::kLong);
-        auto x = torch::one_hot(labels, num_classes).flatten(1).to(dtype);
+        auto x = categorical_input(labels, num_classes, dtype);
         x = at::relu(input.apply(x));
         x = at::relu(hidden.apply(x));
         for (const auto& block : residuals) {
