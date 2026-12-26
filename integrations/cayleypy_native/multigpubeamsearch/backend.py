@@ -716,14 +716,15 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         from .pipeline_autotune import tune_downstream
         if maximum_requested:
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,env,runner,calibration)
+                run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit)
         else:
             from .inference_admission import admit_inference
             calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
                 beam_width,run_dir,env,runner,calibration,retain_session=True)
             try:
                 downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
-                    run_dir,env,runner,calibration,planning_session=planning_session)
+                    run_dir,env,runner,calibration,planning_session=planning_session,
+                    forward_depth_limit=forward_depth_limit)
             finally:
                 planning_session.close()
             microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),

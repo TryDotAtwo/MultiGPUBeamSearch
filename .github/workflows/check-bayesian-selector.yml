@@ -1,0 +1,24 @@
+name: Verify full-step policy through native dispatch
+on:
+  push:
+    branches: [codex/check-bayesian-selector]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.9.0
+      - run: python -m pip install --quiet pytest numpy cayleypy==0.1.0
+      - name: Run policy, public API, calibration and cache tests
+        env:
+          PYTHONPATH: integrations/cayleypy_native
+        run: |
+          python -m pytest -q --tb=short integrations/cayleypy_native/tests/{test_bayesian_selector,test_pipeline_autotune,test_pipeline_cache}.py

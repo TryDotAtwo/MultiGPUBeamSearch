@@ -1,0 +1,119 @@
+"""CPU tests of the execution policy. No GPU speed claims from fixture timings."""
+from types import SimpleNamespace
+import time
+
+import pytest
+
+from multigpubeamsearch.bayesian_selector import FullStepSelector, full_step_limit
+from multigpubeamsearch.calibration_stats import Measurement
+
+
+def test_condition_once_on_accepted_slowest_rank_and_charge_all_launches():
+    def row(name, work):
+        return dict(name=name, estimate=dict(service_work_seconds=work))
+
+    def cohort(name, slow, throttled=False):
+        return [Measurement(name, 16, (.1, slow), True, True, throttled)] * 5
+
+    selector = FullStepSelector(16, 3, 200)
+    assert selector.limit == 197
+    assert full_step_limit(3_000_000_000, 1, 200) == 0
+    samples = cohort("baseline", 1.)
+    selector.observe(row("baseline", 10.), samples, wall=10.)
+    original = selector.weights
+    selector.observe(row("invalid", 5.), cohort("invalid", .5, True), wall=7.)
+    assert selector.weights == original
+    pending = selector.optional([row("fast", 5.), row("slow", 20.)],
+                                samples, time.monotonic() + 60.)
+    assert next(pending)["name"] == "fast"
+    # Contrary evidence: the cheapest component plan was slower end-to-end.
+    bad = cohort("fast", 2.)
+    samples.extend(bad)
+    selector.observe(row("fast", 5.), bad, wall=16.)
+    posterior = selector.weights
+    assert posterior[0] > .99
+    assert next(pending)["name"] == "slow"
+    assert selector.weights == posterior
+    assert selector.trace["observations"][0]["seconds"] == 1.
+    # Six layers are charged and the four seconds outside them must fit too.
+    assert not list(selector.optional([row("limited", 20.)], samples, time.monotonic() + 5.))
+    assert selector.trace["stop_reason"] == "time_budget"
+
+
+@pytest.mark.parametrize("steps,expected", [(5, [1024]), (132, [1024, 2048])])
+def test_public_search_prices_probes_and_applies_measured_environment(monkeypatch, tmp_path, steps, expected):
+    from cayleypy import CayleyGraph, PermutationGroups
+    from multigpubeamsearch import (NativeOptions, adaptive_profiles, autotune, backend,
+        beam_search, bootstrap, build, component_autotune, dispatch, inference_admission,
+        pipeline_autotune, shared_profiles)
+
+    graph = CayleyGraph(PermutationGroups.lrx(5), device="cpu", random_seed=42)
+    model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
+        manifest=dict(output_dim=1, dtype="fp16", ensemble=dict(models=[dict(weights_dir="member")])))
+    monkeypatch.setattr(dispatch, "runtime_devices", lambda *a: (0,))
+    monkeypatch.setattr(bootstrap, "prepare_sources", lambda opts: opts)
+    monkeypatch.setattr(dispatch, "prepare_model", lambda *a: model)
+    monkeypatch.setattr(dispatch, "prepare_runtime", lambda contract, *a, **kw: SimpleNamespace(
+        profile={}, build_metadata=dict(shape=build.shape_contract(contract), backend="ensemble",
+            component_calibration_protocol="exact-capacity-v1", frontier_calibration_protocol="natural-growth-v1")))
+    monkeypatch.setattr(backend, "snapshot_runtime_nccl", lambda *a: tmp_path / "libnccl.so")
+    monkeypatch.setattr(backend, "snapshot_runtime_runner", lambda *a: tmp_path / "runner")
+    for module in (backend, pipeline_autotune):
+        monkeypatch.setattr(module, "verify_prepared_model", lambda *a: None)
+    monkeypatch.setattr(autotune, "tune_inference", lambda *a: dict(parent_batch=4, reserve_bytes=10,
+        phase="inference_verified", estimate=dict(median=.001, low=.001)))
+    session = SimpleNamespace(close=lambda: None, set_deadline=lambda t: None, supports_components=False)
+    monkeypatch.setattr(inference_admission, "admit_inference", lambda *a, **kw: (a[-1], session))
+    monkeypatch.setattr(adaptive_profiles, "context", lambda *a: {})
+    monkeypatch.setattr(adaptive_profiles, "proposals", lambda *a, **kw: ([], {}))
+    monkeypatch.setattr(shared_profiles, "lookup", lambda *a: None)
+    batch_key = "BEAM_STREAM4_BATCH_CANDIDATES"
+    launched = []
+
+    class Probe:
+        def __init__(self, *a, **kw):
+            self.deadline = kw["deadline"]
+
+        def admit(self, env):
+            return [dict(frontier_state_capacity=16, GLOBAL_BEAM_WIDTH_EFFECTIVE=16,
+                SHARD_COUNT=4, STREAM3_RING_SLOTS=2, STREAM4_ACTIVE_SORT_SLOTS=1,
+                STREAM4_BATCH_CANDIDATES=int(env.get(batch_key, 1024)), STREAM4_BATCH_ALIGNMENT=1024,
+                gpu_budget_bytes=10**9, estimated_required_device_bytes=100, WORLD_SIZE=1)]
+
+        def measure(self, env, plans):
+            batch = int(env[batch_key])
+            launched.append(batch)
+            return [Measurement("", 16, ({1024: 1., 2048: .6}[batch],), True, True)] * 5
+
+    def components(probe, session, plans, baseline, candidates, **kwargs):
+        rows = []
+        for name, batch, work in (("baseline", 1024, 2.), ("alternative", 2048, 1.)):
+            env = dict(baseline, **{batch_key: str(batch)})
+            rows.append(dict(name=name, environment=env, plans=probe.admit(env),
+                estimate=dict(service_work_seconds=work, downstream_service_work_seconds=work-.1)))
+        return dict(tested=rows, requested_beam_effective=16)
+
+    def run(command, *, env, log_path, **kw):
+        assert command[2:4] == [str(steps-2), "16"]
+        assert int(env[batch_key]) == expected[-1]
+        log_path.write_text("GLOBAL_BEAM_WIDTH_EFFECTIVE=16\n"
+            "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m2\n")
+        return .1
+
+    monkeypatch.setattr(pipeline_autotune, "NativePipelineProbe", Probe)
+    monkeypatch.setattr(component_autotune, "tune_components", components)
+    monkeypatch.setattr(backend, "run_process", run)
+    result = beam_search(graph, backend="native", start_state=[1, 0, 2, 3, 4],
+        native_options=NativeOptions(cache_dir=tmp_path, calibration_full_frontier=True,
+                                     report_calibration=False, touch_bfs_radius=2),
+        beam_width=16, max_steps=steps, return_path=True)
+    assert result.path == [2] and result.native_metadata["replay_valid"]
+    assert launched == expected
+    receipt = result.native_metadata["profile"]["pipeline_calibration"]
+    trace = receipt["adaptive_search"]["selector"]
+    assert trace["full_step_limit"] == steps - 2 - 3
+    assert receipt["full_grid_complete"] == (len(expected) == 2)
+    if len(expected) == 1:
+        assert trace["stop_reason"] == "no_profitable_probe"
+    else:
+        assert receipt["selection"] == "alternative"

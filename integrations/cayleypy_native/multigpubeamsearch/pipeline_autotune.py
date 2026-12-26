@@ -12,22 +12,23 @@ from .errors import NativeBackendError
 
 
 def tune_downstream(contract, model, runtime, options, devices, beam_width,
-                    run_dir, environment, runner, inference, *, planning_session=None):
+                    run_dir, environment, runner, inference, *, planning_session=None,
+                    forward_depth_limit=None):
     if planning_session is not None:
         return _tune_downstream(contract,model,runtime,options,devices,beam_width,
-            run_dir,environment,runner,inference,planning_session)
+            run_dir,environment,runner,inference,planning_session,forward_depth_limit)
     if runtime.build_metadata.get('plan_calibration_protocol')=='json-session-v1':
         from .plan_session import NativePlanSession
         with NativePlanSession(runner,environment,len(devices),Path(run_dir)/'plan-session',
                 deadline=time.monotonic()+options.calibration_pipeline_seconds) as session:
             return _tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,environment,runner,inference,session)
+                run_dir,environment,runner,inference,session,forward_depth_limit)
     return _tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,environment,runner,inference,None)
+                run_dir,environment,runner,inference,None,forward_depth_limit)
 
 
 def _tune_downstream(contract, model, runtime, options, devices, beam_width,
-                    run_dir, environment, runner, inference, session):
+                    run_dir, environment, runner, inference, session, forward_depth_limit):
     directory=Path(run_dir)/'pipeline-calibration';directory.mkdir()
     deadline=time.monotonic()+options.calibration_pipeline_seconds
     if session is not None:session.set_deadline(deadline)
@@ -68,6 +69,12 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         from . import adaptive_profiles as adaptive
         adaptive_context=adaptive.context(devices,initial_plans,inference)
         adaptive_context["outer_rows_per_parent"]=(contract.move_count if native_single and model.manifest["output_dim"]==1 else 1)
+        selector=None
+        if getattr(options,'calibration_full_frontier',False) and forward_depth_limit is not None:
+            from .bayesian_selector import FullStepSelector, POLICY
+            selector=FullStepSelector(initial_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
+                contract.move_count,forward_depth_limit)
+            adaptive_context['selector']=dict(policy=POLICY,forward_depth_limit=forward_depth_limit)
         identity=cache_identity(inference,environment,beam=beam_width,world=world,
             full_frontier=getattr(options,'calibration_full_frontier',False))
         if identity is not None:
@@ -179,12 +186,23 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 storage,directory/'frontiers',deadline=deadline,
                 max_states=options.calibration_frontier_max_states or final_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'])
             samples=[];completed=[]
-            for row in eligible:
+            if selector:
+                search_trace['selector']=selector.trace
+            def optional(rows):
+                return selector.optional(rows,samples,deadline) if selector else rows
+            def measure(row):
+                started=time.monotonic()
+                cohort=[replace(r,profile=row['name'])
+                    for r in actual.measure(row['environment'],row['plans'])]
+                if selector:
+                    selector.observe(row,cohort,time.monotonic()-started)
+                return cohort
+            from itertools import chain
+            for row in chain([base],optional([r for r in eligible if r is not base])):
                 if rank_frontier_counts(row['plans']) != rank_frontier_counts(final_plans):
                     raise NativeBackendError('full comparison changed exact frontier')
                 try:
-                    measured=[replace(r,profile=row['name'])
-                        for r in actual.measure(row['environment'],row['plans'])]
+                    measured=measure(row)
                 except ValueError as error:
                     # Baseline correctness and a complete timing cohort remain mandatory.
                     # A failed optional challenger must not discard an accepted baseline.
@@ -198,6 +216,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 search_trace['coarse_full_tested'].append(row['name'])
             eligible=completed
             winner,rejections=select(samples,baseline='baseline',min_improvement=.02)
+            if selector and selector.trace.get('stop_reason'):
+                search_trace['stop_reason']=selector.trace['stop_reason']
             if winner.profile=='baseline' and search_trace['stop_reason'] is None:
                 search_trace['stop_reason']='no_statistically_separated_gain'
             seen={adaptive.key(r['environment']) for r in data['tested'] if 'environment' in r}
@@ -228,17 +248,19 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     except ValueError as error:
                         data['tested'].append(dict(name=name,rejected=str(error)))
                 previous=winner.profile
-                for row in adaptive.shortlist(fine_rows,baseline=False,count=adaptive.FULL_PER_ROUND):
+                for row in optional(adaptive.shortlist(fine_rows,baseline=False,count=adaptive.FULL_PER_ROUND)):
                     if time.monotonic()>=deadline:
                         search_trace['stop_reason']='time_budget';break
                     try:
-                        measured=[replace(r,profile=row['name']) for r in actual.measure(row['environment'],row['plans'])]
+                        measured=measure(row)
                     except ValueError as error:
                         trace.setdefault('full_rejected',[]).append(dict(name=row['name'],reason=str(error)))
                         continue
                     samples.extend(measured);eligible.append(row);trace['full_tested'].append(row['name'])
                 winner,rejections=select(samples,baseline='baseline',min_improvement=.02)
                 trace['winner']=winner.profile
+                if selector and selector.trace.get('stop_reason'):
+                    search_trace['stop_reason']=selector.trace['stop_reason'];break
                 if search_trace['stop_reason']=='time_budget':break
                 if fine_rows and not trace['full_tested']:
                     search_trace['stop_reason']='no_valid_neighbor_measurements';break
@@ -258,7 +280,9 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 environment=chosen['environment'],selection=winner.profile,
                 measurement_scope='full_requested_frontier',
                 selection_objective='fastest statistically separated full step in hardware-adaptive coarse-to-fine search',
-                full_grid_complete=not search_trace.get('coarse_full_rejected'),
+                full_grid_complete=not (search_trace.get('coarse_full_rejected')
+                    or (selector and selector.trace.get('stop_reason'))
+                    or any(r.get('full_rejected') for r in search_trace['rounds'])),
                 full_comparison_rejections=rejections,
                 estimate=winner.__dict__,
                 measurements=[r.__dict__ for r in samples if r.profile==winner.profile],
