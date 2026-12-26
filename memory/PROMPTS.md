@@ -1,3 +1,5 @@
+2026-12-26: Ivan resumed development after the first direct GitHub to Hugging Face publication. Continue the general selector work within the existing dual RTX 3060 campaign. Keep execution remote and the separate training work paused.
+
 2026-12-26: Ivan authorized using the signed-in laptop and Codex to configure project publishing autonomously. Keep measurements and computation remote. Preserve the current spending limits.
 
 2026-12-26: Apply the same decision method when the problem, device or desired outcome changes. Derive choices from the contract, measured resources, expected remaining work and the full cost of information. Do not tune rules for a target example.

@@ -59,7 +59,8 @@ def test_exact_measurement_preserves_requested_beam_and_inference(tmp_path, monk
     assert result['measurement_scope'] == 'full_requested_frontier'
     assert result['environment']['BEAM_B_MICRO'] == '2048'
     assert all(env['BEAM_ENSEMBLE_INFERENCE_MICRO'] == '1024' for _, env in calls)
-    assert [beam for beam, _ in calls] == [1000000]*4
+    # Initial native admission, challenger and final live check.
+    assert [beam for beam, _ in calls] == [1000000]*3
 
 
 @pytest.mark.parametrize('beam',[1024,2_097_152])

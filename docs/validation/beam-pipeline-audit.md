@@ -232,6 +232,80 @@ This change covers the Python adapter with the exact-capacity protocol.
 The separate Rust command-line candidate generator has its own policy.
 The Rust timing and cache checks cited below concern interval separation.
 
+### Reusing an admitted reference
+
+A completed search with no economic case for a challenger can still supply
+a useful control. Saving that cohort as a *finished tuning result* would
+prevent the next caller from pricing a challenger when there is finally a
+history of completed work. Discarding the control forces a second payment
+for the same full-depth measurements.
+
+The [reference cache](../../integrations/cayleypy_native/multigpubeamsearch/reference_cache.py)
+keeps only the full control times and transaction duration. A natural-growth
+request first admits every rank again. Its key includes the root, scoring
+and build identity, ordered GPU identities and topology, benchmark protocol,
+exact K and physical plan. Unused budget headroom can vary when every
+allocation remains unchanged. Fresh component timings and a terminal
+workload observation are required to reprice the reference.
+
+At the first prospective full comparison, let C be the observed reference
+transaction time and U its timing envelope. The selector charges C in
+addition to the candidate transaction and reserves U against the deadline.
+The same rule is applied inside each outcome of a proposed component
+measurement. If a comparison pays, the selector measures a fresh control
+and reprices using the new observation. It can then cancel the candidate.
+A routing comparison uses the same rule. A prior-only decision cannot enter
+the complete grid cache. This is separate from a fully validated profile
+cache hit.
+
+The history reader uses the batch **after** native admission. The writer
+uses the actual width and outer batch at dispatch. A working-width fallback
+for a maximum request therefore supplies no observations for a larger K.
+A rank log with a missing contiguous suffix is checked against the native
+completed depth count. Earlier observations with ambiguous attribution
+are retained under their prior key.
+
+[Control and routing checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51987304349)
+exercise reuse, refresh and an aborted prospective switch.
+[Exposure tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51988167610)
+exercise a memory-limited batch, a reduced working width and truncated
+history. These are hosted CPU tests with simulated native times.
+
+### Full-step-only runners
+
+For older runners that lack per-component measurements, the
+[full-step policy](../../integrations/cayleypy_native/multigpubeamsearch/full_step_only.py)
+uses the same hardware-derived schedule proposals and all-rank admission.
+It freezes the model microbatch. Older scalar scorers keep their outer
+row budget. The planner releases its allocations before the full control.
+
+Let T be the slowest-rank median control time and I the measured isolated
+inference time at the same global parent count. When 0 < I < T, a model
+with job-count or volume ratio r predicts I + (T − I)r. Include its
+reciprocal-response model I + (T − I)/r and a masked model T. Counts cover
+producer transactions, Stream 3 groups, sort waves, sort volume, shards
+and union volume. These are hypotheses about the exposed time. T − I is
+neither an isolated kernel measurement nor a lower bound on potential gain.
+Without an identifiable exposed difference the implementation keeps
+the control and records the reason.
+
+Collapse duplicate prediction vectors across the proposed domain. Use a
+categorical Jeffreys prior with half a count per distinct response. Update
+once when both ends of a measured log-time ratio interval select the same
+unique nearest model. An ambiguous interval receives no vote. The common
+pricing rule includes admission, launch, warmup, all measured repeats,
+the remaining deadline and the estimated number of useful full layers.
+Only complete, admitted timing cohorts can replace the control.
+
+[Hosted CPU coverage](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51989750280)
+includes session and one-shot launches. In a four-profile fixture, the
+fourth proposal uses an outer batch of 131,072 parents with 8,192 per
+model forward. It wins only under the supplied timings and sufficiently
+long prior work. Those sizes set no policy constants. The explicit
+[diagnostic sweep](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51990098422)
+uses the supplied candidate set and deadline. It has no fixed proposal or
+round quota. It is separate from the automatic purchase decision.
+
 ### Observed GPU search and control-path validation
 
 The [version 2 GPU run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51959426836)

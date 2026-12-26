@@ -105,3 +105,61 @@ def test_working_selection_reduces_only_max_candidate_after_measured_collapse(tm
         inference,tmp_path,measure=measure)
     assert widths==[2048,1024] and width==2048
     assert evidence['near_linear'] and len(evidence['comparisons'])==2
+
+
+def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path, monkeypatch):
+    """Exercise the adapter's forecast and terminal recording on different K."""
+    from multigpubeamsearch import backend, build, autotune, maximum_beam, working_capacity
+    from multigpubeamsearch import pipeline_autotune, inference_admission
+    from multigpubeamsearch.contracts import GraphContract
+    from cayleypy import CayleyGraph, PermutationGroups
+
+    graph = CayleyGraph(PermutationGroups.lrx(5), device="cpu", random_seed=42)
+    contract = GraphContract.from_graph(graph, [1, 0, 2, 3, 4])
+    options = NativeOptions(cache_dir=tmp_path, calibration_full_frontier=True, report_calibration=False)
+    model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
+        manifest=dict(output_dim=1, dtype="fp16", ensemble=dict(models=[dict(weights_dir="member")])))
+    monkeypatch.setattr(backend, "prepare_runtime", lambda *a, **kw: SimpleNamespace(
+        profile={}, build_metadata=dict(shape=build.shape_contract(contract), backend="ensemble",
+            component_calibration_protocol="exact-capacity-v1", frontier_calibration_protocol="natural-growth-v1")))
+    monkeypatch.setattr(backend, "snapshot_runtime_nccl", lambda *a: tmp_path / "libnccl.so")
+    monkeypatch.setattr(backend, "snapshot_runtime_runner", lambda *a: tmp_path / "runner")
+    monkeypatch.setattr(backend, "verify_prepared_model", lambda *a: None)
+    def inference(*args):
+        return dict(parent_batch=4, reserve_bytes=10, phase="inference_verified",
+                    estimate=dict(median=.001, low=.001))
+    monkeypatch.setattr(autotune, "tune_inference", inference)
+    monkeypatch.setattr(maximum_beam, "capacity_seed", lambda c:c)
+    monkeypatch.setattr(maximum_beam, "discover_capacity", lambda *a, **kw:
+                        dict(effective_beam=32, profile={"BEAM_B_MICRO":"4"}))
+    monkeypatch.setattr(maximum_beam, "refine_maximum", lambda cap, cal, **kw: (cap, cal))
+    monkeypatch.setattr(inference_admission, "admit_inference",
+                        lambda *a, **kw: (a[-1], SimpleNamespace(close=lambda: None)))
+    def measured(width):
+        return dict(full(width, .01), environment={"BEAM_B_MICRO":"4", "BEAM_ENSEMBLE_INFERENCE_MICRO":"4"})
+    prior = []
+    def tune(*args, prior_work, **kw):
+        prior.append((args[5], prior_work.completed, prior_work.full_layers))
+        return measured(args[5])
+    monkeypatch.setattr(pipeline_autotune, "tune_downstream", tune)
+    monkeypatch.setattr(working_capacity, "choose_working_capacity", lambda *a, **kw:(16, measured(16), {}))
+    def launch(args, *, env, log_path, **kw):
+        width = int(args[3])
+        timing = "".join(f"runtime_depth_start={d} frontier_size={min(3**d,width)}\n"
+                         f"runtime_depth_done={d} depth_sec=1.0\n" for d in range(6))
+        log_path.write_text(f"GLOBAL_BEAM_WIDTH_EFFECTIVE={width}\n" + timing +
+                            "completed_depths=6\npuzzle_solved=0 puzzle_id=0 seconds=6 solution_length=-1 solution=\n")
+        return 6.
+    monkeypatch.setattr(backend, "run_process", launch)
+    for i, width in enumerate(("max", 32, 16)):
+        backend.run_native(contract, model, options, width, 6, tmp_path / str(i), [0])
+    assert prior == [(32, 0, 0), (32, 0, 0), (16, 1, 3)]
+
+
+def test_truncated_all_rank_prefix_is_not_terminal_work():
+    from multigpubeamsearch.runtime_report import observed_depths
+    lines = "".join(f"[rank {r} stdout.log]\nruntime_depth_start=0 frontier_size=1\n"
+                    "runtime_depth_done=0 depth_sec=1\ncompleted_depths=2\n" for r in (0, 1))
+    exposure = {}
+    observed_depths(lines, 2, 2, 1., exposure=exposure, depth_limit=2)
+    assert exposure["complete"] is False

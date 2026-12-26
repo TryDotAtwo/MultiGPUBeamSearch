@@ -3,13 +3,16 @@ import math
 import re
 
 
-def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, exposure=None, solved=False):
-    rank=0;starts={};done={}
+def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, exposure=None, solved=False, depth_limit=None):
+    rank=0;starts={};done={};completed={}
     for line in text.splitlines():
         marker=re.fullmatch(r'\[rank (\d+) stdout.log\]',line)
         if marker:rank=int(marker[1]);continue
         if line.startswith('[rank ') or line=='[launcher]':rank=-1;continue
         if not 0<=rank<world:continue
+        count=re.fullmatch(r'completed_depths=(\d+)',line)
+        if count:
+            completed[rank]=int(count[1])
         if line.startswith('runtime_depth_start='):
             fields=dict(p.split('=',1) for p in line.split() if '=' in p)
             key=(int(fields['runtime_depth_start']),rank)
@@ -42,5 +45,11 @@ def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, expo
             without_tail = expected - {(max(levels), r) for r in range(world)}
             complete = (starts.keys() == expected and
                         (done.keys() == expected or (solved and done.keys() == without_tail)))
+        # A missing contiguous suffix can otherwise look like a shorter
+        # successful search, even when all workers lost the same depths.
+        if completed:
+            complete = complete and completed == {r: len(levels) for r in range(world)}
+        elif depth_limit is not None and not solved:
+            complete = complete and len(levels) == depth_limit
         exposure["complete"] = complete
     return reports
