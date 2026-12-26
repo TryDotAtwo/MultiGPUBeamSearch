@@ -721,7 +721,14 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     config.shard_buffer_count = env_u32("BEAM_SHARD_BUFFER_COUNT", 2);
     config.shard_capacity_scale_ppm = env_u32("BEAM_SHARD_CAPACITY_SCALE_PPM", 1'250'000);
     config.global_spill_scale_ppm = env_u32("BEAM_GLOBAL_SPILL_SCALE_PPM", 2'000'000);
-    config.stream5_recv_capacity_scale_ppm = env_u32("BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM", 2'000'000);
+    const auto tiled = env_u32("BEAM_STREAM3_OWNER_TILED", 0);
+    const auto shared = env_u32("BEAM_STREAM5_SHARED_SLOT", 0);
+    if (tiled > 1 || shared > 1)
+        throw std::invalid_argument("owner tiling and shared Stream5 slot switches must be 0 or 1");
+    config.stream3_owner_tiled = world_size > 1 && tiled;
+    config.stream5_shared_slot = world_size > 1 && shared;
+    config.stream5_recv_capacity_scale_ppm = env_u32("BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM",
+        config.stream5_shared_slot ? 1'000'000 : 2'000'000);
     config.final_materialize_chunk_candidates = env_u32("BEAM_FINAL_MATERIALIZE_CHUNK_CANDIDATES", 0);
     const std::uint32_t default_final_exchange_scale_ppm =
         world_size > UINT32_MAX / 1'000'000U ? UINT32_MAX : world_size * 1'000'000U;

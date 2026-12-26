@@ -79,6 +79,8 @@ struct RuntimeConfig {
     std::uint32_t global_spill_capacity = 1 << 20;
     std::uint32_t global_spill_scale_ppm = 2'000'000;
     std::uint32_t stream5_recv_capacity_scale_ppm = 2'000'000;
+    bool stream3_owner_tiled = false;
+    bool stream5_shared_slot = false;
     std::uint32_t final_materialize_chunk_candidates = 0;
     std::uint32_t final_materialize_exchange_scale_ppm = 2'000'000;
     std::uint64_t user_global_beam_width = 1'000'000;

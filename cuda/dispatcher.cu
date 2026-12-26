@@ -6,6 +6,7 @@
 #include "final_materialize.hpp"
 #include "hash.hpp"
 #include "nvtx_ranges.hpp"
+#include "owner_exchange.hpp"
 #include "stream3.hpp"
 #include "stream4.hpp"
 #include "stream5.hpp"
@@ -1494,8 +1495,9 @@ void instantiate_cuda_graph_job_templates(
     graphs.stream3_ring_execs.resize(plan.config.ring_count, nullptr);
     for (std::uint32_t ring = 0; ring < plan.config.ring_count; ++ring) {
         const std::uint64_t ring_candidate_offset = static_cast<std::uint64_t>(ring) * plan.config.stream3_batch_candidates;
-        const std::uint64_t stream5_send_slot =
-            plan.config.world_size > 1U ? static_cast<std::uint64_t>(ring) : 0ULL;
+        // Stream1 can prefill other rings. Stream3 and the corresponding
+        // exchange drain in order, so they can use a single physical slot.
+        const auto stream5_send_slot = ring % plan.stream5_slot_count;
         CandidateMeta* ring_remote_send_buffer =
             memory.streams.remote_send_buffer + stream5_send_slot * plan.stream5_send_slot_capacity;
         check_cuda(cudaStreamBeginCapture(streams.stream3, cudaStreamCaptureModeGlobal), "cudaStreamBeginCapture stream3_ring_graph");
@@ -1546,6 +1548,18 @@ void instantiate_cuda_graph_job_templates(
 #endif
             ring);
         if (plan.config.world_size != 1U) {
+            if (plan.config.stream3_owner_tiled) {
+                stream3_restore_owner_tiled_cuda(
+                    memory.streams.unique_key, memory.streams.unique_val, memory.streams.unique_count,
+                    memory.streams.parent_base + static_cast<std::uint64_t>(ring) * plan.derived.ring_slot_count,
+                    memory.streams.local_pending_buffer, memory.streams.local_pending_count,
+                    ring_remote_send_buffer, memory.streams.send_count, memory.streams.send_offset,
+                    memory.streams.stream3_owner, memory.streams.stream3_partition_key_a,
+                    static_cast<std::uint16_t>(plan.config.local_rank), plan.config.world_size,
+                    plan.config.b_micro, plan.config.stream3_batch_candidates, streams.stream3,
+                    memory.streams.stream3_cub_temp, memory.streams.stream3_cub_temp_bytes,
+                    memory.streams.fatal_error_flag, memory.streams.fatal_error_trace);
+            } else {
 #if BEAM_EXPERIMENTAL_OWNER_RADIX
             // These partition arrays and CUB scratch are next used by the
             // shard collector on this same stream, after routing has finished.
@@ -1578,6 +1592,7 @@ void instantiate_cuda_graph_job_templates(
                 plan.config.stream3_batch_candidates,
                 streams.stream3);
 #endif
+            }
         }
         if (plan.config.shard_buffer_count == 1U) {
             stream3_drain_global_spill_cuda(
@@ -1921,6 +1936,9 @@ DepthDispatchState run_depth_cuda_graphs(
     std::vector<std::uint32_t> host_send_offset(static_cast<std::uint64_t>(plan.config.world_size) + 1ULL);
     std::vector<std::uint32_t> host_recv_count(plan.config.world_size);
     std::vector<std::uint32_t> host_recv_offset(static_cast<std::uint64_t>(plan.config.world_size) + 1ULL);
+    const bool wave_exchange = plan.config.stream5_shared_slot || plan.config.world_size > 2U;
+    std::vector<std::uint32_t> host_routes(wave_exchange ?
+        static_cast<std::size_t>(plan.config.world_size) * plan.config.world_size : 0);
     std::vector<std::uint64_t> host_parent_base(ring_slot_job_count, 0);
     std::vector<std::uint32_t> host_count(ring_slot_job_count, 0);
     std::vector<std::uint32_t> pending_stream4_shards;
@@ -3297,7 +3315,8 @@ DepthDispatchState run_depth_cuda_graphs(
     };
 
     std::function<void()> pressure_flush_stream4;
-    const auto maybe_run_stream5_threshold_update = [&](bool force_local_request,bool capacity_pressure=true) -> bool {
+    const auto maybe_run_stream5_threshold_update = [&](bool force_local_request,
+            bool capacity_pressure=true, std::uint64_t required=0) -> bool {
         if (!multi_rank) {
             return false;
         }
@@ -3366,6 +3385,21 @@ DepthDispatchState run_depth_cuda_graphs(
         check_cuda(cudaStreamSynchronize(streams.stream5), "cudaStreamSynchronize stream5 threshold update");
         progress_trace("threshold-update-ready");
         if(exact_pressure) pressure_flush_stream4();
+        // A rank-local throw after a global pressure request would strand
+        // peers entering the next NCCL operation. Only pressure pays this cost.
+        if (global_request == 2U) {
+            const std::uint32_t failed = required && !stream3_has_writable_buffer(required);
+            std::uint32_t any_failed = 0;
+            check_cuda(cudaMemcpyAsync(memory.streams.threshold_request_local, &failed, sizeof(failed),
+                cudaMemcpyHostToDevice, streams.stream5), "copy pressure admission");
+            check_nccl_dispatcher(ncclAllReduce(memory.streams.threshold_request_local,
+                memory.streams.threshold_request_global, 1, ncclUint32, ncclMax,
+                collective->comm, streams.stream5), "agree pressure admission");
+            check_cuda(cudaMemcpyAsync(&any_failed, memory.streams.threshold_request_global,
+                sizeof(any_failed), cudaMemcpyDeviceToHost, streams.stream5), "read pressure admission");
+            check_cuda(cudaStreamSynchronize(streams.stream5), "wait pressure admission");
+            if (any_failed) throw std::runtime_error("Stream3 round cannot reserve capacity after pressure flush");
+        }
 #if BEAM_DEBUG_STREAM_TIMING
         accumulate_elapsed_ms(
             stream5_timing_start[0],
@@ -3401,11 +3435,7 @@ DepthDispatchState run_depth_cuda_graphs(
         const bool room = stream3_has_writable_buffer(required);
         // Move the existing once-per-round collective to admission, before any
         // local append. Stream1 keeps its independent lane/ring ownership.
-        maybe_run_stream5_threshold_update(!room);
-        if (!room && !stream3_has_writable_buffer(required)) {
-            throw std::runtime_error("Stream3 round cannot reserve local plus remote capacity before launch: required=" +
-                std::to_string(required) + " shard_capacity=" + std::to_string(plan.config.shard_capacity_candidates));
-        }
+        maybe_run_stream5_threshold_update(!room, true, required);
         stream3_round_reserved = true;
     };
     std::uint64_t completed_exchange_rounds = 0;
@@ -3420,168 +3450,211 @@ DepthDispatchState run_depth_cuda_graphs(
         if(calibration_progress) std::cerr << "calibration_progress rank=" << plan.config.local_rank
             << " phase=exchange-start round=" << completed_exchange_rounds
             << " cursor=" << state.frontier_cursor << std::endl;
-        if (ring >= plan.stream5_slot_count) {
-            throw std::runtime_error("stream5 exchange ring exceeds slot count");
-        }
-        CandidateMeta* send_buffer =
-            memory.streams.remote_send_buffer + static_cast<std::uint64_t>(ring) * plan.stream5_send_slot_capacity;
-        CandidateMeta* recv_buffer =
-            memory.streams.remote_recv_buffer + static_cast<std::uint64_t>(ring) * plan.stream5_recv_slot_capacity;
-        if (zero_send) {
-            std::fill(host_send_count.begin(), host_send_count.end(), 0U);
-            std::fill(host_send_offset.begin(), host_send_offset.end(), 0U);
-            check_cuda(cudaMemcpyAsync(
-                memory.streams.send_count,
-                host_send_count.data(),
-                static_cast<std::uint64_t>(plan.config.world_size) * sizeof(std::uint32_t),
-                cudaMemcpyHostToDevice,
-                streams.stream5), "cudaMemcpyAsync zero stream5 send counts");
-            check_cuda(cudaMemcpyAsync(
-                memory.streams.send_offset,
-                host_send_offset.data(),
-                (static_cast<std::uint64_t>(plan.config.world_size) + 1ULL) * sizeof(std::uint32_t),
-                cudaMemcpyHostToDevice,
-                streams.stream5), "cudaMemcpyAsync zero stream5 send offsets");
-        } else {
-            check_cuda(cudaMemcpy(
-                host_send_count.data(),
-                memory.streams.send_count,
-                static_cast<std::uint64_t>(plan.config.world_size) * sizeof(std::uint32_t),
-                cudaMemcpyDeviceToHost), "cudaMemcpy stream5 send counts");
-            check_cuda(cudaMemcpy(
-                host_send_offset.data(),
-                memory.streams.send_offset,
-                (static_cast<std::uint64_t>(plan.config.world_size) + 1ULL) * sizeof(std::uint32_t),
-                cudaMemcpyDeviceToHost), "cudaMemcpy stream5 send offsets");
-            if (host_send_offset[plan.config.world_size] > plan.stream5_send_slot_capacity) {
-                throw std::runtime_error("stream5 send count exceeds slot capacity");
+        if (ring >= plan.config.ring_count) throw std::runtime_error("invalid Stream3 ring");
+        const auto slot = ring % plan.stream5_slot_count;
+        auto* send_buffer = memory.streams.remote_send_buffer + slot * plan.stream5_send_slot_capacity;
+        auto* recv_buffer = memory.streams.remote_recv_buffer + slot * plan.stream5_recv_slot_capacity;
+        const auto world = plan.config.world_size;
+        const auto rank = plan.config.local_rank;
+        const auto partition = std::max(plan.config.stream3_batch_candidates, plan.config.global_spill_capacity);
+        const auto credit = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(partition, plan.stream5_recv_slot_capacity));
+        if (!wave_exchange) {
+            if (zero_send) {
+                std::fill(host_send_count.begin(), host_send_count.end(), 0U);
+                std::fill(host_send_offset.begin(), host_send_offset.end(), 0U);
+                check_cuda(cudaMemcpyAsync(
+                    memory.streams.send_count,
+                    host_send_count.data(),
+                    static_cast<std::uint64_t>(plan.config.world_size) * sizeof(std::uint32_t),
+                    cudaMemcpyHostToDevice,
+                    streams.stream5), "cudaMemcpyAsync zero stream5 send counts");
+                check_cuda(cudaMemcpyAsync(
+                    memory.streams.send_offset,
+                    host_send_offset.data(),
+                    (static_cast<std::uint64_t>(plan.config.world_size) + 1ULL) * sizeof(std::uint32_t),
+                    cudaMemcpyHostToDevice,
+                    streams.stream5), "cudaMemcpyAsync zero stream5 send offsets");
+            } else {
+                check_cuda(cudaMemcpy(
+                    host_send_count.data(),
+                    memory.streams.send_count,
+                    static_cast<std::uint64_t>(plan.config.world_size) * sizeof(std::uint32_t),
+                    cudaMemcpyDeviceToHost), "cudaMemcpy stream5 send counts");
+                check_cuda(cudaMemcpy(
+                    host_send_offset.data(),
+                    memory.streams.send_offset,
+                    (static_cast<std::uint64_t>(plan.config.world_size) + 1ULL) * sizeof(std::uint32_t),
+                    cudaMemcpyDeviceToHost), "cudaMemcpy stream5 send offsets");
+                if (host_send_offset[plan.config.world_size] > plan.stream5_send_slot_capacity) {
+                    throw std::runtime_error("stream5 send count exceeds slot capacity");
+                }
             }
+        } else {
+            // The diagonal never carries records. Advertise each receiver's
+            // actual staging AND sort limit without a second collective.
+            if (zero_send) check_cuda(cudaMemsetAsync(memory.streams.send_count, 0,
+                world * sizeof(std::uint32_t), streams.stream5), "clear idle owner counts");
+            check_cuda(cudaMemcpyAsync(memory.streams.send_count + rank, &credit, sizeof(credit),
+                cudaMemcpyHostToDevice, streams.stream5), "post owner credit");
         }
-
 #if BEAM_DEBUG_STREAM_TIMING
-        check_cuda(cudaEventRecord(stream5_timing_start[0], streams.stream5), "cudaEventRecord stream5 exchange timing start");
+        check_cuda(cudaEventRecord(stream5_timing_start[0], streams.stream5), "start owner counts");
 #endif
-        stream5_exchange_counts_nccl_cuda(
-            memory.streams.send_count,
-            memory.streams.recv_count,
-            plan.config.local_rank,
-            plan.config.world_size,
-            collective->comm,
-            streams.stream5);
-        // Stream1 uses independent lane/ring ownership. Refill available rings
-        // before the host waits for the collective's dynamic receive metadata.
-        // This does not launch Stream3 or change the collective sequence.
+        if (wave_exchange) {
+            check_nccl_dispatcher(ncclAllGather(memory.streams.send_count,
+                memory.streams.recv_count, world, ncclUint32, collective->comm,
+                streams.stream5), "gather owner counts and credits");
+        } else {
+            stream5_exchange_counts_nccl_cuda(
+                memory.streams.send_count,
+                memory.streams.recv_count,
+                plan.config.local_rank,
+                plan.config.world_size,
+                collective->comm,
+                streams.stream5);
+        }
         if (prefill_before_wait) launch_free_rings();
         progress_trace("exchange-count-wait");
-        check_cuda(cudaStreamSynchronize(streams.stream5), "cudaStreamSynchronize stream5 count exchange");
+        check_cuda(cudaStreamSynchronize(streams.stream5), "wait for owner counts");
         progress_trace("exchange-count-ready");
-        check_cuda(cudaMemcpy(
-            host_recv_count.data(),
-            memory.streams.recv_count,
-            static_cast<std::uint64_t>(plan.config.world_size) * sizeof(std::uint32_t),
-            cudaMemcpyDeviceToHost), "cudaMemcpy stream5 recv counts");
-        std::uint64_t recv_total_64 = 0;
-        host_recv_offset[0] = 0;
-        for (std::uint32_t peer = 0; peer < plan.config.world_size; ++peer) {
-            recv_total_64 += host_recv_count[peer];
-            if (recv_total_64 > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
-                throw std::runtime_error("stream5 recv count exceeds uint32 range");
-            }
-            host_recv_offset[peer + 1U] = static_cast<std::uint32_t>(recv_total_64);
-        }
-        if (recv_total_64 > plan.stream5_recv_slot_capacity) {
-            throw std::runtime_error(
-                "stream5 recv count exceeds slot capacity: recv=" +
-                std::to_string(recv_total_64) +
-                " capacity=" + std::to_string(plan.stream5_recv_slot_capacity) +
-                " scale_ppm=" + std::to_string(plan.config.stream5_recv_capacity_scale_ppm));
-        }
-        stream5_write_recv_offsets_cuda(
-            memory.streams.recv_offset,
-            host_recv_offset.data(),
-            plan.config.world_size,
-            streams.stream5);
-        stream5_exchange_payload_nccl_cuda(
-            send_buffer,
-            memory.streams.send_count,
-            memory.streams.send_offset,
-            recv_buffer,
-            memory.streams.recv_offset,
-            host_send_count.data(),
-            host_send_offset.data(),
-            host_recv_count.data(),
-            host_recv_offset.data(),
-            plan.config.local_rank,
-            plan.config.world_size,
-            collective->comm,
-            streams.stream5);
-#if BEAM_DEBUG_STREAM_TIMING
-        check_cuda(cudaEventRecord(stream5_timing_stop[0], streams.stream5), "cudaEventRecord stream5 exchange timing stop");
-#endif
-        if (prefill_before_wait) launch_free_rings();
-        progress_trace("exchange-payload-wait");
-        check_cuda(cudaStreamSynchronize(streams.stream5), "cudaStreamSynchronize stream5 payload exchange");
-        progress_trace("exchange-payload-ready");
-#if BEAM_DEBUG_STREAM_TIMING
-        accumulate_elapsed_ms(
-            stream5_timing_start[0],
-            stream5_timing_stop[0],
-            state.stream5_ms_total,
-            nullptr,
-            "cudaEventElapsedTime stream5 exchange");
-#endif
-        // Local collection preserves the pre-admitted receive credit. The
-        // existing device overflow guard diagnoses violations without another
-        // host metadata copy, pressure flush or capacity wait on this path.
-        if (recv_total_64 != 0ULL) {
-            progress_trace("remote-collect-begin");
-            stream3_collect_remote_recv_cuda(
-                recv_buffer,
-                memory.streams.recv_count,
+
+        const auto transfer_and_collect = [&](std::uint64_t recv_total_64) {
+            stream5_write_recv_offsets_cuda(
                 memory.streams.recv_offset,
-                memory.streams.survivor_shard,
-                memory.streams.clean_count,
-                memory.streams.dirty_count,
-                memory.streams.processing_flag,
-                memory.streams.global_spill_buffer_a,
-                memory.streams.global_spill_buffer_b,
-                memory.streams.global_spill_count,
-                memory.streams.global_spill_active_index,
-                memory.streams.stream3_write_buffer_index,
-                memory.streams.stream3_shard_counts,
-                memory.streams.stream3_shard_offsets,
-                memory.streams.stream3_spill_counts,
-                memory.streams.stream3_spill_offsets,
-                memory.streams.stream3_partition_key_a,
-                memory.streams.stream3_partition_key_b,
-                memory.streams.stream3_partition_val_a,
-                memory.streams.stream3_partition_val_b,
-                memory.streams.stream3_partition_unique_shard,
-                memory.streams.stream3_partition_unique_counts,
-                memory.streams.stream3_partition_unique_count,
-                memory.streams.stream3_cub_temp,
-                memory.streams.stream3_cub_temp_bytes,
-                static_cast<std::uint32_t>(recv_total_64),
+                host_recv_offset.data(),
                 plan.config.world_size,
-                plan.config.shard_count,
-                plan.config.shard_buffer_count,
-                plan.config.shard_capacity_candidates,
-                plan.config.stream4_batch_candidates,
-                plan.config.global_spill_capacity,
-                streams.stream3,
-                memory.streams.fatal_error_flag,
-                memory.streams.fatal_error_trace);
-            check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize stream3 remote recv collect");
-            progress_trace("remote-collect-ready");
-            throw_if_stream_fatal_error("stream3_remote_recv_collect");
-            progress_trace("remote-fatal-gate-ready");
-            update_global_spill_peak();
-            progress_trace("remote-spill-peak-ready");
-#if BEAM_DEBUG_DEPTH_FLOW_TRACE
-            accumulate_stream3_remote_flow(recv_total_64);
+                streams.stream5);
+            stream5_exchange_payload_nccl_cuda(
+                send_buffer,
+                memory.streams.send_count,
+                memory.streams.send_offset,
+                recv_buffer,
+                memory.streams.recv_offset,
+                host_send_count.data(),
+                host_send_offset.data(),
+                host_recv_count.data(),
+                host_recv_offset.data(),
+                plan.config.local_rank,
+                plan.config.world_size,
+                collective->comm,
+                streams.stream5);
+#if BEAM_DEBUG_STREAM_TIMING
+            check_cuda(cudaEventRecord(stream5_timing_stop[0], streams.stream5), "cudaEventRecord stream5 exchange timing stop");
 #endif
-            append_stream3_ready_queue();
-            progress_trace("remote-ready-queue-ready");
+            if (prefill_before_wait) launch_free_rings();
+            progress_trace("exchange-payload-wait");
+            check_cuda(cudaStreamSynchronize(streams.stream5), "cudaStreamSynchronize stream5 payload exchange");
+            progress_trace("exchange-payload-ready");
+#if BEAM_DEBUG_STREAM_TIMING
+            accumulate_elapsed_ms(
+                stream5_timing_start[0],
+                stream5_timing_stop[0],
+                state.stream5_ms_total,
+                nullptr,
+                "cudaEventElapsedTime stream5 exchange");
+#endif
+            // Local collection preserves the pre-admitted receive credit. The
+            // existing device overflow guard diagnoses violations without another
+            // host metadata copy, pressure flush or capacity wait on this path.
+            if (recv_total_64 != 0ULL) {
+                progress_trace("remote-collect-begin");
+                stream3_collect_remote_recv_cuda(
+                    recv_buffer,
+                    memory.streams.recv_count,
+                    memory.streams.recv_offset,
+                    memory.streams.survivor_shard,
+                    memory.streams.clean_count,
+                    memory.streams.dirty_count,
+                    memory.streams.processing_flag,
+                    memory.streams.global_spill_buffer_a,
+                    memory.streams.global_spill_buffer_b,
+                    memory.streams.global_spill_count,
+                    memory.streams.global_spill_active_index,
+                    memory.streams.stream3_write_buffer_index,
+                    memory.streams.stream3_shard_counts,
+                    memory.streams.stream3_shard_offsets,
+                    memory.streams.stream3_spill_counts,
+                    memory.streams.stream3_spill_offsets,
+                    memory.streams.stream3_partition_key_a,
+                    memory.streams.stream3_partition_key_b,
+                    memory.streams.stream3_partition_val_a,
+                    memory.streams.stream3_partition_val_b,
+                    memory.streams.stream3_partition_unique_shard,
+                    memory.streams.stream3_partition_unique_counts,
+                    memory.streams.stream3_partition_unique_count,
+                    memory.streams.stream3_cub_temp,
+                    memory.streams.stream3_cub_temp_bytes,
+                    static_cast<std::uint32_t>(recv_total_64),
+                    plan.config.world_size,
+                    plan.config.shard_count,
+                    plan.config.shard_buffer_count,
+                    plan.config.shard_capacity_candidates,
+                    plan.config.stream4_batch_candidates,
+                    plan.config.global_spill_capacity,
+                    streams.stream3,
+                    memory.streams.fatal_error_flag,
+                    memory.streams.fatal_error_trace);
+                check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize stream3 remote recv collect");
+                progress_trace("remote-collect-ready");
+                throw_if_stream_fatal_error("stream3_remote_recv_collect");
+                progress_trace("remote-fatal-gate-ready");
+                update_global_spill_peak();
+                progress_trace("remote-spill-peak-ready");
+#if BEAM_DEBUG_DEPTH_FLOW_TRACE
+                accumulate_stream3_remote_flow(recv_total_64);
+#endif
+                append_stream3_ready_queue();
+                progress_trace("remote-ready-queue-ready");
+            }
+        };
+
+        if (wave_exchange) {
+            check_cuda(cudaMemcpy(host_routes.data(), memory.streams.recv_count,
+                host_routes.size() * sizeof(std::uint32_t), cudaMemcpyDeviceToHost),
+                "read owner counts and credits");
+            const OwnerExchangePlan routes(host_routes.data(), world, rank, plan.stream5_send_slot_capacity);
+            for (std::uint64_t wave = 0; wave < routes.wave_count(); ++wave) {
+                const auto n = routes.wave(wave, host_send_count.data(), host_send_offset.data(),
+                    host_recv_count.data(), host_recv_offset.data());
+                if (wave) {
+                    // Every peer participates, even with n=0. Previous waves
+                    // are drained. Publish queued local work before pressure.
+                    append_stream3_ready_queue();
+                    release_completed_stream4_slots_nonblocking();
+                    const bool full = n && !stream3_has_writable_buffer(n);
+                    maybe_run_stream5_threshold_update(full, true, n);
+#if BEAM_DEBUG_STREAM_TIMING
+                    check_cuda(cudaEventRecord(stream5_timing_start[0], streams.stream5), "start owner wave");
+#endif
+                }
+                transfer_and_collect(n);
+            }
+        } else {
+            // Original matched two-rank transport for the control run.
+            check_cuda(cudaMemcpy(
+                host_recv_count.data(),
+                memory.streams.recv_count,
+                static_cast<std::uint64_t>(plan.config.world_size) * sizeof(std::uint32_t),
+                cudaMemcpyDeviceToHost), "cudaMemcpy stream5 recv counts");
+            std::uint64_t recv_total_64 = 0;
+            host_recv_offset[0] = 0;
+            for (std::uint32_t peer = 0; peer < plan.config.world_size; ++peer) {
+                recv_total_64 += host_recv_count[peer];
+                if (recv_total_64 > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+                    throw std::runtime_error("stream5 recv count exceeds uint32 range");
+                }
+                host_recv_offset[peer + 1U] = static_cast<std::uint32_t>(recv_total_64);
+            }
+            if (recv_total_64 > plan.stream5_recv_slot_capacity) {
+                throw std::runtime_error(
+                    "stream5 recv count exceeds slot capacity: recv=" +
+                    std::to_string(recv_total_64) +
+                    " capacity=" + std::to_string(plan.stream5_recv_slot_capacity) +
+                    " scale_ppm=" + std::to_string(plan.config.stream5_recv_capacity_scale_ppm));
+            }
+            if (recv_total_64 > credit) throw std::runtime_error("receiver exceeds partition scratch");
+            transfer_and_collect(recv_total_64);
         }
         stream3_round_reserved = false;
         ++completed_exchange_rounds;

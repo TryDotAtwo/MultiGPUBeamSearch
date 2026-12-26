@@ -1,7 +1,7 @@
 // owner_ab DEVICE [SHARD [REPLAYS]]. Omit SHARD to run all cases, or run
 // shards 0 and 1 independently. Each process uses exactly one physical GPU.
 // W is the number of owner domains in this local partition, not an NCCL run.
-#include "stream3.hpp"
+#include "../cuda/stream3.hpp"
 #include "hash.hpp"
 
 #include <cub/device/device_scan.cuh>
