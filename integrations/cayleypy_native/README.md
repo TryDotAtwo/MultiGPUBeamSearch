@@ -113,7 +113,7 @@ Default calibration budgets are 90 seconds for the initial inference sweep
 and 600 seconds for the pipeline. Admission, optional capacity discovery,
 maximum-width refinement, downstream trials and any required half-width
 comparisons share the latter deadline. A second launch receives the time
-left on the clock. With `max`, the Python scheduler sets aside the isolated
+left on the clock. With the default `max` objective, Python sets aside the isolated
 inference estimate for the first required half-width comparison before
 pricing optional work. This estimate excludes preparation and communication.
 Budget for the entire procedure when configuring a large job. No profile measured at 65,536 or 10M states is transferred as
@@ -569,8 +569,20 @@ The first inference curve spans the caller's maximum permitted batch on every
 rank. The adapter recalibrates at the actual admitted width. A numeric width
 never enters the working-width comparison.
 
-For `max`, distinguish the admitted memory ceiling, the full-step boundary and
-the chosen working width. [FrontierCalibration](../../ARCHITECTURE_NEED.md#L467-L481)
+The `maximum_objective` option applies only to `beam_width="max"`.
+Use `NativeOptions(maximum_objective="width")` to request the largest
+full-step-verified width found by that search. It uses the same inference,
+memory admission and full-step verification. It spends no time comparing
+with half the width. Inspect `maximum_beam.search_complete` for coverage of
+the planner domain. The memory ceiling at the minimum flush can be higher
+than the admitted boundary under the execution profile. If that boundary
+lacks full-step evidence the request fails. The returned working record
+has `efficiency_verified=False` and no comparisons. The mode provides no
+claim about throughput retention or solution probability.
+
+The default `maximum_objective="working"` distinguishes the admitted
+memory ceiling, the full-step boundary and the chosen working width.
+[FrontierCalibration](../../ARCHITECTURE_NEED.md#L467-L481)
 requires a fresh half-width run with the same profile and at least one full
 model microbatch per rank. Starting at the full-step boundary, retain the
 larger width if its parents per second are at least four fifths of the

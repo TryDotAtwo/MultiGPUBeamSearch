@@ -168,13 +168,22 @@ def _comparison(current, pipeline, width, reference):
 
 
 def choose_working_capacity(capacity, pipeline, inference, cache_dir, *, measure,
-                            max_rounds=_MAX_COMPARISONS):
-    """Compare a fresh half-width launch under the same plan for each max decision."""
+                            max_rounds=_MAX_COMPARISONS, objective="working"):
+    """Either deploy the verified boundary or test its relative throughput."""
+    current = capacity['effective_beam']
+    if objective == "width":
+        seconds = require_full_step(current, pipeline)
+        return current, pipeline, dict(
+            tested_beam=current, full_step_verified=True, full_step_seconds=seconds * current,
+            parents_per_second=1 / seconds, efficiency_verified=False, quality_measured=False,
+            efficient_working_beam=None, comparisons=[], reason="maximum width requested",
+            scope="full-step verified at the admitted boundary under the selected profile")
+    if objective != "working":
+        raise ValueError("unknown maximum objective")
     # Keep cache_dir for existing callers. An earlier terminal search, even
     # at exactly half width, cannot fulfill the fresh comparison contract.
     if type(max_rounds) is not int or not 1 <= max_rounds <= _MAX_COMPARISONS:
         raise ValueError('comparison count outside FrontierCalibration contract')
-    current = capacity['effective_beam']
     history = []
     min_width = inference['parent_batch'] * inference['signature']['world_size']
     for _ in range(max_rounds):

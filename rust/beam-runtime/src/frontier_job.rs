@@ -197,9 +197,12 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
             working_capacity::require_full_step(beam, owner.world, &pipeline)?;
             capacity["full_step_boundary_beam"] = json!(beam);
             capacity["full_step_verified"] = json!(true);
-            capacity["capacity_scope"] = json!("full-step verified; working efficiency pending");
+            let objective = request.inference.options.maximum_objective;
+            capacity["maximum_objective"] = json!(objective);
+            capacity["capacity_scope"] = json!("full-step verified; selection pending");
             artifacts::atomic_json(&owner.root.join("capacity.json"), &capacity)?;
-            let selection = working_capacity::choose(
+            let selection = working_capacity::select(
+                objective,
                 beam,
                 pipeline,
                 inference["parent_batch"].as_u64().unwrap(),
@@ -212,8 +215,7 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
             // A smaller measured working width does not relabel the inference
             // calibration's original width or the admitted memory ceiling.
             capacity["effective_beam"] = json!(width);
-            capacity["capacity_scope"] =
-                json!("full-step verified; bounded measured working comparison");
+            capacity["capacity_scope"] = working["scope"].clone();
             capacity["working_capacity"] = working.clone();
         }
         environment.extend(serde_json::from_value::<crate::calibration::Environment>(

@@ -109,7 +109,8 @@ def test_working_selection_reduces_only_max_candidate_after_measured_collapse(tm
     assert evidence['near_linear'] and len(evidence['comparisons'])==2
 
 
-def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("objective", ["working", "width"])
+def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path, monkeypatch, objective):
     """Exercise the adapter's forecast and terminal recording on different K."""
     from multigpubeamsearch import backend, build, autotune, maximum_beam, working_capacity
     from multigpubeamsearch import pipeline_autotune, inference_admission
@@ -119,7 +120,7 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     graph = CayleyGraph(PermutationGroups.lrx(5), device="cpu", random_seed=42)
     contract = GraphContract.from_graph(graph, [1, 0, 2, 3, 4])
     options = NativeOptions(cache_dir=tmp_path, calibration_full_frontier=True, report_calibration=False,
-                            calibration_max_batch=48)
+                            calibration_max_batch=48, maximum_objective=objective)
     model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
         manifest=dict(output_dim=1, dtype="fp16", ensemble=dict(models=[dict(weights_dir="member")])))
     monkeypatch.setattr(backend, "prepare_runtime", lambda *a, **kw: SimpleNamespace(
@@ -153,12 +154,13 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     def tune(*args, prior_work, deadline, **kw):
         if not prior:
             deadlines.append(deadline)
-            assert kw['reference_reserve'] == pytest.approx(6 * 16 * .001)
+            assert kw['reference_reserve'] == pytest.approx(6 * 16 * .001 if objective == 'working' else 0.)
             clock[0] += options.calibration_pipeline_seconds / 3
         prior.append((args[5], prior_work.completed, prior_work.full_layers))
         return measured(args[5])
     monkeypatch.setattr(pipeline_autotune, "tune_downstream", tune)
     def reference(*args, deadline):
+        assert objective == 'working', "Width request should not buy a half-width trial"
         deadlines.append(deadline)
         clock[0] += 1.
         row = measured(args[-2])
@@ -175,9 +177,29 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     monkeypatch.setattr(backend, "run_process", launch)
     for i, width in enumerate(("max", 32, 16)):
         backend.run_native(contract, model, options, width, 6, tmp_path / str(i), [0])
-    assert deadlines == [100. + options.calibration_pipeline_seconds] * 4
+    cap = json.loads((tmp_path / "0" / "maximum-beam.json").read_text())
+    working = objective == 'working'
+    assert cap['maximum_objective'] == objective
+    assert cap['full_step_verified'] and cap['full_step_boundary_beam'] == 32
+    assert cap['effective_beam'] == (16 if working else 32)
+    assert cap['working_capacity']['efficiency_verified'] is working
+    assert bool(cap['working_capacity']['comparisons']) is working
+    assert ('working_reference_forecast' in cap) is working
+    assert deadlines == [100. + options.calibration_pipeline_seconds] * (4 if working else 2)
     assert bootstrap == [options.calibration_max_batch, 32, 16]
-    assert prior == [(32, 0, 0), (32, 0, 0), (16, 1, 3)]
+    assert prior == ([(32, 0, 0), (32, 0, 0), (16, 1, 3)] if working
+                     else [(32, 0, 0), (32, 1, 2), (16, 0, 0)])
+
+
+def test_width_objective_still_requires_full_step_at_admitted_width():
+    from multigpubeamsearch.working_capacity import choose_working_capacity
+
+    with pytest.raises(ValueError, match="maximum_objective"):
+        NativeOptions(maximum_objective="automatic")
+    for invalid in (full(16, .01), dict(full(32, .01), pipeline_verified=False)):
+        with pytest.raises(ValueError, match="verified full step"):
+            choose_working_capacity({"effective_beam": 32}, invalid, {}, None, objective="width",
+                                    measure=lambda *_: pytest.fail("No verification at boundary"))
 
 
 def test_truncated_all_rank_prefix_is_not_terminal_work():
