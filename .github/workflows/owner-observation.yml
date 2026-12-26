@@ -1,0 +1,25 @@
+name: Owner lease status
+on:
+  push:
+    branches: [codex/owner-observation-5]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read only this campaign
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time
+          from urllib.request import Request,urlopen
+          labels=['mgb-owner-'+str(i) for i in [51941835378,51941519357]]
+          req=Request("https://console.vast.ai/api/v0/instances/",headers={"Authorization":"Bearer "+os.environ["VAST_API_KEY"]})
+          rows=json.load(urlopen(req,timeout=20))["instances"]
+          for label in labels:
+              a=[r for r in rows if r.get("label")==label]
+              for r in a: print("LEASE",label,str(r.get("status_msg") or r.get("cur_state") or "")[:90].replace(chr(10),' '),{k:r.get(k) for k in "id machine_id gpu_name num_gpus dph_total actual_status intended_status gpu_util cpu_util disk_usage inet_down_cost inet_up_cost".split()},round(time.time()-(r.get('start_date') or time.time())))
+              if not a: print("LEASE",label,"absent")
+          PY
