@@ -1,0 +1,40 @@
+name: Verify maximum objectives against the actual adapters
+on:
+  push:
+    branches: [codex/check-width-objective-20261226]
+permissions:
+  contents: read
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONPATH: integrations/cayleypy_native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare native contracts and Python consumer
+        run: |
+          set -euo pipefail
+          (python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu &&
+           python -m pip install -q cayleypy==0.2.0 pytest) &
+          deps=$!
+          cargo test --locked -p beam-runtime --lib width_objective
+          cargo build --locked --manifest-path rust/beam-python/Cargo.toml
+          wait "$deps"
+          cp target/debug/lib_beam_runtime.so integrations/cayleypy_native/multigpubeamsearch/_beam_runtime.so
+      - name: Exercise the actual width decision, endpoint and prior-work identity
+        run: |
+          python - <<'PY'
+          from multigpubeamsearch import NativeOptions, rust_control
+          opts = NativeOptions(maximum_objective='width')
+          assert rust_control.validate_options(opts) is True
+          assert rust_control.options_descriptor(opts)["maximum_objective"] == "width"
+          PY
+          python -m pytest -q integrations/cayleypy_native/tests/test_working_capacity.py
+      - name: Check formatting of changed Rust files
+        run: rustfmt --edition 2021 --check rust/beam-core/src/config.rs rust/beam-runtime/src/{working_capacity,frontier_job}.rs

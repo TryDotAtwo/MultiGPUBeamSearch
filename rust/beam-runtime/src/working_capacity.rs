@@ -1,6 +1,7 @@
 //! Bounded fresh full-step comparisons; numeric widths never enter this policy.
 use crate::{Error, Result};
 use beam_core::calibration::{estimate, Estimate, Measurement};
+use beam_core::config::MaximumObjective;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -52,8 +53,36 @@ pub fn choose(
     pipeline: Value,
     micro: u64,
     world: u32,
+    measure: impl FnMut(u64, &Value) -> Result<Value>,
+) -> Result<WorkingSelection> {
+    select(
+        MaximumObjective::Working,
+        beam,
+        pipeline,
+        micro,
+        world,
+        measure,
+    )
+}
+
+pub fn select(
+    objective: MaximumObjective,
+    beam: u64,
+    pipeline: Value,
+    micro: u64,
+    world: u32,
     mut measure: impl FnMut(u64, &Value) -> Result<Value>,
 ) -> Result<WorkingSelection> {
+    if objective == MaximumObjective::Width {
+        require_full_step(beam, world, &pipeline)?;
+        return Ok(WorkingSelection {
+            beam,
+            pipeline,
+            efficiency_verified: false,
+            comparisons: vec![],
+            scope: "full-step verified at the admitted boundary under the selected profile".into(),
+        });
+    }
     let minimum = micro
         .checked_mul(world as u64)
         .filter(|n| *n > 0)
@@ -110,4 +139,45 @@ pub fn choose(
     Err(Error::Message(
         "bounded working-frontier comparison did not find stable scaling".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beam_core::config::NativeOptions;
+
+    #[test]
+    fn width_objective_requires_verified_boundary_without_a_half_trial() {
+        let default: NativeOptions = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(default.maximum_objective, MaximumObjective::Working);
+        let opts: NativeOptions =
+            serde_json::from_value(json!({"maximum_objective":"width"})).unwrap();
+        let samples = vec![
+            Measurement {
+                profile: "boundary".into(),
+                parents: 32,
+                seconds_by_rank: vec![0.5, 0.75],
+                correctness_passed: true,
+                memory_admitted: true,
+                throttled: false,
+            };
+            5
+        ];
+        let mut row = json!({"phase":"pipeline_measured", "pipeline_verified":true,
+            "measurement_scope":"full_requested_frontier", "requested_beam_effective":32,
+            "selection":"boundary", "measurements":samples,
+            "estimate":estimate("boundary",&samples).unwrap()});
+        let decide = |pipeline| {
+            select(opts.maximum_objective, 32, pipeline, 16, 2, |_, _| {
+                panic!("width request launched a half-width trial")
+            })
+        };
+        let chosen = decide(row.clone()).unwrap();
+        assert_eq!(chosen.beam, 32);
+        assert_eq!(chosen.pipeline, row);
+        assert!(!chosen.efficiency_verified);
+        assert!(chosen.comparisons.is_empty());
+        row["measurements"][2]["memory_admitted"] = json!(false);
+        assert!(decide(row).is_err());
+    }
 }
