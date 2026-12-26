@@ -68,7 +68,7 @@ impl<'a> Owner<'a> {
         fs::create_dir(&path)?;
         Ok(path)
     }
-    pub fn inference(&self, beam: u64, name: &str) -> Result<Value> {
+    pub fn inference(&self, beam: u64, name: &str, live: Option<&Value>) -> Result<Value> {
         let mut request = self.request.inference.clone();
         request.run_dir = self.directory(name)?;
         // A memory-only bootstrap stops at the first small admissible batch.
@@ -82,7 +82,7 @@ impl<'a> Owner<'a> {
             .options
             .calibration_seconds
             .min(self.remaining()?.as_secs_f64());
-        inference_job::run(&request, self.cancel.clone())
+        inference_job::run_with_probe(&request, self.cancel.clone(), live)
     }
     pub fn environment(&self, inference: &Value) -> Result<Environment> {
         let micro = inference["parent_batch"]
@@ -244,7 +244,7 @@ impl<'a> Owner<'a> {
             .calibration_pipeline_seconds
             .min(self.remaining()?.as_secs_f64());
         let execution = &self.request.execution;
-        downstream_job::run(
+        downstream_job::after_admission(
             &downstream_job::Request {
                 options,
                 graph: self.request.inference.graph.clone(),

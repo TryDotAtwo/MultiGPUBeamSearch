@@ -112,6 +112,7 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
         ("max_batch", json!(maximum)),
         ("capacity_bootstrap_only", json!(request.capacity_bootstrap)),
         ("probe_capacity", json!(capacity)),
+        ("probe_parents", json!(parents)),
         ("requested_beam_width", json!(request.beam_width)),
         ("probe", json!(request.helper.sha256)),
         ("probe_protocol", json!(request.protocol)),
@@ -148,7 +149,54 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
         shared_batch,
     })
 }
+/// Only the current owner's live, complete sweep can be rebound.
+/// A change of K must leave the sampled states and every helper input intact.
+fn bind_live_probe(prior: &Value, target: &Value) -> Option<Value> {
+    let source = &prior["signature"];
+    let mut binding = source.as_object()?.clone();
+    binding.insert("requested_beam_width".into(), target["requested_beam_width"].clone());
+    if Value::Object(binding) != *target
+        || prior["cache_hit"] != false
+        || prior["shared_proposal"] != false
+        || prior["capacity_limited_search"] != false
+        || !prior["rejected"].as_object()?.is_empty()
+        || source["capacity_bootstrap_only"] != false
+    {
+        return None;
+    }
+    let planned: BTreeSet<u64> = prior["coarse_candidates"].as_array()?.iter()
+        .chain(prior["refinement_candidates"].as_array()?)
+        .map(Value::as_u64)
+        .collect::<Option<_>>()?;
+    let measured: BTreeSet<u64> = serde_json::from_value(prior["measured_candidates"].clone()).ok()?;
+    let parents = target["probe_parents"].as_u64()?;
+    if planned != measured || !measured.contains(&prior["parent_batch"].as_u64()?)
+        || prior["records"].as_array()?.iter().any(|r| r["parents"].as_u64() != Some(parents))
+    {
+        return None;
+    }
+    let mut result = profile_cache::normalize(prior, source, source["max_batch"].as_u64()?).ok()?;
+    result["signature"] = target.clone();
+    result["probe_reuse"] = json!({
+        "source_requested_beam":source["requested_beam_width"],
+        "parents_per_rank":parents,"workspace_capacity":target["probe_capacity"],
+        "original_wall_seconds":prior["calibration_wall_seconds"],
+        "original_process_starts":prior["probe_process_starts"]
+    });
+    result["calibration_wall_seconds"] = json!(0.);
+    result["probe_process_starts"] = json!(0);
+    Some(result)
+}
+
 pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
+    run_with_probe(request, cancel, None)
+}
+
+pub(crate) fn run_with_probe(
+    request: &Request,
+    cancel: Arc<AtomicBool>,
+    live: Option<&Value>,
+) -> Result<Value> {
     let check_cancel = || {
         if cancel.load(Ordering::Acquire) {
             Err(Error::Message("inference calibration cancelled".into()))
@@ -178,6 +226,14 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
     }
     let directory = request.run_dir.join("calibration");
     fs::create_dir(&directory)?;
+    if let Some(data) = live
+        .filter(|_| prepared.shared_batch.is_none())
+        .and_then(|old| bind_live_probe(old, &prepared.signature))
+    {
+        check_cancel()?;
+        artifacts::atomic_json(&directory.join("inference-selection.json"), &data)?;
+        return Ok(data);
+    }
     let inputs = directory.join("inputs");
     fs::create_dir(&inputs)?;
     let mut manifest = request.probe_manifest.clone();
@@ -233,6 +289,7 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
     data["signature"] = prepared.signature.clone();
     data["initial_free_memory_mib"] = json!(free);
     data["probe_protocol"] = json!(request.protocol);
+    data["shared_proposal"] = json!(prepared.shared_batch.is_some());
     data["calibration_wall_seconds"] = json!(started.elapsed().as_secs_f64());
     data["shared_profile"] = if data["shared_profile_validated"] == true {
         json!(request.shared_profile)
@@ -247,4 +304,36 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
     )?;
     artifacts::atomic_json(&directory.join("inference-selection.json"), &data)?;
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_sweep_binding_checks_shape_cohort_and_scope() {
+        let signature = json!({"probe_capacity":16,"probe_parents":16,"capacity_bootstrap_only":false,
+            "world_size":1,"device_indices":[0],"gpu_uuids":["a"],"max_batch":16,
+            "requested_beam_width":16});
+        let sample = json!([{"index":0,"uuid":"GPU-a","temperature":50,"throttled":false}]);
+        let mut prior = json!({"phase":"inference_verified","signature":signature,
+            "records":[{"batch":16,"parents":16,"device":0,"seconds":vec![0.1;7],
+                "correctness_passed":true,"numeric_error":0,"torch_reserved_peak_bytes":1000}],
+            "gpu_telemetry":{"16":{"samples":[sample.clone(),sample],"errors":[],
+                "interval_seconds":5.,"throttled":false}},
+            "parent_batch":16,"reserve_bytes":1000+(512u64<<20),
+            "measured_candidates":[16],"coarse_candidates":[16],"refinement_candidates":[],
+            "cache_hit":false,"capacity_limited_search":false,"shared_proposal":false,"rejected":{}});
+        let mut target = signature.clone();
+        target["requested_beam_width"] = json!(32);
+        let bound = bind_live_probe(&prior, &target).unwrap();
+        assert_eq!(bound["signature"], target);
+        assert_eq!(prior["signature"], signature);
+        assert_eq!(bound["probe_process_starts"], 0);
+        target["probe_parents"] = json!(32);
+        assert!(bind_live_probe(&prior, &target).is_none());
+        target["probe_parents"] = json!(16);
+        prior["gpu_telemetry"]["16"]["throttled"] = json!(true);
+        assert!(bind_live_probe(&prior, &target).is_none());
+    }
 }

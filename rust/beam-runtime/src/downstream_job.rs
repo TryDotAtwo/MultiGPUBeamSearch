@@ -165,6 +165,16 @@ fn remaining(deadline: Instant, cancel: &AtomicBool) -> Result<Duration> {
         .ok_or_else(|| Error::Message("downstream calibration timed out".into()))
 }
 pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
+    run_impl(request, cancel, false)
+}
+
+// Only called immediately after Owner::admit_fixed. A standalone caller
+// cannot seed native admission using its own serialized plan.
+pub(crate) fn after_admission(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
+    run_impl(request, cancel, true)
+}
+
+fn run_impl(request: &Request, cancel: Arc<AtomicBool>, admitted: bool) -> Result<Value> {
     let started = Instant::now();
     let budget = Duration::try_from_secs_f64(request.options.calibration_pipeline_seconds)
         .map_err(|_| Error::Message("invalid downstream calibration budget".into()))?;
@@ -179,6 +189,28 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
     remaining(deadline, &cancel)?;
     let directory = request.run_dir.join("pipeline-calibration");
     fs::create_dir(&directory)?;
+    let cache = request
+        .options
+        .cache_dir
+        .join("pipeline-profiles")
+        .join(format!("{}-components.json", prepared.key));
+    if admitted && !request.options.calibration_full_frontier && !cache.is_file() {
+        let plans = request.inference["inference_admission"]["plans"]
+            .as_array()
+            .ok_or_else(|| Error::Message("missing live rank admission".into()))?;
+        let environment = component_tuning::normalized_environment(&prepared.tuning, plans)?;
+        let data = json!({
+            "phase":"admitted_control","environment":environment,"plans":plans,
+            "requested_beam_width":request.beam_width,"requested_beam_effective":request.beam_width,
+            "measurement_scope":"native_admission_only","pipeline_verified":false,
+            "cache_hit":false,"selection":"baseline","search_complete":false,
+            "optional_probe_stop":"unknown_remaining_work","tested":[],
+            "calibration_wall_seconds":started.elapsed().as_secs_f64()
+        });
+        remaining(deadline, &cancel)?;
+        artifacts::atomic_json(&directory.join("selection.json"), &data)?;
+        return Ok(data);
+    }
     let command = vec![
         request.runner.path.to_string_lossy().into_owned(),
         request.puzzle_id.to_string(),
@@ -195,11 +227,6 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
         remaining(deadline, &cancel)?,
         cancel.clone(),
     )?;
-    let cache = request
-        .options
-        .cache_dir
-        .join("pipeline-profiles")
-        .join(format!("{}-components.json", prepared.key));
     let hit =
         pipeline_cache::read_components(&cache, &prepared.identity, &prepared.tuning, |env| {
             owner.admit(env)

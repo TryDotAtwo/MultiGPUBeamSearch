@@ -157,7 +157,7 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
         owner.verify()?;
         let maximum = request.beam_width == BeamWidth::Maximum;
         let initial_width = request.initial_inference_width()?;
-        let initial = owner.inference(initial_width, "initial")?;
+        let initial = owner.inference(initial_width, "initial", None)?;
         owner.begin_pipeline()?;
         let (beam, inference, mut capacity) = if maximum {
             let seed = inference_admission::capacity_seed(
@@ -169,7 +169,9 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
                 capacity,
                 seed,
                 request.inference.options.calibration_max_batch,
-                |width, index| owner.inference(width, &format!("maximum-inference-{index}")),
+                |width, index| {
+                    owner.inference(width, &format!("maximum-inference-{index}"), Some(&initial))
+                },
                 |chosen, index| owner.discover(chosen, true, &format!("maximum-capacity-{index}")),
             )?;
             (

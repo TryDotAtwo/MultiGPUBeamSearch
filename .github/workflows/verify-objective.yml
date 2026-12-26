@@ -1,0 +1,23 @@
+name: Verify live reuse in the Rust frontier owner
+on:
+  push:
+    branches: [codex/check-live-rust-20261226]
+permissions:
+  contents: read
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONPATH: integrations/cayleypy_native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check proposal construction, real component consumer and cache
+        run: |
+          cargo test --locked -p beam-runtime --lib live_sweep_binding
+          cargo test --locked -p beam-runtime --test inference_job --test downstream_job
+      - name: Format the changed Rust files
+        if: always()
+        run: rustfmt --edition 2021 --check rust/beam-runtime/src/inference_job.rs rust/beam-runtime/src/frontier_native.rs rust/beam-runtime/src/frontier_job.rs rust/beam-runtime/src/downstream_job.rs
