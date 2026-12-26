@@ -569,7 +569,10 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if not options.autotune:raise NativeUnavailable('maximum beam requires autotuning')
         from .working_capacity import maximum_options
         options=maximum_options(options)
-        beam_width=1_048_576  # Bounded inference curve; capacity uses actual native plans below.
+        # The initial curve needs room for the caller's entire inference
+        # domain on each rank. The native planner supplies the real width,
+        # and refine_maximum calibrates that exact width before dispatch.
+        beam_width=options.calibration_max_batch * len(devices)
     if contract.replay(()):
         return NativeOutcome((), 0.0, None, None, {"already_solved": True, "replay_valid": True})
     if max_steps == 0:

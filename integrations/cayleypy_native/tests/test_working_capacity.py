@@ -99,8 +99,10 @@ def test_working_selection_reduces_only_max_candidate_after_measured_collapse(tm
     inference=dict(signature={'world_size':2},parent_batch=16)
     widths=[]
     def measure(width,profile):
-        widths.append(width);row=full(width,.01);row.update(selection='reference',environment={});return row
-    initial=full(4096,.03)
+        widths.append(width);row=full(width,.01)
+        row.update(selection='reference',environment={},cache_hit=False)
+        return row
+    initial=dict(full(4096,.03),environment={})
     width,row,evidence=choose_working_capacity({'effective_beam':4096},initial,
         inference,tmp_path,measure=measure)
     assert widths==[2048,1024] and width==2048
@@ -116,7 +118,8 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
 
     graph = CayleyGraph(PermutationGroups.lrx(5), device="cpu", random_seed=42)
     contract = GraphContract.from_graph(graph, [1, 0, 2, 3, 4])
-    options = NativeOptions(cache_dir=tmp_path, calibration_full_frontier=True, report_calibration=False)
+    options = NativeOptions(cache_dir=tmp_path, calibration_full_frontier=True, report_calibration=False,
+                            calibration_max_batch=48)
     model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
         manifest=dict(output_dim=1, dtype="fp16", ensemble=dict(models=[dict(weights_dir="member")])))
     monkeypatch.setattr(backend, "prepare_runtime", lambda *a, **kw: SimpleNamespace(
@@ -125,7 +128,9 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     monkeypatch.setattr(backend, "snapshot_runtime_nccl", lambda *a: tmp_path / "libnccl.so")
     monkeypatch.setattr(backend, "snapshot_runtime_runner", lambda *a: tmp_path / "runner")
     monkeypatch.setattr(backend, "verify_prepared_model", lambda *a: None)
+    bootstrap = []
     def inference(*args):
+        bootstrap.append(args[5])
         return dict(parent_batch=4, reserve_bytes=10, phase="inference_verified",
                     estimate=dict(median=.001, low=.001))
     monkeypatch.setattr(autotune, "tune_inference", inference)
@@ -153,6 +158,7 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     monkeypatch.setattr(backend, "run_process", launch)
     for i, width in enumerate(("max", 32, 16)):
         backend.run_native(contract, model, options, width, 6, tmp_path / str(i), [0])
+    assert bootstrap == [options.calibration_max_batch, 32, 16]
     assert prior == [(32, 0, 0), (32, 0, 0), (16, 1, 3)]
 
 
@@ -163,3 +169,33 @@ def test_truncated_all_rank_prefix_is_not_terminal_work():
     exposure = {}
     observed_depths(lines, 2, 2, 1., exposure=exposure, depth_limit=2)
     assert exposure["complete"] is False
+
+
+def test_maximum_uses_fresh_half_width_even_when_history_looks_efficient(tmp_path, monkeypatch):
+    from multigpubeamsearch import working_capacity as working
+
+    monkeypatch.setattr(working, 'record_evidence',
+                        lambda *args: dict(efficiency_verified=True, near_linear=True))
+    inference = dict(signature={'world_size': 2}, parent_batch=8)
+    profile = {'BEAM_B_MICRO': '8'}
+    def row(width, median, low, high):
+        return dict(full(width, median), environment=dict(profile), cache_hit=False,
+                    estimate=dict(median=median, low=low, high=high), selection='baseline')
+    boundary = row(64, .0125, .012, .013)
+    calls = []
+    def measure(width, pipeline):
+        calls.append((width, pipeline['environment']))
+        return row(width, .01, .0099, .0101)
+    chosen, _, evidence = working.choose_working_capacity(
+        {'effective_beam': 64}, boundary, inference, tmp_path, measure=measure)
+    assert calls == [(32, profile)]
+    assert chosen == 64  # equality is admissible at precisely 4/5
+    assert evidence['reference_source'] == 'fresh_half_width'
+    assert evidence['decision_sensitive_to_timing']
+    assert evidence['full_step_time_ratio'] == pytest.approx(2.5)
+    assert evidence['quality_measured'] is False
+
+    for mismatch in ({'cache_hit':True}, {'environment':{'BEAM_B_MICRO':'16'}}):
+        with pytest.raises(ValueError, match='fresh half width'):
+            working.choose_working_capacity({'effective_beam': 64}, boundary, inference,
+                tmp_path, measure=lambda w, p: dict(row(w, .01, .01, .01), **mismatch))
