@@ -1,0 +1,40 @@
+name: Locate interrupted records in archived project text
+on:
+  push:
+    branches: [codex/owner-source-integrity-dec26]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    timeout-minutes: 8
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compare file history without emitting original text
+        run: |
+          python - <<'PY'
+          import subprocess as sp
+          import re
+          def git(*args):
+              return sp.check_output(['git',*args])
+          paths=git('grep','-l','-E','[0-9]+ tokens truncated','--','*.md','*.rs','*.hpp','*.cu','*.cpp','*.py','*.toml','*.yml').decode().splitlines()
+          for path in paths:
+              print("MARKER",path)
+              if path not in ("ARCHITECTURE_NEED.md","memory/CHANGELOG.md","memory/PROMPTS.md"):
+                  continue
+              for ref in ('HEAD','origin/main'):
+                  data=git('show',ref+':'+path)
+                  print('FILE',path,ref,len(data),data.count(b'\n'),data.count(b'tokens truncated'))
+              for ref in git('log','--format=%H','--first-parent','-S','tokens truncated','--',path).decode().splitlines()[:6]:
+                  print('REV',path,ref,git('show','--no-patch','--format=%ad %s','--date=iso-strict',ref).decode().strip()[:108])
+                  for diff in ('^',''):
+                      blob=ref+diff+':'+path
+                      try:
+                          raw=git('show',blob)
+                      except Exception:
+                          continue
+                      print('VERS',path,ref+diff,len(raw),raw.count(b'\n'),raw.count(b'tokens truncated'),git('rev-parse',blob).decode().strip())
+          PY
