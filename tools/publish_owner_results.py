@@ -30,7 +30,7 @@ def main():
     source = Path("test_results") / FOLDER
     folder = "measurements/" + FOLDER
     files = {}
-    for name in ("partition.jsonl", "layers.jsonl"):
+    for name in ("partition.jsonl", "layers.jsonl", "capacity.jsonl"):
         path = source / name
         if path.is_file():
             content = path.read_bytes()
@@ -52,6 +52,8 @@ def main():
             "---\nconfigs:\n- config_name: routing\n  data_files: measurements/*/partition.jsonl\n"
             + ("- config_name: layers\n  data_files: measurements/*/layers.jsonl\n"
                if folder + "/layers.jsonl" in files else "")
+            + ("- config_name: capacity\n  data_files: measurements/*/capacity.jsonl\n"
+               if folder + "/capacity.jsonl" in files else "")
             + "---\n# MultiGPUBeamSearch results\n\n"
             + f"[Project](https://github.com/{GITHUB}) · [Measurement notes](measurements/{FOLDER}/README.md)\n"
         ).encode()

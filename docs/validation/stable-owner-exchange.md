@@ -137,3 +137,51 @@ found no active instances and USD 0.367 in charges across eight leases,
 including five provisioning or build failures. The split was USD 0.238 GPU,
 0.039 disk and 0.090 inbound traffic. This is the provider snapshot for the
 initial campaign.
+
+## Maximum natural layer on two RTX 3060s
+
+The planner evaluated 1 through 128 shards per rank with two staging slots
+and one sort slot. Both layouts selected two shards. Each pair used the
+same GPU host, fixed Hamming predictor, two ranks, parent batch, ordinary
+owner grouping and a 16-entry CUDA graph pool. The search grew from the
+specified input. The reported depth is zero-based. A valid full layer
+requires both the summed parent and summed output counts to equal K.
+The maximum is conditional on the planner budget, batch, alignment and
+geometry search. It does not establish a hardware limit for other models.
+
+| Input | K in both layouts | Parents per batch | Depth | Seconds, private / shared | Peak MiB per GPU, both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Cube555 1020](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51951527936) | 46,043,136 | 273 | 6 | 84.7093 / 84.3080 | 11,559.125 |
+| [LRX reversed S120](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51951530067) | 53,145,600 | 2,730 | 29 | 12.9175 / 12.6200 | 11,560.4375 |
+
+These are single saturation observations. They establish working capacity.
+One layer per arm is insufficient to rank throughput. Device memory was
+sampled every 20 ms over the entire native search. The [phase report](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51954565796)
+shows why shrinking Stream 5 alone left the peak unchanged. The stream
+arena must accommodate final materialization, with survivors still live.
+The two layouts have the same scratch size and current frontier allocation.
+
+| Per GPU, bytes | Current frontier | Final materialization | Scratch including live survivors | Total static |
+| --- | ---: | ---: | ---: | ---: |
+| Cube555 | 3,683,450,880 | 5,940,589,568 | 7,797,159,168 | 11,480,651,264 |
+| LRX | 3,401,318,400 | 5,993,085,440 | 8,133,688,064 | 11,535,047,680 |
+
+### Graph pool and reproduction
+
+Both initial launches passed static admission and then failed in
+`cudaGraphInstantiate`. The previous native heuristic default scaled the
+physical pool with the local logical shard, to 1,406 and 1,623 entries.
+Executable allocations occur outside the static arena. The
+[control update](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51953512993)
+set `BEAM_RING_COUNT_LIMIT=16` in the capacity harness before rerunning
+both planners and both searches on the same instances. The successful
+runs include this change on top of the source SHA in
+[capacity.jsonl](../../test_results/owner-exchange-20261226/capacity.jsonl).
+
+The ordinary automatic planner now reuses the existing eager limit for
+every backend. This bounds concurrent allocations. The dispatcher recycles
+rings until every parent has been processed. Set `BEAM_RING_COUNT_LIMIT`
+to a positive uint32 to override the default, including to reproduce a
+larger historical pool. Manual `BEAM_RING_COUNT` still takes precedence
+in manual mode. Sixteen is an observed working bound, with no claim of
+throughput optimality or guaranteed graph admission on other devices.

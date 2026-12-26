@@ -20,7 +20,9 @@ def test_large_frontier_pool_bound_keeps_logical_capacity():
 
 
 def test_pool_policy_and_explicit_override():
-    assert ring_pool_limit({}) is None
+    assert ring_pool_limit({})==16
+    assert ring_pool_limit({'BEAM_RING_COUNT_LIMIT':'33'})==33
+    assert ring_pool_limit({'BEAM_STREAM1_EXECUTOR':'cutlass'})==16
     assert ring_pool_limit({'BEAM_STREAM1_EXECUTOR':'libtorch_eager'})==16
     assert ring_pool_limit({'BEAM_BLEND_DIR':'/weights'})==16
     assert ring_pool_limit({'BEAM_STREAM1_EXECUTOR':'libtorch_eager','BEAM_RING_COUNT_LIMIT':'1'})==1
@@ -52,3 +54,14 @@ def test_owner_reserve_and_physical_receive_storage():
     single=Shape(8192,1,128,4,160)
     assert geometry(single,2)['physical_shard_capacity']==4096+1024
     assert geometry(single,2,flush_floor=8192)['physical_shard_capacity']==8192
+
+
+def test_wire_policy_is_explicit_and_skips_single_rank():
+    from multigpubeamsearch.options import NativeOptions, owner_environment
+
+    for enabled in (True, False):
+        options = NativeOptions(stream5_compact_wire=enabled)
+        assert owner_environment(options, 1) == {}
+        assert owner_environment(options, 128)['BEAM_STREAM5_COMPACT_WIRE'] == str(int(enabled))
+    with pytest.raises(ValueError, match="stream5_compact_wire"):
+        NativeOptions(stream5_compact_wire=1)

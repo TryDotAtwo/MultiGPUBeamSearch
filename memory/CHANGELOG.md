@@ -1,3 +1,9 @@
+## 2026-12-26 - Bound physical CUDA graph allocations
+
+- Apply the existing 16-ring eager limit to automatic native pools for all inference executors. Keep explicit overrides and manual geometry. Align the Python geometry filter and test policy propagation.
+- On dual RTX 3060 hosts the unbounded heuristic allocated 1,406 and 1,623 rings and failed during CUDA graph instantiation after static admission. Reusing 16 physical entries completed both maximum-width tests for both layouts.
+- Published per-rank full-layer and memory tables in test_results/owner-exchange-20261226/capacity.jsonl. The finalization allocation held capacity fixed at 46,043,136 (Cube555) and 53,145,600 (LRX S120).
+
 ## 2026-12-26 - Lossless owner transport
 
 - Add a 24-byte transport option in the native runner and Python adapter. Preserve the full 128-bit hash, parent index, score and move. Restore source and owner from the actual receive ranges on every wave. Local CandidateMeta remains 32 bytes.

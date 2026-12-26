@@ -14,6 +14,13 @@ frontier digests, path checks and traffic at the traced width. See the
 definitions, timing boundaries and the full comparison. No third-party
 models, input states, machine identifiers or private access details are included.
 
+The capacity table records the maximum width that produced a full natural
+layer under the native Hamming planner on two RTX 3060s. Each row carries
+per-rank populations, elapsed wall time, sampled memory peaks and the static
+allocation layout. The workflow revision plus the listed control update
+identify the measured benchmark. See the validation note for the graph
+pool limit used in both arms.
+
 ## Remote publication
 
 The project workflow `publish-owner-results.yml` reads only the measurement

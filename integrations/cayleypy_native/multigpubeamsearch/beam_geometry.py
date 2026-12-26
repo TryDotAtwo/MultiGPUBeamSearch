@@ -50,11 +50,8 @@ class Shape:
             stream5_shared_slot=environment.get('BEAM_STREAM5_SHARED_SLOT')=='1')
 
 def ring_pool_limit(environment):
-    """Native eager pool policy; this remains a pruning hint, not admission."""
-    value=environment.get('BEAM_RING_COUNT_LIMIT')
-    if value is None:
-        return 16 if (environment.get('BEAM_STREAM1_EXECUTOR')=='libtorch_eager'
-                      or environment.get('BEAM_BLEND_DIR')) else None
+    """Match the native pool for all inference backends when pruning geometries."""
+    value=environment.get('BEAM_RING_COUNT_LIMIT','16')
     try:limit=int(value)
     except (TypeError,ValueError):raise ValueError('invalid BEAM_RING_COUNT_LIMIT') from None
     if not 1<=limit<2**32:raise ValueError('invalid BEAM_RING_COUNT_LIMIT')
