@@ -337,6 +337,10 @@ would make the same decision. The observation does not distinguish 80%,
 90% or 95%. Total calibration took 1,177.89 s, including other work.
 There is no paired solve probability in this record.
 
+The [permutation counterexample](width-and-success.md) shows why
+throughput alone cannot order widths by solve success, even for two beams
+of 1.5 and 3 billion states. It uses six generators and 150 positions.
+
 A general width decision needs a stated objective.
 
 - To maximize the number of states that can actually be carried, return
