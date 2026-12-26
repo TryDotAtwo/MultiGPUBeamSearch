@@ -1,0 +1,27 @@
+name: Relay package to existing two owner jobs
+on:
+  push:
+    branches: [codex/owner-relay-two-active]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  relay:
+    if: github.run_attempt == '1' && github.event.before == 'ffe6cd77cdd1a983c0c9930bd71e30fed4db1bf7'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    strategy:
+      fail-fast: false
+      matrix:
+        owned: ["51941519357:68107014","51941835378:68107448"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Relay slow transfer using hosted runner
+        env:
+          EXPECTED: ${{ matrix.owned }}
+          GH_TOKEN: ${{ github.token }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          FRONTIER_CUDA_ARTIFACT_ID: '17908382805'
+        run: python3 -u tools/owner_relay.py
