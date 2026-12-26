@@ -1,3 +1,8 @@
+## 2026-12-26 - Capacity-first owner policy
+
+- Freeze shared Stream 5 by default for maximum-width requests and avoid the extra Stream 3 scan allocation. Respect explicitly pinned flags. Report both flags from persistent native planning.
+- Added tools/benchmark_capacity.py to compare both layouts with equal parent batches. Require complete parent and successor counts from both physical ranks after natural growth. Memory admission and working-width verification are distinct.
+
 ## 2026-12-26 - Paired owner placement results
 
 - On two RTX 3060 GPUs the new layout saved 314 MiB per GPU for the ensemble and 138 MiB for Hamming. Across three matched depths, layer medians changed by −1.04% and +1.97%. Traced ordered frontiers, replay and sent metadata volumes were identical in each pair.

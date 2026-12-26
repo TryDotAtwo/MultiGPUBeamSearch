@@ -17,7 +17,11 @@ Direct launches use `BEAM_STREAM3_OWNER_TILED=1` and
 `BEAM_STREAM5_SHARED_SLOT=1` on all ranks. Both direct flags default to off.
 In the Python adapter, omitting the options permits admission fallback and
 measured selection at fixed width during full-frontier calibration. Explicit
-booleans pin each choice. These GPU measurements use the explicit controls.
+booleans pin each choice. For a supported autotuned model, `beam_width="max"`
+chooses the shared slot without extra owner-scan scratch by default. This keeps
+the memory policy identical across discovery, working-width comparison and
+search. Explicit switches still override both defaults. Fixed-width GPU
+measurements below use the explicit controls.
 For more than two ranks the count matrix and bounded waves are always used,
 including with the original per-ring allocation. Two ranks keep the old
 transport when the shared slot is disabled. Rebuild the runner to use the new
