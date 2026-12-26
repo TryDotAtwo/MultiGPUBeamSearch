@@ -1,0 +1,35 @@
+name: Report only current beam lease status
+on:
+  push:
+    branches: [codex/owners-host-cohort-20261226]
+    paths: [.github/workflows/beam-host-summary.yml]
+permissions: {}
+jobs:
+  observation:
+    if: github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify distinct physical hosts under the current combined allowance
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          targets = (51995788877,51996585220,51996876994)
+          req = urllib.request.Request("https://console.vast.ai/api/v0/instances/",
+              headers={"Authorization": "Bearer " + os.environ["VAST_API_KEY"]})
+          with urllib.request.urlopen(req, timeout=30) as f:
+              rows = json.load(f)["instances"]
+          hosts, rates = [], []
+          for run in targets:
+              cohort = [r for r in rows if r.get("label") == f"mgb-owner-{run}"]
+              print("MATCHES", run, len(cohort))
+              for r in cohort:
+                  hosts.append(r.get("machine_id"))
+                  rates.append(float(r["dph_total"]))
+                  name = r["gpu_name"].replace("_"," ")
+                  print("BEAM_GUEST", run, r["actual_status"] == "running",
+                        name == "RTX 3060", r["num_gpus"], round(rates[-1],5))
+          print("COHORT", len(hosts), len(set(hosts)-{None}), round(sum(rates),5))
+          PY
