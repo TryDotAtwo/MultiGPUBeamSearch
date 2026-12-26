@@ -49,3 +49,15 @@ fn width_mode_is_exact_integer_or_explicit_maximum() {
         BeamWidth::Maximum
     );
 }
+
+#[test]
+fn live_sizing_keeps_predecessors_and_budgets_both_banks() {
+    let graph = PermutationGraph {
+        center: vec![0, 1, 2],
+        generators: vec![vec![1, 2, 0]],
+    };
+    let size = |bytes| beam_core::capacity::search_ceiling(&graph, 1, 16, &[bytes], None).unwrap();
+    assert_eq!(size(800).upper_bound, 6);
+    assert_eq!(size(800).excluded_states, 0);
+    assert_eq!(size(399).upper_bound, 4);
+}

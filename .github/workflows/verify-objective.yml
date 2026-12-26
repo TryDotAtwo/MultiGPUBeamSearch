@@ -1,0 +1,43 @@
+name: Resolve ordinary width in Python and Rust with no serial fallback
+on:
+  push:
+    branches: [codex/check-ordinary-width-20261226]
+permissions:
+  contents: read
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONPATH: integrations/cayleypy_native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare native contracts and Python consumer
+        run: |
+          set -euo pipefail
+          (python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu &&
+           python -m pip install -q cayleypy==0.2.0 pytest) &
+          deps=$!
+          cargo test --locked -p beam-runtime --test maximum_beam
+          cargo test --locked -p beam-core --test capacity live_sizing
+          cargo build --locked --manifest-path rust/beam-python/Cargo.toml
+          wait "$deps"
+          cp target/debug/lib_beam_runtime.so integrations/cayleypy_native/multigpubeamsearch/_beam_runtime.so
+      - name: Exercise the actual width decision, endpoint and prior-work identity
+        run: |
+          python - <<'PY'
+          from multigpubeamsearch import NativeOptions, rust_control
+          opts = NativeOptions()
+          assert rust_control.validate_options(opts) is True
+          assert opts.maximum_objective == "width"
+          assert rust_control.validate_options(NativeOptions(maximum_objective="working")) is True
+          PY
+          python -m pytest -q integrations/cayleypy_native/tests/test_working_capacity.py -k "sizing or orbit or observed_exposure or keeps_ordinary or preserves_exact or symbolic_frontier"
+          git grep -n -E 'refine_maximum|\.memory_ceiling\b|maximum_beam::|capacity_ceiling\(|maximum_options\(|maximum requires native|shards 1..128|working_profile\(' -- 'rust/*/tests/**' 'integrations/cayleypy_native/tests/**' || true
+      - name: Check formatting of changed Rust files
+        run: rustfmt --edition 2021 --check rust/beam-core/{src,tests}/capacity.rs rust/beam-runtime/src/{maximum_beam,frontier_native,frontier_job}.rs rust/beam-runtime/tests/maximum_beam.rs

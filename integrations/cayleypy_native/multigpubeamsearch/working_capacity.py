@@ -13,17 +13,30 @@ _MAX_COMPARISONS = 3
 
 
 def maximum_options(options):
-    """Freeze capacity policy before admission, calibration and final search.
+    """The old paired-throughput experiment explicitly requires full trials."""
+    if options.maximum_objective == 'working':
+        return replace(options, calibration_full_frontier=True)
+    return options
 
-    At identical geometry a shared send slot needs at most the old number
-    of slots, and its receive slab reuses retired local staging. The tiled
-    partition needs extra scan scratch. A maximum-width request prioritizes
-    memory over partition speed. Explicit choices always take precedence.
-    Single-rank launches ignore both flags in owner_environment().
+
+def record_width_observation(capacity, rows):
+    """Count only completed all-rank K-parent steps in the actual search.
+
+    Keep live observations separate from explicit calibration trials. A run
+    that solves early or never fills K is still a valid search.
     """
-    return replace(options, calibration_full_frontier=True,
-                   stream5_shared_slot=(options.stream5_shared_slot is not False),
-                   stream3_owner_tiled=(options.stream3_owner_tiled is True))
+    width = capacity['effective_beam']
+    observed = [r for r in rows if r['parents'] == width]
+    capacity['observed_full_layers'] = len(observed)
+    if not observed:
+        return
+    first = observed[0]
+    capacity['first_observed_layer'] = dict(depth=first['depth'], parents=width,
+                                           seconds=first['full_step_seconds'])
+    if not capacity.get('full_step_verified'):
+        capacity.update(full_step_verified=True, full_step_boundary_beam=width,
+                        capacity_scope='completed at the requested width during search',
+                        full_step_source='live_search')
 
 
 def verification_cost(beam,inference,seconds,*,repeats=6,include_reference=True):

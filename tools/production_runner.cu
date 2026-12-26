@@ -3755,6 +3755,13 @@ int run_production_runner(int argc, char** argv) {
         if(free_before<=blend_reserve) throw std::runtime_error("insufficient blend GPU reserve");
         free_before-=blend_reserve;
     }
+    // Even a single-node pair must agree on the collective sequence and credits.
+    const bool cluster_search = world_size > 1U;
+    std::size_t planning_free = free_before;
+    if (cluster_search) {
+        for (const auto& row : gather_cluster_fields<1>({free_before}, world_size, nccl_runtime.comm))
+            planning_free = std::min(planning_free, static_cast<std::size_t>(row[0]));
+    }
     if(env_bool("BEAM_CALIBRATION_PLAN_SESSION",false)) {
         // One context/NCCL owner and one model manifest for all capacity queries.
         // This service only queries exact native/CUB layouts; no frontier is run.
@@ -3798,7 +3805,7 @@ int run_production_runner(int argc, char** argv) {
             }
             const auto requested=request.at("beam").get<std::uint64_t>();
             try {
-                const auto build=build_runtime_config_from_budget(requested,world_size,rank,stream1_model,free_before);
+                const auto build=build_runtime_config_from_budget(requested,world_size,rank,stream1_model,planning_free);
                 const auto& c=build.config;const auto& p=build.plan;
                 if(request.value("prepare_component",false)) {
                     if(component_memory) throw std::runtime_error("component session allocation is already owned");
@@ -3820,6 +3827,10 @@ int run_production_runner(int argc, char** argv) {
                     {"final_birth_placement", static_cast<unsigned>(collective.final_placement_control != nullptr)},
                     {"STREAM4_BATCH_ALIGNMENT",c.stream4_batch_alignment},
                     {"STREAM3_RING_SLOTS",build.stream3_ring_slots},{"RING_COUNT",c.ring_count},
+                    {"STREAM1_CONCURRENCY",c.inference_parallelism},
+                    {"preferred_sort_slots",build.preferred_sort_slots},
+                    {"preferred_ring_count",build.preferred_ring_count},
+                    {"preferred_staging_slots",build.preferred_staging_slots},
                     {"STREAM4_ACTIVE_SORT_SLOTS",c.stream4_active_sort_slots},
                     {"STREAM4_BATCH_CANDIDATES",c.stream4_batch_candidates},
                     {"SHARD_CAPACITY_CANDIDATES",c.shard_capacity_candidates},
@@ -3834,13 +3845,6 @@ int run_production_runner(int argc, char** argv) {
         }
         if(component_memory) free_static_device_memory(*component_memory);
         return 0;
-    }
-    // Even a single-node pair must agree on the collective sequence and credits.
-    const bool cluster_search = world_size > 1U;
-    std::size_t planning_free = free_before;
-    if (cluster_search) {
-        for (const auto& row : gather_cluster_fields<1>({free_before}, world_size, nccl_runtime.comm))
-            planning_free = std::min(planning_free, static_cast<std::size_t>(row[0]));
     }
     const RuntimeConfigBuild config_build =
         build_runtime_config_from_budget(beam, world_size, rank, stream1_model, planning_free);

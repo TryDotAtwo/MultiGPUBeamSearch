@@ -1,6 +1,6 @@
-//! Independent frozen-profile capacity searches; admission is not execution.
+//! Resolve a width under the same scheduler as an ordinary integer request.
 use crate::{
-    calibration::{find_capacity, CapacityResult, Environment},
+    calibration::{CapacityResult, Environment},
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -19,135 +19,106 @@ pub struct Config {
 pub struct Discovery {
     #[serde(flatten)]
     pub capacity: CapacityResult,
-    pub memory_ceiling: CapacityResult,
+    pub memory_ceiling: Option<CapacityResult>,
+    pub global_optimum_proven: bool,
     pub rejected: Vec<Value>,
     pub wall_seconds: f64,
     pub capacity_scope: String,
     pub flush_policy: String,
 }
+fn parallel_plan(plans: &[Value]) -> Result<bool> {
+    let mut matches = true;
+    for row in plans {
+        let field = |key: &str| {
+            row[key]
+                .as_u64()
+                .filter(|v| *v > 0)
+                .ok_or_else(|| Error::Message(format!("missing native scheduler field {key}")))
+        };
+        let sort = field("STREAM4_ACTIVE_SORT_SLOTS")?;
+        let rings = field("RING_COUNT")?;
+        let staging = field("STREAM3_RING_SLOTS")?;
+        let lanes = field("STREAM1_CONCURRENCY")?;
+        field("preferred_staging_slots")?;
+        matches &= sort >= field("preferred_sort_slots")?
+            && rings >= field("preferred_ring_count")?
+            && staging >= lanes;
+    }
+    Ok(matches)
+}
+
+/// Bisection proposes widths. A different automatic layout can win at any
+/// K, so closing a local bracket is not proof of a global memory maximum.
 pub fn discover(
     config: &Config,
-    working: bool,
+    _working: bool,
     deadline: Instant,
     mut admit: impl FnMut(u64, &Environment) -> Result<Vec<Value>>,
 ) -> Result<Discovery> {
-    if config.alignment == 0 || config.world == 0 || config.outer == 0 {
-        return Err(Error::Message(
-            "invalid maximum frontier search geometry".into(),
-        ));
+    if config.alignment == 0 || config.world == 0 || config.outer == 0 || config.upper_bound == 0 {
+        return Err(Error::Message("invalid frontier search geometry".into()));
     }
     let started = Instant::now();
-    let minimum = config
-        .alignment
-        .checked_mul(8)
-        .ok_or_else(|| Error::Message("flush overflow".into()))?;
-    let (mut best, mut memory_best): (Option<CapacityResult>, Option<CapacityResult>) =
-        (None, None);
-    let (mut probes, mut complete, mut rejected) = (0u64, true, vec![]);
-    for shards in 1..=128u64 {
-        if Instant::now() >= deadline {
-            complete = false;
-            break;
-        }
-        let stride = (config.world as u128) * shards as u128 * config.alignment as u128;
-        if stride > config.upper_bound as u128 {
-            continue;
-        }
-        let mut profile: Environment = [
-            ("BEAM_B_MICRO".into(), config.outer.to_string()),
-            ("BEAM_SHARD_COUNT".into(), shards.to_string()),
-            ("BEAM_STREAM3_RING_SLOTS".into(), "2".into()),
-            ("BEAM_STREAM4_ACTIVE_SORT_SLOTS".into(), "1".into()),
-            ("BEAM_STREAM4_BATCH_CANDIDATES".into(), minimum.to_string()),
-        ]
-        .into();
-        let mut search = |upper, profile: &Environment| {
-            find_capacity(
-                std::slice::from_ref(profile),
-                upper,
-                stride as u64,
-                deadline,
-                |beam, env| {
-                    probes += 1;
-                    admit(beam, env)
-                },
-            )
-        };
-        let mut result = match search(config.upper_bound, &profile) {
-            Ok(result) => result,
-            Err(Error::CapacityRejected(reason)) => {
-                rejected.push(json!({"shards":shards,"phase":"memory","reason":reason}));
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        complete &= result.search_complete;
-        if memory_best
-            .as_ref()
-            .is_none_or(|r| result.effective_beam > r.effective_beam)
-        {
-            memory_best = Some(result.clone());
-        }
-        if working {
-            let capacity = result
-                .plans
-                .iter()
-                .map(|p| p["SHARD_CAPACITY_CANDIDATES"].as_u64())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| Error::Message("missing native shard capacity".into()))?
-                .into_iter()
-                .max()
-                .unwrap_or(0);
-            if capacity == 0 {
-                return Err(Error::Message("zero native shard capacity".into()));
-            }
-            let flush =
-                (capacity as u128).div_ceil(config.alignment as u128) * config.alignment as u128;
-            let flush = u64::try_from(flush)
-                .map_err(|_| Error::Message("working flush overflow".into()))?
-                .max(minimum)
-                .max(config.minimum_flush);
-            // An explicit larger arrival batch is preserved as a floor. This is
-            // allocation policy, never a semantic survivor or shard truncation.
-            profile.insert("BEAM_STREAM4_BATCH_CANDIDATES".into(), flush.to_string());
-            result = match search(result.effective_beam, &profile) {
-                Ok(result) => result,
-                Err(Error::CapacityRejected(reason)) => {
-                    rejected.push(json!({"shards":shards,"phase":"working","reason":reason}));
+    let mut env = Environment::from([("BEAM_B_MICRO".into(), config.outer.to_string())]);
+    if config.minimum_flush > 0 {
+        env.insert(
+            "BEAM_STREAM4_BATCH_CANDIDATES".into(),
+            config.minimum_flush.to_string(),
+        );
+    }
+    let mut low = 0u128;
+    let mut high = config.upper_bound as u128 + 1;
+    let mut probes = 0;
+    let mut rejected = vec![];
+    let mut winner = None;
+    while high - low > 1 && Instant::now() < deadline {
+        let k = ((low + high) / 2) as u64;
+        probes += 1;
+        let reason = match admit(k, &env) {
+            Ok(plans) => {
+                if plans.len() != config.world as usize
+                    || plans.iter().any(|r| r["GLOBAL_BEAM_WIDTH_EFFECTIVE"].as_u64() != Some(k))
+                {
+                    return Err(Error::Message("ordinary admission changed rank count or K".into()));
+                }
+                if parallel_plan(&plans)? {
+                    winner = Some(plans);
+                    low = k as u128;
                     continue;
                 }
-                Err(error) => return Err(error),
-            };
-        }
-        complete &= result.search_complete;
-        if best
-            .as_ref()
-            .is_none_or(|r| result.effective_beam > r.effective_beam)
-        {
-            best = Some(result);
-        }
-        if !complete {
-            break;
-        }
+                "reduced_parallelism"
+            }
+            Err(Error::CapacityRejected(_)) => "capacity",
+            Err(error) => return Err(error),
+        };
+        high = k as u128;
+        rejected.push(json!({"beam":k, "reason":reason}));
     }
-    let mut capacity = best.ok_or_else(|| {
-        Error::CapacityRejected(
-            "no model/GPU frontier was admitted within the capacity budget".into(),
-        )
+    let complete = high - low == 1;
+    let plans = winner.ok_or_else(|| {
+        if complete {
+            Error::CapacityRejected("no width with ordinary parallelism".into())
+        } else {
+            Error::Message("capacity planning deadline expired before admission".into())
+        }
     })?;
-    capacity.probes = probes;
-    capacity.search_complete = complete;
+    let capacity = CapacityResult {
+        requested_beam: low as u64,
+        effective_beam: low as u64,
+        profile: Environment::new(),
+        plans,
+        probes,
+        upper_rejected_beam: (high <= config.upper_bound as u128).then_some(high as u64),
+        search_complete: complete,
+        full_step_verified: false,
+    };
     Ok(Discovery {
         capacity,
-        memory_ceiling: memory_best.unwrap(),
+        memory_ceiling: None,
+        global_optimum_proven: low == config.upper_bound as u128,
         rejected,
         wall_seconds: started.elapsed().as_secs_f64(),
-        capacity_scope: "native memory admission; full-step verification pending".into(),
-        flush_policy: if working {
-            "at least one admitted survivor slab and explicit arrival-batch floor"
-        } else {
-            "minimum allocation flush"
-        }
-        .into(),
+        capacity_scope: "admitted width estimate preserving configured parallelism".into(),
+        flush_policy: "ordinary fixed-width planner".into(),
     })
 }

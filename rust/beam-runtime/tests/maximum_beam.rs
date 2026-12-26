@@ -6,13 +6,13 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 #[test]
-fn every_shard_profile_has_its_own_frozen_search_and_only_capacity_rejection_is_a_bound() {
+fn same_integer_scheduler_excludes_lost_concurrency_and_propagates_worker_errors() {
     let config = Config {
         upper_bound: 10000,
         alignment: 256,
         world: 2,
         outer: 16,
-        minimum_flush: 2048,
+        minimum_flush: 0,
     };
     let mut calls = 0;
     let result = discover(
@@ -21,33 +21,32 @@ fn every_shard_profile_has_its_own_frozen_search_and_only_capacity_rejection_is_
         Instant::now() + Duration::from_secs(10),
         |beam, env| {
             calls += 1;
-            let shards: u64 = env["BEAM_SHARD_COUNT"].parse().unwrap();
-            let flush: u64 = env["BEAM_STREAM4_BATCH_CANDIDATES"].parse().unwrap();
-            assert_eq!(beam % (2 * shards * 256), 0);
-            assert_eq!(env.len(), 5);
-            if beam > 8192 || (flush > 2048 && beam > 4096) {
+            assert_eq!(env.len(), 1);
+            assert_eq!(env["BEAM_B_MICRO"], "16");
+            if beam > 8192 {
                 return Err(Error::CapacityRejected("fixture memory bound".into()));
             }
             Ok((0..2)
                 .map(|rank| {
                     json!({"GLOBAL_BEAM_WIDTH_EFFECTIVE":beam,"BEAM_WIDTH_ALIGNMENT":256,
-            "SHARD_COUNT":shards,"B_MICRO":16,"WORLD_SIZE":2,"STREAM4_BATCH_ALIGNMENT":256,
-            "LOCAL_RANK":rank,"estimated_required_device_bytes":beam,"gpu_budget_bytes":10000,
-            "SHARD_CAPACITY_CANDIDATES":4096})
+                    "SHARD_COUNT":5,"B_MICRO":16,"WORLD_SIZE":2,"STREAM4_BATCH_ALIGNMENT":256,
+                    "LOCAL_RANK":rank,"estimated_required_device_bytes":beam,"gpu_budget_bytes":10000,
+                    "STREAM4_ACTIVE_SORT_SLOTS":if beam > 6041 { 1 } else { 3 },
+                    "RING_COUNT":if beam > 4041 { 2 } else { 4 },
+                    "STREAM3_RING_SLOTS":2,"STREAM1_CONCURRENCY":1,
+                    "preferred_sort_slots":3,"preferred_ring_count":4,"preferred_staging_slots":5})
                 })
                 .collect())
         },
     )
     .unwrap();
-    assert_eq!(result.capacity.effective_beam, 4096);
-    assert_eq!(result.memory_ceiling.effective_beam, 8192);
+    assert_eq!(result.capacity.effective_beam, 4041);
+    assert_eq!(result.capacity.upper_rejected_beam, Some(4042));
+    assert!(result.memory_ceiling.is_none());
     assert_eq!(result.capacity.probes, calls);
     assert!(result.capacity.search_complete);
-    assert!(!result.capacity.full_step_verified);
-    assert_eq!(
-        result.capacity.profile["BEAM_STREAM4_BATCH_CANDIDATES"],
-        "4096"
-    );
+    assert!(!result.capacity.full_step_verified && !result.global_optimum_proven);
+    assert!(result.capacity.profile.is_empty());
     let mut attempts = 0;
     assert!(discover(
         &config,

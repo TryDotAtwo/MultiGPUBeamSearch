@@ -45,6 +45,29 @@ pub fn frontier_ceiling(
     gpu_bytes: &[u64],
     explicit: Option<u64>,
 ) -> Result<FrontierCeiling, ContractError> {
+    bounded_frontier(graph, world, storage, gpu_bytes, explicit, true)
+}
+
+/// Search can stop before filling K. Only a synthetic calibration fixture
+/// excludes the center and predecessor states in advance.
+pub fn search_ceiling(
+    graph: &PermutationGraph,
+    world: u32,
+    storage: u64,
+    gpu_bytes: &[u64],
+    explicit: Option<u64>,
+) -> Result<FrontierCeiling, ContractError> {
+    bounded_frontier(graph, world, storage, gpu_bytes, explicit, false)
+}
+
+fn bounded_frontier(
+    graph: &PermutationGraph,
+    world: u32,
+    storage: u64,
+    gpu_bytes: &[u64],
+    explicit: Option<u64>,
+    fixture: bool,
+) -> Result<FrontierCeiling, ContractError> {
     graph.validate()?;
     if world == 0
         || gpu_bytes.len() != world as usize
@@ -57,6 +80,14 @@ pub fn frontier_ceiling(
     }
     let memory = ((*gpu_bytes.iter().min().unwrap() as u128 * world as u128) / storage as u128)
         .min(u64::MAX as u128) as u64;
+    // While expanding, one current state and two CandidateMeta32 records
+    // per local logical parent are a necessary subset of live storage.
+    let memory = if fixture {
+        memory
+    } else {
+        let per_rank = *gpu_bytes.iter().min().unwrap() as u128 / (storage as u128 + 2 * 32);
+        (per_rank.min(u32::MAX as u128) * world as u128) as u64
+    };
     let cap = memory.min(explicit.unwrap_or(u64::MAX));
     let mut excluded = BTreeSet::from([graph.center.clone()]);
     for generator in &graph.generators {
@@ -65,6 +96,9 @@ pub fn frontier_ceiling(
             inverse[*source as usize] = index;
         }
         excluded.insert(inverse.iter().map(|i| graph.center[*i]).collect());
+    }
+    if !fixture {
+        excluded.clear();
     }
     // Counts never exceed cap + exclusions + 1. Each intermediate multiplication
     // is bounded by this u64-sized limit times the (at most 150) state length.
