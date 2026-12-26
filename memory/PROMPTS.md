@@ -1,3 +1,5 @@
+2026-12-26: Ivan authorized attempting the one-time login on HF Jobs without a linked card. No card attachment, account top-up or subscription. Retain the GitHub to HF publication path if Jobs is unavailable.
+
 2026-12-26: Ivan authorized provisioning the credentials needed to write this project's public results under my control. Provision access directly without having Ivan create or transmit API keys. Retain remote-only operation and the existing budget boundaries.
 
 2026-12-26: Price optional component acquisition before admission and measurement on the ordinary Python path. Remove proposal-name preferences, the service ratio cutoff and fixed shortlists. Preserve the ABI, frontier and user budget. Use hosted CPU checks without additional rentals.

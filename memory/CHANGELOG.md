@@ -1,3 +1,8 @@
+## 2026-12-26 - Add a cloud notebook for the one-time account approval
+
+- HF Jobs declined the CPU launch with HTTP 402. Provide one private notebook cell for a free cloud CPU. It loads the reviewed setup helper from an immutable GitHub revision and displays only the Hub approval link and user code. The short-lived account session belongs to an isolated process.
+- Data publication still runs from the dedicated GitHub Actions branch. No Hub credential goes to a search worker.
+
 ## 2026-12-26 - Bind one publishing workflow to the public result dataset
 
 - Add one-time Hub owner setup using the official browser approval flow, a target-account check and exact GitHub OIDC claims. The normal publisher receives a short-lived dataset credential for one branch and workflow. No personal token is given to GPU workers.
