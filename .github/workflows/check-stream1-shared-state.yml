@@ -1,0 +1,30 @@
+name: Compile the wide-state MLP and inspect kernel resources
+on:
+  push:
+    branches: [codex/check-stream1-shared-state]
+    paths: [.github/workflows/check-stream1-shared-state.yml]
+permissions:
+  contents: read
+jobs:
+  sm86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare CUDA 12.8 and pinned CUTLASS
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-key.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/cuda-key.deb"
+          sudo apt-get -qq update -o Acquire::Retries=3
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8
+          mkdir "$RUNNER_TEMP/cutlass"
+          curl -fsSL --retry 3 https://codeload.github.com/NVIDIA/cutlass/tar.gz/7107b05535f8977f5ecb9d01ee203205b1fd9bc4 | tar xz -C "$RUNNER_TEMP/cutlass" --strip-components=1
+      - name: Compile the production translation unit
+        run: |
+          /usr/local/cuda-12.8/bin/nvcc -std=c++17 -O3 -arch=sm_86 -Xptxas=-v \
+            --expt-relaxed-constexpr -DBEAM_HAS_CUTLASS=1 -DBEAM_STATE_LOGICAL_BYTES=150 \
+            -DBEAM_STATE_PHYSICAL_BYTES=160 -DBEAM_STATE_ALIGNMENT=32 -DBEAM_MOVE_COUNT=30 \
+            -Icuda -Isrc -I"$RUNNER_TEMP/cutlass/include" -I"$RUNNER_TEMP/cutlass/tools/util/include" \
+            -c cuda/stream1.cu -o "$RUNNER_TEMP/stream1.o"
