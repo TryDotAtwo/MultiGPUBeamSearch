@@ -844,6 +844,21 @@ final check while the snapshot is being published. The option remains off by
 default; its measured scope and results are recorded in
 `test_results/refactor_20261114/STAGE_RUST_MLP_SNAPSHOT.md`.
 
+Multi-GPU searches can opt into tiled Stream 3 owner partitioning and a single
+shared Stream 5 exchange slot independently. Both options default to `False`
+and have no effect on one GPU.
+
+```python
+options = NativeOptions(num_gpus=2, stream3_owner_tiled=True, stream5_shared_slot=True)
+```
+
+Use a runner built from the matching sources. Each option is applied before
+capacity planning and calibration and is part of the downstream profile identity.
+The runner reports the active modes as `STREAM3_OWNER_TILED` and
+`STREAM5_SHARED_SLOT` in worker stdout. With a shared slot the default receiver
+reuses the local pending buffer after local publication. The shard still needs
+room for both local and incoming candidates.
+
 The existing Stream 4 index-sort implementation can be explicitly selected for
 a managed build:
 

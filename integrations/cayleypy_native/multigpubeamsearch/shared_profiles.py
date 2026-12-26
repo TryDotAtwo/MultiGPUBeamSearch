@@ -12,8 +12,9 @@ SCHEMA = 1
 MAX_BYTES = 2 << 20
 
 
-def compatibility(contract, model, runtime, devices, beam):
+def compatibility(contract, model, runtime, devices, beam, *, options=None):
     import torch
+    from .options import owner_environment
     from .profile_identity import portable_model_key
     hardware=[]
     for device in devices:
@@ -33,6 +34,9 @@ def compatibility(contract, model, runtime, devices, beam):
         raise ValueError('invalid index sort build identity')
     if index_sort:
         identity['experimental_index_sort'] = True
+    owner = owner_environment(options, len(devices))
+    if owner:
+        identity['owner_environment'] = owner
     return identity
 
 
@@ -77,7 +81,7 @@ def lookup(contract, model, runtime, options, devices, beam):
     if source is None or not (Path(source)/'profiles/index.json').is_file():
         return None
     try:
-        return find_profile(source, compatibility(contract, model, runtime, devices, beam))
+        return find_profile(source, compatibility(contract, model, runtime, devices, beam, options=options))
     except (OSError, KeyError, TypeError, AttributeError, ValueError):
         return None
 

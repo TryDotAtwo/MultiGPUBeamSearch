@@ -63,11 +63,15 @@ def test_native_options_delegate_to_rust_validator_when_available(monkeypatch, t
         lambda: SimpleNamespace(validate_options=validate_options),
     )
 
-    NativeOptions(cache_dir=tmp_path, devices=(2, 0))
+    NativeOptions(cache_dir=tmp_path, devices=(2, 0), stream3_owner_tiled=True, stream5_shared_slot=True)
 
     assert len(calls) == 1
     assert calls[0]["cache_dir"] == str(tmp_path.resolve())
     assert calls[0]["devices"] == [2, 0]
+    for name in ("stream3_owner_tiled", "stream5_shared_slot"):
+        assert name not in calls[0]  # The Rust options schema rejects unknown fields.
+        with pytest.raises(ValueError, match=name + " must be boolean"):
+            NativeOptions(**{name: 1})
 
 
 def test_native_options_keep_python_validation_for_old_extensions(monkeypatch):
@@ -773,8 +777,14 @@ def _rank_stream_fixture(root, rank, *, terminal=False, beam=8192):
     (directory / "stderr.log").write_text(f"rank {rank} diagnostic\n")
 
 
-@pytest.mark.parametrize("mode", ["success", "failed_partial", "successful_missing_rank"])
-def test_multirank_redirects_merge_even_on_failure(monkeypatch, tmp_path, mode):
+@pytest.mark.parametrize("mode, owner", [
+    ("success", {}),
+    ("success", {"stream3_owner_tiled": True}),
+    ("success", {"stream5_shared_slot": True}),
+    ("failed_partial", {}),
+    ("successful_missing_rank", {}),
+])
+def test_multirank_redirects_merge_even_on_failure(monkeypatch, tmp_path, mode, owner):
     import torch
     import multigpubeamsearch.local_launcher as local_launcher
     import cayleypy_native.backend as backend
@@ -795,11 +805,16 @@ def test_multirank_redirects_merge_even_on_failure(monkeypatch, tmp_path, mode):
                                "library_sha256": build.file_sha256(nccl_library)}}))
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     run = tmp_path / "run"
+    options = NativeOptions(cache_dir=tmp_path, **owner)
+    monkeypatch.setenv("BEAM_STREAM3_OWNER_TILED", "1")
+    monkeypatch.setenv("BEAM_STREAM5_SHARED_SLOT", "1")
 
     def fake_process(command, **kwargs):
         assert (kwargs["cwd"] / "test_results").is_dir()
         assert kwargs['worker_logs'] == run / 'worker-logs'
         assert kwargs['world_size'] == 2
+        assert kwargs["env"].get("BEAM_STREAM3_OWNER_TILED") == ("1" if owner.get("stream3_owner_tiled") else None)
+        assert kwargs["env"].get("BEAM_STREAM5_SHARED_SLOT") == ("1" if owner.get("stream5_shared_slot") else None)
         assert str(run / "production_runner") in command
         assert (run / "production_runner").read_bytes() == b"test-only runner bytes"
         assert kwargs["log_path"] == run / "launcher.log"
@@ -815,13 +830,13 @@ def test_multirank_redirects_merge_even_on_failure(monkeypatch, tmp_path, mode):
     # This log-merging fixture uses a labelled fake model rather than weights.
     monkeypatch.setattr(backend, "verify_prepared_model", lambda *args: None)
     if mode == "success":
-        result = backend.run_native(contract, model, NativeOptions(cache_dir=tmp_path), 7, 1, run, (0, 1))
+        result = backend.run_native(contract, model, options, 7, 1, run, (0, 1))
         assert result.path == (1,) and result.metadata["worker_logs_complete"]
         assert len(result.metadata["worker_streams"]) == 4
     else:
         reason = "rc=7" if mode == "failed_partial" else "incomplete native worker logs"
         with pytest.raises(NativeBackendError, match=reason):
-            backend.run_native(contract, model, NativeOptions(cache_dir=tmp_path), 7, 1, run, (0, 1))
+            backend.run_native(contract, model, options, 7, 1, run, (0, 1))
     combined = (run / "native.log").read_text()
     assert "[launcher]" in combined and "test-only launcher diagnostic" in combined
     assert "[rank 0 stdout.log]" in combined and "[rank 0 stderr.log]" in combined

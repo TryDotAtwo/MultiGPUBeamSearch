@@ -24,12 +24,30 @@ class Shape:
     state_bytes:int
     alignment:int=1024
     capacity_ppm:int=1_250_000
-    receive_ppm:int=2_000_000
+    receive_ppm:int | None=None
+    stream3_owner_tiled:bool=False
+    stream5_shared_slot:bool=False
+    trigger_candidates:int | None=None
 
     def __post_init__(self):
         for name,value in asdict(self).items():
+            if name in ('stream3_owner_tiled','stream5_shared_slot'):
+                if type(value) is not bool:raise ValueError(name+' must be boolean')
+                continue
+            if name in ('receive_ppm','trigger_candidates') and value is None:continue
             if type(value) is not int or value<=0:raise ValueError(name+' must be a positive integer')
         if self.requested_beam>=2**64 or self.gpus>=2**31:raise ValueError('native integer range exceeded')
+
+    @classmethod
+    def from_environment(cls,beam,world,parents,moves,storage,*,alignment,environment):
+        receive=environment.get('BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM')
+        trigger=environment.get('BEAM_STREAM4_TRIGGER_CANDIDATES')
+        return cls(beam,world,parents,moves,storage,alignment=alignment,
+            capacity_ppm=int(environment.get('BEAM_SHARD_CAPACITY_SCALE_PPM','1250000')),
+            receive_ppm=None if receive is None else int(receive),
+            trigger_candidates=None if trigger is None else int(trigger),
+            stream3_owner_tiled=environment.get('BEAM_STREAM3_OWNER_TILED')=='1',
+            stream5_shared_slot=environment.get('BEAM_STREAM5_SHARED_SLOT')=='1')
 
 def ring_pool_limit(environment):
     """Native eager pool policy; this remains a pruning hint, not admission."""
@@ -43,9 +61,10 @@ def ring_pool_limit(environment):
     return limit
 
 
-def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=None):
+def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=None,flush_floor=0):
     for value in (shards,staging_slots,sort_slots):
         if type(value) is not int or value<=0:raise ValueError('positive geometry required')
+    if type(flush_floor) is not int or flush_floor<0:raise ValueError('invalid Stream4 flush floor')
     effective=shape.requested_beam
     aligned=round_up(effective,shape.gpus*shards*shape.alignment)
     local=ceil_div(effective,shape.gpus)
@@ -56,27 +75,44 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         if type(physical_ring_limit) is not int or not 1<=physical_ring_limit<2**32:
             raise ValueError('physical_ring_limit must be a positive uint32')
         rings=min(rings,physical_ring_limit)
-    recv=max(q,ceil_div(q*shape.receive_ppm,1_000_000))
-    capacity=round_up(max(logical+max(q,recv),
+    shared=shape.gpus>1 and shape.stream5_shared_slot
+    tiled=shape.gpus>1 and shape.stream3_owner_tiled
+    receive_ppm=shape.receive_ppm or (1_000_000 if shared else 2_000_000)
+    recv=max(q,ceil_div(q*receive_ppm,1_000_000))
+    # Both contributions can reach the same shard before the next flush.
+    reserve=q+(recv if shape.gpus>1 else 0)
+    capacity=round_up(max(logical+reserve,flush_floor,shape.trigger_candidates or 0,
         ceil_div(logical*shape.capacity_ppm,1_000_000)),shape.alignment)
-    if effective>=2**64 or q>=2**32 or rings>=2**32 or capacity>=(2**31-1)//2:
+    if effective>=2**64 or q>=2**32 or rings>=2**32 or capacity>(2**31-1)//2:
         raise ValueError('native/CUB integer range exceeded')
-    # Static-memory phase1 prefix; world1 still allocates one send/recv slot.
-    network_slots=rings if shape.gpus>1 else 1
-    prefix_ring_network=20*rings*q+32*network_slots*(q+recv)
+    # The shared receiver borrows local_pending after local publication only
+    # when its entire receive slab fits. A larger explicit scale needs storage.
+    network_slots=rings if shape.gpus>1 and not shared else 1
+    alias=shared and recv<=q
+    prefix_pending=32*q
+    prefix_ring_network=20*rings*q+32*network_slots*(q+(0 if alias else recv))
+    # Owner tiling borrows existing words. Native CUB queries the extra scan
+    # and takes the maximum with its other temporary storage requirements.
+    scan_items=0
+    if tiled:
+        tiles=ceil_div(q,256 if shape.gpus<=128 else 512)
+        scan_items=tiles if shape.gpus==2 else tiles*shape.gpus
     prefix_sort=124*sort_slots*capacity
     prefix_union=248*capacity
     current_frontier=local*shape.state_bytes
     survivors=64*shards*capacity # two A/B physical copies, CandidateMeta32
     histograms=16*shards*307201 # two uint32 bins on each A/B physical shard
     # Prefix/final layouts overlay; persistent survivors/histograms follow max.
-    scratch_named=max(prefix_ring_network+prefix_sort,prefix_union,current_frontier)
+    scratch_named=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union,current_frontier)
     lower=current_frontier+scratch_named+survivors+histograms
     return dict(requested_beam=shape.requested_beam,effective_beam=effective,
         padding=aligned-effective,local_parents=local,shards=shards,
         staging_slots=staging_slots,sort_slots=sort_slots,transaction_candidates=q,
         logical_shard=logical,physical_shard_capacity=capacity,ring_count=rings,
         physical_stream1_slots=rings*staging_slots,
+        owner_batch_reserve=reserve,owner_tiled_scan_items=scan_items,
+        stream5_slot_count=network_slots,receive_aliases_local_pending=alias,
+        local_pending_bytes=prefix_pending,
         receive_candidates_per_slot=recv,current_frontier_bytes=current_frontier,
         ring_network_bytes=prefix_ring_network,sort_named_bytes=prefix_sort,
         union_named_bytes=prefix_union,survivor_bytes=survivors,
@@ -84,7 +120,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         native_admission_verified=False,performance_verified=False)
 
 def memory_shortlist(shape,*,staging_slots=2,sort_slots=1,limit=3,
-                     effective_beam=None,budget_bytes=None,physical_ring_limit=None):
+                     effective_beam=None,budget_bytes=None,physical_ring_limit=None,flush_floor=0):
     """Cheap memory seed only. Never accept a row as native-admitted/fastest.
 
     All shard geometries preserve the exact requested logical frontier.
@@ -94,7 +130,7 @@ def memory_shortlist(shape,*,staging_slots=2,sort_slots=1,limit=3,
     rows=[]
     for s in range(1,129):
         try:rows.append(geometry(shape,s,staging_slots,sort_slots,
-                                 physical_ring_limit=physical_ring_limit))
+                                 physical_ring_limit=physical_ring_limit,flush_floor=flush_floor))
         except ValueError:continue
     if budget_bytes is not None:
         rows=[r for r in rows if r['named_memory_lower_bound_bytes']<=budget_bytes]

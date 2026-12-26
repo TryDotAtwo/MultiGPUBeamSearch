@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace, field
 
 from .errors import NativeBackendError, NativeUnavailable
 from .models import verify_prepared_model
-from .options import NativeOutcome
+from .options import NativeOutcome, owner_environment
 
 
 _RANK_KEYS = {"RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "GROUP_RANK", "ROLE_RANK",
@@ -597,6 +597,9 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         # The native CSV reader requires a bare numeric ID and a quoted state cell.
         inputs.write_text('initial_state_id,initial_state\n0,"' + ",".join(map(str, contract.start)) + '"\n', encoding="utf-8")
     env = child_environment(tuple(devices), run_dir)
+    # Bind before inference admission, maximum-width discovery and downstream
+    # tuning. All of them derive the native process environment from this one.
+    env.update(owner_environment(options, len(devices)))
     env.update({"BEAM_GENERATOR_PATH": str(puzzle), "BEAM_PUZZLE_INFO_JSON": str(puzzle),
                 "BEAM_TEST_CSV": str(inputs), "BEAM_WEIGHT_DIR": str(model.weights_dir),
                 "BEAM_RUNTIME_CONFIG_MODE": "auto", "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": str(effective_touch_bfs_radius),

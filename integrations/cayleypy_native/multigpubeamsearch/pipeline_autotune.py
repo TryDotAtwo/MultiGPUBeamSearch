@@ -133,12 +133,11 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             BEAM_STREAM3_RING_SLOTS=str(initial['STREAM3_RING_SLOTS']),
             BEAM_STREAM4_ACTIVE_SORT_SLOTS=str(initial['STREAM4_ACTIVE_SORT_SLOTS']),
             BEAM_STREAM4_BATCH_CANDIDATES=str(initial['STREAM4_BATCH_CANDIDATES']))
-        shape=Shape(beam_width,world,int(initial.get('B_MICRO',baseline['BEAM_B_MICRO'])),contract.move_count,storage,
-            alignment=initial['STREAM4_BATCH_ALIGNMENT'],
-            capacity_ppm=int(environment.get('BEAM_SHARD_CAPACITY_SCALE_PPM','1250000')),
-            receive_ppm=int(environment.get('BEAM_GLOBAL_SPILL_SCALE_PPM','2000000')))
+        shape=Shape.from_environment(beam_width,world,int(initial.get('B_MICRO',baseline['BEAM_B_MICRO'])),
+            contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment)
         rows=memory_shortlist(shape,effective_beam=initial['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
             staging_slots=initial['STREAM3_RING_SLOTS'],sort_slots=initial['STREAM4_ACTIVE_SORT_SLOTS'],
+            flush_floor=initial['STREAM4_BATCH_CANDIDATES'],
             budget_bytes=min(p['gpu_budget_bytes'] for p in initial_plans),
             physical_ring_limit=ring_pool_limit(environment))
         candidates=[('shards-'+str(r['shards']),dict(baseline,BEAM_SHARD_COUNT=str(r['shards'])))
@@ -315,10 +314,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     if session is not None:
         from .beam_geometry import Shape,memory_shortlist,ring_pool_limit
         initial=initial_plans[0]
-        shape=Shape(beam_width,world,int(initial.get('B_MICRO',baseline['BEAM_B_MICRO'])),contract.move_count,storage,
-            alignment=initial['STREAM4_BATCH_ALIGNMENT'],
-            capacity_ppm=int(environment.get('BEAM_SHARD_CAPACITY_SCALE_PPM','1250000')),
-            receive_ppm=int(environment.get('BEAM_GLOBAL_SPILL_SCALE_PPM','2000000')))
+        shape=Shape.from_environment(beam_width,world,int(initial.get('B_MICRO',baseline['BEAM_B_MICRO'])),
+            contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment)
         baseline['BEAM_SHARD_COUNT']=str(initial['SHARD_COUNT'])
         baseline['BEAM_STREAM3_RING_SLOTS']=str(initial['STREAM3_RING_SLOTS'])
         baseline['BEAM_STREAM4_ACTIVE_SORT_SLOTS']=str(initial['STREAM4_ACTIVE_SORT_SLOTS'])

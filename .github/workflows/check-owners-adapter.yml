@@ -1,0 +1,29 @@
+name: Owner exchange and cache identity
+on:
+  push:
+    branches: [codex/owner-adapter-tests]
+permissions:
+  contents: read
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build Rust control plane and CPU dependencies
+        run: |
+          cargo build --locked -p beam-python &
+          rust=$!
+          python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q pytest numpy cayleypy==0.2.0
+          wait "$rust"
+          cp target/debug/lib_beam_runtime.so integrations/cayleypy_native/multigpubeamsearch/_beam_runtime.so
+      - name: Check opt-in, geometry, dispatch, profiles and calibration
+        working-directory: integrations/cayleypy_native
+        run: |
+          python -m pytest -q tests/test_backend.py tests/test_ring_pool_geometry.py tests/test_pipeline_cache.py tests/test_adaptive_profiles.py tests/test_pipeline_autotune.py tests/test_shared_profiles.py tests/test_bayesian_selector.py
