@@ -1,0 +1,38 @@
+name: Integrate existing frontier reuse in isolated checkout
+on:
+  push:
+    branches: [codex/owner-chunk-prepare]
+permissions:
+  contents: write
+jobs:
+  combine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3131764cc8aaf4e63fa2ab1604e152c912122189
+          fetch-depth: 0
+      - name: Apply only frontier, placement and history changes to this owner implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 3131764cc8aaf4e63fa2ab1604e152c912122189
+          for c in 0a5937d4 fded6ed3 23935395 3a51604d 362d5b67 d01f53ee 24f3f03e 67d3b2ef 222741f0; do
+            echo PORT "$c"
+            git merge-base --is-ancestor "$c" 15317a4cd385b8ff9250b1a556619f2213ae0cb2
+            git diff "$c^" "$c" -- cuda src tools/production_runner.cu tools/history tools/pipeline_component_probe.cuh tools/stream1_libtorch_ring_slot_launcher.cpp tools/stream1_libtorch_ring_slot_launcher.hpp tests/final_placement_test.cpp tests/history_backpointer32_test.cpp > /tmp/port
+            if [[ -s /tmp/port ]]; then
+              if ! git apply --index --3way --whitespace=fix /tmp/port; then
+                git diff --cc | sed -n '1,150p'
+                exit 1
+              fi
+            fi
+          done
+          git diff --cached --stat
+          git diff --cached --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Integrate birth locality, adaptive history and parent chunk reuse with bounded owner exchange'
+          git push origin HEAD:refs/heads/codex/owner-chunk-preview
+          echo COMBINED "$(git rev-parse HEAD)"
