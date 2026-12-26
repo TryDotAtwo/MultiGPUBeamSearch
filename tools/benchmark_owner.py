@@ -127,6 +127,8 @@ class Experiment:
         diagnostic = ("BEAM_DEBUG_DEPTH_FLOW_TRACE", "BEAM_ENABLE_DEPTH_LOGS", "BEAM_DEBUG_STREAM_TIMING")
         command = [flag for flag in command if not any(flag.startswith("-D" + key + "=") for key in diagnostic)]
         command.extend("-D" + key + "=" + ("ON" if self.trace else "OFF") for key in diagnostic)
+        if getattr(self.args, "typed_input", False):
+            command.append("-DCMAKE_CXX_FLAGS=-DBEAM_BENCHMARK_CATEGORICAL_INPUT=1")
         return command
 
     def prepare(self, trace):
@@ -135,7 +137,8 @@ class Experiment:
         options = self.beam.NativeOptions(
             source_dir=self.root / "source", cutlass_dir=self.root / "cutlass",
             cache_dir=self.root / ("cache-" + name), devices=(0, 1),
-            inference_backend="cutlass" if self.args.hamming else "libtorch",
+            inference_backend=("cutlass" if self.args.hamming and
+                               not getattr(self.args, "typed_input", False) else "libtorch"),
             autotune=False, build_jobs=self.args.build_jobs,
             timeout_seconds=self.args.search_timeout, build_timeout_seconds=1800)
         prepared = self.beam.prepare_native(self.graph, predictor=self.predictor, native_options=options)
@@ -165,7 +168,10 @@ class Experiment:
         if fold or delta:
             self.fixed["BEAM_STREAM1_PACK_FOLDED_ROWS"] = str(mode if fold else 1)
             self.fixed["BEAM_STREAM2_SHARE_PARENT_HASH"] = str(mode if delta else 0)
-        layout = 1 if (wire or reuse or fold or delta or bank is not None) else mode
+        typed = getattr(self.args, "typed_input", False)
+        if typed:
+            self.fixed["BEAM_BENCHMARK_LONG_INPUT"] = str(1 - mode)
+        layout = 1 if (wire or reuse or fold or delta or typed or bank is not None) else mode
         options = replace(prepared.options, stream3_owner_tiled=bool(layout), stream5_shared_slot=bool(layout),
                           stream5_compact_wire=bool(mode) if wire else reuse,
                           single_frontier=bool(mode) if reuse else None,
@@ -202,6 +208,10 @@ class Experiment:
                 if str(rank) in ranks:
                     raise ValueError("Duplicate rank stdout")
                 output = path.read_text(errors="replace")
+                if typed and case != "replay":
+                    if f"MLP_CATEGORICAL_CONTROL={1 - mode}" not in output.splitlines():
+                        raise ValueError("Missing categorical input dispatch on worker")
+                    print("INPUT_WORKER", case, rank, mode, flush=True)
                 if fold or delta:
                     rows = next(int(line.split("=", 1)[1]) for line in output.splitlines()
                                 if line.startswith("STREAM1_FOLDED_ROWS_PER_BLOCK="))
@@ -308,6 +318,8 @@ def main():
     parser.add_argument("--trace-requested-only", action="store_true",
                         help="Compare ordered bytes on the requested width/depth, with no release timings.")
     layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--typed-input", action="store_true",
+                        help="Compare int64-to-dtype and direct one-hot storage in the LibTorch MLP.")
     layout.add_argument("--delta-hash", action="store_true",
                         help="Compare per-child recomputation with parent hash sharing at fixed projection.")
     layout.add_argument("--folded-rows", action="store_true",
@@ -317,7 +329,7 @@ def main():
     layout.add_argument("--wire-only", action="store_true",
                         help="Hold tiled routing and shared staging fixed. Compare 32 and 24 bytes.")
     args = parser.parse_args()
-    if (args.folded_rows or args.delta_hash) and not args.hamming:
+    if (args.folded_rows or args.delta_hash or args.typed_input) and not args.hamming:
         parser.error("The built-in native MLP for this test is selected with --hamming")
     if args.trace_requested_only and not 0 < args.beam_width <= 2 * 1048576:
         parser.error("Ordered snapshots support at most 1,048,576 states per rank")
@@ -366,8 +378,6 @@ def main():
                                width=args.beam_width, depth=args.depth)
         report["performance"] = performance = summarize_performance(a, b)
         if args.folded_rows or args.delta_hash:
-            import subprocess
-            from statistics import median
             report["projection_rows"] = [a["folded_rows_per_block"], b["folded_rows_per_block"]]
             report["trace"] = "One versus multiple rows per folded block. Same downstream geometry."
             if args.delta_hash:
@@ -376,6 +386,16 @@ def main():
                 report["change_table_bytes"] = b["change_table_bytes"]
                 report["storage_positions"] = b["shape"]["storage_len"]
                 report["moves"] = experiment.contract.move_count
+        if args.typed_input:
+            report["input"] = "Cube555 1020, LibTorch FP16 scalar Hamming"
+            report["trace"] = "Dense int64 then FP16 vs direct FP16 input. Same model and fixed downstream."
+            report["rows_per_parent"] = experiment.contract.move_count
+            report["state_len"] = experiment.contract.state_len
+            report["classes"] = json.loads(
+                (release.model.weights_dir / "manifest.json").read_text())["num_classes"]
+        if args.folded_rows or args.delta_hash or args.typed_input:
+            import subprocess
+            from statistics import median
             # Keep all warmed depths and both devices' durations beside the
             # historical first-three-depth comparison.
             measured = []
@@ -388,7 +408,7 @@ def main():
             report["all_full"] = measured
             report["warmed_medians"] = [
                 median(max(r["seconds"][arm]) for r in measured[1:]) for arm in (0, 1)]
-            if shutil.which("cuobjdump"):
+            if not args.typed_input and shutil.which("cuobjdump"):
                 dump = subprocess.run(["cuobjdump", "--dump-resource-usage", str(release.options.runner_path)],
                                        capture_output=True, text=True)
                 if dump.returncode == 0:
