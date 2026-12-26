@@ -3398,3 +3398,39 @@ splits, and payload contents are unchanged. The control-flow votes and hosted
 evidence are recorded in
 `test_results/refactor_20261120/cnot-exchange-gloo/GITHUB_STATUS.md`.
 Physical CUDA/NCCL multi-GPU exchange remains unverified.
+
+## Optional CUDA frontier layout and history
+
+The permutation adapter exposes `NativeOptions(single_frontier=True)`.
+Each GPU retains one physical frontier, a logical-to-physical map, and a
+free list. After exact global selection, the CUDA dispatcher groups winner
+recipes by source and parent chunk. Contracting chunks run before growing
+chunks. A needed parent is either still addressable or has been staged in
+the bounded snapshot. No live parent may be overwritten. The next logical
+map becomes visible at the depth boundary. The mode does not promise a
+second full copy for rollback if a rank fails during materialization.
+
+A single GPU needs no placement change. On several GPUs the single arena
+implies `final_birth_placement=True`. Passing False with a single arena
+is an error in that case. Both the placement choice and the storage mode
+are opt-in. To compare buffers set `final_birth_placement=True` in both
+runs and vary only `single_frontier`. Direct runner flags are
+`BEAM_SINGLE_FRONTIER=1` and `BEAM_FINAL_BIRTH_PLACEMENT=1`.
+
+After selection each rank keeps its existing quota. Allocate winners to
+their parent GPU first, then within the same physical node, then to
+remaining space. With verified node IDs, full states crossing node
+boundaries equal the sum of node surpluses. A direct deployment must
+supply the same numeric `BEAM_FINAL_PHYSICAL_NODE_ID` to all ranks on a
+physical node and distinct IDs across nodes. Missing topology disables
+node preference. Group and bound metadata, history, and state exchanges
+independently. Birth, selection owner, and publication rank are distinct.
+Changing physical placement changes subsequent rank/slot tie breaks.
+Exact ordered frontier and path comparisons therefore fix the placement
+policy, rank order, score function, and batch geometry.
+
+CUDA history staging chooses a 4- or 8-byte backpointer when its layout
+fits the parent capacity, rank count and move set. Otherwise preserve the
+full record. Diagnostic paths can explicitly select full history with
+`BEAM_COMPACT_HISTORY=0`. The persistent host/disk format is unchanged.
+Queue the history-copy fence before a later layer can overwrite its source.

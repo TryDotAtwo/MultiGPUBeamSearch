@@ -65,3 +65,28 @@ def test_wire_policy_is_explicit_and_skips_single_rank():
         assert owner_environment(options, 128)['BEAM_STREAM5_COMPACT_WIRE'] == str(int(enabled))
     with pytest.raises(ValueError, match="stream5_compact_wire"):
         NativeOptions(stream5_compact_wire=1)
+
+
+def test_single_frontier_placement_and_rust_options_boundary():
+    from multigpubeamsearch.options import NativeOptions, owner_environment, _CUDA_FLAGS
+    from multigpubeamsearch.rust_control import options_descriptor
+
+    assert owner_environment(NativeOptions(), 2) == {}
+    single = NativeOptions(single_frontier=True)
+    assert owner_environment(single, 1) == {'BEAM_SINGLE_FRONTIER': '1'}
+    env = owner_environment(single, 128)
+    assert env == {'BEAM_SINGLE_FRONTIER': '1', 'BEAM_FINAL_BIRTH_PLACEMENT': '1'}
+    assert owner_environment(NativeOptions(final_birth_placement=True), 2) == {
+        'BEAM_FINAL_BIRTH_PLACEMENT': '1'}
+    with pytest.raises(ValueError, match="requires final_birth_placement"):
+        owner_environment(NativeOptions(single_frontier=True, final_birth_placement=False), 2)
+    opts = NativeOptions(single_frontier=True, stream5_compact_wire=True)
+    assert not set(options_descriptor(opts)).intersection(_CUDA_FLAGS)
+    for name in ('single_frontier', 'final_birth_placement'):
+        with pytest.raises(ValueError, match=name):
+            NativeOptions(**{name: 1})
+    shape = Shape.from_environment(3_000_000_000, 128, 128, 24, 160,
+                                   alignment=1024, environment=env)
+    info = geometry(shape, 8, physical_ring_limit=16)
+    assert info['frontier_map_bytes'] == info['materialization_state_or_map_bytes'] == 8 * info['local_parents']
+    assert info['effective_beam'] == 3_000_000_000

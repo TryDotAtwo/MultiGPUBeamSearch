@@ -41,7 +41,7 @@ class RustResidentWorkers:
         if runtime is None or len(command) != 4 or world != len(devices):
             raise NativeBackendError("Rust resident launch has incomplete prepared inputs")
         from .native_library import ensure_native_library
-        from .options import _OWNER_FLAGS
+        from .options import _CUDA_FLAGS
         from .rust_control import build_session_identity, extension, options_descriptor, worker_executable
 
         module = extension()
@@ -56,12 +56,10 @@ class RustResidentWorkers:
         identity_options = options_descriptor(options)
         # Track the admitted mode even when memory pressure or a timed trial
         # changed it after the requested options were parsed.
-        for flag in _OWNER_FLAGS:
+        for flag in _CUDA_FLAGS:
             key = 'BEAM_' + flag.upper()
-            if env.get(key) == '1':
-                identity_options[key] = '1'
-        if 'BEAM_STREAM5_COMPACT_WIRE' in env:
-            identity_options['BEAM_STREAM5_COMPACT_WIRE'] = env['BEAM_STREAM5_COMPACT_WIRE']
+            if key in env:
+                identity_options[key] = env[key]
         if session_identity is not None:
             identity_options = dict(identity_options)
             identity_options['python_session_identity'] = session_identity

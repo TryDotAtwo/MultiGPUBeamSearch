@@ -28,10 +28,11 @@ class Shape:
     stream3_owner_tiled:bool=False
     stream5_shared_slot:bool=False
     trigger_candidates:int | None=None
+    single_frontier:bool=False
 
     def __post_init__(self):
         for name,value in asdict(self).items():
-            if name in ('stream3_owner_tiled','stream5_shared_slot'):
+            if name in ('stream3_owner_tiled','stream5_shared_slot','single_frontier'):
                 if type(value) is not bool:raise ValueError(name+' must be boolean')
                 continue
             if name in ('receive_ppm','trigger_candidates') and value is None:continue
@@ -47,7 +48,8 @@ class Shape:
             receive_ppm=None if receive is None else int(receive),
             trigger_candidates=None if trigger is None else int(trigger),
             stream3_owner_tiled=environment.get('BEAM_STREAM3_OWNER_TILED')=='1',
-            stream5_shared_slot=environment.get('BEAM_STREAM5_SHARED_SLOT')=='1')
+            stream5_shared_slot=environment.get('BEAM_STREAM5_SHARED_SLOT')=='1',
+            single_frontier=environment.get('BEAM_SINGLE_FRONTIER')=='1')
 
 def ring_pool_limit(environment):
     """Match the native pool for all inference backends when pruning geometries."""
@@ -100,8 +102,13 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     survivors=64*shards*capacity # two A/B physical copies, CandidateMeta32
     histograms=16*shards*307201 # two uint32 bins on each A/B physical shard
     # Prefix/final layouts overlay; persistent survivors/histograms follow max.
-    scratch_named=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union,current_frontier)
-    lower=current_frontier+scratch_named+survivors+histograms
+    # Two persistent uint32 arrays (logical map and free slots) and two
+    # temporary arrays (grouped children and next map) replace one state slab.
+    # The native planner additionally accounts for the snapshot and CUB.
+    persistent_map=8*local if shape.single_frontier else 0
+    materialize=8*local if shape.single_frontier else current_frontier
+    scratch_named=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union,materialize)
+    lower=current_frontier+persistent_map+scratch_named+survivors+histograms
     return dict(requested_beam=shape.requested_beam,effective_beam=effective,
         padding=aligned-effective,local_parents=local,shards=shards,
         staging_slots=staging_slots,sort_slots=sort_slots,transaction_candidates=q,
@@ -111,6 +118,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         stream5_slot_count=network_slots,receive_aliases_local_pending=alias,
         local_pending_bytes=prefix_pending,
         receive_candidates_per_slot=recv,current_frontier_bytes=current_frontier,
+        frontier_map_bytes=persistent_map,materialization_state_or_map_bytes=materialize,
         ring_network_bytes=prefix_ring_network,sort_named_bytes=prefix_sort,
         union_named_bytes=prefix_union,survivor_bytes=survivors,
         histogram_bytes=histograms,named_memory_lower_bound_bytes=lower,

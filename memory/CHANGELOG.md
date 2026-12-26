@@ -1,3 +1,9 @@
+## 2026-12-26 - Combine frontier reuse with the bounded owner pipeline
+
+- Ported final placement, automatic 4/8-byte history and chunk reuse from the December 4 branch. Kept source-ordered waves, stable grouping, the synchronized Stream 3 scatter and accounting of actual non-self finalization messages.
+- Expose single_frontier and final_birth_placement in NativeOptions, native capacity plans and resident identity. Exclude CUDA-only switches, including stream5_compact_wire, from the older strict Rust options schema. Match Python pruning to the logical map lifetime.
+- Added paired validation at identical birth placement, compact transport and fixed scheduling. The capacity harness can now grow both variants to a full layer after replay and an equal-width comparison. Earlier measurements from separate branches do not certify this combination.
+
 ## 2026-12-26 - Bound physical CUDA graph allocations
 
 - Apply the existing 16-ring eager limit to automatic native pools for all inference executors. Keep explicit overrides and manual geometry. Align the Python geometry filter and test policy propagation.

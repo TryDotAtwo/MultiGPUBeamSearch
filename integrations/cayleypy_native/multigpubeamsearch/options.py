@@ -7,14 +7,22 @@ from typing import Any
 
 
 _OWNER_FLAGS = ("stream3_owner_tiled", "stream5_shared_slot")
+_CUDA_FLAGS = (*_OWNER_FLAGS, "stream5_compact_wire", "single_frontier", "final_birth_placement")
 
 
 def owner_environment(options, world_size: int) -> dict[str, str]:
     """Fixed search policy shared by memory planning, probes and rank launch."""
+    single = getattr(options, "single_frontier", None)
+    birth = getattr(options, "final_birth_placement", None)
+    env = {"BEAM_SINGLE_FRONTIER": "1"} if single else {}
     if world_size <= 1:
-        return {}
-    env = {"BEAM_" + name.upper(): "1" for name in _OWNER_FLAGS
-           if getattr(options, name, False)}
+        return env
+    if single and birth is False:
+        raise ValueError("multi-rank single_frontier requires final_birth_placement")
+    if single or birth:
+        env["BEAM_FINAL_BIRTH_PLACEMENT"] = "1"
+    env.update({"BEAM_" + name.upper(): "1" for name in _OWNER_FLAGS
+                if getattr(options, name, False)})
     compact = getattr(options, "stream5_compact_wire", None)
     if compact is not None:
         env["BEAM_STREAM5_COMPACT_WIRE"] = str(int(compact))
@@ -51,6 +59,10 @@ class NativeOptions:
     stream3_owner_tiled: bool | None = None
     stream5_shared_slot: bool | None = None
     stream5_compact_wire: bool | None = None
+    # Multi-rank reuse implies birth placement, which can change future
+    # duplicate tie breaks. Keep both opt-in for ordinal callers.
+    single_frontier: bool | None = None
+    final_birth_placement: bool | None = None
 
     def __post_init__(self):
         for name in ("source_dir", "cache_dir", "cutlass_dir", "runner_path"):
@@ -59,7 +71,7 @@ class NativeOptions:
                 object.__setattr__(self, name, Path(value).expanduser().resolve())
         if self.devices is not None:
             object.__setattr__(self, "devices", tuple(self.devices))
-        for name in (*_OWNER_FLAGS, 'stream5_compact_wire'):
+        for name in _CUDA_FLAGS:
             if getattr(self, name) is not None and type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean or None")
 

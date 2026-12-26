@@ -42,11 +42,11 @@ def worker_executable():
 
 
 def options_descriptor(options):
-    from .options import _OWNER_FLAGS
+    from .options import _CUDA_FLAGS
     values = asdict(options)
     # The strict beam-core options schema predates these CUDA runtime switches.
     # They are validated by NativeOptions and travel in the job environment.
-    for name in _OWNER_FLAGS:
+    for name in _CUDA_FLAGS:
         values.pop(name, None)
     # Omission is also the Rust default, and keeps OFF requests readable by a
     # previously installed Rust extension that predates the experimental key.

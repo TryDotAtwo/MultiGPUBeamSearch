@@ -155,9 +155,12 @@ class Experiment:
         if self.trace:
             self.snapshot_dir.mkdir()
         wire = getattr(self.args, "wire_only", False)
-        layout = 1 if wire else mode
+        reuse = getattr(self.args, "frontier_only", False)
+        layout = 1 if (wire or reuse) else mode
         options = replace(prepared.options, stream3_owner_tiled=bool(layout), stream5_shared_slot=bool(layout),
-                          stream5_compact_wire=bool(mode) if wire else False)
+                          stream5_compact_wire=bool(mode) if wire else reuse,
+                          single_frontier=bool(mode) if reuse else None,
+                          final_birth_placement=True if reuse else None)
         runs = options.cache_dir / "runs"
         before = set(runs.glob("*"))
         print(f"OWNER_START {case=} {mode=} {width=} {depth=}", flush=True)
@@ -187,7 +190,8 @@ class Experiment:
                 if str(rank) in ranks:
                     raise ValueError("Duplicate rank stdout")
                 ranks[str(rank)] = read_worker(path.read_text(errors="replace"), rank, layout, self.trace,
-                                                   compact=bool(mode) if wire else None)
+                    compact=bool(mode) if wire else (True if reuse else None),
+                    single=mode if reuse else None)
         require_solution = case == "replay"
         snapshots = self.trace
         shutil.copy2(meta["log_path"], directory / "native.log")
@@ -264,7 +268,10 @@ def main():
     parser.add_argument("--search-timeout", type=int, default=900)
     parser.add_argument("--build-jobs", type=int, default=4)
     parser.add_argument("--hamming", action="store_true", help="Measure the cheap native heuristic separately")
-    parser.add_argument("--wire-only", action="store_true",
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--frontier-only", action="store_true",
+                        help="Compare two buffers with one at fixed birth placement and compact exchange.")
+    layout.add_argument("--wire-only", action="store_true",
                         help="Hold tiled routing and shared staging fixed. Compare 32 and 24 bytes.")
     args = parser.parse_args()
     import pynvml
@@ -292,6 +299,8 @@ def main():
             from owner_evidence import paired_traffic
             report["wire"] = paired_traffic(a, b)
             report["trace"] = "32 vs 24 bytes. Same tiled partition and shared slots. Logical peer bytes."
+        if args.frontier_only:
+            report["trace"] = "Two vs one frontier, fixed birth placement, compact exchange and shared staging."
         report["status"] = "passed"
         print("OWNER_SUMMARY", json.dumps(performance), flush=True)
     except Exception as exc:

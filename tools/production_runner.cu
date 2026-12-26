@@ -3781,6 +3781,8 @@ int run_production_runner(int argc, char** argv) {
                     {"STREAM3_OWNER_TILED",static_cast<unsigned>(c.stream3_owner_tiled)},
                     {"STREAM5_SHARED_SLOT",static_cast<unsigned>(c.stream5_shared_slot)},
                     {"STREAM5_COMPACT_WIRE",static_cast<unsigned>(c.stream5_compact_wire)},
+                    {"single_frontier", static_cast<unsigned>(c.single_frontier)},
+                    {"final_birth_placement", static_cast<unsigned>(collective.final_placement_control != nullptr)},
                     {"STREAM4_BATCH_ALIGNMENT",c.stream4_batch_alignment},
                     {"STREAM3_RING_SLOTS",build.stream3_ring_slots},{"RING_COUNT",c.ring_count},
                     {"STREAM4_ACTIVE_SORT_SLOTS",c.stream4_active_sort_slots},
@@ -3823,7 +3825,8 @@ int run_production_runner(int argc, char** argv) {
               << "\nSTREAM5_RECORD_BYTES=" << owner_record_bytes << "\n";
     // This is a result contract, including release CLI/torchrun launches.
     std::cout << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << plan.derived.global_beam_width_effective << "\n";
-    std::cout << "single_frontier=" << static_cast<unsigned>(plan.config.single_frontier) << "\n";
+    std::cout << "single_frontier=" << static_cast<unsigned>(plan.config.single_frontier) << "\n"
+              << "final_birth_placement=" << static_cast<unsigned>(collective.final_placement_control != nullptr) << "\n";
     if (cluster_search) {
         const std::array<std::uint64_t, 25> protocol{
             cli_puzzle_id, cli_depth_limit, beam, plan.derived.global_beam_width_effective,

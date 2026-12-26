@@ -18,10 +18,12 @@ MEMORY = ("static_allocation_bytes", "layout_phase1_streams_bytes", "scratch_poo
           "STREAM5_RECV_SLOT_CANDIDATES")
 
 
-def read_worker(output, rank, mode, trace, *, compact=None):
+def read_worker(output, rank, mode, trace, *, compact=None, single=None):
     values = {k: int(v) for k, v in re.findall(r"^([a-zA-Z0-9_]+)=(\d+)$", output, re.M)}
     expected = {"STREAM3_OWNER_TILED": mode, "STREAM5_SHARED_SLOT": mode,
                 "LOCAL_RANK": rank, "WORLD_SIZE": 2}
+    if single is not None:
+        expected.update(single_frontier=int(single), final_birth_placement=1)
     if compact is not None:
         expected.update(STREAM5_COMPACT_WIRE=int(compact), STREAM5_RECORD_BYTES=24 if compact else 32)
     for key, value in expected.items():
