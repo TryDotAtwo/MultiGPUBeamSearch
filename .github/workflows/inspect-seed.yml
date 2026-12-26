@@ -1,0 +1,32 @@
+name: Identify the rejected inference cohort from the retained controller evidence
+on:
+  push:
+    branches: [codex/inspect-control-seed]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  cause:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '51991736482'
+          name: owner-reference
+      - name: Report only aggregate rejection classes
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import tarfile
+          content = Path('remote.log').read_text(errors='replace')
+          with tarfile.open('remote-evidence.tar.gz', 'r:gz') as f:
+              logs = [p for p in f if p.isfile() and p.name.endswith(".log")]
+              print('RETAINED', len(logs), 'logs', len([p for p in f.getnames() if p.endswith('receipt.json')]), 'receipts')
+              for p in logs:
+                  content += '\n' + f.extractfile(p).read().decode(errors='replace')
+          for reason in ['unstable timing samples','reject incorrect, unadmitted or throttled profile',
+              'insufficient measured repeats','mixed workload or rank cohort','no stable complete inference candidate',
+              'GPU telemetry missing','timed out','CUDA out of memory','out of memory','NVML_ERROR']:
+              print('CAUSE', reason, content.count(reason))
+          PY
