@@ -3707,6 +3707,19 @@ int run_production_runner(int argc, char** argv) {
         }
     }
     const DispatcherCollective* collective_ptr = world_size > 1U ? &collective : nullptr;
+    // Own the move table for the same lifetime as the captured graphs.
+    // Reserve it before the free-memory snapshot on planning and live ranks.
+    std::uint32_t* stream2_delta = nullptr;
+    beam::native::ScopeExit changes_owner([&] { if (stream2_delta) cudaFree(stream2_delta); });
+    if (env_bool("BEAM_STREAM2_SHARE_PARENT_HASH", false)) {
+        const auto table = stream2_changes(host_generators.data());
+        const auto bytes = table.size() * sizeof(std::uint32_t);
+        BEAM_CUDA_CHECK(cudaMalloc(&stream2_delta, bytes));
+        BEAM_CUDA_CHECK(cudaMemcpy(stream2_delta, table.data(), bytes, cudaMemcpyHostToDevice));
+        std::cout << "stream2_changed_positions="
+                  << std::accumulate(table.begin(), table.begin() + MOVE_COUNT, std::uint64_t{0})
+                  << "\nstream2_change_table_bytes=" << bytes << "\n";
+    }
     std::size_t free_before = 0;
     std::size_t total_before = 0;
     BEAM_CUDA_CHECK(cudaMemGetInfo(&free_before, &total_before));
@@ -4252,6 +4265,9 @@ int run_production_runner(int argc, char** argv) {
             device_weights.output_weight,
             device_weights.output_bias,
             dims};
+        network.mlp_view.pack_folded_rows = env_bool("BEAM_STREAM1_PACK_FOLDED_ROWS", false);
+        std::cout << "STREAM1_FOLDED_ROWS_PER_BLOCK="
+                  << folded_rows_per_block(dims.hidden1, network.mlp_view.pack_folded_rows) << "\n";
         network.mlp_scratch_lanes.reserve(config.inference_parallelism);
         for (std::uint32_t lane = 0; lane < config.inference_parallelism; ++lane) {
             network.mlp_scratch_lanes.push_back(
@@ -4304,6 +4320,9 @@ int run_production_runner(int argc, char** argv) {
         stream2_suffix.device_table(),
         memory.solved_suffix_list,
         solve_bucket_mode ? 0U : 1U};
+    solved.changes = stream2_delta;
+    solved.central_hash = hash_state(host_target, host_zobrist);
+    std::cout << "STREAM2_SHARE_PARENT_HASH=" << (stream2_delta ? 1 : 0) << "\n";
     const bool skip_native_ring_slot_templates = use_libtorch_stream1_executor || use_native_eager_stream1_executor;
 #if BEAM_HAS_LIBTORCH_STREAM1
     std::unique_ptr<stream1_libtorch::RingSlotLauncher> libtorch_stream1_launcher;
