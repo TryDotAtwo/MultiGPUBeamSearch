@@ -163,6 +163,87 @@ struct Fixture {
         return true;
     }
 };
+
+#ifdef BEAM_TEST_LOGICAL_UNION
+// Independent union in final order. A duplicate at merge ordinals 255/256
+// tests the split between CTAs. A strictly better row after the tie cutoff
+// must survive even when earlier shards have spent the entire allowance.
+void pressure_case(Fixture& f) {
+    constexpr unsigned cap = 257, shards = 2, physical = 2 * shards;
+    constexpr unsigned boundary = 3;
+    using Key = std::pair<std::uint64_t, std::uint64_t>;
+    using Payload = std::tuple<unsigned, std::uint64_t, unsigned>;
+    auto order = [](const CandidateMeta& c) -> Payload {
+        return {c.score_key, c.parent_idx, c.route_packed};
+    };
+    std::vector<CandidateMeta> input(physical * cap), observed(input.size());
+    std::vector<unsigned> lengths(physical), result(physical), active(physical);
+    std::array<std::map<Key, CandidateMeta>, shards> oracle;
+    auto append = [&](unsigned bank, CandidateMeta c) {
+        auto& n = lengths.at(bank);
+        if (n >= cap || (n && !std::less<Key>{}(
+                Key{input[bank * cap + n - 1].hash.hi, input[bank * cap + n - 1].hash.lo},
+                Key{c.hash.hi, c.hash.lo}))) throw std::runtime_error("unsorted pressure fixture");
+        input[bank * cap + n++] = c;
+        auto [it, fresh] = oracle[bank / 2].emplace(Key{c.hash.hi, c.hash.lo}, c);
+        if (!fresh && order(c) < order(it->second)) it->second = c;
+    };
+    for (unsigned i = 0; i < 255; ++i)
+        append(i % 2, CandidateMeta{{i, 0}, i, i % 2 ? 3U : 1U, i});
+    append(0, CandidateMeta{{255, 0}, 10, 3, 3});
+    append(1, CandidateMeta{{255, 0}, 10, 3, 1});
+    append(0, CandidateMeta{{256, 0}, 4, 3, 2});
+    append(1, CandidateMeta{{256, 0}, 2, 3, 9});
+    append(0, CandidateMeta{{257, 0}, 1, 3, 3});
+    append(1, CandidateMeta{{257, 0}, 9, 1, 9});
+    append(1, CandidateMeta{{258, 0}, 0, 4, 1});
+    append(2, CandidateMeta{{2, 1}, 4, 3, 8});
+    append(3, CandidateMeta{{3, 1}, 5, 3, 2});
+    append(3, CandidateMeta{{UINT64_MAX, UINT64_MAX}, 7, 2, 1});
+    auto* rows = f.alloc<CandidateMeta>(input.size());
+    auto* clean = f.alloc<unsigned>(physical);
+    auto* hist = f.alloc<unsigned>(physical * SCORE_BIN_COUNT);
+    auto* index = f.alloc<unsigned>(physical);
+    auto* remaining = f.alloc<std::uint64_t>(1);
+    auto* allowance = f.alloc<std::uint64_t>(1);
+    auto* first = f.alloc<CandidateMeta>(cap);
+    auto* second = f.alloc<CandidateMeta>(cap);
+    auto* prefix = f.alloc<std::uint64_t>(cap);
+    std::vector<unsigned> bins(physical * SCORE_BIN_COUNT);
+    for (const auto room : {0ULL, 130ULL, (1ULL << 32)}) {
+        check(cudaMemcpy(rows, input.data(), input.size() * sizeof(input[0]), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(clean, lengths.data(), physical * sizeof(unsigned), cudaMemcpyHostToDevice));
+        check(cudaMemset(index, 1, physical * sizeof(unsigned)));
+        stream4_pressure_union_cuda(rows, clean, hist, index, first, second, prefix, allowance,
+            remaining, shards, cap, boundary, room, f.stream);
+        check(cudaStreamSynchronize(f.stream));
+        check(cudaMemcpy(result.data(), clean, physical * sizeof(unsigned), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(active.data(), index, physical * sizeof(unsigned), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(bins.data(), hist, bins.size() * sizeof(unsigned), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(observed.data(), rows, observed.size() * sizeof(input[0]), cudaMemcpyDeviceToHost));
+        auto left = room;
+        for (unsigned shard = 0; shard < shards; ++shard) {
+            unsigned n = 0;
+            for (const auto& entry : oracle[shard]) {
+                const auto& expected = entry.second;
+                if (expected.score_key > boundary || (expected.score_key == boundary && !left)) continue;
+                if (expected.score_key == boundary) --left;
+                const auto offset = 2U * cap * shard + n++;
+                const auto& actual = observed.at(offset);
+                if (!(expected.hash == actual.hash) || order(expected) != order(actual))
+                    throw std::runtime_error("pressure payload or tie position differs");
+                --bins.at(offset / cap * SCORE_BIN_COUNT + expected.score_key);
+            }
+            if (result[2 * shard] != std::min(n, cap) || result[2 * shard + 1] != n - std::min(n, cap))
+                throw std::runtime_error("pressure count mismatch");
+        }
+        if (std::any_of(bins.begin(), bins.end(), [](auto v) { return v != 0; }) ||
+            std::any_of(active.begin(), active.end(), [](auto v) { return v != 0; }))
+            throw std::runtime_error("stale pressure histogram");
+    }
+    std::cout << "PRESSURE_ORACLE_PASS" << std::endl;
+}
+#endif
 }
 int main() {
     try {
@@ -177,6 +258,9 @@ int main() {
         bool passed = true;
         for (int gpu = 0; gpu < n; ++gpu) {
             check(cudaSetDevice(gpu)); Fixture f;
+#ifdef BEAM_TEST_LOGICAL_UNION
+            pressure_case(f);
+#endif
             std::vector<CandidateMeta> a{{{1, 0}, 9, 5, 3}, {{2, 0}, 8, 2, 2}, {{3, 0}, 7, 7, 1}};
             std::vector<CandidateMeta> b{{{1, 0}, 10, 3, 0}, {{2, 0}, 4, 2, 1}};
             f.run(a, b, SCORE_MAX_KEY);
