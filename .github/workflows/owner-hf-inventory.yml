@@ -1,0 +1,22 @@
+name: Identify public beam repository and publishing support
+on:
+  push:
+    branches: [codex/owner-hf-inventory]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check available repository destinations
+        env:
+          READY: ${{ secrets.HF_TOKEN != '' || secrets.HUGGINGFACE_TOKEN != '' || secrets.HF_WRITE_TOKEN != '' || secrets.HUGGING_FACE_HUB_TOKEN != '' || secrets.HF_TOKEN_WRITE != '' }}
+        run: |
+          python3 - <<'PY'
+          import json,os,urllib.request
+          print("PUBLISH_CONFIGURED",os.environ["READY"])
+          for what in ("datasets","models"):
+              with urllib.request.urlopen("https://huggingface.co/api/"+what+"?author=TryDotAtwo&limit=1000",timeout=25) as reply:
+                  ids=[row["id"] for row in json.load(reply)]
+                  print("BEAM",what,len(ids),[i for i in ids if any(w in i.lower() for w in ['beam','cube555','mgb','pancake','100xh100'])])
+          PY
