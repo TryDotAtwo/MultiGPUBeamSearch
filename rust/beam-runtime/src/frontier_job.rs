@@ -139,12 +139,13 @@ pub fn refine_maximum(
 pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
     validate(request)?;
     let started = Instant::now();
-    let owner = Owner::new(request, cancel)?;
+    let mut owner = Owner::new(request, cancel)?;
     let result: Result<Value> = (|| {
         owner.verify()?;
         let maximum = request.beam_width == BeamWidth::Maximum;
         let initial_width = request.initial_inference_width()?;
         let initial = owner.inference(initial_width, "initial")?;
+        owner.begin_pipeline()?;
         let (beam, inference, mut capacity) = if maximum {
             let seed = inference_admission::capacity_seed(
                 &initial,

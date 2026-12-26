@@ -101,7 +101,7 @@ def record_evidence(capacity,pipeline,inference,cache_dir):
 
 
 def measure_reference(contract,model,runtime,options,devices,runner,environment,
-                      pipeline,beam,run_dir):
+                      pipeline,beam,run_dir,*,deadline=None):
     """One smaller-width cohort; no profile grid or inference retuning."""
     import time
     from dataclasses import asdict,replace
@@ -110,8 +110,11 @@ def measure_reference(contract,model,runtime,options,devices,runner,environment,
     from .calibration_frontier import write_frontiers
     from .calibration_stats import estimate
     from .models import verify_prepared_model
+    if deadline is None:
+        deadline=time.monotonic()+options.calibration_pipeline_seconds
+    if deadline <= time.monotonic():
+        raise ValueError('working reference exceeds remaining calibration time')
     directory=Path(run_dir)/('working-reference-'+str(beam));directory.mkdir()
-    deadline=time.monotonic()+options.calibration_pipeline_seconds
     storage=runtime.build_metadata['shape']['storage_len'];world=len(devices)
     env=dict(environment,BEAM_SOLVED_NEIGHBORHOOD_RADIUS='0',
              BEAM_STREAM2_SUFFIX_RADIUS='0',BEAM_SOLVE_BUCKET_MODE='0')

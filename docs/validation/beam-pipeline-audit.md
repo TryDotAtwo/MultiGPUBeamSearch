@@ -361,6 +361,16 @@ endpoints of the larger band. It shows whether the decision could change
 inside the measured bands. No joint probability or quality assurance is
 implied. Numeric beam widths bypass the policy completely.
 
+The downstream clock starts after the initial inference sweep. Native
+admission, repeated maximum-width calibration, optional comparisons and
+the half-width check draw from one budget. On the Python path the optional
+decision subtracts the first required half-width run's predicted inference
+cost before pricing more probes. Its estimate uses the lower endpoint of
+the observed isolated time per parent, the half-width population, one
+warmup and five timed steps. This is a planning estimate. It cannot ensure
+the half run will fit, since startup, growth, contention and downstream
+work are still unknown.
+
 [Python adapter checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51991443119)
 exercise a misleading cached result, the half-width launch, equality and a
 changed profile. [Rust and Python checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51992246727)

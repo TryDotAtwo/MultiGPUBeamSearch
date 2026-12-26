@@ -103,11 +103,18 @@ impl<'a> Owner<'a> {
         ]);
         Ok(env)
     }
-    fn planning_budget(&self) -> Result<Duration> {
-        Ok(Duration::from_secs_f64(
-            (self.request.inference.options.calibration_pipeline_seconds * 0.25).min(60.),
+    /// Start one pipeline budget after initial inference. The previous
+    /// search deadline continues to cap admission and all later work.
+    pub fn begin_pipeline(&mut self) -> Result<()> {
+        self.remaining()?;
+        let budget = Duration::try_from_secs_f64(
+            self.request.inference.options.calibration_pipeline_seconds,
         )
-        .min(self.remaining()?))
+        .map_err(|_| Error::Message("invalid pipeline budget".into()))?;
+        if let Some(end) = Instant::now().checked_add(budget) {
+            self.deadline = self.deadline.min(end);
+        }
+        Ok(())
     }
     fn planner(
         &self,
@@ -150,7 +157,7 @@ impl<'a> Owner<'a> {
     }
     pub fn admit_fixed(&self, beam: u64, inference: &Value) -> Result<Value> {
         let directory = self.directory("inference-admission")?;
-        let deadline = Instant::now() + self.planning_budget()?;
+        let deadline = self.deadline;
         let (selected, _) = inference_admission::select_admitted(
             inference,
             self.request.inference.options.calibration_max_batch,
@@ -209,8 +216,8 @@ impl<'a> Owner<'a> {
             outer: parse("BEAM_B_MICRO", 1)?,
             minimum_flush: parse("BEAM_STREAM4_BATCH_CANDIDATES", alignment.saturating_mul(8))?,
         };
-        let budget = self.planning_budget()?;
-        let deadline = Instant::now() + budget;
+        let budget = self.remaining()?;
+        let deadline = self.deadline;
         let mut planner = self.planner(&env, &directory, budget)?;
         let result = maximum_beam::discover(&config, working, deadline, |width, profile| {
             self.remaining()?;
@@ -265,9 +272,7 @@ impl<'a> Owner<'a> {
         env: &Environment,
     ) -> Result<Value> {
         self.verify()?;
-        let budget =
-            Duration::from_secs_f64(self.request.inference.options.calibration_pipeline_seconds)
-                .min(self.remaining()?);
+        let budget = self.remaining()?;
         let predicted = inference["estimate"]["low"]
             .as_f64()
             .unwrap_or(f64::INFINITY)

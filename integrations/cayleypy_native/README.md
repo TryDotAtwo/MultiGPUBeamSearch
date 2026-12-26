@@ -109,8 +109,14 @@ shards and sort buffers. Complete-depth verification is optional.
 For an ordinary MLP, the native row budget remains fixed too; increasing it
 would change the inference batch that was just calibrated.
 Every candidate must pass native memory admission for the actual requested beam.
-Default calibration budgets are 90 seconds for inference and 600 seconds for
-the pipeline. No profile measured at 65,536 or 10M states is transferred as
+Default calibration budgets are 90 seconds for the initial inference sweep
+and 600 seconds for the pipeline. Admission, optional capacity discovery,
+maximum-width refinement, downstream trials and any required half-width
+comparisons share the latter deadline. A second launch receives the time
+left on the clock. With `max`, the Python scheduler sets aside the isolated
+inference estimate for the first required half-width comparison before
+pricing optional work. This estimate excludes preparation and communication.
+Budget for the entire procedure when configuring a large job. No profile measured at 65,536 or 10M states is transferred as
 certification of a larger requested frontier. A large optional full-frontier
 check may require increasing `calibration_pipeline_seconds`.
 Inspect `result.native_metadata['profile']` for the selected parameters and the

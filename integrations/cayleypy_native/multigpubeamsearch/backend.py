@@ -667,6 +667,17 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     if legacy_results.is_symlink() or not legacy_results.resolve().is_relative_to(run_dir):
         raise NativeBackendError("native result directory must remain inside the private run directory")
     runner = snapshot_runtime_runner(runtime, run_dir)
+    # Start after the initial inference sweep. Admission, maximum-width
+    # refinement, full trials and working comparisons share this clock.
+    if calibrate:
+        pipeline_deadline = time.monotonic() + options.calibration_pipeline_seconds
+
+    def pipeline_left():
+        left = pipeline_deadline - time.monotonic()
+        if left <= 0:
+            raise NativeBackendError('pipeline calibration budget exhausted')
+        return left
+
     # A capacity probe is diagnostic for a fixed-width request. Keep its
     # environment and width separate from execution, including when the probe
     # stopped at its time budget and found only a safe lower bound.
@@ -678,7 +689,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(seed['parent_batch']),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(seed['reserve_bytes']))
         capacity=discover_capacity(contract,runtime,devices,capacity_env,runner,run_dir,
-            seconds=min(60.0,options.calibration_pipeline_seconds*.25))
+            deadline=pipeline_deadline)
         capacity.update(requested_execution_beam=beam_width,
             inference_parent_batch=seed['parent_batch'],execution_width_changed=False,
             capacity_scope='native memory admission with measured inference reserve; full step verified only at requested width')
@@ -692,10 +703,11 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(calibration['parent_batch']),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(calibration['reserve_bytes']))
         capacity=discover_capacity(contract,runtime,devices,env,runner,run_dir,
-            seconds=min(60.0,options.calibration_pipeline_seconds*.25),working=True)
+            deadline=pipeline_deadline,working=True)
         def exact_inference(width,index):
             directory=run_dir/f'maximum-inference-{index}';directory.mkdir()
-            chosen=tune_inference(contract,model,runtime,options,devices,width,directory,env)
+            bounded = replace(options, calibration_seconds=min(options.calibration_seconds, pipeline_left()))
+            chosen=tune_inference(contract,model,runtime,bounded,devices,width,directory,env)
             # A maximum frontier must shrink to accommodate the inference
             # winner. Fixed-width admission would instead downgrade its batch.
             return chosen
@@ -705,7 +717,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 BEAM_ENSEMBLE_RESERVE_BYTES=str(chosen['reserve_bytes']))
             directory=run_dir/f'maximum-capacity-{index}';directory.mkdir()
             return discover_capacity(contract,runtime,devices,env,runner,directory,
-                seconds=min(60.0,options.calibration_pipeline_seconds*.25),working=True)
+                deadline=pipeline_deadline,working=True)
         capacity,calibration=refine_maximum(capacity,calibration,
             tune=exact_inference,discover=readmit_inference)
         runtime.profile['inference_calibration']=calibration
@@ -733,16 +745,25 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             admitted = current_work()
             return {"prior_work": admitted.read()}
         if maximum_requested:
+            from .working_capacity import verification_cost
+            # Preserve time for the required half-width reference before
+            # pricing any optional work. This isolated estimate excludes
+            # growth and setup, so fitting it is no guarantee of success.
+            half = verification_cost(beam_width//2, calibration, pipeline_left(), include_reference=False)
+            capacity['working_reference_forecast'] = half
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit, **prior_work())
+                run_dir,env,runner,calibration,forward_depth_limit=forward_depth_limit,
+                deadline=pipeline_deadline, reference_reserve=half['predicted_inference_seconds'],
+                **prior_work())
         else:
             from .inference_admission import admit_inference
             calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
-                beam_width,run_dir,env,runner,calibration,retain_session=True)
+                beam_width,run_dir,env,runner,calibration,retain_session=True,
+                deadline=pipeline_deadline)
             try:
                 downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                     run_dir,env,runner,calibration,planning_session=planning_session,
-                    forward_depth_limit=forward_depth_limit, **prior_work())
+                    forward_depth_limit=forward_depth_limit, deadline=pipeline_deadline, **prior_work())
             finally:
                 planning_session.close()
             microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
@@ -767,7 +788,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 selected_width,downstream,working=choose_working_capacity(
                     capacity,downstream,calibration,options.cache_dir,
                     measure=lambda width,profile:measure_reference(contract,model,runtime,
-                        options,devices,runner,env,profile,width,run_dir))
+                        options,devices,runner,env,profile,width,run_dir,deadline=pipeline_deadline))
                 capacity['full_step_boundary_beam']=beam_width
                 capacity['effective_beam']=selected_width
                 capacity['working_capacity']=working
