@@ -19,7 +19,7 @@ def collect_diagnostics(exp, report):
     """Retain compact native diagnostics even if no profile is selected."""
     report["inference_observations"] = summarize_calibration(exp.root)
     keep = ("maximum-beam.json", "selection.json", "inference-selection.json",
-            "rank-0.log", "rank-1.log", "stdout.log", "stderr.log")
+            "rank-0.log", "rank-1.log", "stdout.log", "stderr.log", "gpu-telemetry.json")
     archive = exp.output / "controller"
     for path in exp.root.glob("cache-*/**/*"):
         if path.name not in keep or not path.is_file():
@@ -32,7 +32,7 @@ def collect_diagnostics(exp, report):
             report["admission"] = dict(
                 effective=cap["effective_beam"], complete=cap["search_complete"],
                 probes=cap["probes"], planning_seconds=cap["wall_seconds"],
-                memory_width=cap["memory_ceiling"]["effective_beam"],
+                memory_width=(cap.get("memory_ceiling") or {}).get("effective_beam"),
                 full_boundary=cap.get("full_step_boundary_beam"),
                 working=cap.get("working_capacity"))
 
@@ -84,9 +84,23 @@ def run_max(exp, args, report):
         refined=inf["refinement_candidates"], planning_rounds=cap["inference_refinement"],
         search_status=meta["status"], solved=bool(result.path_found),
         wall_seconds=elapsed, vram=sampler.report(), width=width)
-    factor = exp.contract.move_count if prepared.model.manifest["output_dim"] == 1 else 1
-    report["search"] = summarize_workers(meta, exp.output, width, chosen["environment"],
-                                         rows_per_parent=factor)
+    # This probe always constructs the native scalar Hamming model. Its
+    # public NativeModel stores the directory, not an in-memory manifest.
+    output_dim = json.loads((prepared.model.weights_dir / "manifest.json").read_text())["output_dim"]
+    verify_deployment(report, meta, exp.output, chosen, inf, args.verify_projection,
+                      exp.contract.move_count if output_dim == 1 else 1)
+    if result.path_found:
+        moves = list(resolve_move_path(exp.graph, result.path))
+        if not replay(list(map(int, exp.start)), list(exp.contract.center), exp.contract.generators, moves):
+            raise ValueError("Invalid path")
+        report["solution_length"] = len(moves)
+
+
+def verify_deployment(report, meta, directory, chosen, inf, verify_projection, rows_per_parent):
+    """Also callable on a completed trial's archived worker and selection logs."""
+    width = report["width"]
+    report["search"] = summarize_workers(meta, directory, width, chosen["environment"],
+                                         rows_per_parent=rows_per_parent)
     layouts = []
     for row in sorted((r for r in inf["records"] if r["batch"] == inf["parent_batch"]),
                       key=lambda r: r["device"]):
@@ -94,7 +108,7 @@ def run_max(exp, args, report):
         if obs is None:
             continue
         rank = row["device"]
-        worker = (exp.output / f"rank-{rank}.log").read_text(errors="replace")
+        worker = (directory / f"rank-{rank}.log").read_text(errors="replace")
         actual = next(int(line.split("=", 1)[1]) for line in worker.splitlines()
                       if line.startswith("STREAM1_FOLDED_ROWS_PER_BLOCK="))
         matched = report["search"]["geometry"]["B_MICRO"] == row["batch"]
@@ -104,13 +118,8 @@ def run_max(exp, args, report):
         layouts.append(dict(rank=rank, batch=row["batch"], matched=matched,
                             actual_rows=actual, **obs))
     report["projections"] = layouts
-    if args.verify_projection and (len(layouts) != 2 or not all(r["matched"] for r in layouts)):
+    if verify_projection and (len(layouts) != 2 or not all(r["matched"] for r in layouts)):
         raise ValueError("Missing measured input projection on an admitted rank")
-    if result.path_found:
-        moves = list(resolve_move_path(exp.graph, result.path))
-        if not replay(list(map(int, exp.start)), list(exp.contract.center), exp.contract.generators, moves):
-            raise ValueError("Invalid path")
-        report["solution_length"] = len(moves)
 
 
 def main():

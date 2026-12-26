@@ -1,0 +1,79 @@
+name: Read deployed worker geometry from the completed width trial
+on:
+  push:
+    branches: [codex/owners-recover-width]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: owner-runtime
+          run-id: 52000018375
+          path: ${{ runner.temp }}/input
+      - name: Use the same collector on the saved workers
+        env:
+          ORIGIN: '52000018375'
+          PACK: '1'
+          MOVES: '30'
+        run: |
+          PYTHONPATH=tools python3 - <<'PY'
+          from pathlib import Path
+          import json, tarfile, tempfile, os
+          from benchmark_working_width import verify_deployment
+          
+          archive = Path(os.environ["RUNNER_TEMP"]) / "input"
+          report = json.loads((archive/"report.json").read_text())
+          lease = json.loads((archive/"lease.json").read_text())
+          assert str(lease["run_id"]) == os.environ["ORIGIN"] and report["source_sha"] == lease["source_sha"]
+          width = report["width"]
+          assert report["search_status"] and report["admission"]["effective"] == width
+          assert report["admission"]["working"]["efficient_working_beam"] == width
+          with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive/"remote-evidence.tar.gz", "r:gz") as f:
+              directory = Path(tmp)
+              workers, profiles, capacity, selected = [], [], [], []
+              for member in f:
+                  path = Path(member.name)
+                  if not member.isfile() or "controller" not in path.parts: continue
+                  if path.name not in ("stdout.log","inference-selection.json","maximum-beam.json","selection.json"): continue
+                  data = f.extractfile(member).read()
+                  if path.name == "stdout.log":
+                      if not path.parent.name.isdecimal() or b"runtime_depth_done=" not in data: continue
+                      dst = directory / "streams" / path.parent.name / path.name
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      assert not dst.exists()
+                      dst.write_bytes(data)
+                      workers.append(str(dst))
+                      continue
+                  row = json.loads(data)
+                  if path.name == "inference-selection.json":
+                      if row["signature"]["requested_beam_width"] == report["admission"]["full_boundary"] and row["parent_batch"] == report["batch"]:
+                          profiles.append(row)
+                  if path.name == "maximum-beam.json" and row["effective_beam"] == width:
+                      capacity.append(row)
+                  if path.name == "selection.json" and row.get("requested_beam_effective")==width and row.get("pipeline_verified"):
+                      selected.append(row)
+              print("EVIDENCE_COUNTS", len(workers),len(profiles),len(capacity),len(selected))
+              assert len(workers) == 2 and len(profiles)==1 and len(capacity)==1
+              cap = capacity[0]
+              plan = cap["execution_profile"]
+              if selected:
+                  assert selected[0]["environment"] == plan
+              inf = profiles[0]
+              assert inf["signature"]["world_size"] == 2
+              assert report["scorer"] == "Hamming"
+              factor = int(os.environ["MOVES"])
+              verify_deployment(report, {"worker_streams": workers}, directory,
+                                {"environment":plan}, inf, os.environ["PACK"]=="1", factor)
+              assert report["search"]["completed"] == report["depth"]
+              print("DEPLOYED",json.dumps({k:report[k] for k in ("width","batch","search","projections")}, allow_nan=False))
+              print("PAIRED_TIMES",json.dumps([dict(beam=w.get("tested_beam"),seconds=w.get("full_step_seconds"),ratio=w.get("throughput_retention")) for w in cap["working_capacity"]["comparisons"]]))
+          PY
