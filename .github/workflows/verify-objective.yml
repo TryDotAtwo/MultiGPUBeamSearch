@@ -1,0 +1,44 @@
+name: Inspect failed large-layer admission and native geometry
+on:
+  push:
+    branches: [codex/owner-pressure-observation]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: owner-kernels
+          run-id: 52004079789
+          path: ${{ runner.temp }}/input
+      - name: Read safe geometry and rank failure diagnostics
+        env:
+          ORIGIN: '52004079789'
+          PACK: '1'
+          MOVES: '3'
+        run: |
+          PYTHONPATH=tools python3 - <<'PY'
+          from pathlib import Path
+          import re,tarfile,os
+          archive = Path(os.environ["RUNNER_TEMP"]) / "input"
+          with tarfile.open(archive/"remote-evidence.tar.gz","r:gz") as f:
+              for member in f:
+                  path = Path(member.name)
+                  if not member.isfile() or "failure" not in path.parts: continue
+                  if path.name not in ("stdout.log","stderr.log","launcher.log") or not path.parent.name.isdigit(): continue
+                  text = f.extractfile(member).read().decode(errors="replace")
+                  mode = next(t for t in path.parts if t.startswith('performance-'))
+                  print("FAIL",mode,path.parent.name,path.name)
+                  for line in text.splitlines():
+                      if re.fullmatch(r'(?:(?:SHARD|STREAM|GLOBAL_BEAM|RING|B_MICRO|WORLD_SIZE|.*[Ss]hard|[Tt]hreshold|frontier_|layout_|static_|runtime_)[A-Za-z_0-9]+|B_MICRO)=[0-9.]+',line):print("ENTRY",line)
+                      if re.search('pressure|failed.*reserve|[Ee]rror|[Ee]xceed|[Oo]verflow|[Ff]atal',line) and re.fullmatch('[a-zA-Z0-9= ._,:-]+',line):print("DIAG",line[:240])
+                  print("TAIL",re.findall('runtime_depth_done=([0-9]+) depth_sec=([0-9.]+)',text)[-8:])
+          PY
