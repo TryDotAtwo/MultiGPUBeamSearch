@@ -85,6 +85,51 @@ def run_arm(experiment, prepared, args, label, cache):
     return record
 
 
+
+def summarize_calibration(root):
+    """Keep rejection classes, not raw hardware identifiers, on the controller."""
+    from multigpubeamsearch.calibration_telemetry import verified_telemetry
+
+    diagnostics = []
+    for path in sorted(root.glob("cache-*/**/batch-*-receipt.json")):
+        try:
+            row = json.loads(path.read_text())
+            t, sig = row["gpu_telemetry"], row["signature"]
+            samples = t["samples"]
+            thermal = [v["temperature"] for s in samples for v in s]
+            event_counts = [sum(v["throttled"] for v in s) for s in samples]
+            data = dict(batch=int(path.name.split("-")[1]),
+                ranks=len(row["rank_measurements"]), samples=len(samples),
+                complete=verified_telemetry(t,sig), by_index=verified_telemetry(t,dict(sig,gpu_uuids=[])),
+                errors=[v for v in t["errors"] if v.isidentifier()],
+                sample_widths=sorted({len(s) for s in samples}),
+                active_events=sum(event_counts), peak_celsius=max(thermal,default=None),
+                rank_failure=bool(row.get("failure")))
+        except (KeyError, ValueError, TypeError, OSError):
+            continue
+        diagnostics.append(data)
+        print("INFERENCE_OBSERVATION",json.dumps(data),flush=True)
+    return diagnostics
+
+
+def pipeline_observations(root):
+    observations = []
+    for path in sorted(root.glob("cache-*/**/gpu-telemetry.json")):
+        telemetry = json.loads(path.read_text())
+        samples = telemetry["samples"]
+        record = dict(arm=path.relative_to(root).parts[0].removeprefix("cache-"),
+            stage="full" if (path.parent / "rank-0.log").is_file() and
+                "calibration_saturated_steps=" in (path.parent / "rank-0.log").read_text(errors="replace")
+                else "component",
+            sample_widths=[len(s) for s in samples],
+            errors=[v for v in telemetry["errors"] if v.isidentifier()],
+            peak_celsius=max((r["temperature"] for s in samples for r in s),default=None),
+            active_events=sum(r["throttled"] for s in samples for r in s))
+        observations.append(record)
+        print("PIPELINE_OBSERVATION", json.dumps(record), flush=True)
+    return observations
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -140,8 +185,12 @@ def main():
         report.update(status="failed", error=f"{type(exc).__name__}: {exc}")
         raise
     finally:
-        write_json(path, report)
-        experiment.close()
+        try:
+            report["inference_observations"] = summarize_calibration(experiment.root)
+            report["pipeline_observations"] = pipeline_observations(experiment.root)
+        finally:
+            write_json(path, report)
+            experiment.close()
 
 
 if __name__ == "__main__":
