@@ -18,6 +18,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 3131764cc8aaf4e63fa2ab1604e152c912122189
+          git config core.whitespace cr-at-eol
           for c in 0a5937d4 fded6ed3 23935395 362d5b67 d01f53ee 24f3f03e 67d3b2ef 222741f0; do
             echo PORT "$c"
             git merge-base --is-ancestor "$c" 15317a4cd385b8ff9250b1a556619f2213ae0cb2
@@ -45,6 +46,7 @@ jobs:
             fi
           done
           git diff --cached --stat
+          git grep -n -E 'remote_materialize_payload_bytes|stream5_remote_payload_bytes|Stream5WireCandidate' -- cuda src tools/production_runner.cu || true
           git diff --cached --check
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
