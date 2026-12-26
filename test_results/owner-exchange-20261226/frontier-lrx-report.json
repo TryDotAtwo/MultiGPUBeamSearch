@@ -1,0 +1,228 @@
+{
+  "graph": "LRX on S120, reversed permutation",
+  "modes": [
+    {
+      "measured": {
+        "elapsed_seconds": 43.833140957169235,
+        "full_layer_seconds": 11.1863,
+        "ranks": [
+          {
+            "current_frontier_bytes": 3381657600,
+            "depth": 29,
+            "exchange_slots": 1,
+            "materialize_bytes": 5958679040,
+            "next_frontier_size": 26419200,
+            "parents": 26419200,
+            "rank": 0,
+            "receive_slot_candidates": 16380,
+            "scratch_bytes": 8086960896,
+            "seconds": 11.1863,
+            "send_slot_candidates": 16380,
+            "static_bytes": 11468659712
+          },
+          {
+            "current_frontier_bytes": 3381657600,
+            "depth": 29,
+            "exchange_slots": 1,
+            "materialize_bytes": 5958679040,
+            "next_frontier_size": 26419200,
+            "parents": 26419200,
+            "rank": 1,
+            "receive_slot_candidates": 16380,
+            "scratch_bytes": 8086960896,
+            "seconds": 11.1863,
+            "send_slot_candidates": 16380,
+            "static_bytes": 11468659712
+          }
+        ],
+        "vram": {
+          "idle_used_bytes": [
+            400556032,
+            400556032
+          ],
+          "interval_seconds": 0.02,
+          "peak_used_bytes": [
+            12103843840,
+            12103843840
+          ],
+          "samples": 2159,
+          "scope": "device used memory sampled over the complete native search"
+        },
+        "width": 52838400
+      },
+      "memory_width": 52838400,
+      "planning_seconds": 2.7460450744256377,
+      "plans": [
+        {
+          "BEAM_WIDTH_ALIGNMENT": 4096,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 52838400,
+          "LOCAL_RANK": 0,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 16512000,
+          "SHARD_COUNT": 2,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 16512000,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469562734,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 26419200,
+          "gpu_budget_bytes": 11470241792,
+          "single_frontier": 0
+        },
+        {
+          "BEAM_WIDTH_ALIGNMENT": 4096,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 52838400,
+          "LOCAL_RANK": 1,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 16512000,
+          "SHARD_COUNT": 2,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 16512000,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469562734,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 26419200,
+          "gpu_budget_bytes": 11470241792,
+          "single_frontier": 0
+        }
+      ],
+      "probes": 2610,
+      "profile": {
+        "BEAM_B_MICRO": "8192",
+        "BEAM_SHARD_COUNT": "2",
+        "BEAM_STREAM3_RING_SLOTS": "2",
+        "BEAM_STREAM4_ACTIVE_SORT_SLOTS": "1",
+        "BEAM_STREAM4_BATCH_CANDIDATES": "16512000"
+      },
+      "search_complete": true,
+      "shared": 1,
+      "single": 0,
+      "working_width": 52838400
+    },
+    {
+      "measured": {
+        "elapsed_seconds": 49.8845493812114,
+        "full_layer_seconds": 13.0493,
+        "ranks": [
+          {
+            "current_frontier_bytes": 4557373440,
+            "depth": 29,
+            "exchange_slots": 1,
+            "materialize_bytes": 3747986944,
+            "next_frontier_size": 35604480,
+            "parents": 35604480,
+            "rank": 0,
+            "receive_slot_candidates": 16380,
+            "scratch_bytes": 6626000640,
+            "seconds": 13.0491,
+            "send_slot_candidates": 16380,
+            "static_bytes": 11468251136
+          },
+          {
+            "current_frontier_bytes": 4557373440,
+            "depth": 29,
+            "exchange_slots": 1,
+            "materialize_bytes": 3747986944,
+            "next_frontier_size": 35604480,
+            "parents": 35604480,
+            "rank": 1,
+            "receive_slot_candidates": 16380,
+            "scratch_bytes": 6626000640,
+            "seconds": 13.0493,
+            "send_slot_candidates": 16380,
+            "static_bytes": 11468251136
+          }
+        ],
+        "vram": {
+          "idle_used_bytes": [
+            400556032,
+            400556032
+          ],
+          "interval_seconds": 0.02,
+          "peak_used_bytes": [
+            12105940992,
+            12105940992
+          ],
+          "samples": 2456,
+          "scope": "device used memory sampled over the complete native search"
+        },
+        "width": 71208960
+      },
+      "memory_width": 71208960,
+      "planning_seconds": 2.8931162785738707,
+      "plans": [
+        {
+          "BEAM_WIDTH_ALIGNMENT": 10240,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 71208960,
+          "LOCAL_RANK": 0,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 8901632,
+          "SHARD_COUNT": 5,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 8901632,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469154158,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 35604480,
+          "gpu_budget_bytes": 11470241792,
+          "single_frontier": 1
+        },
+        {
+          "BEAM_WIDTH_ALIGNMENT": 10240,
+          "B_MICRO": 2730,
+          "GLOBAL_BEAM_WIDTH_EFFECTIVE": 71208960,
+          "LOCAL_RANK": 1,
+          "RING_COUNT": 16,
+          "SHARD_CAPACITY_CANDIDATES": 8901632,
+          "SHARD_COUNT": 5,
+          "STREAM3_OWNER_TILED": 0,
+          "STREAM3_RING_SLOTS": 2,
+          "STREAM4_ACTIVE_SORT_SLOTS": 1,
+          "STREAM4_BATCH_ALIGNMENT": 1024,
+          "STREAM4_BATCH_CANDIDATES": 8901632,
+          "STREAM5_COMPACT_WIRE": 1,
+          "STREAM5_SHARED_SLOT": 1,
+          "WORLD_SIZE": 2,
+          "estimated_required_device_bytes": 11469154158,
+          "final_birth_placement": 1,
+          "frontier_state_capacity": 35604480,
+          "gpu_budget_bytes": 11470241792,
+          "single_frontier": 1
+        }
+      ],
+      "probes": 2697,
+      "profile": {
+        "BEAM_B_MICRO": "8192",
+        "BEAM_SHARD_COUNT": "5",
+        "BEAM_STREAM3_RING_SLOTS": "2",
+        "BEAM_STREAM4_ACTIVE_SORT_SLOTS": "1",
+        "BEAM_STREAM4_BATCH_CANDIDATES": "8901632"
+      },
+      "search_complete": true,
+      "shared": 1,
+      "single": 1,
+      "working_width": 71208960
+    }
+  ],
+  "scope": "Hamming, fixed birth placement and compact wire, two frontiers vs one",
+  "source_sha": "5ed4f4d42d449a3f78633b76039559a6c4cdf0dc",
+  "status": "passed"
+}

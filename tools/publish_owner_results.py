@@ -30,7 +30,11 @@ def main():
     source = Path("test_results") / FOLDER
     folder = "measurements/" + FOLDER
     files = {}
-    for name in ("partition.jsonl", "layers.jsonl", "capacity.jsonl"):
+    tables = {"routing": "partition", "layers": "layers", "capacity": "capacity",
+              "wire": "wire", "frontiers": "frontiers", "matched": "matched",
+              "retired": "retired", "selector": "selector"}
+    for table in tables.values():
+        name = table + ".jsonl"
         path = source / name
         if path.is_file():
             content = path.read_bytes()
@@ -48,13 +52,11 @@ def main():
     if info.private or info.id.lower() != REPO.lower():
         raise RuntimeError("Expected the public project dataset")
     if not any(row.rfilename == "README.md" for row in info.siblings or []):
+        configs = "".join(
+            f"- config_name: {config}\n  data_files: measurements/*/{table}.jsonl\n"
+            for config, table in tables.items() if folder + "/" + table + ".jsonl" in files)
         files["README.md"] = (
-            "---\nconfigs:\n- config_name: routing\n  data_files: measurements/*/partition.jsonl\n"
-            + ("- config_name: layers\n  data_files: measurements/*/layers.jsonl\n"
-               if folder + "/layers.jsonl" in files else "")
-            + ("- config_name: capacity\n  data_files: measurements/*/capacity.jsonl\n"
-               if folder + "/capacity.jsonl" in files else "")
-            + "---\n# MultiGPUBeamSearch results\n\n"
+            f"---\nconfigs:\n{configs}---\n# MultiGPUBeamSearch results\n\n"
             + f"[Project](https://github.com/{GITHUB}) · [Measurement notes](measurements/{FOLDER}/README.md)\n"
         ).encode()
     operations = [CommitOperationAdd(path_in_repo=path, path_or_fileobj=content)

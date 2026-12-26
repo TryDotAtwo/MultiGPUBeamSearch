@@ -1,3 +1,8 @@
+## 2026-12-26 - Record real dual-GPU transport and frontier comparisons
+
+- Added the 2,097,152-wide ordered state comparison, matched logical byte counts and timings, and the two natural full-layer capacity results with compact transport. Separate the measurement of asymmetric threshold admission from tests of ordered equality.
+- Allow the remote publisher to send the new numeric tables. Input states, model artifacts, machine identifiers and lease receipts stay outside the public measurement tables.
+
 ## 2026-12-26 - Bound the live finalization prefix in Python geometry
 
 - Include selected references, exact filter flags, block counts and local candidate metadata that precede bank retirement. Check the optimal lower bound and the physical ring cap independently of a historic third-ranked shard count.

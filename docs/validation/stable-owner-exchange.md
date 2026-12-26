@@ -1,8 +1,8 @@
 # Stable owner partition and bounded exchange
 
-The two switches apply to the permutation runner. The existing selection policy
-is unchanged. The producer still sends the same 32-byte CandidateMeta for
-every nonlocal winner of local deduplication. Owner routing alone cannot reduce
+The original tiled routing and bounded staging switches apply to the permutation
+runner. They preserve the selection policy and the 32-byte CandidateMeta
+representation. An independent opt-in wire format can send 24 bytes per candidate. Owner routing alone cannot reduce
 the expected remote fraction of 1 − 1/W for uniformly distributed hashes.
 
 ## How to use it
@@ -185,3 +185,93 @@ to a positive uint32 to override the default, including to reproduce a
 larger historical pool. Manual `BEAM_RING_COUNT` still takes precedence
 in manual mode. Sixteen is an observed working bound, with no claim of
 throughput optimality or guaranteed graph admission on other devices.
+
+## Transport and frontier experiments on the integrated runner
+
+The [integrated CUDA changes](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/c190a228e1ca0cb6b4d40302b0d85deaba0db761)
+preserve the bounded exchange code. The public permutation adapter accepts
+the following independent controls.
+
+```python
+from multigpubeamsearch import NativeOptions
+
+options = NativeOptions(num_gpus=2, stream5_shared_slot=True,
+                        stream5_compact_wire=True, single_frontier=True)
+```
+
+Multi-rank single-frontier storage requires final placement by parent source,
+which this option enables. Set `final_birth_placement=True` for an otherwise
+identical two-buffer control. Placement can change the physical indices that
+break ties on later depths. Keep it fixed when measuring storage. The default
+placement remains available. CUDA-specific controls stay outside the strict
+Rust descriptor and are included in the native session identity.
+
+### Compact transport at fixed placement
+
+The [release comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51957235658)
+used Cube555 input 1020 with native Hamming, ordinal placement, tiled routing
+and one shared staging slot. Both formats preserve the 128-bit hash and
+32-bit local parent index. The compact record carries the 24-bit score and
+8-bit move in one word. Ordered receive intervals supply the source rank.
+The in-memory candidate ABI remains 32 bytes.
+
+| K = 2,097,152, depths 6–8 | 32 bytes | 24 bytes |
+| --- | ---: | ---: |
+| Peer candidates | 20,453,954 | 20,453,954 |
+| Candidate bytes sent | 654,526,528 | 490,894,896 |
+| Final payload sent | 687,786,528 | 687,786,528 |
+| Counts, both stages | 24,432 | 24,432 |
+| Total peer bytes sent | 1,342,337,488 | 1,178,705,856 |
+| Median slowest-rank layer, s | 3.34468 | 3.35682 |
+| Sampled peak per GPU, MiB | 1,359.125 | 1,359.125 |
+
+These are logical non-self transmissions summed over both ranks. A receive is
+not counted again. Collective traffic, protocol headers and PCIe transactions
+are outside this accounting. Compact candidates reduced measured candidate
+bytes by 25% and all counted bytes by 12.19%. The timing difference was +0.36%.
+The three depths supply a descriptive comparison, with no evidence of faster
+end-to-end execution. Depth 5 was the first full warmup. Depth 9 was outside
+the common timed window. It had 6,819,848 vs 6,808,846 sends despite identical
+final payload byte counts. Counts alone cannot establish frontier identity.
+
+A [separate ordered trace](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51959574792)
+at the same K compared both ranks through all ten depths. Every state byte,
+rank order and padding matched, including the two 1,048,576-state outputs at
+depth 9. The event count differences are already present at the Stream 3
+threshold filter, upstream of the wire encoder. At depth 9 the compact
+arm passed 21,722 more candidates, retained 21,722 more local uniques and
+sent 11,002 more candidate records. This reverses the sign seen in the
+release run. Changes in when a tighter threshold becomes visible are
+consistent with those observations. The trace cannot locate a specific
+threshold publication or prove identity in the uninstrumented binary.
+
+### Reusing parent slots
+
+The [Cube555 comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51956957545)
+uses native Hamming, birth placement and compact transport for both arms.
+After selection the runner groups references by parent chunk, snapshots live
+parents for that chunk, recycles slots and publishes a new logical map.
+The comparison at K = 131,072 checked ordered states and zero padding
+on both ranks across eight depths. An independent replay at K = 8,192
+reached the goal with the same moves `[21, 11, 1]`.
+
+| K = 16,777,216, depths 7–9 after warmup | Two frontiers | One frontier |
+| --- | ---: | ---: |
+| Median slowest-rank layer, s | 25.9807 | 26.0785 |
+| Sampled peak per GPU, MiB | 4,815.125 | 4,411.125 |
+
+The peak dropped by 404 MiB on **each** device, with a +0.38% difference in
+the median. The next table changes width. Each entry reached a complete
+input and output layer on both ranks, using the earlier disjoint A/B layout.
+
+| Graph | Two frontiers | One frontier | Width increase | Layer times at those widths, s |
+| --- | ---: | ---: | ---: | ---: |
+| Cube555, 30 moves, depth 6 | 45,993,984 | 64,696,320 | 40.66% | 84.4765 / 119.419 |
+| [LRX on S120](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51957101789), 3 moves, depth 29 | 52,838,400 | 71,208,960 | 34.77% | 11.1863 / 13.0493 |
+
+The capacity runs used the same parent batch within each graph and searched
+for the shard geometry independently. They disabled tiled grouping and kept
+the shared slot. The recorded widths are working maxima in that planner's
+search space, with its native free-memory reserve. They do not predict the
+capacity of a resident neural model. The peak sensor polled both devices
+every 20 ms. It can miss short-lived allocations.

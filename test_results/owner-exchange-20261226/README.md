@@ -21,6 +21,13 @@ allocation layout. The workflow revision plus the listed control update
 identify the measured benchmark. See the validation note for the graph
 pool limit used in both arms.
 
+## Matched widths, traffic and frontier capacity
+
+- `matched.jsonl` contains slowest-rank timings for the matched full depths of each integrated comparison on Hamming. Trial peaks repeat across depths.
+- `wire.jsonl` covers every release depth. The `matched` flag marks the timed comparison. Byte counts are logical, non-self sends summed over ranks. `wire-trace-report.json` contains the separate ordered-byte comparison with instrumented counts.
+- `frontiers.jsonl` reports two-buffer and single-frontier full layers at the respective planner ceilings, with compact transport and the same placement. `frontier-cube-report.json` includes the separate, equal-width comparison. Array entries follow rank order.
+- Public per-run JSON summaries contain the original source commit and the measured counts. The accompanying validation note links the corresponding workflows and describes which knobs were fixed.
+
 ## Remote publication
 
 The project workflow `publish-owner-results.yml` reads only the measurement
