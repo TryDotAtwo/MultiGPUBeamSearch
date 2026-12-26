@@ -32,11 +32,20 @@ pool limit used in both arms.
 
 ## Remote publication
 
-The project workflow `publish-owner-results.yml` reads only the measurement
-tables and this note from the checked-out revision. It uses the
-[Hub upload client](https://huggingface.co/docs/huggingface_hub/en/guides/upload)
-on GitHub-hosted Linux. A repository publishing credential with dataset write
-access is necessary. The workflow verifies the public bytes at the returned
-Hugging Face revision and reports its link only after successful verification.
-An earlier public [scaling dataset](https://huggingface.co/datasets/TryDotAtwo/multigpu-beam-rtx3060-scaling-20261004)
-has a separate, dated experimental protocol.
+The account owner can run [one-time setup](../../tools/bootstrap_beam_publisher.py)
+in a private cloud session with `huggingface_hub==2.8.0`. Sign in only on
+Hugging Face. The session checks the account and creates the public
+`TryDotAtwo/MultiGPUBeamSearch-results` dataset if missing. It grants content
+write access only to pushes to `codex/publish-owner-results` in this project
+running `.github/workflows/publish-owner-results.yml`.
+
+After setup, fast-forward the publication branch to a reviewed revision.
+[Trusted Publishing](https://huggingface.co/docs/hub/trusted-publishers)
+exchanges the GitHub identity for a temporary dataset credential. The
+[workflow](../../.github/workflows/publish-owner-results.yml) sends only the
+listed JSONL tables and their notes from GitHub-hosted Linux. It reads the
+published bytes anonymously at the returned Hub revision before reporting
+success. No personal token is stored in the repository or passed to GPU hosts.
+
+An earlier [scaling dataset](https://huggingface.co/datasets/TryDotAtwo/multigpu-beam-rtx3060-scaling-20261004)
+uses a separate, dated protocol.

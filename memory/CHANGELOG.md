@@ -1,3 +1,8 @@
+## 2026-12-26 - Bind one publishing workflow to the public result dataset
+
+- Add one-time Hub owner setup using the official browser approval flow, a target-account check and exact GitHub OIDC claims. The normal publisher receives a short-lived dataset credential for one branch and workflow. No personal token is given to GPU workers.
+- Retain the public measurement allowlist, parent revision check and anonymous readback. Keep provisioning separate from evidence of successful delivery.
+
 ## 2026-12-26 - Publish retired survivor and selector evidence
 
 - Publish the Cube555 and LRX maximum-width comparisons, the equal-width Cube555 byte checks and the earlier ensemble calibration. Separate actual GPU runs from hosted control-path tests. Link the public tables, workload model and limits in both validation notes.

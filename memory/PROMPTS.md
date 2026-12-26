@@ -1,3 +1,5 @@
+2026-12-26: Ivan authorized provisioning the credentials needed to write this project's public results under my control. Provision access directly without having Ivan create or transmit API keys. Retain remote-only operation and the existing budget boundaries.
+
 2026-12-26: Price optional component acquisition before admission and measurement on the ordinary Python path. Remove proposal-name preferences, the service ratio cutoff and fixed shortlists. Preserve the ABI, frontier and user budget. Use hosted CPU checks without additional rentals.
 
 2026-12-26: Ivan requires expected remaining work in Bayesian decisions, an explicit basis for thresholds and priors, and specialization on the current workload. Apply that to the ordinary beam selector and distinguish memory evidence from timing decisions.

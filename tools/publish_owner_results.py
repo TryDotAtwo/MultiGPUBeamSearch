@@ -7,7 +7,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-from huggingface_hub import HfApi, CommitOperationAdd
+from huggingface_hub import HfApi, CommitOperationAdd, get_token
 
 
 GITHUB = "TryDotAtwo/MultiGPUBeamSearch"
@@ -24,8 +24,11 @@ def public(path):
 def main():
     if os.getenv("GITHUB_REPOSITORY") != GITHUB or os.getenv("GITHUB_ACTIONS") != "true":
         raise SystemExit("Use the project workflow")
-    if not os.getenv("HF_TOKEN"):
-        raise SystemExit("GitHub Actions has no HF publishing credential")
+    ref = "refs/heads/codex/publish-owner-results"
+    if (os.getenv("GITHUB_EVENT_NAME") != "push" or os.getenv("GITHUB_REF") != ref
+            or os.getenv("GITHUB_WORKFLOW_REF") != f"{GITHUB}/.github/workflows/publish-owner-results.yml@{ref}"
+            or os.getenv("HF_OIDC_RESOURCE") != "datasets/" + REPO or os.getenv("HF_TOKEN")):
+        raise SystemExit("Expected the dedicated GitHub publisher and one dataset identity")
     sha = os.environ["GITHUB_SHA"]
     source = Path("test_results") / FOLDER
     folder = "measurements/" + FOLDER
@@ -45,11 +48,16 @@ def main():
         raise ValueError("Missing partition measurements")
     if (source / "README.md").is_file():
         files[folder + "/README.md"] = (source / "README.md").read_text().replace(
-            "../../docs/", f"https://github.com/{GITHUB}/blob/{sha}/docs/").encode()
-    api = HfApi(token=os.environ["HF_TOKEN"])
-    api.create_repo(REPO, repo_type="dataset", private=False, exist_ok=True)
+            "../../docs/", f"https://github.com/{GITHUB}/blob/{sha}/docs/").replace(
+            "../../tools/", f"https://github.com/{GITHUB}/blob/{sha}/tools/").replace(
+            "../../.github/", f"https://github.com/{GITHUB}/blob/{sha}/.github/").encode()
+    # Owner setup creates the dataset once. This job can only update its content.
+    token = get_token()
+    if not token:
+        raise SystemExit("The Hub did not issue a dataset token. Check the trusted publisher.")
+    api = HfApi(endpoint=ROOT, token=token)
     info = api.dataset_info(REPO, token=False)
-    if info.private or info.id.lower() != REPO.lower():
+    if info.private or info.gated or info.id != REPO:
         raise RuntimeError("Expected the public project dataset")
     if not any(row.rfilename == "README.md" for row in info.siblings or []):
         configs = "".join(
@@ -80,4 +88,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        status = getattr(error, "code", None) or getattr(getattr(error, "response", None), "status_code", None)
+        raise SystemExit(f"PUBLISH_FAILURE {type(error).__name__} HTTP {status or '-'}") from None
