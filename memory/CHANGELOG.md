@@ -1,3 +1,9 @@
+## 2026-12-26 - Schedule the inference refinement around valid measurements
+
+- [Controller change](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/010ad9f6cd7a9f77fee43b0be5eef7c5eb83c553). After an observed rejection at the former 70% cut, continue eligible probes until a usable batch exists or admission stops the sweep. In Python and Rust, forecast a local sweep from the fastest complete follow-on call, the number of existing unvisited neighbors and the per-start allowance. Retain unstarted coarse candidates. No failed measurement can seed the profile cache. Version the search keys.
+- [Hosted checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51995293867) passed 17 Python and 5 Rust cases, including the all-invalid trajectory and the response to different probe prices at the same elapsed fraction. These are controller tests. The physical reference-reuse trial launched earlier uses its original timing policy.
+- The next independent measurement exercises the public maximum-width request with a different permutation graph. Calibration, native admission and the actual search share a single host. Each paid run has its own watchdog, release check and attribution within the combined project allowance.
+
 ## 2026-12-26 - Preserve the working-width contract and expose its sensitivity
 
 - [Python and Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/4107a6ea75dfabf931d60541fc7b7d6f37ce6ff6) cover the full caller-bounded initial inference batch on every selected GPU, rebind the calibrated width after native admission and use a fresh frozen-profile reference at half width. The Python automatic executor consults the whole cohort's capabilities instead of the adapter name. Numeric beam widths keep their requested semantics.
