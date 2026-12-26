@@ -31,7 +31,10 @@ def test_condition_once_on_accepted_slowest_rank_and_charge_all_launches():
     samples.extend(bad)
     selector.observe(row("fast", 5.), bad, wall=16.)
     posterior = selector.weights
-    assert posterior[0] > .99
+    # A single reversal changes Jeffreys predictive mass without eliminating
+    # overlap or a later aligned observation.
+    assert original == pytest.approx((1/3, 1/3, 1/3))
+    assert posterior == pytest.approx((3/5, 1/5, 1/5))
     assert next(pending)["name"] == "slow"
     assert selector.weights == posterior
     assert selector.trace["observations"][0]["seconds"] == 1.
@@ -118,3 +121,31 @@ def test_public_search_prices_probes_and_applies_measured_environment(monkeypatc
         assert trace["stop_reason"] == "no_profitable_probe"
     else:
         assert receipt["selection"] == "alternative"
+
+
+def test_reference_update_keeps_phase_changes_and_does_not_clip_far_ratios():
+    def row(name, service):
+        return dict(name=name, estimate=dict(service_work_seconds=service))
+
+    def samples(name, seconds, width=32):
+        return [Measurement(name, width, (seconds,), True, True)] * 7
+
+    selector = FullStepSelector(32, 2, 128)
+    base = samples("baseline", 1.)
+    selector.observe(row("baseline", 1.), base, wall=11.)
+    assert selector.trace["observations"][0]["launches"] == 8
+    # A fourfold service difference can cost 8 * 4 s plus 3 s overhead.
+    # A cap at a factor of two would incorrectly allow this pilot.
+    far = row("large", 4.)
+    assert not list(selector.optional([far], base, time.monotonic() + 25.))
+    assert selector.trace["stop_reason"] == "time_budget"
+
+    for name, work, seconds in (("reversed", 2., .5), ("neutral", 2., 1.),
+                                ("aligned", 2., 2.), ("tie", 1., .25)):
+        selector.observe(row(name, work), samples(name, seconds), wall=seconds * 8)
+    assert selector.counts == [1, 1, 1]
+    assert selector.weights == pytest.approx((1/3, 1/3, 1/3))
+    assert selector.trace["observations"][-1]["observed_direction"] is None
+    with pytest.raises(ValueError, match="workload"):
+        selector.observe(row("wrong", .9), samples("wrong", .7, 31), wall=9.)
+    assert selector.counts == [1, 1, 1]

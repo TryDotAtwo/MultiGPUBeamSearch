@@ -13,6 +13,9 @@ import statistics
 from typing import Sequence
 
 
+MIN_IMPROVEMENT = 0.02
+
+
 @dataclass(frozen=True)
 class Measurement:
     profile: str
@@ -68,7 +71,7 @@ def estimate(profile: str, samples: Sequence[Measurement], *, min_repeats=5,
 
 
 def select(samples: Sequence[Measurement], *, baseline: str,
-           min_improvement=0.02, **estimate_options) -> tuple[Estimate, dict[str, str]]:
+           min_improvement=MIN_IMPROVEMENT, **estimate_options) -> tuple[Estimate, dict[str, str]]:
     """Keep baseline unless an admitted candidate has a clear stable gain.
 
     Caller interleaves randomized measurement rounds after warmup; no warmup

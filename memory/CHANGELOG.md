@@ -1,3 +1,8 @@
+## 2026-12-26 - Make optional calibration evidence-sensitive
+
+- Replace fixed directional odds, Gaussian spread and clipped service ratios with a multinomial Jeffreys reference measure over observed ranking direction. Charge the recorded launch count and expose break-even remaining full steps.
+- Count one accepted directional comparison per cohort. Separate the assumptions for magnitude transfer from the direction posterior. The usual measured separation rule and automatic admission remain in charge of runtime selection.
+
 ## 2026-12-26 - Combine frontier reuse with the bounded owner pipeline
 
 - Ported final placement, automatic 4/8-byte history and chunk reuse from the December 4 branch. Kept source-ordered waves, stable grouping, the synchronized Stream 3 scatter and accounting of actual non-self finalization messages.

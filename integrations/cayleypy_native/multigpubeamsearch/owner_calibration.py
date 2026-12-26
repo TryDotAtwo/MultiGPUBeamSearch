@@ -3,7 +3,7 @@ from dataclasses import asdict, replace
 from itertools import product
 import time
 
-from .calibration_stats import Measurement, select
+from .calibration_stats import MIN_IMPROVEMENT as _MIN_GAIN, Measurement, select
 from .options import _OWNER_FLAGS
 from .pipeline_profiles import rank_frontier_counts
 
@@ -12,7 +12,6 @@ _GEOMETRY = ("WORLD_SIZE", "LOCAL_RANK", "GLOBAL_BEAM_WIDTH_EFFECTIVE",
              "B_MICRO", "SHARD_COUNT", "STREAM3_RING_SLOTS", "RING_COUNT",
              "STREAM4_BATCH_CANDIDATES", "STREAM4_ACTIVE_SORT_SLOTS",
              "STREAM4_BATCH_ALIGNMENT", "frontier_state_capacity")
-_MIN_GAIN = .02  # Same separation contract as the surrounding full-step selector.
 
 
 def alternatives(options, environment):

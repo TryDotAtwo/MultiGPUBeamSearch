@@ -97,31 +97,41 @@ one-probe approximation with explicit assumptions.
    H = max(0, D − ceil(log_d K)) steps can start full for d > 1. The code uses
    integer growth, including K = 1 and single-move cases. Deduplication and early
    success may reduce H. This is an optimistic horizon for one request.
-2. The mandatory baseline supplies T0, the median of the slowest rank in each
-   timed full step. Each candidate has log service-work ratio x relative to the
-   baseline, clipped at ±log(2). Model log(T/T0) as βx plus Gaussian uncertainty
-   of scale log(1.10). Prior weights for β = −1, 0, 1 are 1:2:3. These choices
-   allow reversal, overlap and proportional scaling. They are engineering
-   assumptions without calibration on a fleet.
-3. A valid challenger cohort contributes one likelihood for its log time ratio.
-   Reranking adds no observations. Rejected or throttled cohorts provide no
-   likelihood. Three-point quadrature estimates savings only for time reductions
-   exceeding 2% against the measured leader. The price includes six steps
-   (one warmup), plus the largest observed nonnegative excess of pilot wall time
-   over six median steps. The caller retains a hard deadline.
-4. Among trials whose largest modeled cost fits, choose the largest positive
-   H × expected saving per step minus expected pilot cost. Reconsider after
-   each actual measurement. `no_profitable_probe` or `time_budget` leaves an
-   incomplete grid outside the completed-search cache. Completed full profiles
-   include policy and depth in their cache identity and require fresh admission.
-5. [Measured selection](../../integrations/cayleypy_native/multigpubeamsearch/calibration_stats.py)
-   still requires stable, correct timings and separated bootstrap limits. Neither
-   the posterior nor the component proxy can install an unmeasured winner.
-   No change to beam width, scoring, tie policy, routing, or history is proposed
-   by this selector. Default component-only tuning is unchanged.
+2. Version 2 uses one observation per valid comparison of cohorts at the same
+   K and rank count. For a nonzero log component-work ratio x, classify the
+   measured full-step difference against the baseline as reversed, unresolved
+   or aligned. A directional result requires the same separated intervals and
+   improvement margin as the runner selector. Tied component work gives no
+   direction. A rejected or throttled cohort gives no update.
+3. For the categorical probabilities p, the determinant of the multinomial
+   Fisher information in two free coordinates is 1/(p₁ p₂ p₃). The Jeffreys
+   reference density therefore gives a Dirichlet(½, ½, ½) posterior base. With
+   nᵢ comparisons per class, the next direction has predictive weight
+   (nᵢ + ½)/(Σnᵢ + 3/2). One reversal gives 0.6, 0.2, 0.2. A later change of
+   ranking remains possible. Start a new model for each calibration.
+4. Direction alone does not predict a speedup magnitude. The reference
+   contribution for each class uses reciprocal, constant and proportional
+   service-time scenarios. Each observed direction contributes its measured
+   absolute log-time effect, oriented by the new component-work ordering.
+   An unresolved effect contributes no gain. This is an explicit transfer
+   assumption within the current workload. The prior expresses symmetry,
+   without attributing fleet frequencies to unseen hardware. The model does
+   not identify speedups at identical component estimates.
+5. Pilot cost uses one warmup, the actual timed repeat count and the largest
+   observed excess of elapsed wall time over these steps. Do not clip a
+   fourfold service change to a twofold cost. Require the largest scenario
+   to fit the remaining time. Record the break-even number of full steps and
+   the net seconds at H. Select the largest positive opportunity and update
+   after it runs. The deadline is enforced by the launcher.
+6. Only accepted slowest-rank measurements can replace the current runner.
+   Unfinished grids stay out of the completed-search cache. Cache identity
+   includes the policy version. Counts, K, scores, placement and history
+   remain fixed within a comparison. Early solutions reduce actual return.
+
+### Earlier control-path evidence
 
 The [hosted CPU run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51936553549)
-passed 27 tests including the PyO3 receipt validator. In the [public API fixture](../../integrations/cayleypy_native/tests/test_bayesian_selector.py),
+for version 1 passed 27 tests including the PyO3 receipt validator. In the [public API fixture](../../integrations/cayleypy_native/tests/test_bayesian_selector.py),
 K = 16, d = 3 and touch radius 2 gave H = 0 at depth 5 and H = 127 at depth
 132. Only the second call measured the challenger. The selected environment
 reached the runner boundary and CayleyPy replayed the returned path in both

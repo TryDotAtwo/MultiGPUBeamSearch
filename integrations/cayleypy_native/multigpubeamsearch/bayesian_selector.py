@@ -1,18 +1,17 @@
 """Price optional full-step measurements. Only calibration_stats chooses a runner."""
 from __future__ import annotations
 
-from math import exp, fsum, isfinite, log, sqrt
+from math import exp, fsum, isfinite, log
 import time
 
-from .calibration_stats import estimate, select
+from .calibration_stats import MIN_IMPROVEMENT, estimate, select
 
 
-POLICY = "bayesian-full-step-v1"
-_SLOPES = (-1, 0, 1)  # reversed, hidden by overlap, proportional
-_PRIOR = (1 / 6, 2 / 6, 3 / 6)
-_SPREAD = log(1.10)
-_RESIDUALS = ((-sqrt(3), 1 / 6), (0, 2 / 3), (sqrt(3), 1 / 6))
-_REPEATS = 6  # NativePipelineProbe: one warmup and five timed steps
+POLICY = "bayesian-full-step-v2"
+_DIRECTIONS = (-1, 0, 1)  # reversed, unresolved, aligned with service work
+# Multinomial Jeffreys reference measure. A *cohort*, never an individual
+# rank or depth in that cohort, supplies one categorical observation.
+_HALF = 1 / 2
 
 
 def full_step_limit(width, moves, depth):
@@ -34,61 +33,86 @@ def _proxy(row):
 
 
 class FullStepSelector:
-    """A common uncertain relation between component work and full-step time.
+    """One-step pilot pricing within one fixed input, K, scorer and rank set.
 
-    This is one-step lookahead. All observations concern the same admitted K,
-    scorer and rank cohort. A new search starts from the prior again.
+    The posterior predicts a comparison direction, not numerical correctness
+    or a probability that a particular unmeasured runner will win.
     """
 
     def __init__(self, width, moves, depth):
         self.width = width
         self.limit = full_step_limit(width, moves, depth)
-        self.log_mass = [log(p) for p in _PRIOR]
-        self.weights = _PRIOR
+        self.counts = [0, 0, 0]
+        self.effects = []
         self.overhead = 0.
         self.trace = dict(policy=POLICY, full_step_limit=self.limit,
-                          slopes=_SLOPES, prior=_PRIOR, log_spread=_SPREAD,
+                          directions=_DIRECTIONS, prior=self.weights,
                           observations=[], decisions=[])
 
-    def _offset(self, row):
-        return max(-log(2), min(log(2), _proxy(row) - self.anchor))
+    @property
+    def weights(self):
+        total = sum(self.counts) + len(self.counts) * _HALF
+        return tuple((v + _HALF) / total for v in self.counts)
 
     def observe(self, row, measured, wall):
         name = row["name"]
+        if not isfinite(wall) or wall < 0:
+            raise ValueError("invalid pilot wall time")
         try:
             timing = estimate(name, measured)
         except ValueError:
             if name == "baseline":
                 raise
-            return  # no likelihood from a rejected cohort
+            return  # No likelihood from a rejected cohort.
+        cohort = [r for r in measured if r.profile == name]
+        world = len(cohort[0].seconds_by_rank)
+        if cohort[0].parents != self.width or world != getattr(self, 'world', world):
+            raise ValueError("full-step workload changed")
         seconds = timing.median * self.width
-        self.overhead = max(self.overhead, wall - _REPEATS * seconds)
+        # NativePipelineProbe launches one warmup plus the recorded steps.
+        launches = 1 + timing.repeats
+        direction = None
         if name == "baseline":
             self.anchor, self.seconds = _proxy(row), seconds
+            self.reference, self.world, self.launches = timing, world, launches
         else:
-            x, y = self._offset(row), log(seconds) - log(self.seconds)
-            # One likelihood per completed cohort. Re-ranking never adds evidence.
-            for i, slope in enumerate(_SLOPES):
-                self.log_mass[i] -= .5 * ((y - slope * x) / _SPREAD) ** 2
-            peak = max(self.log_mass)
-            mass = [exp(v - peak) for v in self.log_mass]
-            total = fsum(mass)
-            self.weights = tuple(v / total for v in mass)
+            if launches != self.launches:
+                raise ValueError("full-step repeat count changed")
+            x = _proxy(row) - self.anchor
+            if x:
+                faster = timing.high < self.reference.low * (1 - MIN_IMPROVEMENT)
+                slower = self.reference.high < timing.low * (1 - MIN_IMPROVEMENT)
+                direction = (int(slower) - int(faster)) * (1 if x > 0 else -1)
+                self.counts[direction + 1] += 1
+                # Keep the observed effect size instead of fitting an arbitrary
+                # time spread or projecting a tiny service difference to infinity.
+                self.effects.append((direction, abs(log(seconds) - log(self.seconds))))
+        self.overhead = max(self.overhead, wall - launches * seconds)
         self.trace["observations"].append(dict(name=name, seconds=seconds,
-            wall_seconds=wall, posterior=self.weights))
+            wall_seconds=wall, observed_direction=direction, launches=launches,
+            posterior=self.weights))
 
     def _price(self, row, best, remaining):
-        x = self._offset(row)
-        # Three-point quadrature for a Gaussian log-time residual. Equal
-        # component work need not imply identical behavior under contention.
-        scenarios = [(p * q, self.seconds * exp(slope * x + z * _SPREAD))
-                     for slope, p in zip(_SLOPES, self.weights)
-                     for z, q in _RESIDUALS]
-        saving = fsum(p * (best - t) for p, t in scenarios if t < .98 * best)
-        cost = self.overhead + _REPEATS * fsum(p * t for p, t in scenarios)
-        upper = self.overhead + _REPEATS * max(t for _, t in scenarios)
+        x = _proxy(row) - self.anchor
+        sign = (x > 0) - (x < 0)
+        # Before observations, compare proportional service, overlap, and
+        # reciprocal reversal symmetrically. Each accepted direction contributes
+        # its measured log effect. No truncation of adverse service ratios.
+        scenarios = [(_HALF, direction * x) for direction in _DIRECTIONS]
+        scenarios += [(1., direction * sign * size) for direction, size in self.effects]
+        total = fsum(p for p, _ in scenarios)
+        upper_log = log(self.seconds) + max(y for _, y in scenarios)
+        if remaining <= self.overhead or upper_log > log(remaining - self.overhead) - log(self.launches):
+            return dict(name=row["name"], fits=False, net_seconds_at_limit=None,
+                        reason="largest_scenario_exceeds_remaining_time")
+        times = [(p / total, exp(log(self.seconds) + y)) for p, y in scenarios]
+        saving = fsum(p * (best - t) for p, t in times if t < (1 - MIN_IMPROVEMENT) * best)
+        cost = self.overhead + self.launches * fsum(p * t for p, t in times)
+        upper = self.overhead + self.launches * max(t for _, t in times)
         return dict(name=row["name"], expected_probe_seconds=cost,
                     max_scenario_seconds=upper, fits=upper <= remaining,
+                    expected_saving_per_step=saving,
+                    break_even_full_steps=cost / saving if saving > 0 else None,
                     net_seconds_at_limit=self.limit * saving - cost)
 
     def optional(self, rows, samples, deadline):
@@ -99,13 +123,14 @@ class FullStepSelector:
             remaining = max(0., deadline - time.monotonic())
             prices = [self._price(r, winner.median * self.width, remaining)
                       for r in pending.values()]
-            profitable = [p for p in prices if p["net_seconds_at_limit"] > 0]
-            choice = max((p for p in profitable if p["fits"]),
-                         key=lambda p: p["net_seconds_at_limit"], default=None)
+            affordable = [p for p in prices if p["fits"] and p["net_seconds_at_limit"] > 0]
+            choice = max(affordable, key=lambda p: (p["net_seconds_at_limit"],
+                         -_proxy(pending[p["name"]])), default=None)
             self.trace["decisions"].append(dict(leader=winner.profile,
                 remaining_seconds=remaining, candidates=prices,
                 probe=choice["name"] if choice else None))
             if choice is None:
-                self.trace["stop_reason"] = "time_budget" if profitable else "no_profitable_probe"
+                blocked = self.limit > 0 and any(not p["fits"] for p in prices)
+                self.trace["stop_reason"] = "time_budget" if blocked else "no_profitable_probe"
                 return
             yield pending.pop(choice["name"])
