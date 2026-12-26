@@ -1,49 +1,55 @@
-name: Stop and release only the paused staging comparison
+name: Release remaining MultiGPUBeamSearch leases and count the entire Vast account
 on:
   push:
     branches: [codex/pause-owner-52017227272]
     paths: [.github/workflows/verify-objective.yml]
 permissions:
-  actions: write
-  contents: read
+  actions: read
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
-      - name: Cancel specified controller and verify its lease is absent
+      - name: Check Vast account after controller cancellation
         env:
           GH_TOKEN: ${{ github.token }}
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
         run: |
           python3 - <<'PY'
-          import json, os, time, urllib.request, urllib.error
-          run=52017227272
-          root='https://api.github.com/repos/TryDotAtwo/MultiGPUBeamSearch/actions/runs/'+str(run)
-          vast='https://console.vast.ai/api/v0/instances/'
-          def request(url,token,method='GET'):
-              req=urllib.request.Request(url,method=method,headers={'Authorization':'Bearer '+os.environ[token]})
-              with urllib.request.urlopen(req,timeout=15) as reply:
-                  return json.load(reply) if method=='GET' else reply.status
-          def owned():
-              return [r for r in request(vast,'VAST_API_KEY')['instances'] if r.get('label')=='mgb-owner-'+str(run)]
-          prior=request(root,'GH_TOKEN')
-          assert prior['head_sha']=='b05c87ef3a6d5972b1b0b2a5ea3112404c2ffc57'
-          if prior['status']!='completed':
-              try: print('CANCEL',request(root+'/cancel','GH_TOKEN','POST'))
-              except urllib.error.HTTPError as err: print('CANCEL_HTTP',err.code)
-          for _ in range(40):
-              rows=owned()
-              for r in rows:
-                  try: request(vast+str(int(r['id'])),'VAST_API_KEY','DELETE')
+          import json, os, time, urllib.request, urllib.error, re
+          url='https://console.vast.ai/api/v0/instances/'
+          runs='https://api.github.com/repos/TryDotAtwo/MultiGPUBeamSearch/actions/runs/'
+          def call(endpoint,key='VAST_API_KEY',method='GET'):
+              req=urllib.request.Request(endpoint,method=method,headers={'Authorization':'Bearer '+os.environ[key]})
+              with urllib.request.urlopen(req,timeout=20) as resp:
+                  return json.load(resp) if method=='GET' else resp.status
+          known=set([51987559383,51991736482,51994169835,51995788877,51996585220,51996876994,51997747536,51998887055,51998983810,51999824587,52000018375,52000314251,52004079789,52005351617,52006391978,52006467702,52007195627,52008744048,52009418515,52011202670,52013592528,52017227272])
+          def owned(r):
+              tag=str(r.get('label',''))
+              match=re.fullmatch(r'mgb-owner-([0-9]+)',tag)
+              if not match:
+                  return False
+              run=int(match[1])
+              if run not in known:
+                  try: meta=call(runs+str(run),'GH_TOKEN')
+                  except urllib.error.HTTPError: return False
+                  if meta.get('repository',{}).get('full_name')!='TryDotAtwo/MultiGPUBeamSearch':return False
+                  known.add(run)
+              return True
+          for _ in range(24):
+              rows=call(url)['instances']
+              ours=[r for r in rows if owned(r)]
+              print('COUNT_TOTAL',len(rows),'PROJECT',len(ours),'OTHER',len(rows)-len(ours))
+              if not ours:
+                  for r in rows:
+                      tag=str(r.get('label','')).lower()
+                      family=next((p for p in ['multigpubeamsearch','mgb-','beam-','multigpubfs','bfs','mukha','snn','tpu'] if tag.startswith(p)),'unattributed')
+                      print('OTHER_FAMILY',family,'GPU_COUNT',r.get('num_gpus'),'STATUS',r.get('actual_status'))
+                  break
+              for r in ours:
+                  try: call(url+str(int(r['id'])),method='DELETE')
                   except urllib.error.HTTPError as err:
                       if err.code!=404: raise
-              state=request(root,'GH_TOKEN')
-              print('PAUSED',state['status'],state['conclusion'],'OWNED',len(rows))
-              if not rows and state['status']=='completed':
-                  assert not owned()
-                  print('LEASE_VERIFIED_ABSENT',run)
-                  break
               time.sleep(4)
-          else: raise RuntimeError('Controller or lease is not yet confirmed stopped')
+          else: raise RuntimeError('Project cleanup not confirmed')
           PY
