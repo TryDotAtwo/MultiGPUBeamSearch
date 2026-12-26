@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
-      - name: Inspect the delayed finalization trial and current lease count
+      - name: Identify offline hosts during finalization without touching other projects
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
         run: |
@@ -28,7 +28,7 @@ jobs:
                   hosts.append(r.get("machine_id"))
                   rates.append(float(r["dph_total"]))
                   name = r["gpu_name"].replace("_"," ")
-                  print("BEAM_GUEST", run, r["actual_status"] == "running",
+                  print("BEAM_GUEST", run, str(r.get("actual_status"))[:16], str(r.get("cur_state"))[:16], str(r.get("intended_status"))[:16],round(float(r.get("duration") or 0)),
                         name == "RTX 3060", r["num_gpus"], round(rates[-1],5),
                         r.get("gpu_util"), r.get("cpu_util"), r.get("disk_usage"))
           print("COHORT", len(hosts), len(set(hosts)-{None}), round(sum(rates),5))
