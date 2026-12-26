@@ -3720,6 +3720,8 @@ int run_production_runner(int argc, char** argv) {
                     {"BEAM_WIDTH_ALIGNMENT",p.derived.beam_width_alignment},
                     {"WORLD_SIZE",c.world_size},{"LOCAL_RANK",c.local_rank},
                     {"B_MICRO",c.b_micro},{"SHARD_COUNT",c.shard_count},
+                    {"STREAM3_OWNER_TILED",static_cast<unsigned>(c.stream3_owner_tiled)},
+                    {"STREAM5_SHARED_SLOT",static_cast<unsigned>(c.stream5_shared_slot)},
                     {"STREAM4_BATCH_ALIGNMENT",c.stream4_batch_alignment},
                     {"STREAM3_RING_SLOTS",build.stream3_ring_slots},{"RING_COUNT",c.ring_count},
                     {"STREAM4_ACTIVE_SORT_SLOTS",c.stream4_active_sort_slots},

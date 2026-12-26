@@ -9,6 +9,16 @@ def test_maximum_requires_full_frontier_without_mutating_fixed_width_options():
     options=NativeOptions()
     assert maximum_options(options).calibration_full_frontier is True
     assert options.calibration_full_frontier is False
+    from multigpubeamsearch.options import owner_environment
+    from multigpubeamsearch.owner_calibration import alternatives
+    selected = maximum_options(options)
+    assert owner_environment(options, 2) == {}
+    assert owner_environment(selected, 1) == {}
+    active = owner_environment(selected, 2)
+    assert active == {"BEAM_STREAM5_SHARED_SLOT": "1"}
+    assert alternatives(selected, active) == {}
+    pinned = NativeOptions(stream3_owner_tiled=True, stream5_shared_slot=False)
+    assert owner_environment(maximum_options(pinned), 2) == {"BEAM_STREAM3_OWNER_TILED": "1"}
 
 
 def test_large_frontier_verification_is_budgeted_before_full_benchmark():

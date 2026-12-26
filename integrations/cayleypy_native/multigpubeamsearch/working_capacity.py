@@ -6,7 +6,17 @@ from pathlib import Path
 
 
 def maximum_options(options):
-    return replace(options,calibration_full_frontier=True)
+    """Freeze capacity policy before admission, calibration and final search.
+
+    At identical geometry a shared send slot needs at most the old number
+    of slots, and its receive slab reuses retired local staging. The tiled
+    partition needs extra scan scratch. A maximum-width request prioritizes
+    memory over partition speed. Explicit choices always take precedence.
+    Single-rank launches ignore both flags in owner_environment().
+    """
+    return replace(options, calibration_full_frontier=True,
+                   stream5_shared_slot=(options.stream5_shared_slot is not False),
+                   stream3_owner_tiled=(options.stream3_owner_tiled is True))
 
 
 def verification_cost(beam,inference,seconds,*,repeats=6,include_reference=True):
