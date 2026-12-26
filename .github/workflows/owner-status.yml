@@ -1,0 +1,22 @@
+name: Observe existing staging progress
+on:
+  push:
+    branches: [codex/owner-transfer-progress]
+permissions:
+  contents: read
+jobs:
+  status:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        owned: ["51941519357:68107014","51941835378:68107448"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure staging rate
+        env:
+          EXPECTED: ${{ matrix.owned }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 -u tools/owner_status.py
