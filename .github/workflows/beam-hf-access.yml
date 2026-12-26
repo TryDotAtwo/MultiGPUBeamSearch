@@ -1,0 +1,47 @@
+name: Publish the public beam measurements with the project's HF access
+on:
+  push:
+    branches: [codex/hf-owner-access-20261226]
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.repository == 'TryDotAtwo/MultiGPUBeamSearch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check for a project publishing credential
+        id: destination
+        env:
+          CONFIGURED: ${{ secrets.HF_WRITE_TOKEN != '' || secrets.HF_TOKEN != '' || secrets.HUGGINGFACE_HUB_TOKEN != '' || secrets.HUGGING_FACE_HUB_TOKEN != '' || secrets.HUGGINGFACE_TOKEN != '' || secrets.HF_API_TOKEN != '' }}
+        run: |
+          echo "available=$CONFIGURED" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_HF_ACCESS=$CONFIGURED"
+      - uses: actions/checkout@v4
+        if: steps.destination.outputs.available == 'true'
+        with:
+          ref: 462fa3cab411f9fcf3607ab51dea04b3be75652b
+          persist-credentials: false
+      - if: steps.destination.outputs.available == 'true'
+        run: python3 -m pip install -q 'huggingface_hub>=1,<2'
+      - name: Publish only the allowlisted measurements from the reviewed commit
+        if: steps.destination.outputs.available == 'true'
+        env:
+          PUBLISH_CREDENTIAL: ${{ secrets.HF_WRITE_TOKEN || secrets.HF_TOKEN || secrets.HUGGINGFACE_HUB_TOKEN || secrets.HUGGING_FACE_HUB_TOKEN || secrets.HUGGINGFACE_TOKEN || secrets.HF_API_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "tools")
+          from publish_owner_results import HfApi, main
+          os.environ["GITHUB_SHA"] = "462fa3cab411f9fcf3607ab51dea04b3be75652b"
+          token = os.environ.pop("PUBLISH_CREDENTIAL")
+          try:
+              identity = HfApi(token=token).whoami()
+              if identity["name"].lower() != "trydotatwo":
+                  raise SystemExit("Unexpected HF account, no publication attempted")
+              os.environ["HF_TOKEN"] = token
+              main()
+          except Exception as err:
+              print("PUBLISH_RESULT", type(err).__name__, getattr(getattr(err, "response", None), "status_code", None))
+              raise SystemExit(1)
+          PY
