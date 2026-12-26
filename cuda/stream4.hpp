@@ -15,12 +15,15 @@ void stream4_pressure_counts_cuda(std::uint64_t* local, const std::uint64_t* glo
 // final (rank, logical shard, hi, lo) tie order after the normal A/B union.
 // first/second/prefix use a single idle Stream4 slot (capacity each).
 // allowance and remaining are distinct one-word workspaces. No local top-K.
-void stream4_pressure_union_cuda(CandidateMeta* rows, std::uint32_t* clean,
+void stream4_merge_clean_banks_cuda(CandidateMeta* rows, std::uint32_t* clean,
     std::uint32_t* histogram_a, std::uint32_t* active,
     CandidateMeta* first, CandidateMeta* second, std::uint64_t* prefix,
     std::uint64_t* allowance, std::uint64_t* remaining,
     std::uint32_t shards, std::uint32_t capacity, std::uint32_t threshold,
-    std::uint64_t rank_ties, cudaStream_t stream);
+    std::uint64_t rank_ties, cudaStream_t stream,
+    // A final drained snapshot enables skipping already unique, single
+    // occupied banks. It is valid only for an unfiltered union.
+    const std::uint32_t* final_counts_host = nullptr);
 
 // Final phase only: callers have drained all writers. Two adjacent physical
 // buffers form one logical shard. All scratch arrays hold 2*capacity entries;

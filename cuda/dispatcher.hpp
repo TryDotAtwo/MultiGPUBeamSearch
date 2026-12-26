@@ -367,6 +367,8 @@ FinalizeDepthState finalize_depth_single_gpu(
     const Hash128* tracked_prefinal_hash = nullptr,
     const DispatcherCollective* collective = nullptr,
     const std::vector<std::uint32_t>* final_clean_counts = nullptr,
-    FinalHistoryCopyOptions history_options = {});
+    FinalHistoryCopyOptions history_options = {},
+    // Only the drained pipeline can certify ascending, unique clean banks.
+    bool sorted_clean_banks = false);
 
 } // namespace beam

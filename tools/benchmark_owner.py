@@ -171,7 +171,11 @@ class Experiment:
         typed = getattr(self.args, "typed_input", False)
         if typed:
             self.fixed["BEAM_BENCHMARK_LONG_INPUT"] = str(1 - mode)
-        layout = 1 if (wire or reuse or fold or delta or typed or bank is not None) else mode
+        merge = getattr(self.args, "sorted_union", False)
+        if merge:
+            self.fixed.update(BEAM_FINAL_SORTED_UNION=str(mode), BEAM_PROFILE_HISTORY_COPY="1",
+                              BEAM_STREAM1_PACK_FOLDED_ROWS="1", BEAM_STREAM2_SHARE_PARENT_HASH="0")
+        layout = 1 if (wire or reuse or fold or delta or typed or merge or bank is not None) else mode
         options = replace(prepared.options, stream3_owner_tiled=bool(layout), stream5_shared_slot=bool(layout),
                           stream5_compact_wire=bool(mode) if wire else reuse,
                           single_frontier=bool(mode) if reuse else None,

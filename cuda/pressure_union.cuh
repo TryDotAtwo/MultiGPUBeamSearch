@@ -30,10 +30,10 @@ __global__ void counts(std::uint64_t* local, const std::uint64_t* global,
 template<class Pick>
 __global__ void merge(const CandidateMeta* rows, const std::uint32_t* clean,
                       CandidateMeta* first, CandidateMeta* second, std::uint64_t* prefix,
-                      unsigned capacity, unsigned threshold, Pick best) {
+                      unsigned capacity, unsigned threshold, unsigned bound, Pick best) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned na = clean[0], nb = clean[1];
-    if (na > capacity || nb > capacity) { asm("trap;"); return; }
+    if (na > capacity || nb > capacity || na + nb > bound) { asm("trap;"); return; }
     const auto* b = rows + capacity;
     CandidateMeta value{{0, 0}, 0, UINT32_MAX, 0};
     if (i < na + nb) {

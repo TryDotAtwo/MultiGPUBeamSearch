@@ -1,0 +1,90 @@
+name: Compare ordered bank merge against full final sort on identical work
+on:
+  push:
+    branches: [codex/owners-clean-pair-merge-20261226]
+    paths: [.github/workflows/test-owners-reference.yml]
+permissions:
+  actions: read
+  contents: read
+env:
+  BUDGET_USD: '2'
+  MAX_HOURLY_USD: '0.30'
+  LEASE_MINUTES: '95'
+  BENCH: hamming
+  BEAM_WIDTH: '36249600'
+  DEPTH: '36'
+  SEARCH_TIMEOUT_SECONDS: '2200'
+  FRONTIER_CUDA_ARTIFACT_ID: '17908382805'
+  PREVIOUS_UNAVAILABLE: '17930967327'
+  PREVIOUS_DIRECT: '17930389871'
+  PREVIOUS_ACCESS: '17929663911'
+  PREVIOUS_CALIBRATION: '17930125049'
+  PREVIOUS_DROP: '17934248292'
+  PREVIOUS_HEAT: '17931979110'
+  SOURCE_SHA: ${{ github.sha }}
+jobs:
+  acceptance:
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '65888c3779242e2522a6d3de2435425d4a906864'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check supplied benchmark and controller
+        run: python3 -m py_compile tools/benchmark_final_union.py tools/benchmark_kernels.py tools/benchmark_owner.py tools/owner_vast.py
+      - name: Package only tracked build sources
+        run: |
+          git archive --format=tar.gz HEAD CMakeLists.txt cmake third_party src cuda tests tools integrations native rust Cargo.toml Cargo.lock > "$RUNNER_TEMP/source.tar.gz"
+          tar tzf "$RUNNER_TEMP/source.tar.gz" third_party/nlohmann/json.hpp
+          ls -lh "$RUNNER_TEMP/source.tar.gz"
+      - uses: actions/upload-artifact@v4
+        id: src
+        with:
+          name: owner-sources
+          path: ${{ runner.temp }}/source.tar.gz
+          retention-days: 1
+          compression-level: 0
+      - name: Check paths, ordered frontier, warmed finalization and layer cost
+        env:
+          OWNER_SOURCE_ID: ${{ steps.src.outputs.artifact-id }}
+          OWNER_SOURCE_HASH: ${{ steps.src.outputs.artifact-digest }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u tools/owner_vast.py
+      - name: Verify release
+        if: always()
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/owner_vast.py --cleanup
+      - name: Trial summary
+        if: always()
+        working-directory: ${{ runner.temp }}/owner
+        run: |
+          python3 -c 'import json; d=json.load(open("lease.json")); print("LEASE_STATUS",d.get("cleanup"),d.get("actual_cost_status"),d.get("observed_billed_usd"))' || true
+          mark="$(openssl rand -hex 20)"
+          echo "::stop-commands::$mark"
+          tail -100 remote.log || true
+          if [ -s report.json ] && [ "$BENCH" != partition ]; then head -c 55000 report.json; fi
+          echo
+          echo "::$mark::"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: owner-merge
+          path: ${{ runner.temp }}/owner
+          retention-days: 30
+          if-no-files-found: error
+  watchdog:
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '65888c3779242e2522a6d3de2435425d4a906864'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Independently enforce the lease timeout
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u tools/owner_vast.py --watch

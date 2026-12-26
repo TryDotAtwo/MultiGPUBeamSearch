@@ -3462,7 +3462,7 @@ DepthDispatchState run_depth_cuda_graphs(
                 // The final union is sorted by hash within each logical
                 // shard. Earlier tied hashes and every strictly better hash
                 // remain witnesses after later inserts or better payloads.
-                stream4_pressure_union_cuda(v.survivor_shard, v.clean_count,
+                stream4_merge_clean_banks_cuda(v.survivor_shard, v.clean_count,
                     v.shard_score_hist_a, v.shard_score_hist_active_index,
                     v.stream4_val_a, v.stream4_val_b, v.stream4_score_count_a,
                     v.stream4_score_count_b, v.local_score_hist,
@@ -4491,7 +4491,8 @@ FinalizeDepthState finalize_depth_single_gpu(
     const Hash128* tracked_prefinal_hash,
     const DispatcherCollective* collective,
     const std::vector<std::uint32_t>* final_clean_counts,
-    FinalHistoryCopyOptions history_options) {
+    FinalHistoryCopyOptions history_options,
+    bool sorted_clean_banks) {
     NvtxRange range("Dispatcher_finalize_depth_single_gpu");
     const auto history_layout = history_options.layout;
     const bool compact_history = history_layout.is_compact();
@@ -4594,7 +4595,18 @@ FinalizeDepthState finalize_depth_single_gpu(
               << " current_frontier_size=" << current_frontier_size
               << "\n";
 #endif
-    if (plan.config.shard_buffer_count == 2U) {
+    if (plan.config.shard_buffer_count == 2U && sorted_clean_banks && final_clean_counts) {
+        // Drained S4 output is already unique inside each sorted bank.
+        // Merge in tie order without a cutoff. One idle sort slot fits
+        // both input ranges and the block scan, even at full occupancy.
+        auto& v = memory.streams;
+        stream4_merge_clean_banks_cuda(v.survivor_shard, v.clean_count,
+            v.shard_score_hist_a, v.shard_score_hist_active_index,
+            v.stream4_val_a, v.stream4_val_b, v.stream4_score_count_a,
+            v.stream4_score_count_b, v.local_score_hist, plan.config.shard_count,
+            plan.config.shard_capacity_candidates, UINT32_THRESHOLD_MAX, 0,
+            streams.stream5, final_clean_counts->data());
+    } else if (plan.config.shard_buffer_count == 2U) {
         // run_depth_cuda_graphs has drained all writers before this boundary.
         // One sequential union arena overlays dead Stream1/3/4 scratch; do not
         // pass the old transient dirty/processing counters into this phase.

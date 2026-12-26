@@ -711,29 +711,43 @@ void stream4_pressure_counts_cuda(std::uint64_t* local, const std::uint64_t* glo
     check_cub(cudaGetLastError(), "pressure count split");
 }
 
-void stream4_pressure_union_cuda(CandidateMeta* rows, std::uint32_t* clean,
+void stream4_merge_clean_banks_cuda(CandidateMeta* rows, std::uint32_t* clean,
     std::uint32_t* histogram_a, std::uint32_t* active,
     CandidateMeta* first, CandidateMeta* second, std::uint64_t* prefix,
     std::uint64_t* allowance, std::uint64_t* remaining,
     std::uint32_t shards, std::uint32_t capacity, std::uint32_t threshold,
-    std::uint64_t rank_ties, cudaStream_t stream) {
+    std::uint64_t rank_ties, cudaStream_t stream, const std::uint32_t* final_counts_host) {
     if (!shards || !capacity || capacity > static_cast<unsigned>(INT_MAX / 2))
         throw std::invalid_argument("invalid pressure union capacity");
     constexpr auto threads = pressure_union::threads;
-    const unsigned blocks = (capacity * 2U + threads - 1) / threads;
+    if (final_counts_host && threshold != UINT32_MAX)
+        throw std::invalid_argument("a filtered union must process every logical shard");
     // Only the active histogram is needed until the next Stream4 publish.
-    // There are no concurrent readers or writers in this phase.
-    check_cub(cudaMemsetAsync(histogram_a, 0,
-        2ULL * shards * SCORE_BIN_COUNT * sizeof(unsigned), stream), "clear pressure histograms");
-    check_cub(cudaMemsetAsync(active, 0, 2ULL * shards * sizeof(unsigned), stream),
-              "publish pressure histograms");
+    // A pressure union filters every pair. At finalization retain the
+    // published counts, histograms and payloads of any untouched pair.
+    const auto reset = [&](std::uint64_t start, std::uint64_t count) {
+        check_cub(cudaMemsetAsync(histogram_a + start * SCORE_BIN_COUNT, 0,
+            count * SCORE_BIN_COUNT * sizeof(unsigned), stream), "clear merged histograms");
+        check_cub(cudaMemsetAsync(active + start, 0, count * sizeof(unsigned), stream),
+                  "publish merged histograms");
+    };
+    if (!final_counts_host) reset(0, 2ULL * shards);
     for (unsigned logical = 0; logical < shards; ++logical) {
         const auto a = 2ULL * logical;
         auto* pair = rows + a * capacity;
+        unsigned bound = 2U * capacity;
+        if (final_counts_host) {
+            const auto na = final_counts_host[a], nb = final_counts_host[a + 1];
+            if (na > capacity || nb > capacity) throw std::invalid_argument("invalid clean bank snapshot");
+            if (!na || !nb) continue;
+            bound = na + nb;
+            reset(a, 2);
+        }
+        const unsigned blocks = (bound + threads - 1) / threads;
         pressure_union::merge<<<blocks, threads, 0, stream>>>(
-            pair, clean + a, first, second, prefix, capacity, threshold, Stream4BestCandidate{});
+            pair, clean + a, first, second, prefix, capacity, threshold, bound, Stream4BestCandidate{});
         pressure_union::offsets<<<1, threads, 0, stream>>>(
-            prefix, blocks, remaining, allowance, clean + a, capacity, logical == 0, rank_ties);
+            prefix, blocks, remaining, allowance, clean + a, capacity, final_counts_host || logical == 0, rank_ties);
         pressure_union::scatter<<<blocks, threads, 0, stream>>>(
             first, second, pair, prefix, allowance, histogram_a + a * SCORE_BIN_COUNT,
             capacity, threshold);

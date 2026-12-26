@@ -4543,6 +4543,8 @@ int run_production_runner(int argc, char** argv) {
             ? std::filesystem::path{}
             : history_disk_root / ("rank_" + std::to_string(rank) + "_history_static_arena.bin");
     const bool profile_history = env_u32("BEAM_PROFILE_HISTORY_COPY", 0) != 0;
+    const auto merge_flag = env_u32("BEAM_FINAL_SORTED_UNION", 0);
+    if (merge_flag > 1U) throw std::invalid_argument("BEAM_FINAL_SORTED_UNION must be 0 or 1");
     bool compact_history = env_u32("BEAM_COMPACT_HISTORY", 1) != 0 && predict_stats.verbose == 0;
 #if BEAM_DEBUG_PATH_TRACE
     compact_history = compact_history && !tracked_solution.enabled;
@@ -5154,6 +5156,8 @@ int run_production_runner(int argc, char** argv) {
             packed_history ? history_slot.host : nullptr, history_slot.copy_start, history.gpu_layout};
         const auto final_start = profile_history ? std::chrono::steady_clock::now() :
                                                    std::chrono::steady_clock::time_point{};
+        const bool sorted_union = merge_flag && state.depth_drained &&
+            plan.config.shard_buffer_count == 2U && !state.final_clean_counts.empty();
         const FinalizeDepthState final_state = finalize_depth_single_gpu(
             plan,
             memory,
@@ -5168,16 +5172,25 @@ int run_production_runner(int argc, char** argv) {
             tracked_solution.hash_for_depth(depth),
             collective_ptr,
             state.final_clean_counts.empty() ? nullptr : &state.final_clean_counts,
-            history_options);
+            history_options, sorted_union);
 #else
             nullptr,
             collective_ptr,
             state.final_clean_counts.empty() ? nullptr : &state.final_clean_counts,
-            history_options);
+            history_options, sorted_union);
 #endif
         if (profile_history) {
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - final_start);
             std::cout << "history_finalize depth=" << depth << " ms=" << elapsed.count() << '\n';
+            if (plan.config.shard_buffer_count == 2U) {
+                std::uint64_t pairs = 0, live = 0;
+                for (std::size_t i = 1; i < state.final_clean_counts.size(); i += 2) {
+                    const auto a = state.final_clean_counts[i - 1], b = state.final_clean_counts[i];
+                    if (a && b) { ++pairs; live += static_cast<std::uint64_t>(a) + b; }
+                }
+                std::cout << "history_sorted_union depth=" << depth << " active=" << static_cast<unsigned>(sorted_union)
+                          << " pairs=" << pairs << " live=" << live << '\n';
+            }
         }
 #if BEAM_DEBUG_PATH_TRACE
         if (tracked_solution.enabled) {

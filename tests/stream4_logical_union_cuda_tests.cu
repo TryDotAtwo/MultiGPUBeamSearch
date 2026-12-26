@@ -214,7 +214,7 @@ void pressure_case(Fixture& f) {
         check(cudaMemcpy(rows, input.data(), input.size() * sizeof(input[0]), cudaMemcpyHostToDevice));
         check(cudaMemcpy(clean, lengths.data(), physical * sizeof(unsigned), cudaMemcpyHostToDevice));
         check(cudaMemset(index, 1, physical * sizeof(unsigned)));
-        stream4_pressure_union_cuda(rows, clean, hist, index, first, second, prefix, allowance,
+        stream4_merge_clean_banks_cuda(rows, clean, hist, index, first, second, prefix, allowance,
             remaining, shards, cap, boundary, room, f.stream);
         check(cudaStreamSynchronize(f.stream));
         check(cudaMemcpy(result.data(), clean, physical * sizeof(unsigned), cudaMemcpyDeviceToHost));
