@@ -113,6 +113,18 @@ fn probe_allowance(records: &[Value]) -> f64 {
         .filter_map(Value::as_f64)
         .fold(12., |limit, seconds| limit.max(10. * seconds + 3.))
 }
+// Only a complete follow-on probe provides a price free of the first
+// process startup. The final projected start must also pass admission.
+fn reserve_refinement(
+    remaining: f64,
+    allowance: f64,
+    marginal: Option<f64>,
+    neighbors: usize,
+) -> bool {
+    marginal.is_some_and(|cost| {
+        neighbors > 0 && remaining < allowance.max(cost) + neighbors as f64 * cost
+    })
+}
 pub fn tune_inference(
     evaluator: &mut impl InferenceEvaluator,
     config: &TuneConfig,
@@ -156,7 +168,7 @@ fn tune(
     let deadline = started
         .checked_add(budget)
         .ok_or_else(|| Error::Message("inference deadline overflow".into()))?;
-    let coarse_deadline = started + budget.mul_f64(0.7);
+    let mut fastest_followup: Option<f64> = None;
     let mut candidates = if config.capacity_bootstrap {
         std::iter::once(config.cap)
             .chain([16, 8, 4, 2, 1].into_iter().filter(|v| *v < config.cap))
@@ -193,30 +205,6 @@ fn tune(
         {
             break;
         }
-        if !samples.is_empty()
-            && current < coarse.len()
-            && current > 0
-            && Instant::now() >= coarse_deadline
-        {
-            if !refinement_queued {
-                if let Ok((winner, _)) = select_inference(&samples, &baseline) {
-                    refined = refinement_batches(
-                        winner.profile.parse().map_err(|_| {
-                            Error::Message("invalid selected inference batch".into())
-                        })?,
-                        config.cap,
-                        &candidates.iter().copied().collect(),
-                    )?;
-                    candidates.extend(&refined);
-                    refinement_queued = true;
-                }
-            }
-            // No new coarse starts after the boundary; an in-flight healthy
-            // probe always receives the full remaining phase deadline.
-            if refinement_queued {
-                continue;
-            }
-        }
         if batch > evaluator.capacity() {
             rejected.insert(
                 batch.to_string(),
@@ -225,6 +213,7 @@ fn tune(
             capacity_limited = true;
             continue;
         }
+        let probe_started = Instant::now();
         let probe = evaluator.measure(batch, config.parents, remaining)?;
         let name = batch.to_string();
         for row in &probe.batch.rows {
@@ -261,6 +250,10 @@ fn tune(
         telemetry_records.insert(name.clone(), probe.telemetry);
         let complete = probe.batch.rows.len() == config.world as usize && failures.is_empty();
         if complete {
+            if verified && current > 0 {
+                let elapsed = probe_started.elapsed().as_secs_f64();
+                fastest_followup = Some(fastest_followup.map_or(elapsed, |old| old.min(elapsed)));
+            }
             if !verified {
                 rejected.insert(
                     name.clone(),
@@ -329,17 +322,35 @@ fn tune(
                 break;
             }
         }
-        if index == coarse.len() && !refinement_queued && Instant::now() < deadline {
-            let (winner, _) = select_inference(&samples, &baseline)?;
-            refined = refinement_batches(
-                winner
-                    .profile
-                    .parse()
-                    .map_err(|_| Error::Message("invalid selected inference batch".into()))?,
-                config.cap,
-                &candidates.iter().copied().collect(),
-            )?;
-            candidates.extend(&refined);
+        if refinement_queued || Instant::now() >= deadline {
+            continue;
+        }
+        if index < coarse.len() && fastest_followup.is_none() {
+            continue;
+        }
+        let Ok((winner, _)) = select_inference(&samples, &baseline) else {
+            // No valid center yet. The final selection below remains strict.
+            continue;
+        };
+        let neighbors = refinement_batches(
+            winner
+                .profile
+                .parse()
+                .map_err(|_| Error::Message("invalid selected inference batch".into()))?,
+            config.cap,
+            &candidates.iter().copied().collect(),
+        )?;
+        if index == coarse.len()
+            || reserve_refinement(
+                deadline.saturating_duration_since(Instant::now()).as_secs_f64(),
+                probe_allowance(&records),
+                fastest_followup,
+                neighbors.len(),
+            )
+        {
+            refined = neighbors;
+            // Preserve the unstarted coarse tail if budget remains.
+            candidates.splice(index..index, refined.iter().copied());
             refinement_queued = true;
         }
     }
@@ -356,7 +367,7 @@ fn tune(
         .into_iter()
         .collect();
     Ok(Selection {
-        search_policy: "rust-inference-v1-splitmix64".into(),
+        search_policy: "rust-inference-v2-measured-window".into(),
         phase: "inference_verified".into(),
         parent_batch,
         reserve_bytes,
@@ -376,4 +387,20 @@ fn tune(
         pipeline_verified: false,
         cache_hit: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reserve_refinement;
+
+    #[test]
+    fn handoff_prices_the_next_start_and_each_pending_neighbor() {
+        // One more broad probe and three local starts at the new price.
+        assert!(!reserve_refinement(26., 12., None, 3));
+        assert!(!reserve_refinement(26., 12., Some(3.), 3));
+        assert!(reserve_refinement(26., 12., Some(8.), 3));
+        assert!(!reserve_refinement(36., 12., Some(8.), 3));
+        assert!(!reserve_refinement(26., 12., Some(8.), 0));
+        assert!(reserve_refinement(30., 12., Some(16.), 1));
+    }
 }

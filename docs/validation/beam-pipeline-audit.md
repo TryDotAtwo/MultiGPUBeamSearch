@@ -308,6 +308,34 @@ long prior work. Those sizes set no policy constants. The explicit
 uses the supplied candidate set and deadline. It has no fixed proposal or
 round quota. It is separate from the automatic purchase decision.
 
+### When to refine the inference batch
+
+A [GPU call](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51991736482)
+reached the former 70% phase split with no accepted center. Python tried
+to select one and stopped immediately. The diagnostic identified a
+telemetry rejection. It did not establish that a thermal event occurred.
+
+Use the same bounded coarse and local proposals in both controllers.
+With no valid center, keep looking for one until admission or the caller
+deadline stops the search. Failed measurements remain ineligible.
+With one, reserve the declared local neighborhood only when starting
+another coarse probe would jeopardize its coverage. For n eligible
+neighbors, the earliest estimated cost of the extra probe followed by
+the local sweep is n·t + max(t, A). Here t is the fastest complete
+telemetry-verified follow-on wall observation on this host, including
+measurement overhead. The first call includes cold setup and gives
+no such observation. A is the existing per-start
+[allowance](../../ARCHITECTURE_NEED.md#L3269-L3274). Each new launch
+checks admission again. Unstarted coarse probes stay in the queue.
+
+This is resource planning inside the requested inference sweep. It
+gives breadth priority while the declared local sweep appears to fit.
+An unseen batch may take a different time or be faster than any sampled
+batch. No probability of solving a puzzle is inferred from this order.
+[Hosted checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51995293867)
+exercise late rejection, all-invalid telemetry, changes in measured probe
+cost, the equality boundary and both cache identities.
+
 ### What the working-width rule measures
 
 The [frontier contract](../../ARCHITECTURE_NEED.md#L467-L481) distinguishes

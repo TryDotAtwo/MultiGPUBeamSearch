@@ -1,3 +1,5 @@
+2026-12-26: Ivan requests useful work in parallel during active computations, including independent tests on several hosts. Use the existing combined $30 ceiling for dual RTX 3060 hosts. Keep all jobs remote, address different questions, and release each host as soon as its work finishes.
+
 2026-12-26: Ivan questioned whether retaining 80% throughput is an appropriate width criterion. Evaluate the objective and observed evidence without assuming a new threshold or silently changing the working-width contract.
 
 2026-12-26: Ivan resumed development after the first direct GitHub to Hugging Face publication. Continue the general selector work within the existing dual RTX 3060 campaign. Keep execution remote and the separate training work paused.
