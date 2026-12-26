@@ -37,5 +37,5 @@ jobs:
           sudo apt-get -qy install --no-install-recommends "libnccl-dev=$nccl_version" "libnccl2=$nccl_version"
           export PATH=/usr/local/cuda-12.8/bin:$PATH
           for f in cuda/runtime_config.cpp cuda/static_memory.cu cuda/dispatcher.cu tools/production_runner.cu; do
-            nvcc --expt-relaxed-constexpr -std=c++17 -O1 -arch=sm_86 -Icuda -Isrc -Itools -DBEAM_STATE_LOGICAL_BYTES=150 -DBEAM_STATE_PHYSICAL_BYTES=160 -DBEAM_STATE_ALIGNMENT=32 -DBEAM_MOVE_COUNT=30 -DBEAM_DEBUG_DEPTH_FLOW_TRACE=1 -DBEAM_DEBUG_STREAM_TIMING=1 -c "$f" -o "$RUNNER_TEMP/$(basename "$f").o"
+            nvcc --expt-relaxed-constexpr -std=c++17 -O1 -arch=sm_86 -Icuda -Isrc -Itools -DBEAM_STATE_LOGICAL_BYTES=150 -DBEAM_STATE_PHYSICAL_BYTES=160 -DBEAM_STATE_ALIGNMENT=32 -DBEAM_MOVE_COUNT=30 -DBEAM_ENABLE_DEBUG=1 -DBEAM_DEBUG_DEPTH_FLOW_TRACE=1 -DBEAM_DEBUG_STREAM_TIMING=1 -c "$f" -o "$RUNNER_TEMP/$(basename "$f").o"
           done
