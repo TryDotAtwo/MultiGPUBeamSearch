@@ -689,6 +689,34 @@ but cannot populate a completed-search cache. Cache identity includes a 256 MiB
 available-budget bucket, and every reuse still requires fresh native admission.
 Default component-only calibration remains explicitly unverified for full steps.
 
+#### Bayesian scheduling of optional full steps
+
+On an exact-capacity runner the public native search supplies the forward depth
+budget after reserving the requested goal neighborhood. To request full timing
+for an existing graph, start state and supported predictor, use
+
+```python
+from multigpubeamsearch import NativeOptions, beam_search
+
+result = beam_search(graph, backend="native", start_state=start, predictor=predictor,
+                     beam_width=width, max_steps=depth, return_path=True,
+                     native_options=NativeOptions(calibration_full_frontier=True))
+search = result.native_metadata["profile"]["pipeline_calibration"]["adaptive_search"]
+print(search.get("selector"), search["stop_reason"])
+```
+
+For a new full comparison, the baseline is mandatory. The selector prices
+additional measurements against the maximum number of full-width steps left in
+this request. It updates its beliefs after each usable cohort. A profile can
+win only on measured full steps under the existing statistical rule. If an
+optional trial is deferred, the winner remains usable for this call and the
+partial grid is excluded from the completed-search cache. Full-profile cache
+identity includes the policy version and forward depth limit. This policy also
+applies to the full calibration requested by `beam_width="max"` and leaves the
+separate capacity and reference checks in place.
+
+See the [audit and model assumptions](../../docs/validation/beam-pipeline-audit.md).
+
 Publication validation: [Cube555 adaptive acceptance](../../docs/validation/cube555-adaptive-20261025.md). GPU scope and limits are recorded there.
 
 

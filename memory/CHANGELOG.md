@@ -1,3 +1,8 @@
+## 2026-12-26 - Bayesian full-step calibration and pipeline audit
+
+- Schedule optional full-frontier pilots from the forward depth budget, measured slowest-rank times and launch costs. Preserve native admission, the mandatory baseline and statistical winner rule. Deliberately deferred grids do not populate completed-search caches.
+- Document the plugin gaps, CUDA lifetimes, ownership scaling, receive skew and selector assumptions in docs/validation/beam-pipeline-audit.md. The hosted CPU run passed 27 dispatch, tuning and cache tests with the PyO3 module. No physical GPU timings were taken.
+
 ## 2026-12-26 - Stream 1 shared-memory lifetimes
 
 - Stage all logical positions with a block stride in the generic folded MLP. Synchronize reads of the mean before recycling the LayerNorm reduction buffer, including the residual path.
