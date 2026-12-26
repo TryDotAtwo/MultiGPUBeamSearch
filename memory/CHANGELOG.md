@@ -1,5 +1,7 @@
 ## 2026-12-26 - Make optional calibration evidence-sensitive
 
+- Added tools/benchmark_selector.py to retain a compact public-search report with the forward horizon, measured comparison trace, chosen worker geometry and observed slowest-rank full layers. CPU control tests passed in GitHub run 51957847158.
+
 - Replace fixed directional odds, Gaussian spread and clipped service ratios with a multinomial Jeffreys reference measure over observed ranking direction. Charge the recorded launch count and expose break-even remaining full steps.
 - Count one accepted directional comparison per cohort. Separate the assumptions for magnitude transfer from the direction posterior. The usual measured separation rule and automatic admission remain in charge of runtime selection.
 
