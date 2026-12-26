@@ -69,6 +69,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     actual=NativePipelineProbe(runner,probe_env,beam_width,world,directory/'actual-plans',
         fixtures,storage,deadline=search_deadline,verify=verify,grow=grow)
     actual.planning_session=session
+    actual.telemetry_signature=dict(inference.get("signature", {}), world_size=world,
+                                    device_indices=list(devices))
     # Failure to admit the real requested beam is an execution error, never a
     # reason to benchmark a smaller beam and silently run that instead.
     admission_started=time.monotonic()
@@ -404,6 +406,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     workload=beam_width
     probe=NativePipelineProbe(runner,probe_env,workload,world,directory/'measurements',
         fixtures,storage,deadline=search_deadline,verify=verify,grow=grow)
+    probe.telemetry_signature=actual.telemetry_signature
     # The planner already admitted this exact baseline on every rank.
     # No CUDA planning arena survives into a full trial.
     if session is not None:

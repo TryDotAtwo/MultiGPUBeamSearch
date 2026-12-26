@@ -16,3 +16,12 @@ fn telemetry_requires_selected_cohorts_and_rejects_missing_or_throttled_rows() {
     assert!(parse("0, GPU-a, 60, N/A, Not Active, Not Active").is_err());
     assert!(parse("").is_err());
 }
+
+#[test]
+fn telemetry_preserves_fractional_temperatures_and_rejects_nonfinite_values() {
+    let line = "0, GPU-abc, 51.25, Not Active, Not Active, Not Active";
+    assert_eq!(parse(line).unwrap()[0].temperature, 51.25);
+    for value in ["NaN", "inf", "N/A"] {
+        assert!(parse(&line.replace("51.25", value)).is_err());
+    }
+}
