@@ -30,6 +30,14 @@ pool limit used in both arms.
 - `retired.jsonl` compares disjoint storage with reuse after exact selection. Rows with `measured=false` give the same run's control admission. Their physical counterparts are in `frontiers.jsonl`. The other rows include the full natural layer at each new working ceiling.
 - `selector.jsonl` contains the version 2 on-device calibration observations and the separate actual full-depth median. [The selector report](../../docs/validation/beam-pipeline-audit.md) distinguishes these measurements from the subsequent CPU tests of component pricing and expected work.
 
+## Published measurements
+
+The [public dataset](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results) provides the eight configurations
+`routing`, `layers`, `capacity`, `wire`, `frontiers`, `matched`, `retired` and `selector`.
+The first [published snapshot](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results/tree/c2c6c205b6dd373f78911efe12e2bb6e148ada0f/measurements/owner-exchange-20261226) contains eight tables and their notes.
+The [publishing job](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51983281598) read back all ten uploaded files anonymously and compared their bytes.
+See the [source reports](https://github.com/TryDotAtwo/MultiGPUBeamSearch/tree/b7f1d4df3251849543a6922906c017dbea2cbfab/test_results/owner-exchange-20261226) for the associated JSON summaries.
+
 ## Remote publication
 
 The account owner can run [one-time setup](../../tools/bootstrap_beam_publisher.py)

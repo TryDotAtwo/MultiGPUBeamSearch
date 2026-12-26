@@ -1,3 +1,7 @@
+2026-12-26: Ivan authorized using the signed-in laptop and Codex to configure project publishing autonomously. Keep measurements and computation remote. Preserve the current spending limits.
+
+2026-12-26: Apply the same decision method when the problem, device or desired outcome changes. Derive choices from the contract, measured resources, expected remaining work and the full cost of information. Do not tune rules for a target example.
+
 2026-12-26: Ivan authorized attempting the one-time login on HF Jobs without a linked card. No card attachment, account top-up or subscription. Retain the GitHub to HF publication path if Jobs is unavailable.
 
 2026-12-26: Ivan authorized provisioning the credentials needed to write this project's public results under my control. Provision access directly without having Ivan create or transmit API keys. Retain remote-only operation and the existing budget boundaries.

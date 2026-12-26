@@ -5,6 +5,8 @@ runner. They preserve the selection policy and the 32-byte CandidateMeta
 representation. An independent opt-in wire format can send 24 bytes per candidate. Owner routing alone cannot reduce
 the expected remote fraction of 1 − 1/W for uniformly distributed hashes.
 
+[Public dataset](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results) · [Verified table snapshot](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results/tree/c2c6c205b6dd373f78911efe12e2bb6e148ada0f/measurements/owner-exchange-20261226) · [Publication and anonymous byte comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51983281598)
+
 ## How to use it
 
 ```python

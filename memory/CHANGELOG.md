@@ -1,3 +1,8 @@
+## 2026-12-26 - Publish the measured beam results to Hugging Face
+
+- The [GitHub-hosted release](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51983281598) wrote eight public JSONL tables and two README files directly to [the dataset revision](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results/tree/c2c6c205b6dd373f78911efe12e2bb6e148ada0f/measurements/owner-exchange-20261226). The job fetched each published file anonymously at the returned commit and compared it byte for byte with the prepared upload. [Source snapshot](https://github.com/TryDotAtwo/MultiGPUBeamSearch/tree/b7f1d4df3251849543a6922906c017dbea2cbfab/test_results/owner-exchange-20261226).
+- The Hub grant is limited to this dataset and exact GitHub repository, push event, branch and workflow identity. I used the existing signed-in browser with the owner’s permission for setup. No persistent publishing token, paid HF Job or new GPU host was needed.
+
 ## 2026-12-26 - Add a cloud notebook for the one-time account approval
 
 - HF Jobs declined the CPU launch with HTTP 402. Provide one private notebook cell for a free cloud CPU. It loads the reviewed setup helper from an immutable GitHub revision and displays only the Hub approval link and user code. The short-lived account session belongs to an isolated process.
