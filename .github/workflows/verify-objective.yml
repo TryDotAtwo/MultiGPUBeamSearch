@@ -1,0 +1,33 @@
+name: Test one-wave sizing, inference binding and actual pipeline admission
+on:
+  push:
+    branches: [codex/check-live-probe-20261226]
+permissions:
+  contents: read
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONPATH: integrations/cayleypy_native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare native contracts and Python consumer
+        run: |
+          set -euo pipefail
+          (python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu &&
+           python -m pip install -q cayleypy==0.2.0 pytest) &
+          deps=$!
+          cargo test --locked -p beam-runtime --test maximum_beam
+          cargo build --locked --manifest-path rust/beam-python/Cargo.toml
+          wait "$deps"
+          cp target/debug/lib_beam_runtime.so integrations/cayleypy_native/multigpubeamsearch/_beam_runtime.so
+      - name: Check consumer, admission, representative workload and evidence identity
+        run: |
+          cd integrations/cayleypy_native/tests
+          PYTHONPATH=.. python -m pytest -q test_working_capacity.py::test_sizing_rejects_queue_and_lane_cuts_without_pinning_a_geometry test_maximum_inference_seed.py::test_bind_only_live_identical_helper_work_and_keep_original_evidence test_pipeline_autotune.py::test_no_component_timing_or_cache_publication_without_exposed_work test_pipeline_profiles.py::test_pipeline_uses_slowest_rank_and_keeps_inference_fixed test_pipeline_profiles.py::test_native_scalar_row_budget_remains_frozen_during_downstream_tuning test_pipeline_cache.py::test_adaptive_cache_binds_search_trace_and_measured_subset test_pipeline_cache.py::test_rust_component_receipt_validator_matches_python_and_defers_full_grid

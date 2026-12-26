@@ -209,6 +209,7 @@ pub fn measure_profile(
     Ok(trial)
 }
 fn run(
+    explicit_study: bool,
     evaluator: &mut impl ComponentEvaluator,
     config: &TuneConfig,
     baseline: &Environment,
@@ -262,8 +263,11 @@ fn run(
         &BTreeSet::new(),
     )?;
     let mut tested = vec![base];
-    let mut search_complete = true;
-    for proposal in &proposals.candidates {
+    // This standalone job has no forward horizon or terminal work history.
+    // A caller requesting a diagnostic study can explicitly measure its
+    // proposed domain. Ordinary calibration buys no unpriced alternatives.
+    let mut search_complete = explicit_study || proposals.candidates.is_empty();
+    for proposal in proposals.candidates.iter().filter(|_| explicit_study) {
         if Instant::now() >= deadline {
             search_complete = false;
             break;
@@ -323,9 +327,24 @@ pub fn tune_components(
     baseline: &Environment,
     deadline: Instant,
 ) -> Result<Selection> {
-    let result = run(evaluator, config, baseline, deadline);
+    let result = run(true, evaluator, config, baseline, deadline);
     let cleanup = evaluator.close();
     let value = result?;
     cleanup?;
+    Ok(value)
+}
+
+/// Automatic Rust entry point when the caller supplies no priced workload.
+pub fn calibrate_control(
+    evaluator: &mut impl ComponentEvaluator,
+    config: &TuneConfig,
+    baseline: &Environment,
+    deadline: Instant,
+) -> Result<Selection> {
+    let result = run(false, evaluator, config, baseline, deadline);
+    let cleanup = evaluator.close();
+    let mut value = result?;
+    cleanup?;
+    value.selection_objective = "admitted control, remaining workload unknown".into();
     Ok(value)
 }

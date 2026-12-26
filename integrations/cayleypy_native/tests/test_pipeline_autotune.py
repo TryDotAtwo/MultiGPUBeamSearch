@@ -244,3 +244,30 @@ def test_shared_pipeline_validates_exact_beam_without_parameter_sweep(tmp_path, 
     assert calls[-1]==(1000000,env)
     assert result['shared_profile_validated'] and not result['pipeline_verified']
     assert not result['cache_hit']
+
+
+def test_no_component_timing_or_cache_publication_without_exposed_work(tmp_path,monkeypatch):
+    from multigpubeamsearch import pipeline_cache, adaptive_profiles, shared_profiles, component_autotune
+    calls=setup_probe(monkeypatch)
+    def plans(self, env):
+        calls.append(self.beam)
+        return [dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=self.beam,B_MICRO=256,
+            STREAM3_RING_SLOTS=3,SHARD_COUNT=5,STREAM4_BATCH_CANDIDATES=8192,
+            STREAM4_ACTIVE_SORT_SLOTS=2,STREAM4_BATCH_ALIGNMENT=1024)]*2
+    def forbidden(*args,**kw):
+        raise AssertionError("no optional measurements or unmeasured profile writes")
+    monkeypatch.setattr(module.NativePipelineProbe,'admit',plans)
+    monkeypatch.setattr(pipeline_cache,'cache_identity',lambda *a,**kw:None)
+    monkeypatch.setattr(shared_profiles,'lookup',lambda *a:None)
+    monkeypatch.setattr(pipeline_cache,'write_profile',forbidden)
+    monkeypatch.setattr(component_autotune,'tune_components',forbidden)
+    monkeypatch.setattr(adaptive_profiles,'context',lambda *a:{})
+    result=module.tune_downstream(SimpleNamespace(move_count=3),SimpleNamespace(backend='ensemble'),
+        SimpleNamespace(build_metadata={'shape':{'storage_len':32},'component_calibration_protocol':'exact-capacity-v1'}),
+        SimpleNamespace(calibration_pipeline_seconds=60,calibration_full_frontier=False),
+        [0,1],1000000,tmp_path,{},'runner',{'parent_batch':256,'phase':'inference_verified'},
+        forward_depth_limit=30)
+    assert calls==[1000000] and result['phase']=='admitted_control'
+    assert not result['pipeline_verified'] and not result['search_complete']
+    assert result['adaptive_search']['stop_reason']=='unknown_remaining_work'
+    assert result['environment']['BEAM_STREAM3_RING_SLOTS']=='3'

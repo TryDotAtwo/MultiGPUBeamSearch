@@ -33,15 +33,16 @@ fn same_integer_scheduler_excludes_lost_concurrency_and_propagates_worker_errors
                     "LOCAL_RANK":rank,"estimated_required_device_bytes":beam,"gpu_budget_bytes":10000,
                     "STREAM4_ACTIVE_SORT_SLOTS":if beam > 6041 { 1 } else { 3 },
                     "RING_COUNT":if beam > 4041 { 2 } else { 4 },
-                    "STREAM3_RING_SLOTS":2,"STREAM1_CONCURRENCY":1,
+                    "STREAM3_RING_SLOTS":if beam > 3001 { 1 } else { 2 },
+                    "STREAM1_CONCURRENCY":1,"resident_staging_slots":2,
                     "preferred_sort_slots":3,"preferred_ring_count":4,"preferred_staging_slots":5})
                 })
                 .collect())
         },
     )
     .unwrap();
-    assert_eq!(result.capacity.effective_beam, 4041);
-    assert_eq!(result.capacity.upper_rejected_beam, Some(4042));
+    assert_eq!(result.capacity.effective_beam, 3001);
+    assert_eq!(result.capacity.upper_rejected_beam, Some(3002));
     assert!(result.memory_ceiling.is_none());
     assert_eq!(result.capacity.probes, calls);
     assert!(result.capacity.search_complete);
