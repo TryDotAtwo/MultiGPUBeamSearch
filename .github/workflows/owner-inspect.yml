@@ -1,0 +1,41 @@
+name: Read per-depth counters on completed owner trials
+on:
+  push:
+    branches: [codex/owner-trace-summary]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  metrics:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: '51946375207'
+          name: owner-cube-4
+          github-token: ${{ github.token }}
+          path: ensemble
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: '51946387949'
+          name: owner-hamming-3
+          github-token: ${{ github.token }}
+          path: hamming
+      - name: Summarize accepted-only rank timings
+        run: |
+          python3 - <<'PY'
+          import tarfile, json, re
+          for case in ['ensemble','hamming']:
+              rows=[]
+              with tarfile.open(case+'/remote-evidence.tar.gz','r:gz') as tar:
+                  for member in tar:
+                      m=re.fullmatch('test_results/owner/(frontier|performance)-mode([01])/rank-([01])-stdout.log',member.name)
+                      if not m:continue
+                      print("LOG",case,member.name)
+                      for line in tar.extractfile(member).read().decode(errors='replace').splitlines():
+                          if line.startswith(('depth_done=','runtime_depth_done=','depth_flow_trace ','throughput_probe ')):
+                              if line.startswith("depth_flow_trace ") and "phase=summary" not in line:continue
+                              row={k:float(v) for k,v in re.findall(r'([a-zA-Z_0-9]+)=([0-9.eE+-]+)(?: |$)',line)}
+                              rows.append(dict(condition=case,trial=m[1],mode=int(m[2]),rank=int(m[3]),kind=line.split('=')[0].split()[0],**{k:v for k,v in row.items() if k!='rank'}))
+              print('TRACE',json.dumps(rows,separators=(',',':')))
+          PY
