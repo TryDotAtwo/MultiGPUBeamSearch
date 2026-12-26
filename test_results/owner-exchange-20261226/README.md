@@ -6,7 +6,12 @@ used the [SM86 binary](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/
 built from 050e7662cb378138757eb9bf840f1344ee9e053f. The binary artifact was
 created before a separate runner compile probe failed due to an omitted compiler
 definition. The [corrected compile check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51940501178)
-passed. The dataset records the owner-partition test only. No third-party
+passed. The partition table contains individual CUDA graph comparisons. The layer
+table contains one row per measured full layer and mode. Trial-wide memory
+and wall-time fields repeat on each layer. Use the two JSON reports for
+frontier digests, path checks and traffic at the traced width. See the
+[validation note](../../docs/validation/stable-owner-exchange.md) for
+definitions, timing boundaries and the full comparison. No third-party
 models, input states, machine identifiers or private access details are included.
 
 ## Remote publication

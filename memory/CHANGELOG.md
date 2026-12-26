@@ -1,3 +1,8 @@
+## 2026-12-26 - Paired owner placement results
+
+- On two RTX 3060 GPUs the new layout saved 314 MiB per GPU for the ensemble and 138 MiB for Hamming. Across three matched depths, layer medians changed by −1.04% and +1.97%. Traced ordered frontiers, replay and sent metadata volumes were identical in each pair.
+- Runs 51946375207 and 51946387949 are summarized in docs/validation/stable-owner-exchange.md. The provider reported USD 0.367 and no active campaign leases in 51950077447.
+
 ## 2026-12-26 - Native admission and adaptive owner selection
 
 - Added a manual GitHub Actions publisher for the public measurement tables. Delivery to Hugging Face remains pending without a remote credential with write access.
