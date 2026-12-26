@@ -1,0 +1,25 @@
+name: Trace the working width requirement to its introduction
+on:
+  push:
+    branches: [codex/owner-throughput-rule-history-20261226]
+    paths: [.github/workflows/verify-objective.yml]
+permissions:
+  contents: read
+jobs:
+  history:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Locate the first throughput condition and its documented rationale
+        run: |
+          git log --format="DATE %cs %h %s" --reverse --grep='working.frontier\|working.width\|frontier.*efficien\|near.linear\|maximum beam' -i HEAD | head -n 40
+          for f in integrations/cayleypy_native/multigpubeamsearch/working_capacity.py rust/beam-runtime/src/working_capacity.rs ARCHITECTURE_NEED.md memory/PROMPTS.md; do
+            echo "SCOPE $f"
+            git log --max-count=45 --since='2026-09-01' --format="DATE %cs %H %s" -G '(0[.]80?([^[:digit:]]|$)|80 ?%|[48]0?[.]0? ?[*/] ?[15]0?|near.linear|retention.*[>]=|working[_ -]width|working[_ -]frontier|рабоч[а-яё]+ ширин|линейн.*скорост)' --unified=0 -p HEAD -- "$f" |
+              grep -Ei '^DATE |^\+[^+].*(0[.]80?([^0-9]|$)|80 ?%|near.linear|retention.*[>]=|working[_ -]width|working[_ -]frontier|рабоч.{0,10} ширин|линейн.*скорост)' | cut -c1-455 | head -110 || true
+          done
+          git grep -nEi '80 ?%|retention|([.]8|0[.]80?)[^0-9].*(smaller|reference)|maximum_objective' -- integrations/cayleypy_native/multigpubeamsearch integrations/cayleypy_native/tests rust/beam-runtime/src rust/beam-core/src | grep -Ei 'working|frontier|retention|maximum_objective' | sed 's/^/CONSUMER /'
