@@ -1,0 +1,68 @@
+name: Owner cube 2x3060 trial 1
+on:
+  push:
+    branches: [codex/owners-cube-20261226-1]
+    paths: [.github/workflows/test-owners-cube-1.yml]
+permissions:
+  actions: read
+  contents: read
+env:
+  BUDGET_USD: '2'
+  MAX_HOURLY_USD: '0.30'
+  LEASE_MINUTES: '70'
+  BENCH: cube
+  BEAM_WIDTH: '262144'
+  DEPTH: '10'
+  SEARCH_TIMEOUT_SECONDS: '1000'
+  FRONTIER_CUDA_ARTIFACT_ID: '17908382805'
+  SOURCE_SHA: ${{ github.sha }}
+jobs:
+  acceptance:
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'ffe6cd77cdd1a983c0c9930bd71e30fed4db1bf7'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run A/B on one dual RTX 3060
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u tools/owner_vast.py
+      - name: Verify release
+        if: always()
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/owner_vast.py --cleanup
+      - name: Trial summary
+        if: always()
+        working-directory: ${{ runner.temp }}/owner
+        run: |
+          cat lease.json || true
+          mark="$(openssl rand -hex 20)"
+          echo "::stop-commands::$mark"
+          tail -100 remote.log || true
+          if [ -s report.json ] && [ "$BENCH" = cube ]; then head -c 22000 report.json; fi
+          echo
+          echo "::$mark::"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: owner-cube-1
+          path: ${{ runner.temp }}/owner
+          retention-days: 30
+          if-no-files-found: error
+  watchdog:
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'ffe6cd77cdd1a983c0c9930bd71e30fed4db1bf7'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Independently enforce the lease timeout
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u tools/owner_vast.py --watch
