@@ -31,8 +31,8 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
         round_index=len(history)
         beam=capacity['effective_beam']
         state=(beam,previous['parent_batch'],previous['reserve_bytes'])
-        if state in visited:
-            raise RuntimeError('maximum inference/admission cycle at the same width and reserve')
+        if type(beam) is not int or beam<=0 or state in visited:
+            raise RuntimeError('maximum inference/admission did not converge to a positive stable width')
         visited.add(state)
         calibration=tune(beam,round_index)
         if calibration.get('signature',{}).get('requested_beam_width')!=beam:

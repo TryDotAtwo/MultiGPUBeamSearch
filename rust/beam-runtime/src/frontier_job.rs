@@ -89,7 +89,9 @@ pub fn validate(request: &Request) -> Result<()> {
             && !execution.grow)
         || (matches!(request.beam_width, BeamWidth::Exact(0)))
     {
-        return Err(Error::Message("invalid frontier calibration contract or unsupported full trial".into()));
+        return Err(Error::Message(
+            "invalid frontier calibration contract or unsupported full trial".into(),
+        ));
     }
     Ok(())
 }

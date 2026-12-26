@@ -77,9 +77,13 @@ pub fn discover(
         let reason = match admit(k, &env) {
             Ok(plans) => {
                 if plans.len() != config.world as usize
-                    || plans.iter().any(|r| r["GLOBAL_BEAM_WIDTH_EFFECTIVE"].as_u64() != Some(k))
+                    || plans
+                        .iter()
+                        .any(|r| r["GLOBAL_BEAM_WIDTH_EFFECTIVE"].as_u64() != Some(k))
                 {
-                    return Err(Error::Message("ordinary admission changed rank count or K".into()));
+                    return Err(Error::Message(
+                        "ordinary admission changed rank count or K".into(),
+                    ));
                 }
                 if parallel_plan(&plans)? {
                     winner = Some(plans);

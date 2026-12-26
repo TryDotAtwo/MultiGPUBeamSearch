@@ -22,12 +22,87 @@ def context(devices, plans, inference):
 
 
 def native_bounds(environment):
-    # These defaults are the automatic ranges in cuda/runtime_config.cpp.
-    # A shard proposal also lowers the lane count to at most its shard count.
-    return dict(min_shards=int(environment.get("BEAM_MIN_SHARD_COUNT", 1)),
-                max_shards=int(environment.get("BEAM_MAX_SHARD_COUNT", 128)),
-                min_slots=int(environment.get("BEAM_MIN_STREAM3_RING_SLOTS", 1)),
-                max_slots=int(environment.get("BEAM_MAX_STREAM3_RING_SLOTS", 8)))
+    """Keep explicit limits. The native cold-start menu is not an ABI."""
+    pairs = (("min_shards", "BEAM_MIN_SHARD_COUNT"),
+             ("max_shards", "BEAM_MAX_SHARD_COUNT"),
+             ("min_slots", "BEAM_MIN_STREAM3_RING_SLOTS"),
+             ("max_slots", "BEAM_MAX_STREAM3_RING_SLOTS"))
+    limits = {k:int(environment[v]) for k,v in pairs if v in environment}
+    limits["min_slots"] = max(limits.get("min_slots",1),
+                              int(environment.get("BEAM_STREAM1_CONCURRENCY",1)))
+    if min(limits.values()) < 1:
+        raise ValueError("positive native search bounds required")
+    return limits
+
+
+def resource_domain(shape, context, frozen):
+    """Necessary storage and integer limits for the cheapest legal transaction.
+
+    Two metadata banks and two uint32 histograms per bank coexist with
+    the frontier. Signed CUB counts cover both banks. The next proposals
+    still pay the tighter shape-dependent lower bound and native admission.
+    """
+    limits = context.get("native_bounds", {})
+    lo_s, lo_t = limits.get("min_shards",1), limits.get("min_slots",1)
+    free = max(0,context['budget_bytes']-ceil_div(shape.requested_beam,shape.gpus)*shape.state_bytes)
+    q = frozen*shape.moves
+    recv = shape.receive_ppm or (1_000_000 if shape.stream5_shared_slot else 2_000_000)
+    def reserve(q):
+        return q + (max(q,ceil_div(q*recv,1_000_000)) if shape.gpus>1 else 0)
+    bins = 300*1024+1  # SCORE_MAX_KEY+1 in src/config.hpp
+    hist = 2*2*4*bins
+    banks = 2*32
+    per_shard = hist + banks * round_up(shape.alignment+reserve(q*lo_t), shape.alignment)
+    max_s = min((2**32-1)//2, free//per_shard)
+    # One resident score/hash ring and a pending 32-byte record per
+    # candidate, plus both bank reserves. Rounding can only add storage.
+    reserve_per_slot = q + (max(q,q*recv//1_000_000) if shape.gpus>1 else 0)
+    per_slot = (4+16+32)*q + banks*lo_s*reserve_per_slot
+    cub = (2**31-1)//2
+    max_t = min((2**31-1)//q, max(0,cub-shape.alignment)//reserve_per_slot, free//per_slot)
+    return (lo_s,min(max_s,limits.get('max_shards',max_s)),
+            lo_t,min(max_t,limits.get('max_slots',max_t)))
+
+
+def staging_transitions(jobs, first, last):
+    """Endpoints of every interval with a distinct ceil(jobs / slots).
+
+    These seed a search, not a dominance claim about unmeasured interiors.
+    """
+    while first <= last:
+        n = ceil_div(jobs,first)
+        end = min(last,(jobs-1)//(n-1)) if n>1 else last
+        yield first
+        if end != first:
+            yield end
+        first = end+1
+
+
+def coupled_profiles(shape, baseline, ctx, shards, stages, ring_limit):
+    """Co-vary lanes and flush with the shard working set at fixed inference."""
+    budget = ctx["budget_bytes"]
+    for s in shards:
+        for t in stages:
+            try:
+                g = geometry(shape,s,t,1,physical_ring_limit=ring_limit)
+            except ValueError:
+                continue
+            if g['named_memory_lower_bound_bytes']>budget:
+                continue
+            # For fixed shard/staging geometry all sort slots have the same
+            # named scratch size. Other live phases already passed above.
+            available = budget-sum(g[k] for k in (
+                "current_frontier_bytes","frontier_map_bytes","survivor_bytes",
+                "histogram_bytes","local_pending_bytes","ring_network_bytes"))
+            lanes = min(s,available//g['sort_named_bytes'])
+            if not lanes:
+                continue
+            # One entire resident slab amortizes a merge with the current
+            # survivors. A smaller service-sized trigger is proposed separately.
+            flush = g["physical_shard_capacity"]
+            yield (f"joint-{s}-{t}-{lanes}",dict(baseline,BEAM_SHARD_COUNT=str(s),
+                BEAM_STREAM3_RING_SLOTS=str(t),BEAM_STREAM4_ACTIVE_SORT_SLOTS=str(lanes),
+                BEAM_STREAM4_BATCH_CANDIDATES=str(flush)))
 
 
 def key(env):
@@ -49,13 +124,7 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
     # Scalar MLP's environment uses child rows; native geometry uses parents.
     row_factor=context.get('outer_rows_per_parent',1)
     local=ceil_div(shape.requested_beam,shape.gpus)
-    # These are the native automatic domain defaults. Preserve explicit
-    # bounds and include all distinct shard, staging and concurrency choices.
-    limits=context.get('native_bounds',{})
-    min_shards=limits.get('min_shards',1)
-    max_shards=limits.get('max_shards',128)
-    min_slots=limits.get('min_slots',1)
-    max_slots=limits.get('max_slots',8)
+    min_shards,max_shards,min_slots,max_slots=resource_domain(shape,context,frozen)
     max_lanes=shards
     pool=[]
     def add(label, **updates):
@@ -74,7 +143,16 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
             add('service-batch',BEAM_STREAM4_BATCH_CANDIDATES=service['BEAM_STREAM4_BATCH_CANDIDATES'])
         shard_values=range(min_shards,max_shards+1)
         sort_values=range(1,max_lanes+1)
-        stages=range(min_slots,max_slots+1)
+        stages=staging_transitions(ceil_div(local,outer//row_factor),min_slots,max_slots)
+        # Joint proposals include the measured service demand and the
+        # cheapest legal staging. A frozen flush can otherwise prune a
+        # feasible change in both shard count and lane count.
+        joint_stages={staging,min_slots}
+        if service:
+            joint_stages.add(int(service['BEAM_STREAM3_RING_SLOTS']))
+        joint_stages=sorted(t for t in joint_stages if min_slots<=t<=max_slots)
+        pool.extend(coupled_profiles(replace(shape,native_b_micro=outer//row_factor),
+                                     baseline,context,shard_values,joint_stages,ring_limit))
         # Cover the scale of legal flushes in aligned powers of two plus
         # the last partial wave, one batch per SM and the L2 metadata fit.
         per_shard=ceil_div(local*shape.moves,shards)
@@ -97,7 +175,12 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
         if 0<value<2**32:add('batch-'+str(value),BEAM_STREAM4_BATCH_CANDIDATES=value)
     for value in sorted(outers):
         if quantum<=value<=local*row_factor and value<2**32:
+            if not context.get("outer_may_group_forwards",True):
+                continue
             add('outer-'+str(value),BEAM_B_MICRO=value)
+            grouped=ceil_div(outer*staging,value)
+            if min_slots<=grouped<=max_slots:
+                add('transaction-'+str(value),BEAM_B_MICRO=value,BEAM_STREAM3_RING_SLOTS=grouped)
     used=set(seen)|{key(baseline)};accepted=[];rejected=[]
     for name,env in pool:
         fingerprint=key(env)
@@ -115,7 +198,9 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
             rejected.append(dict(name=name,reason=str(error)));continue
         assert env['BEAM_ENSEMBLE_INFERENCE_MICRO']==str(frozen)
         accepted.append((name,env))
-    return accepted,dict(domain=dict(max_shards=max_shards,max_sort_lanes=max_lanes,
+    return accepted,dict(domain=dict(min_shards=min_shards,max_shards=max_shards,
+        min_slots=min_slots,max_slots=max_slots,max_sort_lanes=max(shards,max_shards),
+        scope='joint seeds and integer job transitions, no global optimality claim',
         budget_bytes=budget,local_parents=local,sm_count=sms,l2_bytes=l2),
         generated=len(pool),duplicates=len(pool)-len(accepted)-len(rejected),
         pruned=rejected,truncated=False)

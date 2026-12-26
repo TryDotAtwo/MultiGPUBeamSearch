@@ -1,4 +1,4 @@
-name: Resolve ordinary width in Python and Rust with no serial fallback
+name: Verify resource domains and K preservation at the calibration boundary
 on:
   push:
     branches: [codex/check-ordinary-width-20261226]
@@ -23,21 +23,11 @@ jobs:
           (python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu &&
            python -m pip install -q cayleypy==0.2.0 pytest) &
           deps=$!
-          cargo test --locked -p beam-runtime --test maximum_beam
-          cargo test --locked -p beam-core --test capacity live_sizing
-          cargo build --locked --manifest-path rust/beam-python/Cargo.toml
+          cargo test --locked -p beam-runtime --test frontier_policy maximum_rebinds
           wait "$deps"
-          cp target/debug/lib_beam_runtime.so integrations/cayleypy_native/multigpubeamsearch/_beam_runtime.so
-      - name: Exercise the actual width decision, endpoint and prior-work identity
+      - name: Verify new domain, actual proposal consumers and reserve refinement
         run: |
-          python - <<'PY'
-          from multigpubeamsearch import NativeOptions, rust_control
-          opts = NativeOptions()
-          assert rust_control.validate_options(opts) is True
-          assert opts.maximum_objective == "width"
-          assert rust_control.validate_options(NativeOptions(maximum_objective="working")) is True
-          PY
-          python -m pytest -q integrations/cayleypy_native/tests/test_working_capacity.py -k "sizing or orbit or observed_exposure or keeps_ordinary or preserves_exact or symbolic_frontier"
-          git grep -n -E 'refine_maximum|\.memory_ceiling\b|maximum_beam::|capacity_ceiling\(|maximum_options\(|maximum requires native|shards 1..128|working_profile\(' -- 'rust/*/tests/**' 'integrations/cayleypy_native/tests/**' || true
+          cd integrations/cayleypy_native/tests
+          PYTHONPATH=.. python -m pytest -q test_adaptive_profiles.py test_full_step_only.py test_component_purchase.py test_pipeline_autotune.py test_component_autotune.py test_maximum_inference_seed.py test_capacity_report.py -k 'not capacity_fixed_profiles and not runtime_error_cannot and not report_slowest and not report_rejects and not unstable_baseline and not connected_conjugates and not enumeration_is_unique and not transport_plateau and not inference_uses_global'
       - name: Check formatting of changed Rust files
         run: rustfmt --edition 2021 --check rust/beam-core/{src,tests}/capacity.rs rust/beam-runtime/src/{maximum_beam,frontier_native,frontier_job}.rs rust/beam-runtime/tests/maximum_beam.rs

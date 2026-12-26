@@ -84,6 +84,9 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         adaptive_context=adaptive.context(devices,initial_plans,inference)
         adaptive_context["outer_rows_per_parent"]=(contract.move_count if native_single and model.manifest["output_dim"]==1 else 1)
         adaptive_context['native_bounds'] = adaptive.native_bounds(environment)
+        # An MLP launch uses the outer parent count itself. Changing it
+        # changes the admitted kernel and invalidates its measured projection.
+        adaptive_context['outer_may_group_forwards'] = not native_single
         selector=None
         if forward_depth_limit is not None:
             from .bayesian_selector import FullStepSelector, POLICY
@@ -189,6 +192,14 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         def candidate_factory(rows,plan,service):
             from .component_autotune import service_envelope
             from .profile_heuristics import narrow
+            if selector is None or not selector.expected:
+                # Without a priced horizon no optional probe can be bought.
+                # Avoid enumerating or caching a fictitious completed search.
+                reason=('unknown_forward_depth' if selector is None else
+                        'unknown_remaining_work' if selector.expected is None else 'no_exposed_full_steps')
+                search_trace["component_purchase"] = {"stop_reason": reason}
+                search_trace["stop_reason"] = reason
+                return []
             proposed,trace=adaptive.proposals(shape,baseline,adaptive_context,
                 service=service,ring_limit=ring_pool_limit(environment))
             pressure=service_envelope(rows,plan,moves=contract.move_count,
@@ -197,9 +208,6 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             search_trace['heuristic']=heuristic
             search_trace['coarse']=trace
             choices=[('coarse-'+name,env) for name,env in proposed]
-            if selector is None:
-                search_trace["component_purchase"] = {"stop_reason": "unknown_forward_depth"}
-                return []
             pending.extend(choices)
             return []  # Launch each optional probe only after its acquisition decision.
         component_started=time.monotonic()
@@ -223,6 +231,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             purchase=ComponentPurchase(shape,inference,selector,actual,optional_deadline,component_wall,
                 row_factor=adaptive_context["outer_rows_per_parent"], ring_limit=ring_pool_limit(environment))
             purchase.trace["admission_startup_seconds"] = admission_wall + getattr(session, "startup_seconds", 0.)
+            if search_trace.get("stop_reason"):
+                purchase.trace["stop_reason"]=search_trace["stop_reason"]
             search_trace["component_purchase"]=purchase.trace
             search_trace["selector"]=selector.trace
             if not options.calibration_full_frontier and pending:

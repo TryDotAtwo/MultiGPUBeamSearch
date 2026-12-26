@@ -50,8 +50,9 @@ def service_geometry(rows,plan,*,moves,inference):
     release=max(max(r['stream3_seconds'])+(
         max(r['transport'][-1]['seconds']) if r['transport'] else 0) for r in rows)
     producer=inference['parent_batch']*world*median
-    # The automatic native search domain has eight staging slots by default.
-    ring=min(8,staging_from_release_latency(release,producer))
+    # Estimate the full release window. The physical domain and the
+    # native planner decide whether this candidate can be admitted.
+    ring=staging_from_release_latency(release,producer)
     return {'BEAM_STREAM4_BATCH_CANDIDATES':str(trigger),'BEAM_STREAM3_RING_SLOTS':str(ring)}
 
 

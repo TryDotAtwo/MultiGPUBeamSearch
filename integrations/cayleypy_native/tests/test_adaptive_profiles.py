@@ -53,3 +53,22 @@ def test_scalar_row_budget_does_not_inflate_geometry():
     scalar,_=proposals(shape,scalar_env,scalar_ctx,ring_limit=16)
     normalized=[(n,dict(e,BEAM_B_MICRO=str(int(e['BEAM_B_MICRO'])//shape.moves))) for n,e in scalar]
     assert {key(e) for _,e in normalized}=={key(e) for _,e in base}
+
+
+def test_memory_limits_and_joint_profiles_replace_legacy_menu():
+    from multigpubeamsearch.adaptive_profiles import native_bounds
+    shape,base,ctx=fixture()
+    ctx['native_bounds']=native_bounds({})
+    rows,trace=proposals(shape,base,ctx,ring_limit=16)
+    assert trace['domain']['max_shards']>128
+    assert any(int(e["BEAM_SHARD_COUNT"])>128 and int(e["BEAM_STREAM4_ACTIVE_SORT_SLOTS"])>1
+               and e["BEAM_STREAM4_BATCH_CANDIDATES"]!=base["BEAM_STREAM4_BATCH_CANDIDATES"]
+               for _,e in rows)
+    assert any(int(e["BEAM_STREAM3_RING_SLOTS"])>8 for _,e in rows)
+    ctx['outer_may_group_forwards']=False
+    ctx['native_bounds']=native_bounds(dict(BEAM_MAX_SHARD_COUNT="15",
+        BEAM_MAX_STREAM3_RING_SLOTS="9",BEAM_STREAM1_CONCURRENCY="3"))
+    limited,_=proposals(shape,base,ctx,ring_limit=16)
+    assert limited and all(3<=int(e["BEAM_STREAM3_RING_SLOTS"])<=9
+        and int(e["BEAM_SHARD_COUNT"])<=15 and e['BEAM_B_MICRO']==base['BEAM_B_MICRO']
+        for _,e in limited)
