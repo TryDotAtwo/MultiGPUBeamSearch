@@ -79,6 +79,8 @@ void check_cub(cudaError_t status, const char* op) {
     }
 }
 
+constexpr unsigned stream3_mark_threads = 256;  // shared reduction tree, both launch sites
+
 __global__ void stream3_mark_counts_kernel(
     const std::uint32_t* score_ring,
     const std::uint32_t* count,
@@ -89,7 +91,7 @@ __global__ void stream3_mark_counts_kernel(
     std::uint32_t current_threshold_value,
     std::uint32_t b_micro,
     std::uint32_t stream3_batch_candidates) {
-    __shared__ std::uint32_t flags[256];
+    __shared__ std::uint32_t flags[stream3_mark_threads];
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t i = blockIdx.x * blockDim.x + tid;
     const std::uint32_t candidates_per_slot = b_micro * static_cast<std::uint32_t>(MOVE_COUNT);
@@ -1254,6 +1256,18 @@ __global__ void stream3_build_ready_shard_queue_kernel(
 
 } // namespace
 
+std::uint64_t stream3_mark_resident_candidates() {
+    int device = 0, sms = 0, blocks = 0;
+    check_cub(cudaGetDevice(&device), "get Stream3 device");
+    check_cub(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device),
+              "get Stream3 SM count");
+    check_cub(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                  &blocks, stream3_mark_counts_kernel, stream3_mark_threads, 0),
+              "get occupancy of compiled Stream3 threshold kernel");
+    if (blocks <= 0 || sms <= 0) throw std::runtime_error("no resident Stream3 mark blocks");
+    return static_cast<std::uint64_t>(sms) * blocks * stream3_mark_threads;
+}
+
 void stream3_pack_threshold_cuda(
     const std::uint32_t* score_ring,
     const Hash128* hash_ring,
@@ -1282,7 +1296,7 @@ void stream3_pack_threshold_cuda(
     if (cub_temp_storage == nullptr || cub_temp_storage_bytes == 0) {
         throw std::invalid_argument("stream3 CUB fixed temp storage is required");
     }
-    const std::uint32_t block_size = 256;
+    const std::uint32_t block_size = stream3_mark_threads;
     const std::uint32_t block_count = (stream3_batch_candidates + block_size - 1U) / block_size;
     const dim3 block(block_size);
     const dim3 grid(block_count);
@@ -1408,7 +1422,7 @@ void stream3_pack_threshold_device_threshold_cuda(
     if (cub_temp_storage == nullptr || cub_temp_storage_bytes == 0) {
         throw std::invalid_argument("stream3 CUB fixed temp storage is required");
     }
-    const std::uint32_t block_size = 256;
+    const std::uint32_t block_size = stream3_mark_threads;
     const std::uint32_t block_count = (stream3_batch_candidates + block_size - 1U) / block_size;
     const dim3 block(block_size);
     const dim3 grid(block_count);

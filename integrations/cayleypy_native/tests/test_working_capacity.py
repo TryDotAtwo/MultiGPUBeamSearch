@@ -306,10 +306,11 @@ def test_sizing_rejects_queue_and_lane_cuts_without_pinning_a_geometry():
                 SHARD_COUNT=5, BEAM_WIDTH_ALIGNMENT=160, STREAM4_BATCH_ALIGNMENT=16,
                 STREAM4_ACTIVE_SORT_SLOTS=2 if k>63 else 3, preferred_sort_slots=3,
                 preferred_ring_count=7, RING_COUNT=6 if k>43 else 7,
-                STREAM3_RING_SLOTS=3, STREAM1_CONCURRENCY=2, preferred_staging_slots=5,
+                STREAM3_RING_SLOTS=2 if k>37 else 3, STREAM1_CONCURRENCY=2,
+                preferred_staging_slots=5, resident_staging_slots=3,
                 estimated_required_device_bytes=k, gpu_budget_bytes=81) for r in range(2)]
     cap=size_regular(200,admit=admit,deadline=float('inf'))
-    assert cap['effective_beam']==43 and cap['upper_rejected_beam']==44
+    assert cap['effective_beam']==37 and cap['upper_rejected_beam']==38
     assert cap['search_complete'] and not cap['global_optimum_proven']
     record_width_observation(cap,[])
     assert not cap['full_step_verified'] and cap['observed_full_layers']==0

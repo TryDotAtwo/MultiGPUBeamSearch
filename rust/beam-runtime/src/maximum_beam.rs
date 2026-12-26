@@ -39,10 +39,10 @@ fn parallel_plan(plans: &[Value]) -> Result<bool> {
         let rings = field("RING_COUNT")?;
         let staging = field("STREAM3_RING_SLOTS")?;
         let lanes = field("STREAM1_CONCURRENCY")?;
-        field("preferred_staging_slots")?;
+        let wave = field("resident_staging_slots")?;
         matches &= sort >= field("preferred_sort_slots")?
             && rings >= field("preferred_ring_count")?
-            && staging >= lanes;
+            && staging >= lanes.max(wave);
     }
     Ok(matches)
 }

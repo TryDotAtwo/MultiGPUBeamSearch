@@ -200,7 +200,6 @@ pub fn read_components(
     }))
 }
 
-
 const PUBLIC_PROFILE_ENV_KEYS: &[&str] = &[
     "BEAM_B_MICRO",
     "BEAM_STREAM3_RING_SLOTS",
@@ -344,7 +343,9 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
     let Some(environment) = environment_value.as_object() else {
         return false;
     };
-    if environment.keys().any(|key| !PUBLIC_PROFILE_ENV_KEYS.contains(&key.as_str()))
+    if environment
+        .keys()
+        .any(|key| !PUBLIC_PROFILE_ENV_KEYS.contains(&key.as_str()))
         || environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO")
             != Some(&Value::String(micro.to_string()))
     {
@@ -359,7 +360,7 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
             return true;
         }
         match value.parse::<u128>() {
-            Ok(value) => value == 0 || value > (1_u128 << 40),
+            Ok(value) => value == 0 || value > u32::MAX as u128,
             Err(_) => true,
         }
     }) {
@@ -418,8 +419,7 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
         ranks[rank] = true;
         if row.get("correctness_passed") != Some(&Value::Bool(true))
             || row.get("full_step_verified") != Some(&Value::Bool(false))
-            || row.get("shard_capacity")
-                != plans[rank].get("SHARD_CAPACITY_CANDIDATES")
+            || row.get("shard_capacity") != plans[rank].get("SHARD_CAPACITY_CANDIDATES")
         {
             return false;
         }
@@ -427,7 +427,11 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
             let Some(samples) = row.get(key).and_then(Value::as_array) else {
                 return false;
             };
-            if samples.len() < 5 || samples.iter().any(|sample| !public_positive_seconds(sample)) {
+            if samples.len() < 5
+                || samples
+                    .iter()
+                    .any(|sample| !public_positive_seconds(sample))
+            {
                 return false;
             }
         }
@@ -443,7 +447,9 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
             };
             if items == 0
                 || samples.len() < 5
-                || samples.iter().any(|sample| !public_positive_seconds(sample))
+                || samples
+                    .iter()
+                    .any(|sample| !public_positive_seconds(sample))
             {
                 return false;
             }

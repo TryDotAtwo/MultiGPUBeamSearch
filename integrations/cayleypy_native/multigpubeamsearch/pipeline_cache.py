@@ -69,7 +69,7 @@ def _valid_receipt_python(data,identity):
         env=data['environment'];micro=identity['parent_batch'];world=identity['signature']['world_size']
         if set(env)-KEYS or env.get('BEAM_ENSEMBLE_INFERENCE_MICRO')!=str(micro):return False
         if any(type(v) is not str or not v.isascii() or not v.isdecimal()
-               or not 0<int(v)<=2**40 for v in env.values()):return False
+               or not 0<int(v)<2**32 for v in env.values()):return False
         chosen=[r for r in data['tested'] if r['name']==data['selection']]
         if len(chosen)!=1 or chosen[0]['environment']!=env:return False
         plans=chosen[0]['plans'];validate_rank_plans(plans)
@@ -92,7 +92,9 @@ def _valid_receipt_python(data,identity):
             if data.get('measurement_scope')!='full_requested_frontier' or data.get('full_grid_complete') is not True:return False
             samples=[Measurement(**r) for r in data['full_comparison_measurements']]
             names={r['name'] for r in data['tested'] if 'plans' in r and 'environment' in r}
-            if identity.get('policy') in {'hardware-coarse-fine-v1','service-guided-shortlist-v2','work-priced-components-v3'}:
+            from .profile_heuristics import POLICY
+            if identity.get('policy') in {POLICY,'hardware-coarse-fine-v1','service-guided-shortlist-v2',
+                                         'work-priced-components-v3'}:
                 search=data['adaptive_search']
                 if search['context']!=identity['adaptive_context']:return False
                 if search['stop_reason'] not in {'round_limit','no_new_admissible_neighbors','no_statistically_separated_gain'}:return False
