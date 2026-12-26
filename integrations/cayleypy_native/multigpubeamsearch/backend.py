@@ -189,10 +189,11 @@ def prepare_runtime(contract, model, options, run_dir, devices, *,
         raise NativeUnavailable("this native FP16 MLP backend uses SM75+ TensorOp kernels; older GPU executors need a separate adapter")
     executor = options.inference_backend
     if executor == "auto":
-        # One runner implementation per job. A mixed T4/newer set uses
-        # LibTorch on all ranks; never send a T4 to the newer-only route.
-        older_ensemble = model.backend == "ensemble" and any(sm < 80 for sm in architectures)
-        executor = "libtorch" if older_ensemble or any("T4" in torch.cuda.get_device_name(d).split() for d in devices) else "cutlass"
+        # One executor for every rank. The common automatic CUTLASS path
+        # includes SM80 ensemble kernels. Keep pre-SM80 cohorts on the
+        # portable route, even when a runtime rewrites the product name.
+        # Explicit SM75 FP16 MLP CUTLASS remains available.
+        executor = "libtorch" if any(sm < 80 for sm in architectures) else "cutlass"
     if model.backend == "ensemble" and executor == "cutlass" and any(sm < 80 for sm in architectures):
         raise NativeUnavailable("ensemble CUTLASS requires SM80+ on every selected GPU")
     options = replace(options, inference_backend=executor)

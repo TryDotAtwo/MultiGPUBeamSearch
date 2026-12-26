@@ -44,6 +44,10 @@ fn fixture_state_budget_does_not_silently_cap_symbolic_maximum() {
             "gpu_memory_bytes":[1073741824]}
     }))
     .unwrap();
+    request.inference.options.calibration_max_batch = 65_536;
+    request.inference.signature["world_size"] = json!(128);
+    assert_eq!(request.initial_inference_width().unwrap(), 128 * 65_536);
+    request.inference.signature["world_size"] = json!(1);
     assert!(request.capacity_ceiling().unwrap().upper_bound > 8192);
     request.execution.frontier_ceiling = Some(8192);
     assert_eq!(request.capacity_ceiling().unwrap().upper_bound, 8192);
@@ -192,7 +196,7 @@ fn full(beam: u64, seconds: f64) -> Value {
         })
         .collect();
     json!({"phase":"pipeline_measured","pipeline_verified":true,"measurement_scope":"full_requested_frontier",
-        "requested_beam_effective":beam,"selection":"baseline","environment":{"BEAM_ENSEMBLE_INFERENCE_MICRO":"8"},
+        "requested_beam_effective":beam,"selection":"baseline","cache_hit":false,"environment":{"BEAM_ENSEMBLE_INFERENCE_MICRO":"8"},
         "estimate":beam_core::calibration::estimate("baseline", &rows).unwrap(),"measurements":rows})
 }
 #[test]
@@ -219,4 +223,23 @@ fn working_width_requires_measured_same_profile_and_saturated_reference() {
     let mut forged = full(4096, 1.);
     forged["estimate"]["median"] = json!(0.00001);
     assert!(working_capacity::require_full_step(4096, 2, &forged).is_err());
+}
+
+#[test]
+fn the_working_floor_includes_equality_and_requires_a_fresh_reference() {
+    let selected =
+        working_capacity::choose(64, full(64, 0.0125), 8, 2, |width, _| Ok(full(width, 0.01)))
+            .unwrap();
+    assert_eq!(selected.beam, 64);
+    let row = &selected.comparisons[0];
+    assert_eq!(row["reference_beam"], 32);
+    assert_eq!(row["full_step_time_ratio"], 2.5);
+    assert_eq!(row["quality_measured"], false);
+    assert_eq!(row["decision_sensitive_to_timing"], false);
+    assert!(working_capacity::choose(64, full(64, 0.0125), 8, 2, |width, _| {
+        let mut reference = full(width, 0.01);
+        reference["cache_hit"] = json!(true);
+        Ok(reference)
+    })
+    .is_err());
 }

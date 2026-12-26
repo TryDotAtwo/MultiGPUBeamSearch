@@ -68,11 +68,16 @@ impl<'a> Owner<'a> {
         fs::create_dir(&path)?;
         Ok(path)
     }
-    pub fn inference(&self, beam: u64, bootstrap: bool, name: &str) -> Result<Value> {
+    pub fn inference(&self, beam: u64, name: &str) -> Result<Value> {
         let mut request = self.request.inference.clone();
         request.run_dir = self.directory(name)?;
+        // A memory-only bootstrap stops at the first small admissible batch.
+        // Symbolic maximum reserves the fastest verified inference cohort.
+        if request.beam_width != beam {
+            request.shared_profile = None;
+        }
         request.beam_width = beam;
-        request.capacity_bootstrap = bootstrap;
+        request.capacity_bootstrap = false;
         request.options.calibration_seconds = request
             .options
             .calibration_seconds
