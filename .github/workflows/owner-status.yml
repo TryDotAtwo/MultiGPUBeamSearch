@@ -1,0 +1,26 @@
+name: Owner trial phase3
+on:
+  push:
+    branches: [codex/owner-guest-phase3]
+permissions:
+  contents: read
+jobs:
+  status:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        owned: ["51946375207","51946387949"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect remote trial
+        env:
+          EXPECTED: ${{ matrix.owned }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          marker="$(openssl rand -hex 20)"
+          echo "::stop-commands::$marker"
+          python3 -u tools/owner_status.py
+          echo "::$marker::"
