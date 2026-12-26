@@ -52,7 +52,11 @@ def test_refinement_adds_non_power_neighbors_and_respects_cap():
     assert module.refinement_batches(1,1,{1})==[]
 
 
-def test_real_tuning_control_selects_refined_batch_with_all_rank_evidence(tmp_path,monkeypatch):
+@pytest.mark.parametrize("scenario", ["ordinary", "fast_after_rejection", "slow_after_rejection", "none_valid"])
+def test_real_tuning_control_selects_refined_batch_with_all_rank_evidence(tmp_path,monkeypatch,scenario):
+    # Both clocks cross the former split before a first valid measurement.
+    clock = SimpleNamespace(now=0.)
+    monkeypatch.setattr(module,'time',SimpleNamespace(monotonic=lambda:clock.now))
     helper=tmp_path/'stream1_ensemble_benchmark';helper.write_bytes(b'fake helper')
     runtime=SimpleNamespace(runner=tmp_path/'runner',build_metadata={
         'calibration_binary_name':helper.name,'calibration_binary_sha256':module.file_sha256(helper)})
@@ -69,13 +73,19 @@ def test_real_tuning_control_selects_refined_batch_with_all_rank_evidence(tmp_pa
         def __exit__(self,*args):pass
         def receipt(self):
             sample=[{'index':0,'uuid':'GPU-a','throttled':False},{'index':1,'uuid':'GPU-b','throttled':False}]
-            return {'throttled':False,'errors':[],'samples':[sample,sample]}
+            if scenario == "none_valid" or (scenario != "ordinary" and measured[-1][0] == 256):
+                sample[0]['throttled']=True
+            return {'throttled':sample[0]['throttled'],'errors':[],'samples':[sample,sample]}
     monkeypatch.setattr(module,'CalibrationTelemetry',Telemetry)
     measured=[]
     class Process:
         def __init__(self,command,stdout,**kwargs):
             batch,parents,rank=map(int,command[2:]);measured.append((batch,rank))
             seconds=1. if batch==384 else 2. if batch==512 else 4.
+            if scenario != "ordinary":
+                seconds /= 16
+                if rank==1:
+                    clock.now += 86 if batch==256 else 3 if scenario=="fast_after_rejection" else 8
             stdout.write((json.dumps(dict(batch=batch,parents=parents,device=rank,
                 seconds=[seconds]*7,correctness_passed=True,numeric_error=0,
                 torch_reserved_peak_bytes=1234))+'\n').encode())
@@ -83,7 +93,25 @@ def test_real_tuning_control_selects_refined_batch_with_all_rank_evidence(tmp_pa
         def wait(self,timeout):return 0
         def poll(self):return 0
     monkeypatch.setattr(module.subprocess,'Popen',Process)
-    result=module.tune_inference(graph,model,runtime,options,[0,1],8192,tmp_path,{})
+    def run():
+        return module.tune_inference(graph,model,runtime,options,[0,1],8192,tmp_path,{})
+    if scenario=="none_valid":
+        with pytest.raises(module.NativeBackendError, match='no stable complete'):
+            run()
+        assert not list(options.cache_dir.glob("profiles/*.json"))
+        return
+    result=run()
+    if scenario != "ordinary":
+        calls=[batch for batch,rank in measured if rank==0]
+        assert calls[:2]==[256,1024] and result["parent_batch"]!=256
+        assert "telemetry" in result["rejected"]["256"]
+        assert module.valid_cached_profile(result,result["signature"],1024)
+        if scenario=="slow_after_rejection":
+            assert calls[2] in result["refinement_candidates"]
+        else:
+            assert calls[2]==result["coarse_candidates"][2]
+        assert len(set(calls))==len(calls)
+        return
     assert result['parent_batch']==384
     assert 384 not in result['coarse_candidates'] and 384 in result['refinement_candidates']
     assert {rank for batch,rank in measured if batch==384}=={0,1}

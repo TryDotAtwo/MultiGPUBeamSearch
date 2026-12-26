@@ -50,7 +50,7 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
     assert_eq!(first.samples, prepare(&request).unwrap().samples);
     assert_eq!(
         first.signature["search_policy"],
-        "rust-calibration-owner-v1"
+        "rust-calibration-owner-v2"
     );
     let mut changed = request.clone();
     changed.options.calibration_max_batch = 16;

@@ -118,7 +118,7 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             '--format=csv,noheader'],capture_output=True,text=True,timeout=10,check=True).stdout
     except (OSError,subprocess.SubprocessError):hardware='unavailable'
     import platform
-    return {'schema':9,'search_policy':'upper-first-separated-reference-v4','graph':contract.graph_hash,'models':model.artifact_hash,
+    return {'schema':9,'search_policy':'upper-first-measured-window-v5','graph':contract.graph_hash,'models':model.artifact_hash,
             'inference_backend':runtime.build_metadata.get('inference_backend','cutlass'),
             'runner':runtime.build_metadata['binary_sha256'],
             'probe':runtime.build_metadata.get('calibration_binary_sha256'),
@@ -162,6 +162,16 @@ def capacity_cache_reusable(data, signature):
 
     native = inference_capacity_cache_reusable(previous, current)
     return _python_capacity_cache_decision(previous, current) if native is None else native
+
+
+def _reserve_refinement(remaining, allowance, marginal, neighbors):
+    """Can one more coarse start still leave the declared neighborhood?
+
+    Forecast only from complete follow-on calls. A cold start includes
+    process setup. Every start still pays the existing admission allowance.
+    """
+    return bool(neighbors and marginal is not None and
+                remaining < max(allowance, marginal) + neighbors * marginal)
 
 
 def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,capacity_bootstrap=False):
@@ -219,7 +229,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     parents=min((beam_width+len(devices)-1)//len(devices),max(8192,workspace_capacity))
     started=time.monotonic()
     deadline=started+(min(30.,options.calibration_seconds) if capacity_bootstrap else options.calibration_seconds)
-    coarse_deadline=started+.7*options.calibration_seconds
+    fastest_followup=None
     refinement_queued=capacity_bootstrap
     samples=[];records=[];rejected={};reserves={};telemetry_records={}
     probe_environment=dict(environment)
@@ -233,14 +243,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         for index,batch in enumerate(candidates):
             if time.monotonic()>=deadline:break
             if index>0 and deadline-time.monotonic()<probe_time_allowance(records):break
-            if samples and index<len(coarse_candidates) and index>0 and time.monotonic()>=coarse_deadline:
-                if not refinement_queued:
-                    coarse_winner,_=select_inference(samples,baseline=str(baseline))
-                    refined=refinement_batches(int(coarse_winner.profile),cap,set(candidates))
-                    candidates.extend(refined)
-                    refinement_queued=True
-                continue
-            # A phase boundary limits starts, never an in-flight healthy rank.
+            probe_start=time.monotonic()
             candidate_deadline=deadline
             processes=[];rows=[];capacity_failures=[]
             telemetry=CalibrationTelemetry()
@@ -292,6 +295,10 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
             if any(capacity_failures):capacity_limited=True
             if len(rows)==len(devices):
                 telemetry_verified=verified_telemetry(telemetry_records[str(batch)],signature)
+                if telemetry_verified and index:
+                    elapsed=time.monotonic()-probe_start
+                    if fastest_followup is None or elapsed < fastest_followup:
+                        fastest_followup=elapsed
                 if not telemetry_verified:
                     rejected[str(batch)]='GPU telemetry missing, incomplete or throttled'
                 for repeat in range(min(len(row['seconds']) for row in rows)):
@@ -322,10 +329,24 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                 smaller=sorted({value for value in candidates[index+1:] if value<batch},reverse=True)
                 candidates[index+1:]=smaller
                 coarse_candidates=list(candidates)
-            if index+1==len(coarse_candidates) and not refinement_queued and time.monotonic()<deadline:
+            if refinement_queued or time.monotonic()>=deadline:
+                continue
+            next_index=index+1
+            if next_index<len(coarse_candidates) and fastest_followup is None:
+                continue
+            try:
                 coarse_winner,_=select_inference(samples,baseline=str(baseline))
-                refined=refinement_batches(int(coarse_winner.profile),cap,set(candidates))
-                candidates.extend(refined)
+            except NativeBackendError:
+                # There is no neighborhood without a valid center. Keep
+                # trying eligible coarse candidates. Final selection is strict.
+                continue
+            neighbors=refinement_batches(int(coarse_winner.profile),cap,set(candidates))
+            if next_index==len(coarse_candidates) or _reserve_refinement(
+                    deadline-time.monotonic(), probe_time_allowance(records),
+                    fastest_followup, len(neighbors)):
+                refined=neighbors
+                # Retain the unstarted coarse tail if refinement runs cheaply.
+                candidates[next_index:next_index]=refined
                 refinement_queued=True
     finally:
         if pool is not None:pool.close()
