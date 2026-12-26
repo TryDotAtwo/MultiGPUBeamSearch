@@ -231,6 +231,10 @@ struct Stream3TrackResult {
 };
 
 struct DepthDispatchState {
+    // Logical peer payload only. Exclude local copies and NCCL protocol bytes.
+    std::uint64_t candidate_send_items = 0;
+    std::uint64_t candidate_recv_items = 0;
+    std::uint64_t candidate_count_bytes = 0;
     // Owned final post-drain snapshot; empty on diagnostic/stop early returns.
     std::vector<std::uint32_t> final_clean_counts;
     std::uint64_t frontier_cursor = 0;
@@ -279,6 +283,8 @@ struct DepthDispatchState {
 };
 
 struct FinalizeDepthState {
+    std::uint64_t final_peer_payload_bytes = 0;
+    std::uint64_t final_peer_count_bytes = 0;
     std::uint64_t next_frontier_size = 0;
     std::uint32_t final_threshold = 0;
     std::uint32_t final_candidate_count = 0;

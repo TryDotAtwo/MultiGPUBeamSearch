@@ -60,6 +60,8 @@ class RustResidentWorkers:
             key = 'BEAM_' + flag.upper()
             if env.get(key) == '1':
                 identity_options[key] = '1'
+        if 'BEAM_STREAM5_COMPACT_WIRE' in env:
+            identity_options['BEAM_STREAM5_COMPACT_WIRE'] = env['BEAM_STREAM5_COMPACT_WIRE']
         if session_identity is not None:
             identity_options = dict(identity_options)
             identity_options['python_session_identity'] = session_identity

@@ -19,6 +19,7 @@
 #include "../cuda/runtime_config.hpp"
 #include "native_cuda_device.hpp"
 #include "../src/hash.hpp"
+#include "../src/owner_wire.hpp"
 #include "../src/history_budget.hpp"
 #include "../src/native_input.hpp"
 #include "../src/state.hpp"
@@ -3722,6 +3723,7 @@ int run_production_runner(int argc, char** argv) {
                     {"B_MICRO",c.b_micro},{"SHARD_COUNT",c.shard_count},
                     {"STREAM3_OWNER_TILED",static_cast<unsigned>(c.stream3_owner_tiled)},
                     {"STREAM5_SHARED_SLOT",static_cast<unsigned>(c.stream5_shared_slot)},
+                    {"STREAM5_COMPACT_WIRE",static_cast<unsigned>(c.stream5_compact_wire)},
                     {"STREAM4_BATCH_ALIGNMENT",c.stream4_batch_alignment},
                     {"STREAM3_RING_SLOTS",build.stream3_ring_slots},{"RING_COUNT",c.ring_count},
                     {"STREAM4_ACTIVE_SORT_SLOTS",c.stream4_active_sort_slots},
@@ -3758,16 +3760,20 @@ int run_production_runner(int argc, char** argv) {
         throw std::runtime_error("BEAM_STREAM1_TRANSFORMER_MICRO must be in [1, B_MICRO]");
     }
     const StaticMemoryPlan plan = config_build.plan;
+    const auto owner_record_bytes = config.stream5_compact_wire
+        ? sizeof(owner_wire::Record) : sizeof(CandidateMeta);
+    std::cout << "STREAM5_COMPACT_WIRE=" << static_cast<unsigned>(config.stream5_compact_wire)
+              << "\nSTREAM5_RECORD_BYTES=" << owner_record_bytes << "\n";
     // This is a result contract, including release CLI/torchrun launches.
     std::cout << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << plan.derived.global_beam_width_effective << "\n";
     if (cluster_search) {
-        const std::array<std::uint64_t, 24> protocol{
+        const std::array<std::uint64_t, 25> protocol{
             cli_puzzle_id, cli_depth_limit, beam, plan.derived.global_beam_width_effective,
             config.shard_count, config.stream4_batch_alignment, config.b_micro, config.ring_count,
             config.stream3_batch_candidates, config.stream4_batch_candidates,
             config.stream4_active_sort_slots, config.global_threshold_update_period_shards,
             plan.stream5_slot_count, plan.stream5_send_slot_capacity, plan.stream5_recv_slot_capacity,
-            config.stream3_owner_tiled, config.stream5_shared_slot,
+            config.stream3_owner_tiled, config.stream5_shared_slot, config.stream5_compact_wire,
             plan.final_materialize_chunk_capacity, plan.final_materialize_exchange_capacity,
             static_cast<std::uint64_t>(solve_bucket_mode), static_cast<std::uint64_t>(repair_resident_mode),
             solve_bucket_extra_depths, solve_bucket_stop_depth, solve_bucket_max_solutions};
@@ -5155,6 +5161,15 @@ int run_production_runner(int argc, char** argv) {
                           << " depth_sec=" << depth_sec << " search_depth=" << depth
                           << " next_frontier_size=" << frontier_size << std::endl;
             }
+        }
+        if (runtime_depth_timing) {
+            std::cout << "owner_exchange_bytes depth=" << depth << " rank=" << rank
+                      << " sent=" << state.candidate_send_items
+                      << " received=" << state.candidate_recv_items
+                      << " candidate_tx=" << state.candidate_send_items * owner_record_bytes
+                      << " counts_tx=" << state.candidate_count_bytes
+                      << " final_payload_tx=" << final_state.final_peer_payload_bytes
+                      << " final_counts_tx=" << final_state.final_peer_count_bytes << '\n';
         }
         if(runtime_depth_timing) std::cout << "runtime_depth_done=" << depth
             << " depth_sec=" << depth_sec << std::endl;

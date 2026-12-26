@@ -154,7 +154,10 @@ class Experiment:
         self.snapshot_dir = directory / "frontier" if self.trace else None
         if self.trace:
             self.snapshot_dir.mkdir()
-        options = replace(prepared.options, stream3_owner_tiled=bool(mode), stream5_shared_slot=bool(mode))
+        wire = getattr(self.args, "wire_only", False)
+        layout = 1 if wire else mode
+        options = replace(prepared.options, stream3_owner_tiled=bool(layout), stream5_shared_slot=bool(layout),
+                          stream5_compact_wire=bool(mode) if wire else False)
         runs = options.cache_dir / "runs"
         before = set(runs.glob("*"))
         print(f"OWNER_START {case=} {mode=} {width=} {depth=}", flush=True)
@@ -183,7 +186,8 @@ class Experiment:
             if path.name == "stdout.log":
                 if str(rank) in ranks:
                     raise ValueError("Duplicate rank stdout")
-                ranks[str(rank)] = read_worker(path.read_text(errors="replace"), rank, mode, self.trace)
+                ranks[str(rank)] = read_worker(path.read_text(errors="replace"), rank, layout, self.trace,
+                                                   compact=bool(mode) if wire else None)
         require_solution = case == "replay"
         snapshots = self.trace
         shutil.copy2(meta["log_path"], directory / "native.log")
@@ -260,6 +264,8 @@ def main():
     parser.add_argument("--search-timeout", type=int, default=900)
     parser.add_argument("--build-jobs", type=int, default=4)
     parser.add_argument("--hamming", action="store_true", help="Measure the cheap native heuristic separately")
+    parser.add_argument("--wire-only", action="store_true",
+                        help="Hold tiled routing and shared staging fixed. Compare 32 and 24 bytes.")
     args = parser.parse_args()
     import pynvml
 
@@ -282,6 +288,10 @@ def main():
         a, b = experiment.pair(release, case="performance", start=experiment.start,
                                width=args.beam_width, depth=args.depth)
         report["performance"] = performance = summarize_performance(a, b)
+        if args.wire_only:
+            from owner_evidence import paired_traffic
+            report["wire"] = paired_traffic(a, b)
+            report["trace"] = "32 vs 24 bytes. Same tiled partition and shared slots. Logical peer bytes."
         report["status"] = "passed"
         print("OWNER_SUMMARY", json.dumps(performance), flush=True)
     except Exception as exc:

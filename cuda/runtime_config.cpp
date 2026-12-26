@@ -727,6 +727,9 @@ RuntimeConfigBuild build_runtime_config_from_budget(
         throw std::invalid_argument("owner tiling and shared Stream5 slot switches must be 0 or 1");
     config.stream3_owner_tiled = world_size > 1 && tiled;
     config.stream5_shared_slot = world_size > 1 && shared;
+    const auto compact_wire = env_u32("BEAM_STREAM5_COMPACT_WIRE", 0);
+    if (compact_wire > 1U) throw std::invalid_argument("BEAM_STREAM5_COMPACT_WIRE must be 0 or 1");
+    config.stream5_compact_wire = world_size > 1 && compact_wire;
     config.stream5_recv_capacity_scale_ppm = env_u32("BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM",
         config.stream5_shared_slot ? 1'000'000 : 2'000'000);
     config.final_materialize_chunk_candidates = env_u32("BEAM_FINAL_MATERIALIZE_CHUNK_CANDIDATES", 0);

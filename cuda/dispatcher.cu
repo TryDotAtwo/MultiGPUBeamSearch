@@ -7,6 +7,7 @@
 #include "hash.hpp"
 #include "nvtx_ranges.hpp"
 #include "owner_exchange.hpp"
+#include "owner_wire.hpp"
 #include "stream3.hpp"
 #include "stream4.hpp"
 #include "stream5.hpp"
@@ -1558,7 +1559,8 @@ void instantiate_cuda_graph_job_templates(
                     static_cast<std::uint16_t>(plan.config.local_rank), plan.config.world_size,
                     plan.config.b_micro, plan.config.stream3_batch_candidates, streams.stream3,
                     memory.streams.stream3_cub_temp, memory.streams.stream3_cub_temp_bytes,
-                    memory.streams.fatal_error_flag, memory.streams.fatal_error_trace);
+                    memory.streams.fatal_error_flag, memory.streams.fatal_error_trace,
+                    plan.config.stream5_compact_wire);
             } else {
 #if BEAM_EXPERIMENTAL_OWNER_RADIX
             // These partition arrays and CUB scratch are next used by the
@@ -1573,7 +1575,8 @@ void instantiate_cuda_graph_job_templates(
                 memory.streams.stream3_cub_temp, memory.streams.stream3_cub_temp_bytes,
                 static_cast<std::uint16_t>(plan.config.local_rank), plan.config.world_size,
                 plan.config.b_micro, plan.config.stream3_batch_candidates, streams.stream3,
-                memory.streams.fatal_error_flag, memory.streams.fatal_error_trace);
+                memory.streams.fatal_error_flag, memory.streams.fatal_error_trace,
+                    plan.config.stream5_compact_wire);
 #else
             stream3_restore_owner_split_cuda(
                 memory.streams.unique_key,
@@ -1590,7 +1593,8 @@ void instantiate_cuda_graph_job_templates(
                 plan.config.world_size,
                 plan.config.b_micro,
                 plan.config.stream3_batch_candidates,
-                streams.stream3);
+                streams.stream3,
+                    plan.config.stream5_compact_wire);
 #endif
             }
         }
@@ -3503,6 +3507,9 @@ DepthDispatchState run_depth_cuda_graphs(
 #if BEAM_DEBUG_STREAM_TIMING
         check_cuda(cudaEventRecord(stream5_timing_start[0], streams.stream5), "start owner counts");
 #endif
+        // An all-gather delivers the whole row to every other peer.
+        state.candidate_count_bytes += static_cast<std::uint64_t>(world - 1U)
+            * (wave_exchange ? world : 1U) * sizeof(std::uint32_t);
         if (wave_exchange) {
             check_nccl_dispatcher(ncclAllGather(memory.streams.send_count,
                 memory.streams.recv_count, world, ncclUint32, collective->comm,
@@ -3527,20 +3534,25 @@ DepthDispatchState run_depth_cuda_graphs(
                 host_recv_offset.data(),
                 plan.config.world_size,
                 streams.stream5);
-            stream5_exchange_payload_nccl_cuda(
-                send_buffer,
-                memory.streams.send_count,
-                memory.streams.send_offset,
-                recv_buffer,
-                memory.streams.recv_offset,
-                host_send_count.data(),
-                host_send_offset.data(),
-                host_recv_count.data(),
-                host_recv_offset.data(),
-                plan.config.local_rank,
-                plan.config.world_size,
-                collective->comm,
-                streams.stream5);
+            // Offsets and credits are record counts for either layout.
+            // The packed send row can be sliced repeatedly without re-encoding.
+            for (std::uint32_t peer = 0; peer < world; ++peer) {
+                if (peer != rank) state.candidate_send_items += host_send_count[peer];
+            }
+            state.candidate_recv_items += recv_total_64;
+            if (plan.config.stream5_compact_wire) {
+                stream5_exchange_u64_payload_nccl_cuda(
+                    send_buffer, recv_buffer, host_send_count.data(), host_send_offset.data(),
+                    host_recv_count.data(), host_recv_offset.data(), owner_wire::words,
+                    rank, world, collective->comm, streams.stream5);
+            } else {
+                stream5_exchange_payload_nccl_cuda(
+                    send_buffer, memory.streams.send_count, memory.streams.send_offset,
+                    recv_buffer, memory.streams.recv_offset,
+                    host_send_count.data(), host_send_offset.data(),
+                    host_recv_count.data(), host_recv_offset.data(),
+                    rank, world, collective->comm, streams.stream5);
+            }
 #if BEAM_DEBUG_STREAM_TIMING
             check_cuda(cudaEventRecord(stream5_timing_stop[0], streams.stream5), "cudaEventRecord stream5 exchange timing stop");
 #endif
@@ -3596,7 +3608,8 @@ DepthDispatchState run_depth_cuda_graphs(
                     plan.config.global_spill_capacity,
                     streams.stream3,
                     memory.streams.fatal_error_flag,
-                    memory.streams.fatal_error_trace);
+                    memory.streams.fatal_error_trace,
+                    plan.config.stream5_compact_wire ? rank : UINT32_MAX);
                 check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize stream3 remote recv collect");
                 progress_trace("remote-collect-ready");
                 throw_if_stream_fatal_error("stream3_remote_recv_collect");
@@ -4558,6 +4571,14 @@ FinalizeDepthState finalize_depth_single_gpu(
             cudaEvent_t done_event,
             std::uint32_t& recv_total_out) {
             const FinalExchangePlan send_plan_snapshot = send_plan;
+            result.final_peer_count_bytes += (world_size - 1U) * sizeof(std::uint32_t);
+            // The total can include locally handled requests. Use actual
+            // non-self counts at the call site, before any buffer reuse.
+            for (std::uint32_t peer = 0; peer < world_size; ++peer) {
+                if (peer != local_rank)
+                    result.final_peer_payload_bytes += static_cast<std::uint64_t>(
+                        send_plan_snapshot.count[peer]) * words_per_item * sizeof(std::uint64_t);
+            }
 #if BEAM_DEBUG_FINAL_EXCHANGE_TRACE
             std::cout << "final_exchange_trace"
                       << " rank=" << local_rank

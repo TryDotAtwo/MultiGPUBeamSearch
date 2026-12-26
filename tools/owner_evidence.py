@@ -18,10 +18,12 @@ MEMORY = ("static_allocation_bytes", "layout_phase1_streams_bytes", "scratch_poo
           "STREAM5_RECV_SLOT_CANDIDATES")
 
 
-def read_worker(output, rank, mode, trace):
+def read_worker(output, rank, mode, trace, *, compact=None):
     values = {k: int(v) for k, v in re.findall(r"^([a-zA-Z0-9_]+)=(\d+)$", output, re.M)}
     expected = {"STREAM3_OWNER_TILED": mode, "STREAM5_SHARED_SLOT": mode,
                 "LOCAL_RANK": rank, "WORLD_SIZE": 2}
+    if compact is not None:
+        expected.update(STREAM5_COMPACT_WIRE=int(compact), STREAM5_RECORD_BYTES=24 if compact else 32)
     for key, value in expected.items():
         if values.get(key) != value:
             raise ValueError(f"Rank {rank} expected {key}={value}, got {values.get(key)}")
@@ -45,6 +47,24 @@ def read_worker(output, rank, mode, trace):
             timings.add(depth)
             depths[depth].update({k: float(fields[k]) for k in
                                   ("stream3_ring_ms", "stream5_ms", "stream12_ms")})
+    if compact is not None:
+        transferred = set()
+        for line in output.splitlines():
+            if not line.startswith("owner_exchange_bytes "):
+                continue
+            fields = {k: int(v) for k, v in (token.split("=", 1) for token in line.split()[1:])}
+            d = str(fields["depth"])
+            if d in transferred or fields["rank"] != rank or d not in depths:
+                raise ValueError("Inconsistent byte counter")
+            if fields["sent"] * expected["STREAM5_RECORD_BYTES"] != fields["candidate_tx"]:
+                raise ValueError("Wire length disagrees with the transmitted count")
+            if trace and (fields["sent"] != depths[d]["stream3_remote_send"]
+                          or fields["received"] != depths[d]["stream5_recv"]):
+                raise ValueError("Wire slices disagree with the independent CUDA flow trace")
+            transferred.add(d)
+            depths[d]["traffic"] = fields
+        if transferred != set(depths):
+            raise ValueError("Missing transmitted byte totals")
     if trace and not (summaries == timings == set(depths)):
         raise ValueError("Trace counters/timers missing from completed layers")
     if not trace and (summaries or timings):
@@ -157,10 +177,10 @@ def trace_flow(trial, layers):
             raise ValueError(f"Snapshot count mismatch at layer {depth}")
         if any(r["stream3_remote_send"] != rows[1-i]["stream5_recv"] for i, r in enumerate(rows)):
             raise ValueError(f"Unmatched Stream5 candidate counts at layer {depth}")
-        # Permutation Stream5 sends exactly four ncclUint64 words per record.
+        stride = trial["ranks"]["0"].get("effective", {}).get("STREAM5_RECORD_BYTES", 32)
         result.append(dict(depth=int(depth),
-            tx_bytes_by_rank=[r["stream3_remote_send"]*32 for r in rows],
-            rx_bytes_by_rank=[r["stream5_recv"]*32 for r in rows],
+            tx_bytes_by_rank=[r["stream3_remote_send"]*stride for r in rows],
+            rx_bytes_by_rank=[r["stream5_recv"]*stride for r in rows],
             stream3_ring_ms_by_rank=[r["stream3_ring_ms"] for r in rows],
             stream5_ms_by_rank=[r["stream5_ms"] for r in rows]))
     if trial["case"] == "frontier" and not any(sum(r["tx_bytes_by_rank"]) for r in result):
@@ -208,3 +228,19 @@ def summarize_performance(baseline: dict, candidate: dict) -> dict:
         result["baseline"]["observed_peak_vram_total_bytes"] -
         result["proposed"]["observed_peak_vram_total_bytes"])
     return result
+
+def paired_traffic(baseline, candidate):
+    """Validate both directions and sum actual logical remote slices, excluding self."""
+    report = []
+    for depth in completed_depths(baseline):
+        row = {"depth": depth}
+        for name, trial in (("baseline", baseline), ("proposed", candidate)):
+            parts = [trial["ranks"][str(k)]["depths"][str(depth)]["traffic"] for k in range(2)]
+            if any(v["sent"] != parts[1 - k]["received"] for k, v in enumerate(parts)):
+                raise ValueError("Mismatched sent and received item counts")
+            row[name] = {key: sum(v[key] for v in parts) for key in (
+                "sent", "candidate_tx", "counts_tx", "final_payload_tx", "final_counts_tx")}
+        report.append(row)
+    if not any(r["proposed"]["candidate_tx"] for r in report):
+        raise ValueError("No remote payload to compare")
+    return report

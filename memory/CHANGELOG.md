@@ -1,3 +1,9 @@
+## 2026-12-26 - Lossless owner transport
+
+- Add a 24-byte transport option in the native runner and Python adapter. Preserve the full 128-bit hash, parent index, score and move. Restore source and owner from the actual receive ranges on every wave. Local CandidateMeta remains 32 bytes.
+- Encode in owner scatter, decode during receive partition fill. The shared slot and per-ring modes use the same encoding. Report peer candidate bytes, count vectors and finalization separately. Added --wire-only to compare on a fixed layout.
+- GitHub-hosted run 51953072547 recovered 3,027 records through sliced and skewed transfers with up to 128 logical ranks.
+
 ## 2026-12-26 - Capacity-first owner policy
 
 - Freeze shared Stream 5 by default for maximum-width requests and avoid the extra Stream 3 scan allocation. Respect explicitly pinned flags. Report both flags from persistent native planning.

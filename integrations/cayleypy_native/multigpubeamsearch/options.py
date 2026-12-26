@@ -13,8 +13,12 @@ def owner_environment(options, world_size: int) -> dict[str, str]:
     """Fixed search policy shared by memory planning, probes and rank launch."""
     if world_size <= 1:
         return {}
-    return {"BEAM_" + name.upper(): "1" for name in _OWNER_FLAGS
-            if getattr(options, name, False)}
+    env = {"BEAM_" + name.upper(): "1" for name in _OWNER_FLAGS
+           if getattr(options, name, False)}
+    compact = getattr(options, "stream5_compact_wire", None)
+    if compact is not None:
+        env["BEAM_STREAM5_COMPACT_WIRE"] = str(int(compact))
+    return env
 
 
 @dataclass(frozen=True)
@@ -46,6 +50,7 @@ class NativeOptions:
     experimental_index_sort: bool = False
     stream3_owner_tiled: bool | None = None
     stream5_shared_slot: bool | None = None
+    stream5_compact_wire: bool | None = None
 
     def __post_init__(self):
         for name in ("source_dir", "cache_dir", "cutlass_dir", "runner_path"):
@@ -54,7 +59,7 @@ class NativeOptions:
                 object.__setattr__(self, name, Path(value).expanduser().resolve())
         if self.devices is not None:
             object.__setattr__(self, "devices", tuple(self.devices))
-        for name in _OWNER_FLAGS:
+        for name in (*_OWNER_FLAGS, 'stream5_compact_wire'):
             if getattr(self, name) is not None and type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean or None")
 

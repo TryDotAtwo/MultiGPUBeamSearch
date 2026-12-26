@@ -923,3 +923,11 @@ For another problem, use `multigpubeamsearch` directly: build or load a CayleyPy
 Native execution supports permutation graphs with state length up to 150 and model families with a registered exporter, including a compatible `NativeModel` artifact. New model architectures need an exporter. The results catalog requires compatible model metadata and two-GPU Kaggle provenance; other replay-checked results can be saved locally.
 
 `multigpubeamsearch.publication.publish_result` uses the pinned cayleypy-beam-results client and submits only replay-checked solution envelopes. It preserves payloads and receipts on failure; users do not need a GitHub token.
+
+### Owner transport format
+
+Use `NativeOptions(stream5_compact_wire=True)` for 24-byte remote candidates.
+The direct runner accepts `BEAM_STREAM5_COMPACT_WIRE=1`. The receiver recovers
+the sender from the current NCCL receive intervals. Hash128, score keys, moves,
+parent links and order are unchanged. This is independent of the number of
+send slots. The final materialization protocol is unaffected.
