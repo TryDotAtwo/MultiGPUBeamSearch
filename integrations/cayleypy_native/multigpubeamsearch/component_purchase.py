@@ -11,6 +11,7 @@ from .beam_geometry import geometry
 from .calibration_stats import Measurement, estimate, select
 from .component_autotune import service_envelope
 from .pipeline_profiles import rank_frontier_counts
+from .pipeline_probe import trial_window
 from .profile_heuristics import job_counts
 
 
@@ -119,6 +120,7 @@ class ComponentPurchase:
             credits.append(net)
         gain = math.fsum(w * x for w, x in zip(self.weights, credits))
         return dict(name=name, expected_value_after_observation=gain, component_seconds=cost,
+                    trial_seconds=min(remaining, gain),
                     net_expected_seconds=gain-cost, conditional_net=credits)
 
     def acquire(self, proposals, center, samples, data, *, full):
@@ -149,7 +151,8 @@ class ComponentPurchase:
             started = time.monotonic()
             try:
                 transaction = getattr(self.probe, "component_transaction", None)
-                with transaction(env) if transaction else nullcontext():
+                owner = transaction(env) if transaction else nullcontext()
+                with trial_window(self.probe, best[0]["trial_seconds"]), owner:
                     plans = self.probe.admit(env)
                     if rank_frontier_counts(plans) != rank_frontier_counts(center["plans"]):
                         raise ValueError("component proposal changed the requested frontier")
@@ -178,6 +181,6 @@ class ComponentPurchase:
             self.selector.trace["decisions"].append(dict(leader=incumbent.profile,
                 remaining_seconds=remaining, candidates=[price], probe=name if buy else None))
             if buy:
-                yield candidate
+                yield dict(candidate, trial_seconds=price["trial_seconds"])
             else:
                 self.trace["incomplete_full_grid"] = True

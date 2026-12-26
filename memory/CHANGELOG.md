@@ -1,3 +1,8 @@
+## 2026-12-26 - Bound the cost of a stalled optional measurement
+
+- Respect the user deadline on every rank. Limit a component transaction to its predicted gross value after contingent full measurements. For a full cohort, cover every priced scenario and limit further overruns to the gross benefit. Restore the outer budget after timeout and stop all launched processes.
+- Include predicted admission cost for a separate ownership trial. Keep the mandatory reference under the caller's absolute deadline.
+
 ## 2026-12-26 - Include native process ownership in component pricing
 
 - Add measured planner startup to the retained baseline and time optional admission, allocation, component service and teardown as one transaction. Give up the planner before running full steps. Respect the caller's absolute budget and keep failed component searches out of profile reuse.

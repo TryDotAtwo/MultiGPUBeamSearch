@@ -6,7 +6,7 @@ import time
 
 from .calibration_frontier import write_frontiers
 from .models import verify_prepared_model
-from .pipeline_probe import NativePipelineProbe
+from .pipeline_probe import NativePipelineProbe, trial_window
 from .pipeline_profiles import tune_pipeline, rank_frontier_counts
 from .errors import NativeBackendError
 
@@ -203,6 +203,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             from .component_purchase import ComponentPurchase, component_samples
             purchase=ComponentPurchase(shape,inference,selector,actual,deadline,component_wall,
                 row_factor=adaptive_context["outer_rows_per_parent"], ring_limit=ring_pool_limit(environment))
+            purchase.trace["admission_startup_seconds"] = admission_wall + getattr(session, "startup_seconds", 0.)
             search_trace["component_purchase"]=purchase.trace
             search_trace["selector"]=selector.trace
             if not options.calibration_full_frontier and pending:
@@ -242,8 +243,9 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 return selector.optional(rows,samples,deadline) if selector else rows
             def measure(row):
                 started=time.monotonic()
-                cohort=[replace(r,profile=row['name'])
-                    for r in actual.measure(row['environment'],row['plans'])]
+                with trial_window(actual, row.get("trial_seconds")):
+                    cohort=[replace(r,profile=row['name'])
+                        for r in actual.measure(row['environment'],row['plans'])]
                 if selector:
                     selector.observe(row,cohort,time.monotonic()-started)
                 return cohort

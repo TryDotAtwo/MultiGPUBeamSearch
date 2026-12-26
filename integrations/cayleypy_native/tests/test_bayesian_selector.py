@@ -111,6 +111,9 @@ def test_public_search_prices_probes_and_applies_measured_environment(
 
         def measure_components(self, env, plans, *, move_count):
             assert self.planning_session is not None
+            if int(env[batch_key]) == 2048:
+                assert 0 < self.deadline-time.monotonic() <= 127*.75
+                assert ownership[-1] == "open"
             component_calls.append(int(env[batch_key]))
             return [dict(outer_candidates=4*2*move_count, shard_capacity=2048,
                 sort_jobs_concurrent=1, stream3_seconds=[.01]*5, stream4_group_seconds=[.3]*5,
@@ -121,6 +124,8 @@ def test_public_search_prices_probes_and_applies_measured_environment(
             batch = int(env[batch_key])
             assert self.planning_session is None
             assert not ownership or ownership[-1] == "closed"
+            if batch == 2048 and deferred:
+                assert 0 < self.deadline-time.monotonic() <= 127*.75
             launched.append(batch)
             return [Measurement("", 16, ({1024: 1., 2048: .6}[batch],), True, True)] * 5
 

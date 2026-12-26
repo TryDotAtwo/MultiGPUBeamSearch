@@ -48,6 +48,22 @@ def parse_depths(text, expected_parents, repeats):
     return rows
 
 
+@contextmanager
+def trial_window(probe, seconds):
+    """A failed optional trial must release the remaining caller budget."""
+    deadline = getattr(probe, "deadline", None)
+    if seconds is None or deadline is None:
+        yield
+        return
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("invalid optional trial allowance")
+    probe.deadline = min(deadline, time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        probe.deadline = deadline
+
+
 class NativePipelineProbe:
     """Runs the actual native planner and pipeline, without timing estimates.
 
@@ -85,8 +101,8 @@ class NativePipelineProbe:
         from .backend import _stop_process_tree
         if time.monotonic() >= self.deadline:
             raise ValueError('pipeline calibration budget expired')
-        # The caller prices the whole trial. The user's deadline also
-        # bounds failed trials, including process startup on a new rank set.
+        # Optional trials narrow this absolute deadline with trial_window.
+        # Admission, all ranks and startup share one clock.
         run_deadline = self.deadline
         self.counter += 1
         directory = self.directory / str(self.counter)

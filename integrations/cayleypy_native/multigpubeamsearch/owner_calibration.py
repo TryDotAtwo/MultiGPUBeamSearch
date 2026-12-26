@@ -7,6 +7,7 @@ from .calibration_stats import Measurement, select
 from .bayesian_selector import FullStepSelector
 from .options import _OWNER_FLAGS
 from .pipeline_profiles import rank_frontier_counts
+from .pipeline_probe import trial_window
 
 _KEYS = tuple("BEAM_" + key.upper() for key in _OWNER_FLAGS)
 _GEOMETRY = ("WORLD_SIZE", "LOCAL_RANK", "GLOBAL_BEAM_WIDTH_EFFECTIVE",
@@ -95,7 +96,8 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
     trial = FullStepSelector(width, selector.moves, selector.depth, history=selector.history)
     control = [replace(row, profile="baseline") for row in samples]
     trial.observe(dict(name="baseline", estimate=times), control, observed["wall_seconds"])
-    trial.overhead = max(trial.overhead, selector.overhead)
+    startup = data.get("adaptive_search", {}).get("component_purchase", {}).get("admission_startup_seconds", 0.)
+    trial.overhead = max(trial.overhead, selector.overhead) + startup
     report["selector"] = trial.trace
     pending = []
     for name, delta in arms.items():
@@ -110,8 +112,9 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
         delta = arms[name]
         started = time.monotonic()
         try:
-            plans = _admit(probe, reference, environment, geometry, delta)
-            cohort = [replace(m, profile=name) for m in probe.measure(dict(geometry, **delta), plans)]
+            with trial_window(probe, row["trial_seconds"]):
+                plans = _admit(probe, reference, environment, geometry, delta)
+                cohort = [replace(m, profile=name) for m in probe.measure(dict(geometry, **delta), plans)]
             records = [asdict(m) for m in cohort]
             accepted = _cohort(records, name, width, world)
             candidate, _ = select(samples + accepted, baseline=data["selection"])

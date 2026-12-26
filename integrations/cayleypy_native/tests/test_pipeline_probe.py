@@ -53,7 +53,8 @@ def test_component_receipt_uses_native_parent_batch_not_scalar_row_budget(
             probe.measure_components(env,[plan],move_count=3)
 
 
-def test_slow_candidate_has_own_timeout_and_cleans_every_rank(tmp_path,monkeypatch):
+@pytest.mark.parametrize("budget,window", [(600., 3.), (2.6, 2.6)])
+def test_slow_candidate_has_own_timeout_and_cleans_every_rank(tmp_path,monkeypatch,budget,window):
     import subprocess
     import time
     from multigpubeamsearch import pipeline_probe as module, backend
@@ -66,14 +67,27 @@ def test_slow_candidate_has_own_timeout_and_cleans_every_rank(tmp_path,monkeypat
         def poll(self):return None
     monkeypatch.setattr(module.subprocess,'Popen',Process)
     monkeypatch.setattr(backend,'_stop_process_tree',lambda process:stopped.append(process))
+    from multigpubeamsearch.bayesian_selector import FullStepSelector
+    from multigpubeamsearch.forward_work import WorkHistory
+    from multigpubeamsearch.calibration_stats import Measurement
+    deadline=time.monotonic()+budget
     probe=module.NativePipelineProbe('runner',{},8192,2,tmp_path,
         [tmp_path/'rank0.bin',tmp_path/'rank1.bin'],16,
-        deadline=time.monotonic()+600,verify=lambda *args:True)
-    probe.fastest_measure_wall_seconds=.2
+        deadline=deadline,verify=lambda *args:True)
+    def row(name, work):
+        return dict(name=name,estimate=dict(service_work_seconds=work))
+    # Exposed work is .75 * 120 = 90 steps. A 1/3 chance of saving
+    # .1 s gives 3 s gross, above the slowest modeled 6 * .4 = 2.4 s.
+    selector=FullStepSelector(8192,3,200,history=WorkHistory(1,1,120))
+    samples=[Measurement("baseline",8192,(.1,.2),True,True)]*5
+    selector.observe(row("baseline",1.),samples,1.2)
+    bid=next(selector.optional([row("other",.5)],samples,deadline))
     with pytest.raises(ValueError,match='timed out'):
-        probe._run({},planning=False)
+        with module.trial_window(probe,bid["trial_seconds"]):
+            probe._run({},planning=False)
     assert len(launched)==2 and stopped==launched
-    assert 0<timeouts[0]<=30
+    assert 0<timeouts[0]<=window
+    assert probe.deadline==deadline
 
 
 def test_logical_rank_frontiers_preserve_odd_global_width_without_padding():

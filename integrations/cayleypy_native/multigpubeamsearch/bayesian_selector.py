@@ -136,7 +136,11 @@ class FullStepSelector:
         cost = self.overhead + self.launches * fsum(p * t for p, t in times)
         upper = self.overhead + self.launches * max(t for _, t in times) * self.high_ratio
         net = None if self.expected is None else self.expected * saving - cost
+        # A watchdog should not censor a scenario that was just priced.
+        # Beyond that envelope, allow overruns only up to break-even value.
+        gross = (self.expected or 0.) * saving
         return dict(name=name, expected_probe_seconds=cost, max_scenario_seconds=upper,
+                    trial_seconds=min(remaining, max(upper, gross)),
                     fits=upper <= remaining, separated_mass=probability,
                     expected_saving_per_step=saving, net_expected_seconds=net,
                     break_even_full_steps=cost / saving if saving > 0 else None,
@@ -172,4 +176,4 @@ class FullStepSelector:
             if choice is None:
                 self.trace["stop_reason"] = self.stop(prices)
                 return
-            yield pending.pop(choice["name"])
+            yield dict(pending.pop(choice["name"]), trial_seconds=choice["trial_seconds"])
