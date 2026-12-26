@@ -1,5 +1,6 @@
 ## 2026-12-26 - Native admission and adaptive owner selection
 
+- Added a manual GitHub Actions publisher for the public measurement tables. Delivery to Hugging Face remains pending without a remote credential with write access.
 - On memory rejection retry the same measured inference batch with one shared slot before reducing the batch. Pin either mode explicitly with a boolean. A single rank retains its existing path.
 - Reuse complete layer observations for the winning geometry during full fixed-width calibration. Compare only legal owner layouts that leave beam, batch and rank counts unchanged. Re-admit cached owner choices and use the effective environment in resident worker identity. Component measurements do not include routing.
 - GitHub-hosted runs 51945003492 and 51945003504 passed 123 adapter tests and 90 public-owner tests (4 skipped). These include synthetic control-plane measurements, distinct from the GPU trials.

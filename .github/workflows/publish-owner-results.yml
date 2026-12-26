@@ -1,0 +1,22 @@
+name: Publish verified owner measurements to Hugging Face
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'TryDotAtwo/MultiGPUBeamSearch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install 'huggingface_hub>=1,<2'
+      - name: Publish the public measurement files and verify anonymous reads
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python3 tools/publish_owner_results.py

@@ -8,3 +8,14 @@ created before a separate runner compile probe failed due to an omitted compiler
 definition. The [corrected compile check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51940501178)
 passed. The dataset records the owner-partition test only. No third-party
 models, input states, machine identifiers or private access details are included.
+
+## Remote publication
+
+The project workflow `publish-owner-results.yml` reads only the measurement
+tables and this note from the checked-out revision. It uses the
+[Hub upload client](https://huggingface.co/docs/huggingface_hub/en/guides/upload)
+on GitHub-hosted Linux. A repository publishing credential with dataset write
+access is necessary. The workflow verifies the public bytes at the returned
+Hugging Face revision and reports its link only after successful verification.
+An earlier public [scaling dataset](https://huggingface.co/datasets/TryDotAtwo/multigpu-beam-rtx3060-scaling-20261004)
+has a separate, dated experimental protocol.
