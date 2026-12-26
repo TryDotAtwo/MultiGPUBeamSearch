@@ -1,3 +1,7 @@
+## 2026-12-26 - Isolate the release traffic discrepancy
+
+- K=2,097,152 matched peer counts for the three measured depths in run 51957235658. The following depth differed by 11,002 transmitted records. Add --trace-requested-only for byte comparisons at the full two-rank diagnostic limit, including threshold pass counts and per-rank unique counts. The trace is not a speed measurement.
+
 ## 2026-12-26 - Make optional calibration evidence-sensitive
 
 - Added tools/benchmark_selector.py to retain a compact public-search report with the forward horizon, measured comparison trace, chosen worker geometry and observed slowest-rank full layers. CPU control tests passed in GitHub run 51957847158.

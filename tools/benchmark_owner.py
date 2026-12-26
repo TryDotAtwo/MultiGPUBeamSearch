@@ -242,7 +242,10 @@ class Experiment:
                 start = [start[i] for i in self.contract.generators[move]]
             width, depth = 8192, 6
         else:
-            start, width, depth = self.start, 131072, 8
+            if getattr(self.args, "trace_requested_only", False):
+                start, width, depth = self.start, self.args.beam_width, self.args.depth
+            else:
+                start, width, depth = self.start, 131072, 8
         a, b = self.pair(prepared, case=case, start=start, width=width, depth=depth)
         depths = completed_depths(a)
         if case == "frontier" and len(depths) != depth:
@@ -268,12 +271,16 @@ def main():
     parser.add_argument("--search-timeout", type=int, default=900)
     parser.add_argument("--build-jobs", type=int, default=4)
     parser.add_argument("--hamming", action="store_true", help="Measure the cheap native heuristic separately")
+    parser.add_argument("--trace-requested-only", action="store_true",
+                        help="Compare ordered bytes on the requested width/depth, with no release timings.")
     layout = parser.add_mutually_exclusive_group()
     layout.add_argument("--frontier-only", action="store_true",
                         help="Compare two buffers with one at fixed birth placement and compact exchange.")
     layout.add_argument("--wire-only", action="store_true",
                         help="Hold tiled routing and shared staging fixed. Compare 32 and 24 bytes.")
     args = parser.parse_args()
+    if args.trace_requested_only and not 0 < args.beam_width <= 2 * 1048576:
+        parser.error("Ordered snapshots support at most 1,048,576 states per rank")
     import pynvml
 
     pynvml.nvmlInit()
@@ -287,10 +294,14 @@ def main():
     path = experiment.output / "report.json"
     try:
         trace = experiment.prepare(True)
-        for case in ("replay", "frontier"):
+        for case in (("frontier",) if args.trace_requested_only else ("replay", "frontier")):
             report["correctness"].append(experiment.check(trace, case))
             write_json(path, report)
             print("OWNER_TRACE_PASS", case, flush=True)
+        if args.trace_requested_only:
+            report.update(status="passed", timing="Traced correctness only",
+                          trace="Compare all ranks, ordered states, padding and peer flow at the requested width")
+            return
         release = experiment.prepare(False)
         a, b = experiment.pair(release, case="performance", start=experiment.start,
                                width=args.beam_width, depth=args.depth)

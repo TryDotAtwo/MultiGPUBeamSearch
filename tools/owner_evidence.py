@@ -181,6 +181,8 @@ def trace_flow(trial, layers):
             raise ValueError(f"Unmatched Stream5 candidate counts at layer {depth}")
         stride = trial["ranks"]["0"].get("effective", {}).get("STREAM5_RECORD_BYTES", 32)
         result.append(dict(depth=int(depth),
+            threshold_pass_by_rank=[r["stream3_threshold_pass"] for r in rows],
+            unique_by_rank=[r["stream3_unique"] for r in rows],
             tx_bytes_by_rank=[r["stream3_remote_send"]*stride for r in rows],
             rx_bytes_by_rank=[r["stream5_recv"]*stride for r in rows],
             stream3_ring_ms_by_rank=[r["stream3_ring_ms"] for r in rows],
