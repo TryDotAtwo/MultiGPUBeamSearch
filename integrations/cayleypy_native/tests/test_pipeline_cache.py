@@ -16,6 +16,8 @@ def test_identity_ignores_run_files_but_keeps_capacity_policy(monkeypatch):
         BEAM_NCCL_ID_FILE='/run/bid',BEAM_NCCL_RUN_ID='b')
     assert cache_identity(inference,other,beam=1024,world=2,full_frontier=False)==first
     assert cache_identity(inference,other,beam=2048,world=2,full_frontier=False) is None
+    for flag in ('BEAM_STREAM3_OWNER_TILED','BEAM_STREAM5_SHARED_SLOT'):
+        assert cache_identity(inference,{**other,flag:'1'},beam=1024,world=2,full_frontier=False)!=first
     other['BEAM_SHARD_CAPACITY_SCALE_PPM']='1500000'
     assert cache_identity(inference,other,beam=1024,world=2,full_frontier=False)!=first
 

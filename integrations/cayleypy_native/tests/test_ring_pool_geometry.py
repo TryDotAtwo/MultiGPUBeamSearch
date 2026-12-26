@@ -26,3 +26,29 @@ def test_pool_policy_and_explicit_override():
     assert ring_pool_limit({'BEAM_STREAM1_EXECUTOR':'libtorch_eager','BEAM_RING_COUNT_LIMIT':'1'})==1
     for value in ('0','-1','4294967296','oops'):
         with pytest.raises(ValueError):ring_pool_limit({'BEAM_RING_COUNT_LIMIT':value})
+
+
+def test_owner_reserve_and_physical_receive_storage():
+    from multigpubeamsearch.options import NativeOptions, owner_environment
+    selected=NativeOptions(stream3_owner_tiled=True,stream5_shared_slot=True)
+    def plan(options, **overrides):
+        env=dict(owner_environment(options,2),BEAM_GLOBAL_SPILL_SCALE_PPM='9999999',**overrides)
+        shape=Shape.from_environment(32768,2,128,4,160,alignment=1024,environment=env)
+        return geometry(shape,2)
+    legacy=plan(NativeOptions())
+    shared=plan(selected)
+    # B=1024, 8192 logical rows per shard. Local and remote rows can coincide.
+    assert legacy['physical_shard_capacity']==8192+1024+2048
+    assert shared['physical_shard_capacity']==8192+1024+1024
+    assert legacy['stream5_slot_count']==legacy['ring_count']==16
+    assert shared['stream5_slot_count']==1 and shared['receive_aliases_local_pending']
+    assert shared['ring_network_bytes']==20*16*1024+32*1024
+    assert shared['owner_tiled_scan_items']==4
+    larger=plan(selected,BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM='1500000')
+    assert larger['owner_batch_reserve']==1024+1536
+    assert not larger['receive_aliases_local_pending']
+    assert larger['ring_network_bytes']==shared['ring_network_bytes']+32*1536
+    assert owner_environment(selected,1)=={}
+    single=Shape(8192,1,128,4,160)
+    assert geometry(single,2)['physical_shard_capacity']==4096+1024
+    assert geometry(single,2,flush_floor=8192)['physical_shard_capacity']==8192

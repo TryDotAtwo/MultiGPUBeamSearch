@@ -6,6 +6,17 @@ from pathlib import Path
 from typing import Any
 
 
+_OWNER_FLAGS = ("stream3_owner_tiled", "stream5_shared_slot")
+
+
+def owner_environment(options, world_size: int) -> dict[str, str]:
+    """Fixed search policy shared by memory planning, probes and rank launch."""
+    if world_size <= 1:
+        return {}
+    return {"BEAM_" + name.upper(): "1" for name in _OWNER_FLAGS
+            if getattr(options, name, False)}
+
+
 @dataclass(frozen=True)
 class NativeOptions:
     source_dir: Path | None = None
@@ -33,6 +44,8 @@ class NativeOptions:
     calibration_full_frontier: bool = False
     calibration_discover_capacity: bool = False
     experimental_index_sort: bool = False
+    stream3_owner_tiled: bool = False
+    stream5_shared_slot: bool = False
 
     def __post_init__(self):
         for name in ("source_dir", "cache_dir", "cutlass_dir", "runner_path"):
@@ -41,6 +54,9 @@ class NativeOptions:
                 object.__setattr__(self, name, Path(value).expanduser().resolve())
         if self.devices is not None:
             object.__setattr__(self, "devices", tuple(self.devices))
+        for name in _OWNER_FLAGS:
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
 
         from .rust_control import validate_options
 

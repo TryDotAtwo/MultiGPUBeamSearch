@@ -93,11 +93,16 @@ class Experiment:
         csv = next(path for path in (root / "inputs").rglob("test.csv") if path.parent.name == "competition")
         starts = beam.read_states(csv, id_column="initial_state_id", state_column="initial_state")
         self.start = starts[1020] if 1020 in starts else starts["1020"]
-        model_root = info_path.parent
-        members = export_native_models(
-            model_root / "q555_f1_bell2k.pt", model_root / "q555_2k_BEST.pt",
-            model_root / "piece_layout_555.json", info_path, root / "models", contract=self.contract)
-        self.predictor = beam.NativeEnsemble(members, (0.8, 0.2))
+        if args.hamming:
+            # Native fixed-width Hamming is a separate workload. Both sides
+            # see the same integer scores, including the large boundary ties.
+            self.predictor = None
+        else:
+            model_root = info_path.parent
+            members = export_native_models(
+                model_root / "q555_f1_bell2k.pt", model_root / "q555_2k_BEST.pt",
+                model_root / "piece_layout_555.json", info_path, root / "models", contract=self.contract)
+            self.predictor = beam.NativeEnsemble(members, (0.8, 0.2))
         self.mode, self.snapshot_dir, self.trace = 0, None, False
         self.fixed = {}
         self.original_env = backend.child_environment
@@ -130,7 +135,8 @@ class Experiment:
         options = self.beam.NativeOptions(
             source_dir=self.root / "source", cutlass_dir=self.root / "cutlass",
             cache_dir=self.root / ("cache-" + name), devices=(0, 1),
-            inference_backend="libtorch", autotune=False, build_jobs=self.args.build_jobs,
+            inference_backend="cutlass" if self.args.hamming else "libtorch",
+            autotune=False, build_jobs=self.args.build_jobs,
             timeout_seconds=self.args.search_timeout, build_timeout_seconds=1800)
         prepared = self.beam.prepare_native(self.graph, predictor=self.predictor, native_options=options)
         build = json.loads((prepared.options.runner_path.parent / "native-build.json").read_text())
@@ -253,6 +259,7 @@ def main():
     parser.add_argument("--depth", type=int, default=10)
     parser.add_argument("--search-timeout", type=int, default=900)
     parser.add_argument("--build-jobs", type=int, default=4)
+    parser.add_argument("--hamming", action="store_true", help="Measure the cheap native heuristic separately")
     args = parser.parse_args()
     import pynvml
 
@@ -261,7 +268,7 @@ def main():
         raise RuntimeError("Expected two physical GPUs")
     experiment = Experiment(args.root.resolve(), args)
     report = dict(status="running", source_sha=os.environ["SOURCE_SHA"], correctness=[],
-        input="Cube555 1020, transformer 0.8 + residual MLP 0.2",
+        input="Cube555 1020, native Hamming" if args.hamming else "Cube555 1020, transformer 0.8 + residual MLP 0.2",
         timing="Untraced full-layer wall seconds by slowest rank. Exclude first full layer.",
         trace="Candidate payload per direction, excluding control/finalization. CUDA event totals in trace build only.")
     path = experiment.output / "report.json"

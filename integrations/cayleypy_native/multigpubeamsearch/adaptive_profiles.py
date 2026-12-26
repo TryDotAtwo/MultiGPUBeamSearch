@@ -77,7 +77,7 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
         # divisors of the requested beam. SM seeds provide independent coverage.
         seeds=[]
         for value in range(1,max_shards+1):
-            try:g=geometry(shape,value,staging,min(lanes,value),physical_ring_limit=ring_limit)
+            try:g=geometry(shape,value,staging,min(lanes,value),physical_ring_limit=ring_limit,flush_floor=batch)
             except ValueError:continue
             if g['named_memory_lower_bound_bytes']<=budget:
                 seeds.append((g['named_memory_lower_bound_bytes'],value))
@@ -106,10 +106,10 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
         try:
             g=geometry(replace(shape,native_b_micro=int(env['BEAM_B_MICRO'])//row_factor),
                 int(env['BEAM_SHARD_COUNT']),int(env['BEAM_STREAM3_RING_SLOTS']),
-                int(env['BEAM_STREAM4_ACTIVE_SORT_SLOTS']),physical_ring_limit=ring_limit)
+                int(env['BEAM_STREAM4_ACTIVE_SORT_SLOTS']),physical_ring_limit=ring_limit,
+                flush_floor=int(env['BEAM_STREAM4_BATCH_CANDIDATES']))
             reason=None
             if g['named_memory_lower_bound_bytes']>budget:reason='named memory lower bound exceeds budget'
-            elif int(env['BEAM_STREAM4_BATCH_CANDIDATES'])>g['physical_shard_capacity']:reason='flush exceeds capacity'
             if reason:rejected.append(dict(name=name,reason=reason));continue
         except ValueError as error:
             rejected.append(dict(name=name,reason=str(error)));continue
