@@ -1,3 +1,8 @@
+## 2026-12-26 - Reuse survivor records after exact selection
+
+- Keep the final control prefix, union and exact selection live through the last read of both banks. Materialization may overwrite a bounded suffix of already consumed records after synchronization. Counters and thresholds stay outside this alias. BEAM_REUSE_RETIRED_SURVIVORS=0 selects the disjoint control layout.
+- Add native memory guards, a geometry lower bound and a paired two-rank measurement that checks actual overlap, ordered state bytes and physical growth to full layers.
+
 ## 2026-12-26 - Isolate the release traffic discrepancy
 
 - K=2,097,152 matched peer counts for the three measured depths in run 51957235658. The following depth differed by 11,002 transmitted records. Add --trace-requested-only for byte comparisons at the full two-rank diagnostic limit, including threshold pass counts and per-rank unique counts. The trace is not a speed measurement.

@@ -13,6 +13,9 @@ inline constexpr std::size_t STATE_ALIGNMENT = BEAM_STATE_ALIGNMENT;
 // Keep the historical alphabet/table footprint for <=128-position builds.
 inline constexpr std::size_t STATE_VALUE_PAD = STATE_LEN > 128 ? 256 : 128;
 inline constexpr std::size_t MOVE_COUNT = BEAM_MOVE_COUNT;
+// Each solved-record gather sends one packet and receives one per rank.
+inline constexpr std::size_t SOLVE_GATHER_WORDS_PER_RECORD = 8;
+inline constexpr std::size_t SOLVE_GATHER_MAX_RECORDS = 65'536;
 inline constexpr std::size_t FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET = STATE_LEN;
 static_assert(STATE_LEN > 0);
 static_assert(MOVE_COUNT > 0);
@@ -85,6 +88,7 @@ struct RuntimeConfig {
     std::uint32_t final_materialize_chunk_candidates = 0;
     std::uint32_t final_materialize_exchange_scale_ppm = 2'000'000;
     bool single_frontier = false;
+    bool reuse_retired_survivors = true;
     std::uint64_t user_global_beam_width = 1'000'000;
     std::uint32_t global_threshold_update_period_shards = 64;
     std::uint32_t solved_result_capacity = 1024;

@@ -2406,11 +2406,11 @@ void reset_solved_buffers(const StaticDeviceMemory& memory) {
 std::uint64_t solve_bucket_gather_records_per_chunk(
     std::uint64_t scratch_words,
     std::uint32_t world_size) {
-    constexpr std::uint64_t packet_words = 8ULL;
+    constexpr std::uint64_t packet_words = SOLVE_GATHER_WORDS_PER_RECORD;
     if (world_size == 0U) {
         throw std::invalid_argument("solve bucket gather world_size must be positive");
     }
-    constexpr std::uint64_t max_host_records_per_chunk = 65'536ULL;
+    constexpr std::uint64_t max_host_records_per_chunk = SOLVE_GATHER_MAX_RECORDS;
     const std::uint64_t words_per_record_group =
         packet_words * (static_cast<std::uint64_t>(world_size) + 1ULL);
     return std::min<std::uint64_t>(
@@ -2431,9 +2431,9 @@ SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
     std::uint32_t capacity,
     const SolveBucketRecord* cursor,
     std::size_t batch_limit) {
-    constexpr std::uint64_t packet_words = 8ULL;
+    constexpr std::uint64_t packet_words = SOLVE_GATHER_WORDS_PER_RECORD;
     constexpr std::size_t max_selection_batch_records = 65'536ULL;
-    constexpr std::uint64_t max_host_records_per_chunk = 65'536ULL;
+    constexpr std::uint64_t max_host_records_per_chunk = SOLVE_GATHER_MAX_RECORDS;
     if (batch_limit == 0ULL || batch_limit > max_selection_batch_records) {
         throw std::invalid_argument("solve bucket selection batch limit must be in [1,65536]");
     }
@@ -3782,6 +3782,8 @@ int run_production_runner(int argc, char** argv) {
                     {"STREAM5_SHARED_SLOT",static_cast<unsigned>(c.stream5_shared_slot)},
                     {"STREAM5_COMPACT_WIRE",static_cast<unsigned>(c.stream5_compact_wire)},
                     {"single_frontier", static_cast<unsigned>(c.single_frontier)},
+                    {"reuse_retired_survivors", static_cast<unsigned>(c.reuse_retired_survivors)},
+                    {"survivor_overlap_bytes", p.survivor_overlap_bytes},
                     {"final_birth_placement", static_cast<unsigned>(collective.final_placement_control != nullptr)},
                     {"STREAM4_BATCH_ALIGNMENT",c.stream4_batch_alignment},
                     {"STREAM3_RING_SLOTS",build.stream3_ring_slots},{"RING_COUNT",c.ring_count},
@@ -3825,16 +3827,19 @@ int run_production_runner(int argc, char** argv) {
               << "\nSTREAM5_RECORD_BYTES=" << owner_record_bytes << "\n";
     // This is a result contract, including release CLI/torchrun launches.
     std::cout << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << plan.derived.global_beam_width_effective << "\n";
-    std::cout << "single_frontier=" << static_cast<unsigned>(plan.config.single_frontier) << "\n"
+    std::cout << "reuse_retired_survivors=" << static_cast<unsigned>(plan.config.reuse_retired_survivors) << "\n"
+              << "survivor_overlap_bytes=" << plan.survivor_overlap_bytes << "\n"
+              << "single_frontier=" << static_cast<unsigned>(plan.config.single_frontier) << "\n"
               << "final_birth_placement=" << static_cast<unsigned>(collective.final_placement_control != nullptr) << "\n";
     if (cluster_search) {
-        const std::array<std::uint64_t, 25> protocol{
+        const std::array<std::uint64_t, 26> protocol{
             cli_puzzle_id, cli_depth_limit, beam, plan.derived.global_beam_width_effective,
             config.shard_count, config.stream4_batch_alignment, config.b_micro, config.ring_count,
             config.stream3_batch_candidates, config.stream4_batch_candidates,
             config.stream4_active_sort_slots, config.global_threshold_update_period_shards,
             plan.stream5_slot_count, plan.stream5_send_slot_capacity, plan.stream5_recv_slot_capacity,
             config.stream3_owner_tiled, config.stream5_shared_slot, config.stream5_compact_wire,
+            config.reuse_retired_survivors,
             plan.final_materialize_chunk_capacity, plan.final_materialize_exchange_capacity,
             static_cast<std::uint64_t>(solve_bucket_mode), static_cast<std::uint64_t>(repair_resident_mode),
             solve_bucket_extra_depths, solve_bucket_stop_depth, solve_bucket_max_solutions};

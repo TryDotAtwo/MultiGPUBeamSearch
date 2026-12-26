@@ -107,8 +107,11 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     # The native planner additionally accounts for the snapshot and CUB.
     persistent_map=8*local if shape.single_frontier else 0
     materialize=8*local if shape.single_frontier else current_frontier
-    scratch_named=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union,materialize)
-    lower=current_frontier+persistent_map+scratch_named+survivors+histograms
+    # Survivors outlive union and the exact selection. The phase-3 state or
+    # index suffix can share retired records, but never the histogram tail.
+    active=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union)
+    scratch_named=max(active+survivors,materialize)
+    lower=current_frontier+persistent_map+scratch_named+histograms
     return dict(requested_beam=shape.requested_beam,effective_beam=effective,
         padding=aligned-effective,local_parents=local,shards=shards,
         staging_slots=staging_slots,sort_slots=sort_slots,transaction_candidates=q,

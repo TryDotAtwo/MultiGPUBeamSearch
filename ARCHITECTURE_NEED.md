@@ -1405,7 +1405,9 @@ solved_* и stop_flag не входят в scratch_pool
 layout_phase1_streams, layout_phase2_select, layout_phase3_materialize use one static scratch_pool
 layout_phase2_select output buffers consumed by layout_phase3_materialize stay in a common prefix
 layout_phase2_select temporary filter buffers and layout_phase3_materialize temporary exchange buffers overlay after the common prefix
-layout_final_budget_bytes is a reserved scratch_pool prefix; persistent stream storage such as survivor_shard, clean_count, and shard histograms starts after this prefix
+survivor_shard starts after active Streams, final union, exact selection and pre-selection control scratch
+only phase 3 can overlap retired survivor records, after the final filter completes
+clean_count, shard histograms, and threshold state start after the entire final extent
 scratch_pool_bytes = max(layout_phase1_streams_bytes, layout_phase2_select_bytes, layout_phase3_materialize_bytes)
 no cudaMalloc/cudaFree is allowed inside depth-loop final materialization
 ```
@@ -1413,7 +1415,7 @@ no cudaMalloc/cudaFree is allowed inside depth-loop final materialization
 Config search memory objective:
 
 ```text
-layout_final_budget_bytes = max(layout_phase2_select_bytes, layout_phase3_materialize_bytes)
+layout_final_budget_bytes = max(layout_phase2_select_bytes, layout_phase3_materialize_bytes, layout_union_bytes)
 layout_streams_bytes does not need to fit inside layout_final_budget_bytes
 SHARD_COUNT and STREAM4_BATCH_CANDIDATES are searched under total device memory budget
 GLOBAL_BEAM_WIDTH_EFFECTIVE is only aligned USER_GLOBAL_BEAM_WIDTH, not capped
@@ -2083,8 +2085,14 @@ wait for both histogram publications before final threshold/selection.
 
 `LayoutUnionView` is a separate sequential phase over the beginning of the static
 scratch pool. `layout_final_budget_bytes` is the maximum of union, selection and
-materialization extents. Survivor storage, clean counts and histogram publications
-are beyond that whole extent. Union scratch includes its own two housekeeping
+materialization extents. Clean counts and histogram publications stay beyond
+that whole extent. Survivor records stay beyond union and selection. The last
+materialization bytes may reuse retired records only after the exact filter's
+stream synchronization. The maximum overlap is bounded by the bank size and
+the temporary state slab or pair of child-index arrays. Both rank collective
+scratch and pre-filter history staging remain disjoint. Set
+`BEAM_REUSE_RETIRED_SURVIVORS=0` on every rank to recover the old disjoint
+layout. Union scratch includes its own two housekeeping
 dirty/processing cells; dead Stream3/4 transient counters are not union inputs.
 It is sized for one pair (2*physical capacity), reused across logical shards, and
 does not allocate a third persistent frontier. At this checkpoint the primitive

@@ -48,6 +48,9 @@ struct StaticMemoryPlan {
     std::size_t layout_phase3_materialize_bytes = 0;
     std::size_t layout_streams_bytes = 0;
     std::size_t layout_final_budget_bytes = 0;
+    // Offset from scratch_pool. Only phase 3 may extend into retired records.
+    std::size_t survivor_offset_bytes = 0;
+    std::size_t survivor_overlap_bytes = 0;
     std::size_t layout_final_bytes = 0;
     std::size_t scratch_pool_bytes = 0;
     std::size_t total_device_bytes = 0;

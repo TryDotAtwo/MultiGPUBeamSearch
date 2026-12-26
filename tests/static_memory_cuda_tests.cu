@@ -73,12 +73,20 @@ void require_final_layout_preserves_persistent_stream_storage(
         static_cast<std::size_t>(plan.storage_shard_count) * SCORE_BIN_COUNT * sizeof(std::uint32_t);
     const std::size_t storage_shard_u32_bytes =
         static_cast<std::size_t>(plan.storage_shard_count) * sizeof(std::uint32_t);
-    require_no_overlap(
-        final_begin,
-        final_bytes,
-        memory.streams.survivor_shard,
-        static_cast<std::size_t>(plan.survivor_count) * sizeof(CandidateMeta),
-        "final layout must not overlap persistent survivor shard storage");
+    const auto survivor_bytes = static_cast<std::size_t>(plan.survivor_count) * sizeof(CandidateMeta);
+    require_no_overlap(final_begin, std::max(plan.layout_phase2_select_bytes, plan.layout_union_bytes),
+        memory.streams.survivor_shard, survivor_bytes, "union/selection overlaps live records");
+    require_no_overlap(addr(memory.final.post_depth_scratch), plan.post_depth_scratch_bytes,
+        memory.streams.survivor_shard, survivor_bytes, "solved communication overlaps live records");
+    require(addr(memory.streams.survivor_shard) - final_begin == plan.survivor_offset_bytes,
+            "survivor offset differs from reservation");
+    const auto offset = plan.survivor_offset_bytes;
+    const auto extent = plan.layout_phase3_materialize_bytes;
+    require(plan.survivor_overlap_bytes == (extent > offset ? extent - offset : 0U) &&
+            plan.survivor_overlap_bytes <= survivor_bytes, "invalid materialization overlap");
+    if (!plan.config.reuse_retired_survivors) {
+        require(plan.survivor_overlap_bytes == 0, "legacy survivor storage must be disjoint");
+    }
     require_no_overlap(
         final_begin,
         final_bytes,

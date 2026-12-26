@@ -18,10 +18,14 @@ MEMORY = ("static_allocation_bytes", "layout_phase1_streams_bytes", "scratch_poo
           "STREAM5_RECV_SLOT_CANDIDATES")
 
 
-def read_worker(output, rank, mode, trace, *, compact=None, single=None):
+def read_worker(output, rank, mode, trace, *, compact=None, single=None, banks=None):
     values = {k: int(v) for k, v in re.findall(r"^([a-zA-Z0-9_]+)=(\d+)$", output, re.M)}
     expected = {"STREAM3_OWNER_TILED": mode, "STREAM5_SHARED_SLOT": mode,
                 "LOCAL_RANK": rank, "WORLD_SIZE": 2}
+    if banks is not None:
+        expected["reuse_retired_survivors"] = int(banks)
+        if banks == 0 and values["survivor_overlap_bytes"] != 0:
+            raise ValueError("Retired banks overlap the legacy path")
     if single is not None:
         expected.update(single_frontier=int(single), final_birth_placement=1)
     if compact is not None:
@@ -72,7 +76,8 @@ def read_worker(output, rank, mode, trace, *, compact=None, single=None):
     if not trace and (summaries or timings):
         raise ValueError("Trace enabled in release run")
     return dict(geometry={k: values[k] for k in GEOMETRY}, effective=expected,
-                memory={k: values[k] for k in MEMORY}, depths=depths)
+                memory={k: values[k] for k in (MEMORY + ("survivor_overlap_bytes",) if banks is not None else MEMORY)},
+                depths=depths)
 
 
 def read_worker_depths(output: str) -> dict[int, dict]:

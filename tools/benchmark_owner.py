@@ -156,11 +156,18 @@ class Experiment:
             self.snapshot_dir.mkdir()
         wire = getattr(self.args, "wire_only", False)
         reuse = getattr(self.args, "frontier_only", False)
-        layout = 1 if (wire or reuse) else mode
+        bank = getattr(self.args, "bank_single", None)
+        if bank is not None:
+            self.fixed["BEAM_REUSE_RETIRED_SURVIVORS"] = str(mode)
+            self.fixed["BEAM_SHARD_COUNT"] = str(self.args.bank_shards)
+        layout = 1 if (wire or reuse or bank is not None) else mode
         options = replace(prepared.options, stream3_owner_tiled=bool(layout), stream5_shared_slot=bool(layout),
                           stream5_compact_wire=bool(mode) if wire else reuse,
                           single_frontier=bool(mode) if reuse else None,
                           final_birth_placement=True if reuse else None)
+        if bank is not None:
+            options = replace(options, single_frontier=bool(bank), final_birth_placement=True,
+                              stream5_compact_wire=True)
         runs = options.cache_dir / "runs"
         before = set(runs.glob("*"))
         print(f"OWNER_START {case=} {mode=} {width=} {depth=}", flush=True)
@@ -190,8 +197,8 @@ class Experiment:
                 if str(rank) in ranks:
                     raise ValueError("Duplicate rank stdout")
                 ranks[str(rank)] = read_worker(path.read_text(errors="replace"), rank, layout, self.trace,
-                    compact=bool(mode) if wire else (True if reuse else None),
-                    single=mode if reuse else None)
+                    compact=bool(mode) if wire else (True if reuse or bank is not None else None),
+                    single=bank if bank is not None else (mode if reuse else None), banks=mode if bank is not None else None)
         require_solution = case == "replay"
         snapshots = self.trace
         shutil.copy2(meta["log_path"], directory / "native.log")
@@ -255,6 +262,8 @@ class Experiment:
         if case == "frontier" and not any(r["states"] == width for r in layers):
             raise ValueError("Trace did not saturate the requested beam")
         return dict(case=case, width=width, ordered_layers=layers, path=a["path"],
+                    overlap_by_mode_and_rank=[[t["ranks"][str(r)]["memory"].get("survivor_overlap_bytes", 0)
+                                               for r in range(2)] for t in (a, b)],
                     independent_replay=a["replay_valid"], baseline=trace_flow(a, layers),
                     proposed=trace_flow(b, layers))
 

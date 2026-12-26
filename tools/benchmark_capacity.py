@@ -59,7 +59,7 @@ def initialize(experiment, prepared):
     return invocation
 
 
-def capacity_plan(experiment, prepared, invocation, runtime, mode, directory):
+def capacity_plan(experiment, prepared, invocation, runtime, mode, directory, *, retired=None):
     from multigpubeamsearch.maximum_beam import discover_capacity
     from multigpubeamsearch.options import owner_environment
     from multigpubeamsearch.working_capacity import maximum_options
@@ -77,9 +77,13 @@ def capacity_plan(experiment, prepared, invocation, runtime, mode, directory):
     env.update(BEAM_RING_COUNT_LIMIT="16",
                BEAM_SOLVED_NEIGHBORHOOD_RADIUS="0", BEAM_STREAM2_SUFFIX_RADIUS="0",
                BEAM_SOLVE_BUCKET_MODE="0")
+    if retired is not None:
+        env["BEAM_REUSE_RETIRED_SURVIVORS"] = str(retired)
     result = discover_capacity(experiment.contract, runtime, (0, 1), env, invocation["runner"],
                                directory, seconds=180, working=True)
     for plan in result["plans"]:
+        if retired is not None and plan["reuse_retired_survivors"] != retired:
+            raise ValueError("Planner did not apply the bank lifetime")
         if plan["STREAM5_SHARED_SLOT"] != int(mode or reuse) or plan["STREAM3_OWNER_TILED"] != 0:
             raise ValueError("Native planning mode mismatch")
         if reuse and (plan["single_frontier"], plan["final_birth_placement"], plan["STREAM5_COMPACT_WIRE"]) != (mode, 1, 1):
@@ -92,7 +96,8 @@ def rank_receipt(output, plan):
     for key in ("WORLD_SIZE", "LOCAL_RANK", "GLOBAL_BEAM_WIDTH_EFFECTIVE", "B_MICRO",
                 "STREAM5_SHARED_SLOT", "STREAM3_OWNER_TILED", "SHARD_COUNT", "RING_COUNT",
                 "STREAM3_RING_SLOTS", "STREAM4_BATCH_CANDIDATES", "STREAM4_ACTIVE_SORT_SLOTS",
-                "SHARD_CAPACITY_CANDIDATES", "single_frontier", "final_birth_placement", "STREAM5_COMPACT_WIRE"):
+                "SHARD_CAPACITY_CANDIDATES", "single_frontier", "final_birth_placement", "STREAM5_COMPACT_WIRE",
+                "reuse_retired_survivors", "survivor_overlap_bytes"):
         if fields.get(key) != plan[key]:
             raise ValueError(f"Rank execution disagreed with plan on {key}: {fields.get(key)} vs {plan[key]}")
     layers = [dict(s.split("=", 1) for s in line.split()) for line in output.splitlines()
@@ -108,6 +113,7 @@ def rank_receipt(output, plan):
     return dict(rank=int(layer["rank"]), parents=int(layer["parents"]),
                 next_frontier_size=int(layer["next_frontier_size"]), depth=int(layer["search_depth"]),
                 seconds=seconds, static_bytes=fields["static_allocation_bytes"],
+                overlap_bytes=fields["survivor_overlap_bytes"],
                 scratch_bytes=fields["scratch_pool_bytes"],
                 materialize_bytes=fields["layout_phase3_materialize_bytes"],
                 current_frontier_bytes=fields["current_frontier_bytes"],

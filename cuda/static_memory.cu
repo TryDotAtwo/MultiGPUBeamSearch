@@ -521,7 +521,8 @@ std::size_t bytes_union(const RuntimeConfig& config) {
     return align_up_size(c.offset, 256);
 }
 
-std::size_t bytes_streams(const RuntimeConfig& config, const DerivedConfig& derived) {
+std::size_t bytes_streams(const RuntimeConfig& config, const DerivedConfig& derived,
+                          std::size_t survivor_floor, std::size_t& survivor_offset) {
     const std::uint32_t storage_shard_count = storage_shard_count_for(config);
     const std::uint64_t ring_slots = static_cast<std::uint64_t>(config.ring_count) * derived.ring_slot_count;
     const std::uint64_t ring_candidates = ring_slots * config.b_micro * MOVE_COUNT;
@@ -615,9 +616,8 @@ std::size_t bytes_streams(const RuntimeConfig& config, const DerivedConfig& deri
     cursor.take<std::uint32_t>(1);
     cursor.take<std::uint32_t>(1);
     cursor.take<std::uint64_t>(STREAM_FATAL_TRACE_WORDS);
-    const std::size_t final_layout_budget =
-        std::max({bytes_final_select(config, derived), bytes_final_materialize(config, derived), bytes_union(config)});
-    cursor.offset = std::max(cursor.offset, final_layout_budget);
+    survivor_offset = align_up_size(std::max(cursor.offset, survivor_floor), alignof(CandidateMeta));
+    cursor.offset = survivor_offset;
     cursor.take<CandidateMeta>(survivors);
     cursor.take<std::uint32_t>(storage_shard_count);
     const std::uint64_t shard_hist_items =
@@ -726,9 +726,10 @@ std::size_t bytes_final_materialize(const RuntimeConfig& config, const DerivedCo
     if (config.single_frontier) {
         cursor.take<State128>(shape.parent_chunk, alignof(State128));
         cursor.take<std::uint32_t>(2ULL * shape.parent_groups + 1U, 256);
+        // Pre-selection collectives may use this area before the banks retire.
+        cursor.take<std::uint64_t>(single_frontier_post_depth_bytes / sizeof(std::uint64_t), 256);
         cursor.take<std::uint32_t>(shape.frontier, 256); // grouped child indices
         cursor.take<std::uint32_t>(shape.frontier, 256); // next logical map
-        cursor.take<std::uint64_t>(single_frontier_post_depth_bytes / sizeof(std::uint64_t), 256);
     } else {
         cursor.take<State128>(shape.frontier, alignof(State128));
     }
@@ -825,13 +826,38 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     plan.post_depth_scratch_bytes = config.single_frontier
         ? single_frontier_post_depth_bytes : plan.current_frontier_bytes;
     plan.solved_bytes = bytes_solved(config);
-    plan.layout_phase1_streams_bytes = bytes_streams(config, derived);
     plan.layout_phase2_select_bytes = bytes_final_select(config, derived);
     plan.layout_phase3_materialize_bytes = bytes_final_materialize(config, derived);
-    plan.layout_streams_bytes = plan.layout_phase1_streams_bytes;
     plan.layout_final_budget_bytes = std::max({plan.layout_phase2_select_bytes,
                                              plan.layout_phase3_materialize_bytes, plan.layout_union_bytes});
     plan.layout_final_bytes = plan.layout_final_budget_bytes;
+
+    // Both exact filters finish their last survivor read before phase 3.
+    // Restrict the shared suffix to records, never the counts or histograms
+    // that the reset writes. All dimensions are rank-independent for gather.
+    std::size_t reusable = 0;
+    if (config.reuse_retired_survivors) {
+        if (config.single_frontier) {
+            reusable = 2 * sizeof(std::uint32_t) * plan.frontier_states;
+        } else {
+            // The beginning of next_frontier also carries pre-filter messages.
+            // Preserve every gather chunk that fit the old per-rank frontier.
+            const std::size_t packets = static_cast<std::size_t>(config.world_size) + 1;
+            const std::size_t gather = packets * SOLVE_GATHER_MAX_RECORDS *
+                                       SOLVE_GATHER_WORDS_PER_RECORD * sizeof(std::uint64_t);
+            plan.post_depth_scratch_bytes = std::min(plan.current_frontier_bytes, gather);
+            reusable = plan.current_frontier_bytes - plan.post_depth_scratch_bytes;
+        }
+    }
+    const std::size_t bank_bytes = plan.survivor_count * sizeof(CandidateMeta);
+    const std::size_t share = std::min(reusable, bank_bytes);
+    if (share > plan.layout_phase3_materialize_bytes) throw std::logic_error("invalid materialization suffix");
+    const auto survivor_floor = std::max({plan.layout_union_bytes, plan.layout_phase2_select_bytes,
+                                         plan.layout_phase3_materialize_bytes - share});
+    plan.layout_phase1_streams_bytes = bytes_streams(config, derived, survivor_floor, plan.survivor_offset_bytes);
+    plan.layout_streams_bytes = plan.layout_phase1_streams_bytes;
+    if (plan.layout_phase3_materialize_bytes > plan.survivor_offset_bytes)
+        plan.survivor_overlap_bytes = plan.layout_phase3_materialize_bytes - plan.survivor_offset_bytes;
     plan.scratch_pool_bytes = std::max({
         plan.layout_phase1_streams_bytes,
         plan.layout_phase2_select_bytes,
@@ -998,7 +1024,10 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
     memory.streams.global_spill_active_index = streams.take<std::uint32_t>(1);
     memory.streams.fatal_error_flag = streams.take<std::uint32_t>(1);
     memory.streams.fatal_error_trace = streams.take<std::uint64_t>(STREAM_FATAL_TRACE_WORDS);
-    streams.offset = std::max(streams.offset, plan.layout_final_budget_bytes);
+    if (streams.offset > plan.survivor_offset_bytes ||
+        plan.survivor_offset_bytes < std::max(plan.layout_phase2_select_bytes, plan.layout_union_bytes))
+        throw std::logic_error("live survivor storage overlaps expansion, union or selection");
+    streams.offset = plan.survivor_offset_bytes;
     memory.streams.survivor_shard = streams.take<CandidateMeta>(plan.survivor_count);
     memory.streams.clean_count = streams.take<std::uint32_t>(plan.storage_shard_count);
     const std::uint64_t shard_hist_items =
@@ -1056,12 +1085,12 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
             final_materialize.take<State128>(plan.frontier_parent_chunk, alignof(State128));
         memory.final.frontier_group_counts =
             final_materialize.take<std::uint32_t>(2ULL * plan.frontier_group_count + 1U, 256);
+        memory.final.post_depth_scratch = final_materialize.take<std::uint64_t>(
+            plan.post_depth_scratch_bytes / sizeof(std::uint64_t), 256);
         memory.final.frontier_group_indices =
             final_materialize.take<std::uint32_t>(plan.frontier_states, 256);
         memory.frontier_next_logical_to_physical =
             final_materialize.take<std::uint32_t>(plan.frontier_states, 256);
-        memory.final.post_depth_scratch = final_materialize.take<std::uint64_t>(
-            plan.post_depth_scratch_bytes / sizeof(std::uint64_t), 256);
     } else {
         memory.final.next_frontier_states_tmp =
             final_materialize.take<State128>(plan.frontier_states, alignof(State128));
@@ -1095,6 +1124,13 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
             final_materialize.take<std::byte>(plan.final_materialize_cub_temp_bytes, 256);
         memory.final.final_mat_cub_temp_bytes = plan.final_materialize_cub_temp_bytes;
     }
+    const auto control_end = reinterpret_cast<std::uintptr_t>(memory.final.post_depth_scratch)
+                             + plan.post_depth_scratch_bytes;
+    if (control_end > reinterpret_cast<std::uintptr_t>(memory.streams.survivor_shard) ||
+        final_materialize.offset > plan.layout_phase3_materialize_bytes ||
+        reinterpret_cast<std::uintptr_t>(memory.scratch_pool) + plan.layout_final_budget_bytes >
+            reinterpret_cast<std::uintptr_t>(memory.streams.clean_count))
+        throw std::logic_error("final scratch would overwrite live survivor control data");
     initialize_cub_scratch(plan, memory);
     rollback.committed = true;
 }
