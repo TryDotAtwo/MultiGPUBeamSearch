@@ -11,6 +11,9 @@ struct RuntimeConfigBuild {
     StaticMemoryPlan plan;
     bool manual_config = false;
     std::uint32_t stream3_ring_slots = 0;
+    std::uint32_t preferred_sort_slots = 0;
+    std::uint32_t preferred_ring_count = 0;
+    std::uint32_t preferred_staging_slots = 0;
     std::uint64_t gpu_headroom_bytes = 0;
     std::uint64_t gpu_budget_bytes = 0;
     std::uint64_t estimated_non_static_device_bytes = 0;

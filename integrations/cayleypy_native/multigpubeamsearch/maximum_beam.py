@@ -1,11 +1,10 @@
-"""Maximum aligned frontier admission for the current model and GPU cohort."""
-from dataclasses import asdict
+"""Size a logical frontier using the same native schedule as an integer request."""
 import json
 from pathlib import Path
 import time
 import math
 from collections import Counter
-from .beam_capacity import CapacityRejected,find_capacity
+from .beam_capacity import CapacityRejected
 from .plan_session import NativePlanSession
 
 
@@ -20,15 +19,22 @@ def capacity_seed(calibration):
         unconstrained_batch=calibration['parent_batch']))
 
 
-def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds=3):
+def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds=None):
     """Bootstrap an unknown width, then bind inference to its exact width.
 
     A changed inference batch/reserve invalidates admission and requires a new
     capacity search. Never label the bootstrap's small-beam cache as exact.
     """
     capacity=initial_capacity;previous=initial_inference;history=[]
-    for round_index in range(max_rounds):
-        beam=capacity['effective_beam'];calibration=tune(beam,round_index)
+    visited=set()
+    while max_rounds is None or len(history)<max_rounds:
+        round_index=len(history)
+        beam=capacity['effective_beam']
+        state=(beam,previous['parent_batch'],previous['reserve_bytes'])
+        if state in visited:
+            raise RuntimeError('maximum inference/admission cycle at the same width and reserve')
+        visited.add(state)
+        calibration=tune(beam,round_index)
         if calibration.get('signature',{}).get('requested_beam_width')!=beam:
             raise ValueError('maximum inference receipt is not bound to the exact frontier')
         rejection=calibration.get('rejected',{}).get(str(previous['parent_batch']), '')
@@ -47,6 +53,94 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
     raise RuntimeError('maximum frontier/inference calibration did not converge')
 
 
+def position_orbits(generators, size):
+    """Components of gather edges equal position orbits of finite permutations."""
+    roots=list(range(size))
+    def root(i):
+        while roots[i]!=i:
+            roots[i]=roots[roots[i]]
+            i=roots[i]
+        return i
+    for gather in generators:
+        for i,j in enumerate(gather):
+            roots[root(i)]=root(j)
+    groups={}
+    for i in range(size):
+        groups.setdefault(root(i),[]).append(i)
+    return tuple(tuple(group) for group in groups.values())
+
+
+def orbit_bound(contract):
+    """An upper bound only. A move may couple otherwise disjoint orbits."""
+    groups=position_orbits(contract.generators,contract.state_len)
+    bound=1
+    for group in groups:
+        arrangements=math.factorial(len(group))
+        for n in Counter(contract.start[i] for i in group).values():
+            arrangements//=math.factorial(n)
+        bound*=arrangements
+    return bound, [len(group) for group in groups]
+
+
+def parallel_plan(plans):
+    """Compare real concurrency before/after admission, on every rank.
+
+    STREAM3_RING_SLOTS groups sequential inference submissions on each
+    lane. The native configuration already rejects a group shorter than
+    STREAM1_CONCURRENCY. Record it, but do not mistake it for a lane count.
+    """
+    for plan in plans:
+        keys=('preferred_sort_slots','preferred_ring_count','preferred_staging_slots',
+              'STREAM4_ACTIVE_SORT_SLOTS','RING_COUNT','STREAM3_RING_SLOTS','STREAM1_CONCURRENCY')
+        if any(type(plan.get(k)) is not int or plan[k]<=0 for k in keys):
+            raise ValueError('native scheduler must report pre-admission concurrency')
+        if (plan['STREAM4_ACTIVE_SORT_SLOTS'] < plan['preferred_sort_slots'] or
+                plan['RING_COUNT'] < plan['preferred_ring_count'] or
+                plan['STREAM3_RING_SLOTS'] < plan['STREAM1_CONCURRENCY']):
+            return False
+    return True
+
+
+def size_regular(upper, *, admit, deadline):
+    """Find a tested lower estimate near the fixed-width admission boundary.
+
+    Automatic geometry can switch with K. Bisection is a proposal strategy,
+    never a monotonicity or global-optimality proof. Only an actual all-rank
+    acceptance can be deployed. Storage alignment does not round logical K.
+    """
+    from .pipeline_profiles import validate_rank_plans
+    if type(upper) is not int or upper<1:
+        raise CapacityRejected('no positive frontier within the graph and device bounds')
+    low,high=0,upper+1
+    winner=None
+    checks=[]
+    while high-low>1 and time.monotonic()<deadline:
+        k=(low+high)//2
+        try:
+            plans=admit(k,{})
+            validate_rank_plans(plans)
+            if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']!=k:
+                raise ValueError('regular planner changed K')
+            reason='admitted' if parallel_plan(plans) else 'reduced_parallelism'
+        except CapacityRejected:
+            reason='capacity'
+        checks.append(dict(beam=k,status=reason))
+        if reason=='admitted':
+            low,winner=k,plans
+        else:
+            high=k
+    if winner is None:
+        if high-low>1:
+            raise TimeoutError('capacity planning deadline expired before admission')
+        raise CapacityRejected('no frontier admitted with ordinary execution parallelism')
+    return dict(requested_beam=low,effective_beam=low,profile={},plans=winner,
+        probes=len(checks),upper_rejected_beam=high if high<=upper else None,
+        search_complete=high-low==1,global_optimum_proven=low==upper,full_step_verified=False,
+        sizing_checks=checks,profiles='ordinary fixed-width automatic planner',
+        flush_policy='ordinary fixed-width planner',memory_ceiling=None,
+        capacity_scope='admitted width estimate preserving configured parallelism')
+
+
 def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
                       seconds=None,working=False,deadline=None):
     started=time.monotonic()
@@ -59,62 +153,21 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
     import torch
     if runtime.build_metadata.get('plan_calibration_protocol')!='json-session-v1':
         raise RuntimeError('maximum beam requires the verified persistent native planner')
-    world=len(devices);storage=runtime.build_metadata['shape']['storage_len']
-    ceiling=min(torch.cuda.get_device_properties(d).total_memory for d in devices)*world//storage
-    state_bound=math.factorial(contract.state_len)
-    for count in Counter(contract.center).values():state_bound//=math.factorial(count)
-    # This is a mathematical upper bound, not a claim that the generators reach
-    # the entire orbit. Exclude the same solved states as the calibration fixture.
-    excluded={contract.center}
-    for generator in contract.generators:
-        inverse=[0]*contract.state_len
-        for index,value in enumerate(generator):inverse[value]=index
-        excluded.add(tuple(contract.center[index] for index in inverse))
-    ceiling=min(ceiling,max(0,state_bound-len(excluded)))
-    alignment=int(environment.get('BEAM_STREAM4_BATCH_ALIGNMENT','1024'))
-    if deadline <= time.monotonic():
+    world=len(devices)
+    storage=runtime.build_metadata['shape']['storage_len']
+    free_ceiling=min(torch.cuda.get_device_properties(d).total_memory for d in devices)
+    # Current states coexist with two CandidateMeta banks, each holding
+    # at least the local logical width. Final target indices are uint32.
+    physical=min((1<<32)-1,free_ceiling//(storage+2*32))*world
+    arrangements,orbits=orbit_bound(contract)
+    upper=min(physical,arrangements)
+    if deadline<=time.monotonic():
         raise TimeoutError('capacity planning deadline expired')
-    best=None;memory_best=None;probes=0;complete=True;rejections=[]
     with NativePlanSession(runner,environment,world,Path(run_dir)/'capacity-session',deadline=deadline) as session:
-        for shards in range(1,129):
-            if time.monotonic()>=deadline:
-                complete=False;break
-            profile=dict(BEAM_B_MICRO=environment['BEAM_B_MICRO'],BEAM_SHARD_COUNT=str(shards),
-                BEAM_STREAM3_RING_SLOTS='2',BEAM_STREAM4_ACTIVE_SORT_SLOTS='1',
-                BEAM_STREAM4_BATCH_CANDIDATES=str(alignment*8))
-            stride=world*shards*alignment
-            if stride>ceiling:continue
-            try:
-                result=find_capacity([profile],admit=session.admit,upper_bound=ceiling,
-                    alignment=stride,deadline=deadline)
-            except CapacityRejected as error:
-                rejections.append(dict(shards=shards,reason=str(error)));continue
-            probes+=result.probes
-            if memory_best is None or result.effective_beam>memory_best.effective_beam:
-                memory_best=result
-            if working:
-                # Freeze a throughput-sized flush before binary searching. The
-                # tiny flush above measures the memory ceiling, not a useful
-                # execution geometry: repeatedly sorting a large survivor slab
-                # for just 8K arrivals can collapse throughput.
-                profile=working_profile(result,alignment)
-                try:
-                    result=find_capacity([profile],admit=session.admit,
-                        upper_bound=result.effective_beam,alignment=stride,deadline=deadline)
-                except CapacityRejected as error:
-                    rejections.append(dict(shards=shards,reason=str(error),phase='working'));continue
-                probes+=result.probes
-            complete=complete and result.search_complete
-            if best is None or result.effective_beam>best.effective_beam:best=result
-            if not result.search_complete:break
-    if best is None:raise CapacityRejected('no model/GPU frontier was admitted')
-    data=asdict(best)
-    data.update(probes=probes,search_complete=complete,wall_seconds=time.monotonic()-started,
-        profiles='shards 1..128, two staging slots, one active sort slot',
-        flush_policy='at least one admitted survivor slab per flush' if working else 'minimum allocation flush',
-        memory_ceiling=None if memory_best is None else asdict(memory_best),
-        upper_bound_source='minimum of smallest GPU VRAM / state storage and multiset permutation bound',
-        capacity_scope='native memory admission; full-step verification pending',rejected=rejections)
+        data=size_regular(upper,admit=session.admit,deadline=deadline)
+    data.update(wall_seconds=time.monotonic()-started,upper_bound=upper,
+        position_orbit_sizes=orbits,orbit_bound=arrangements,reachable_orbit_verified=False,
+        upper_bound_source='current state + two metadata banks, uint32 local index, orbit multisets')
     (Path(run_dir)/'maximum-beam.json').write_text(json.dumps(data,indent=2))
     return data
 
