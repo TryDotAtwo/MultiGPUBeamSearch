@@ -87,7 +87,7 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
     current = next(row for row in data["tested"] if row["name"] == data["selection"])
     times = current.get("estimate", {})
     work = times.get("service_work_seconds", 0.)
-    observed = next((o for o in selector.trace["observations"] if o["name"] == data["selection"]), None)
+    observed = next((o for o in reversed(selector.trace["observations"]) if o["name"] == data["selection"]), None)
     if not observed or not work:
         report["stop"] = "missing_owner_service_evidence"
         return {}
@@ -98,6 +98,26 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
     trial.observe(dict(name="baseline", estimate=times), control, observed["wall_seconds"])
     startup = data.get("adaptive_search", {}).get("component_purchase", {}).get("admission_startup_seconds", 0.)
     trial.overhead = max(trial.overhead, selector.overhead) + startup
+    if selector.refresh_failed:
+        report["stop"] = "reference_refresh_failed"
+        return {}
+    if selector.pending_reference:
+        # There has been no live geometry comparison yet. Replace every
+        # baseline view before a routing measurement can reach selection.
+        wall, _, refresh = selector.pending_reference
+
+        def refresh_owner(seconds):
+            row, fresh, elapsed = refresh(seconds)
+            selector.observe(row, fresh, elapsed)
+            selector.pending_reference = None
+            selector.trace["reference_source"] = "refreshed_for_routing"
+            samples[:] = fresh
+            records = [asdict(item) for item in fresh]
+            data.update(measurements=records, full_comparison_measurements=records,
+                        estimate=asdict(selector.reference))
+            return row, fresh, elapsed
+
+        trial.defer_reference(wall, refresh_owner)
     report["selector"] = trial.trace
     pending = []
     for name, delta in arms.items():

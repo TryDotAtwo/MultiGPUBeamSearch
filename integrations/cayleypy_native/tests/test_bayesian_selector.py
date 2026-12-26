@@ -70,8 +70,19 @@ def test_public_search_prices_probes_and_applies_measured_environment(
     monkeypatch.setattr(backend, "snapshot_runtime_runner", lambda *a: tmp_path / "runner")
     for module in (backend, pipeline_autotune):
         monkeypatch.setattr(module, "verify_prepared_model", lambda *a: None)
-    monkeypatch.setattr(autotune, "tune_inference", lambda *a: dict(parent_batch=4, reserve_bytes=10,
-        phase="inference_verified", estimate=dict(median=.001, low=.001)))
+    def inference(*args):
+        out = dict(parent_batch=4, reserve_bytes=10, phase="inference_verified",
+                   estimate=dict(median=.001, low=.001))
+        if deferred:
+            # Exercise the real cache key, including all-rank inference evidence.
+            out.update(signature=dict(world_size=1, requested_beam_width=16,
+                hardware_sha256="hardware", topology_sha256="topology", gpu_uuids=["gpu"],
+                models="fixture", runner="runner", probe="probe", graph="graph"),
+                reserve_bytes=(512 << 20) + 10,
+                records=[dict(batch=4, device=0, parents=16, correctness_passed=True,
+                              numeric_error=0, seconds=[.016]*5, torch_reserved_peak_bytes=10)])
+        return out
+    monkeypatch.setattr(autotune, "tune_inference", inference)
     session = SimpleNamespace(close=lambda: None, set_deadline=lambda t: None,
                               supports_components=deferred, startup_seconds=setup or 0.)
     ownership = []
@@ -103,7 +114,7 @@ def test_public_search_prices_probes_and_applies_measured_environment(
 
         def admit(self, env):
             return [dict(frontier_state_capacity=16, GLOBAL_BEAM_WIDTH_EFFECTIVE=16,
-                LOCAL_RANK=0, B_MICRO=4, SHARD_CAPACITY_CANDIDATES=2048,
+                LOCAL_RANK=0, B_MICRO=4, BEAM_WIDTH_ALIGNMENT=1, SHARD_CAPACITY_CANDIDATES=2048,
                 SHARD_COUNT=int(env.get("BEAM_SHARD_COUNT", 4)),
                 STREAM3_RING_SLOTS=2, STREAM4_ACTIVE_SORT_SLOTS=1,
                 STREAM4_BATCH_CANDIDATES=int(env.get(batch_key, 1024)), STREAM4_BATCH_ALIGNMENT=1024,
@@ -176,7 +187,7 @@ def test_public_search_prices_probes_and_applies_measured_environment(
     launched.clear()
     result = search()
     assert result.path == [2] and result.native_metadata["replay_valid"]
-    assert launched == expected
+    assert launched == ([] if deferred and len(expected) == 1 else expected)
     receipt = result.native_metadata["profile"]["pipeline_calibration"]
     trace = receipt["adaptive_search"]["selector"]
     assert trace["full_step_limit"] == steps - 2 - 3
@@ -184,7 +195,10 @@ def test_public_search_prices_probes_and_applies_measured_environment(
     assert trace["expected_full_steps"] == (127 * .75 if previously_full else 0)
     assert receipt["full_grid_complete"] == (len(expected) == 2)
     if deferred:
-        assert component_calls == expected
+        assert component_calls == expected  # Fresh component timings even when reusing control.
+        assert not receipt["cache_hit"]
+        assert trace["reference_source"] == ("refreshed_for_comparison" if len(expected) == 2
+                                              else "prior_full_cohort")
         purchase = receipt["adaptive_search"]["component_purchase"]
         assert purchase["baseline_component_seconds"] >= setup
         if len(expected) == 2:

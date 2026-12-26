@@ -54,6 +54,8 @@ class FullStepSelector:
         self.counts = [0, 0, 0]
         self.effects = []
         self.overhead = 0.
+        self.pending_reference = None
+        self.refresh_failed = False
         self.trace = dict(policy=POLICY, full_step_limit=self.limit,
                           expected_full_steps=self.expected, prior_calls=evidence.completed,
                           prior_positive_calls=evidence.positive, prior_full_steps=evidence.full_layers,
@@ -104,6 +106,28 @@ class FullStepSelector:
             wall_seconds=wall, observed_direction=direction, launches=launches,
             posterior=self.weights))
 
+    def defer_reference(self, wall, refresh):
+        """A prior control can screen proposals. A switch needs a live comparison."""
+        # Reserve the observed transaction, including growth and the warmup.
+        reserve = max(wall, self.overhead + self.launches * self.reference.high * self.width)
+        self.pending_reference = (wall, reserve, refresh)
+        self.trace["reference_source"] = "prior_full_cohort"
+
+    def renew(self, samples, deadline):
+        """Run once before the first profitable full comparison, then reprice it."""
+        _, reserve, refresh = self.pending_reference
+        try:
+            row, cohort, wall = refresh(min(reserve, deadline - time.monotonic()))
+            self.observe(row, cohort, wall)
+        except (ValueError, TimeoutError):
+            self.refresh_failed = True
+            self.trace["stop_reason"] = "reference_refresh_failed"
+            return False
+        samples[:] = cohort
+        self.pending_reference = None
+        self.trace["reference_source"] = "refreshed_for_comparison"
+        return True
+
     def _price(self, row, incumbent, remaining):
         x = _proxy(row) - self.anchor
         sign = (x > 0) - (x < 0)
@@ -124,6 +148,12 @@ class FullStepSelector:
         incumbent's lower endpoint earn credit, at the gap between endpoints.
         The measured selector decides again after the real cohort arrives.
         """
+        # With a stored control, the first comparison pays for both cohorts.
+        charge, reserve = self.pending_reference[:2] if self.pending_reference else (0., 0.)
+        remaining -= reserve
+        if self.refresh_failed:
+            return dict(name=name, fits=False, net_seconds_at_limit=None,
+                        net_expected_seconds=None, reason="reference_refresh_failed")
         upper_log = log(anchor) + max(y for _, y in scenarios) + log(self.high_ratio)
         if remaining <= self.overhead or upper_log > log(remaining - self.overhead) - log(self.launches):
             return dict(name=name, fits=False, net_seconds_at_limit=None,
@@ -133,13 +163,14 @@ class FullStepSelector:
         eligible = [(p, low - t * self.high_ratio) for p, t in times if t * self.high_ratio < low]
         probability = fsum(p for p, _ in eligible)
         saving = fsum(p * gap for p, gap in eligible)
-        cost = self.overhead + self.launches * fsum(p * t for p, t in times)
+        cost = charge + self.overhead + self.launches * fsum(p * t for p, t in times)
         upper = self.overhead + self.launches * max(t for _, t in times) * self.high_ratio
         net = None if self.expected is None else self.expected * saving - cost
         # A watchdog should not censor a scenario that was just priced.
         # Beyond that envelope, allow overruns only up to break-even value.
         gross = (self.expected or 0.) * saving
-        return dict(name=name, expected_probe_seconds=cost, max_scenario_seconds=upper,
+        return dict(name=name, expected_probe_seconds=cost, max_scenario_seconds=upper + reserve,
+                    reference_refresh_seconds=charge,
                     trial_seconds=min(remaining, max(upper, gross)),
                     fits=upper <= remaining, separated_mass=probability,
                     expected_saving_per_step=saving, net_expected_seconds=net,
@@ -176,4 +207,8 @@ class FullStepSelector:
             if choice is None:
                 self.trace["stop_reason"] = self.stop(prices)
                 return
+            if self.pending_reference:
+                if not self.renew(samples, deadline):
+                    return
+                continue  # The fresh control can change the ranking or cancel every trial.
             yield dict(pending.pop(choice["name"]), trial_seconds=choice["trial_seconds"])
