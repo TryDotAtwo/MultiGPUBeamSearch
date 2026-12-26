@@ -1,6 +1,8 @@
 use beam_core::profile_policy::{Environment, Hardware};
 use beam_runtime::{
-    component_tuning::{calibrate_control, tune_components, ComponentEvaluator, ComponentProbe, TuneConfig},
+    component_tuning::{
+        calibrate_control, tune_components, ComponentEvaluator, ComponentProbe, TuneConfig,
+    },
     telemetry::{parse, Receipt},
     Error, Result,
 };

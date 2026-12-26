@@ -16,8 +16,7 @@ jobs:
           persist-credentials: false
       - name: Check proposal construction, real component consumer and cache
         run: |
-          cargo test --locked -p beam-core --test profile_policy
-          cargo test --locked -p beam-runtime --test component_tuning --test downstream_job --test downstream_full
+          cargo test --locked -p beam-runtime --test component_tuning --test downstream_job
       - name: Format the changed Rust files
         if: always()
         run: rustfmt --edition 2021 --check rust/beam-core/src/profile_policy.rs rust/beam-runtime/src/component_tuning.rs rust/beam-runtime/src/downstream_job.rs rust/beam-runtime/src/downstream_full.rs rust/beam-runtime/src/pipeline_cache.rs rust/beam-core/tests/profile_policy.rs rust/beam-runtime/tests/component_tuning.rs

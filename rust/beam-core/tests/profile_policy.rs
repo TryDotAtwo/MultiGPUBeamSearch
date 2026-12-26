@@ -88,10 +88,19 @@ fn proposals_preserve_frozen_inference_and_semantic_controls() {
     }
     let fine = proposals(&geometry, &baseline, &hardware, &service, true, &seen).unwrap();
     assert!(fine.omitted.is_empty());
-    let local = proposals(&geometry, &baseline, &hardware, &service, true, &BTreeSet::new()).unwrap();
-    assert!(local.candidates.iter().any(|r| {
-        r.environment["BEAM_STREAM4_BATCH_CANDIDATES"] == "2048"
-    }));
+    let local = proposals(
+        &geometry,
+        &baseline,
+        &hardware,
+        &service,
+        true,
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(local
+        .candidates
+        .iter()
+        .any(|r| { r.environment["BEAM_STREAM4_BATCH_CANDIDATES"] == "2048" }));
     assert!(fine
         .candidates
         .iter()

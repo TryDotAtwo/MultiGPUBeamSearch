@@ -43,7 +43,9 @@ pub fn validate_environment(env: &Environment, micro: u64) -> Result<(), Contrac
         if (!TUNABLE_KEYS.contains(&key.as_str()) && key != "BEAM_ENSEMBLE_INFERENCE_MICRO")
             || value.is_empty()
             || !value.bytes().all(|c| c.is_ascii_digit())
-            || !value.parse::<u64>().is_ok_and(|n| n > 0 && n <= u32::MAX as u64)
+            || !value
+                .parse::<u64>()
+                .is_ok_and(|n| n > 0 && n <= u32::MAX as u64)
         {
             return Err(invalid());
         }
@@ -178,7 +180,10 @@ pub fn proposals(
                     format!("slab-{s}"),
                     vec![
                         ("BEAM_SHARD_COUNT", s),
-                        ("BEAM_STREAM4_ACTIVE_SORT_SLOTS", s.min(hardware.sm_count as u64)),
+                        (
+                            "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
+                            s.min(hardware.sm_count as u64),
+                        ),
                         ("BEAM_STREAM4_BATCH_CANDIDATES", slab),
                     ],
                 );
@@ -194,7 +199,10 @@ pub fn proposals(
             vec![("BEAM_STREAM4_ACTIVE_SORT_SLOTS", n)],
         );
     }
-    for n in flush_seeds.into_iter().filter(|n| *n > 0 && *n <= (i32::MAX / 2) as u64) {
+    for n in flush_seeds
+        .into_iter()
+        .filter(|n| *n > 0 && *n <= (i32::MAX / 2) as u64)
+    {
         add(
             format!("batch-{n}"),
             vec![("BEAM_STREAM4_BATCH_CANDIDATES", n)],

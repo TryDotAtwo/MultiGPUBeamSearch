@@ -235,10 +235,7 @@ pub fn run(
             "selection_objective",
             json!("statistically separated full-step time in the measured bounded shortlist"),
         ),
-        (
-            "full_selection_policy",
-            json!("separated_full_step_v2"),
-        ),
+        ("full_selection_policy", json!("separated_full_step_v2")),
         ("current_rank_plans", json!(current)),
     ] {
         data[key] = value;
