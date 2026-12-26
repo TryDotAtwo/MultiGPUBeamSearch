@@ -10,7 +10,7 @@ import time
 
 from benchmark_capacity import configure_graph
 from benchmark_owner import Experiment, VramSampler, write_json
-from benchmark_reference import summarize_calibration
+from benchmark_reference import pipeline_observations, summarize_calibration
 from benchmark_selector import summarize_workers
 from owner_evidence import replay
 
@@ -18,6 +18,7 @@ from owner_evidence import replay
 def collect_diagnostics(exp, report):
     """Retain compact native diagnostics even if no profile is selected."""
     report["inference_observations"] = summarize_calibration(exp.root)
+    report["pipeline_observations"] = pipeline_observations(exp.root)
     keep = ("maximum-beam.json", "selection.json", "inference-selection.json",
             "rank-0.log", "rank-1.log", "stdout.log", "stderr.log", "gpu-telemetry.json")
     archive = exp.output / "controller"
@@ -40,7 +41,22 @@ def collect_diagnostics(exp, report):
 def run_max(exp, args, report):
     from multigpubeamsearch.results import resolve_move_path
 
+    from multigpubeamsearch import working_capacity
+
+    deferred = []
+    choose = working_capacity.choose_working_capacity
+
+    def retain_measurement(*inputs, objective="working", measure, **kw):
+        # Keep the admitted profile and real callback for a separate,
+        # post-search comparison. The regular call runs to completion
+        # before the diagnostic observes any half-width time.
+        if objective != "width" or deferred:
+            raise ValueError("Unexpected capacity decision")
+        deferred.append((inputs, measure))
+        return choose(*inputs, objective=objective, measure=measure, **kw)
+
     options = exp.beam.NativeOptions(
+        maximum_objective=args.objective,
         source_dir=exp.root / "source", cutlass_dir=exp.root / "cutlass",
         cache_dir=exp.root / "cache-width", devices=(0, 1),
         build_jobs=args.build_jobs, timeout_seconds=args.search_timeout,
@@ -51,13 +67,18 @@ def run_max(exp, args, report):
     report.update(prepare_seconds=prepared.preparation_seconds,
                   backend=prepared.options.inference_backend)
     print("OWNER_START", report["graph"], "max", flush=True)
-    with VramSampler(range(2)) as sampler:
-        started = time.monotonic()
-        result = exp.beam.beam_search(
-            exp.graph, native_options=prepared.options, start_state=exp.start,
-            predictor=prepared.model, beam_width="max", max_steps=args.depth,
-            beam_mode="simple", use_child_scores=True, return_path=True)
-        elapsed = time.monotonic() - started
+    if args.diagnostic_half:
+        working_capacity.choose_working_capacity = retain_measurement
+    try:
+        with VramSampler(range(2)) as sampler:
+            started = time.monotonic()
+            result = exp.beam.beam_search(
+                exp.graph, native_options=prepared.options, start_state=exp.start,
+                predictor=prepared.model, beam_width="max", max_steps=args.depth,
+                beam_mode="simple", use_child_scores=True, return_path=True)
+            elapsed = time.monotonic() - started
+    finally:
+        working_capacity.choose_working_capacity = choose
     meta = result.native_metadata
     if meta["devices"] != [0, 1] or not meta["worker_logs_complete"]:
         raise ValueError("Incomplete native cohort")
@@ -67,10 +88,19 @@ def run_max(exp, args, report):
     width = cap["effective_beam"]
     inf = profile["inference_calibration"]
     chosen = profile["pipeline_calibration"]
-    if (not cap["full_step_verified"] or not policy["efficiency_verified"]
-            or policy["efficient_working_beam"] != width or not chosen["pipeline_verified"]
+    if (not cap["full_step_verified"] or not chosen["pipeline_verified"]
             or chosen["requested_beam_effective"] != width):
         raise ValueError("No full-step evidence for the deployed width")
+    report["objective"] = cap["maximum_objective"]
+    if report["objective"] != args.objective:
+        raise ValueError("Requested objective did not reach the planner")
+    if args.objective == "width":
+        if (policy["efficiency_verified"] or policy["comparisons"] or
+                cap["full_step_boundary_beam"] != width or "working_reference_forecast" in cap or
+                any(options.cache_dir.rglob("working-reference-*"))):
+            raise ValueError("Unrequested downshift or reference")
+    elif not policy["efficiency_verified"] or policy["efficient_working_beam"] != width:
+        raise ValueError("No working comparison for the deployed width")
     for row in policy["comparisons"]:
         if (row["reference_source"] != "fresh_half_width"
                 or row["reference"]["beam"] != row["tested_beam"] // 2):
@@ -94,6 +124,16 @@ def run_max(exp, args, report):
         if not replay(list(map(int, exp.start)), list(exp.contract.center), exp.contract.generators, moves):
             raise ValueError("Invalid path")
         report["solution_length"] = len(moves)
+    if args.diagnostic_half:
+        # This diagnostic reuses the measured full boundary on the same
+        # workers' devices. It has its own clock outside both search and
+        # calibration. It does not simulate any earlier optional purchases.
+        (inputs, measure), = deferred
+        started = time.monotonic()
+        selected, _, comparison = choose(*inputs, measure=measure, objective="working")
+        report["after_search"] = dict(seconds=time.monotonic()-started,
+            selected=selected, comparisons=comparison["comparisons"])
+        print("POST_SEARCH_REFERENCE", width, selected, report["after_search"]["seconds"], flush=True)
 
 
 def verify_deployment(report, meta, directory, chosen, inf, verify_projection, rows_per_parent):
@@ -126,12 +166,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--verify-projection", action="store_true")
+    parser.add_argument("--objective", choices=("width", "working"), default="working")
+    parser.add_argument("--diagnostic-half", action="store_true",
+                        help="Time a fresh working comparison after dispatch of the width objective.")
     parser.add_argument("--graph", choices=("cube", "lrx"), required=True)
     parser.add_argument("--depth", type=int, required=True)
     parser.add_argument("--search-timeout", type=int, required=True)
     parser.add_argument("--single-frontier", action="store_true", default=None)
     parser.add_argument("--build-jobs", type=int, default=4)
     args = parser.parse_args()
+    if args.diagnostic_half and args.objective != "width":
+        parser.error("Use --diagnostic-half only with --objective width")
     args.hamming = True
 
     import pynvml

@@ -17,6 +17,14 @@ pub enum SolutionMode {
     Collect,
 }
 
+/// Objective for a symbolic maximum. Exact numeric requests ignore it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MaximumObjective {
+    Working,
+    Width,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NativeOptions {
@@ -45,6 +53,7 @@ pub struct NativeOptions {
     pub calibration_full_frontier: bool,
     pub calibration_discover_capacity: bool,
     pub experimental_index_sort: bool,
+    pub maximum_objective: MaximumObjective,
 }
 impl Default for NativeOptions {
     fn default() -> Self {
@@ -74,6 +83,7 @@ impl Default for NativeOptions {
             calibration_full_frontier: false,
             calibration_discover_capacity: false,
             experimental_index_sort: false,
+            maximum_objective: MaximumObjective::Working,
         }
     }
 }
