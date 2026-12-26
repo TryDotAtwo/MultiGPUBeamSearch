@@ -431,8 +431,29 @@ compares the same H after different earlier terminal results. At H = 127
 the cold call abstains. One earlier early solve yields zero credit. One
 earlier 127-layer execution forecasts 95.25 layers and the measured winner
 reaches the worker. A separate test has a positive net value at H but a
-negative net value at expected exposure. Version 3 has CPU integration
-evidence. The preceding GPU timing belongs to version 2.
+negative net value at expected exposure. The preceding GPU timing belongs
+to version 2.
+
+A [version 3 public call](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51996585220)
+used the same trained task, a batch of 8,192 and no previous evidence.
+The verified control took 33.060 s, calibration 118.417 s and the entire
+post-build call 401.833 s. Both workers ran all 64 depths, including
+60 full steps with a median of 4.66324 s. It exhausted the search budget
+without solving. The cold decision bought no optional trials. The next
+full-step control was rejected. Its measurement constructor sets the
+correctness and memory flags only after validation, leaving a reported
+thermal or external power-brake event as the rejection condition at
+that line. The earlier inference readings alone cannot tell which event
+occurred. The incomplete pair supplies no reuse comparison.
+
+[Controller tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52000511821)
+now cover a different GPU in the cohort and an event in a valid cohort.
+The Python component, requested-width and half-width probes preserve the
+sampled evidence before rejection and verify expected identities, both
+endpoints and intermediate reads. A missing sample set is insufficient.
+[Driver parser tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51999847887)
+preserve finite fractional Celsius values and reject non-numeric or
+non-finite values on both Python and Rust paths.
 
 Hosted checks covered [64 adapter and PyO3 cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51963671491),
 [12 Rust cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51964042597)

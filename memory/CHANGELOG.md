@@ -1,3 +1,9 @@
+## 2026-12-26 - Retain complete eligible GPU measurements
+
+- [Telemetry change](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/f16a8b09a371af91ba1c2bd62e114f0af3c635d5) and [driver probes](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51998887055). Preserve finite temperatures as measured and require complete GPU identity and event observations at component and whole-step boundaries. Retain rejection evidence. The host produced an integer device index, UUID and three recognized events. The old conversion failed on the temperature field.
+- [Two Rust and seven Python sensor cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51999847887), [33 Python probe, width and selector cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52000511821). [One real trained cold call](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51996585220) completed all 64 depths. A rejected repeat leaves the paired comparison open. Capture pipeline evidence independently from the inference sweep.
+- For scalar native MLPs, compare the configured row count to the executed parent count times the number of moves when checking the public search.
+
 ## 2026-12-26 - Schedule the inference refinement around valid measurements
 
 - [Controller change](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/010ad9f6cd7a9f77fee43b0be5eef7c5eb83c553). After an observed rejection at the former 70% cut, continue eligible probes until a usable batch exists or admission stops the sweep. In Python and Rust, forecast a local sweep from the fastest complete follow-on call, the number of existing unvisited neighbors and the per-start allowance. Retain unstarted coarse candidates. No failed measurement can seed the profile cache. Version the search keys.
