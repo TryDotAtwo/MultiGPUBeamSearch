@@ -110,7 +110,7 @@ def measured_candidates(calibration):
     return candidates
 
 
-def select_admitted(calibration, admit, *, challenger=None):
+def select_admitted(calibration, admit, *, challenger=None, recovery=None):
     """A rejection changes the measured batch, never the requested beam."""
     attempts=[]
     proposals=[]
@@ -123,10 +123,19 @@ def select_admitted(calibration, admit, *, challenger=None):
                          for c in measured_candidates(evidence)
                          if c['parent_batch'] == evidence['parent_batch'])
     proposals.extend((calibration,c) for c in measured_candidates(calibration))
-    for evidence,candidate in proposals:
+    def offers():
+        yield from proposals
+        # Reach recovery only after actual capacity rejections. Missing or
+        # unverified original evidence is not a reason to launch new probes.
+        if attempts and recovery is not None:
+            yield from recovery(trials, attempts)
+
+    for evidence,candidate in offers():
         try:
             plans=admit(candidate)
         except CapacityRejected as error:
+            if isinstance(error.__cause__, TimeoutError):
+                raise error.__cause__
             attempts.append(dict(candidate,admitted=False,reason=str(error)))
             continue
         attempts.append(dict(candidate,admitted=True))
@@ -138,9 +147,13 @@ def select_admitted(calibration, admit, *, challenger=None):
 
 
 def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environment,runner,calibration,
-                    *, retain_session=False, deadline=None, challenger=None):
+                    *, retain_session=False, deadline=None, challenger=None,
+                    recovery_probe=None, capacity=None, preserve_parallel=False):
     """Fresh native memory snapshots use each batch's own calibrated reserve."""
     from .plan_session import NativePlanSession
+    from .inference_recovery import (
+        check_deadline, check_recovery_plans, recovery_candidates, resident_parents,
+    )
     from .models import verify_prepared_model
     verify_prepared_model(model,contract)
     root=Path(run_dir)/"inference-admission"
@@ -149,12 +162,32 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         deadline=time.monotonic()+options.calibration_pipeline_seconds
     multiplier=contract.move_count if model.backend=="mlp" and model.manifest["output_dim"]==1 else 1
     retained=[]
+    recovery_note = {}
+    recovered_binding = {}
+    recovery_started = None
+
+    def recover(trials, attempts):
+        nonlocal recovery_started
+        recovery_started = time.monotonic()
+        resident = resident_parents(capacity, len(devices), contract.move_count)
+        recovery_note.update(resident_mark_verified=resident is not None,
+                             resident_parents=resident, prior_attempts=len(attempts),
+                             preserve_parallel=preserve_parallel,
+                             scope="first admitted sparse batch at fixed width")
+        for evidence, candidate in recovery_candidates(
+                calibration, trials, attempts, beam=beam, deadline=deadline,
+                resident=resident, probe=recovery_probe):
+            bind_folded_input(recovered_binding, evidence, len(devices))
+            yield evidence, candidate
+
     def try_layout(candidate, shared):
-        if time.monotonic() >= deadline:
-            raise NativeBackendError("inference admission deadline expired")
+        check_deadline(deadline)
         env=dict(environment,BEAM_B_MICRO=str(candidate["parent_batch"]*multiplier),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(candidate["parent_batch"]),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(candidate["reserve_bytes"]))
+        if candidate.get("recovered"):
+            env.pop("BEAM_STREAM1_FOLDED_PROFILE", None)
+            env.update(recovered_binding)
         if shared:
             env["BEAM_STREAM5_SHARED_SLOT"]="1"
         trial=str(candidate["parent_batch"])+("-shared" if shared else "")
@@ -163,6 +196,10 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         try:
             plans=session.admit(beam,{"BEAM_B_MICRO":env["BEAM_B_MICRO"],
                 "BEAM_ENSEMBLE_INFERENCE_MICRO":env["BEAM_ENSEMBLE_INFERENCE_MICRO"]})
+            if candidate.get("recovered"):
+                check_recovery_plans(plans, beam, candidate["parent_batch"],
+                                     len(devices), preserve_parallel)
+            check_deadline(deadline)
             if candidate.get('extended_trial'):
                 from .maximum_beam import parallel_plan
                 if not parallel_plan(plans):
@@ -176,7 +213,10 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
     def admit(candidate):
         try:
             return try_layout(candidate,False)
-        except CapacityRejected:
+        except CapacityRejected as error:
+            if isinstance(error.__cause__, TimeoutError):
+                raise error.__cause__
+            check_deadline(deadline)
             if (len(devices)<2 or getattr(options,"stream5_shared_slot",False) is not None
                     or environment.get("BEAM_STREAM5_SHARED_SLOT")=="1"):
                 raise
@@ -187,8 +227,13 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         candidate["shared_receive_admitted"]=True
         return plans
     try:
-        chosen,plans=select_admitted(calibration,admit,challenger=challenger)
+        chosen,plans=select_admitted(calibration,admit,challenger=challenger,
+            recovery=recover if recovery_probe is not None else None)
         verify_prepared_model(model,contract)
+        if recovery_note:
+            check_deadline(deadline)
+            recovery_note["wall_seconds"] = time.monotonic() - recovery_started
+            chosen["inference_admission"]["recovery"] = recovery_note
         chosen["inference_admission"]["requested_beam"]=beam
         chosen["inference_admission"]["plans"]=plans
         if chosen["inference_admission"]["attempts"][-1].get("shared_receive_admitted"):
@@ -200,7 +245,7 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         if options.report_calibration and chosen['parent_batch']!=chosen['inference_admission']['unconstrained_batch']:
             original=chosen['inference_admission']
             print(f"[MultiGPUBeamSearch] fastest isolated batch {original['unconstrained_batch']} "
-                  f"does not admit frontier {beam:,}; fastest measured admitted batch "
+                  f"does not admit frontier {beam:,}; selected admitted batch "
                   f"{chosen['parent_batch']}, {1/chosen['estimate']['median']:,.0f} parents/s; "
                   "frontier preserved",flush=True)
         import json
