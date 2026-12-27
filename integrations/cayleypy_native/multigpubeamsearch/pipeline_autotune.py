@@ -78,6 +78,38 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     except ValueError as error:
         raise NativeBackendError('requested beam failed all-rank native admission') from error
     admission_wall=time.monotonic()-admission_started
+    from .bayesian_selector import FullStepSelector, POLICY
+    selector=None
+    if forward_depth_limit is not None:
+        selector=FullStepSelector(initial_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
+            contract.move_count,forward_depth_limit,history=prior_work)
+    no_work=None
+    if selector is None or not selector.expected:
+        no_work=('unknown_forward_depth' if selector is None else
+                 'unknown_remaining_work' if selector.expected is None else 'no_exposed_full_steps')
+
+    def admitted_control(context, policy):
+        # Admission is useful by itself. A missing forecast cannot pay for a
+        # component trial, a shared proposal or a legacy full-step fixture.
+        # An explicit request for verification still owns its control trial.
+        verify_prepared_model(model,contract)
+        trace=dict(context=context,rounds=[],stop_reason=no_work,
+                   component_purchase=dict(stop_reason=no_work))
+        if selector is not None:
+            trace['selector']=selector.trace
+        plan=initial_plans[0]
+        bindings={f'BEAM_{name}':str(plan[name]) for name in (
+            'SHARD_COUNT','STREAM3_RING_SLOTS','STREAM4_ACTIVE_SORT_SLOTS',
+            'STREAM4_BATCH_CANDIDATES') if name in plan}
+        data=dict(phase='admitted_control', requested_beam_width=beam_width,
+            requested_beam_effective=plan['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
+            environment=dict(baseline,**bindings), selection='baseline', tested=[], plans=initial_plans,
+            measurement_scope='native_admission_only', search_policy=policy,
+            adaptive_search=trace, search_complete=False, pipeline_verified=False,
+            cache_hit=False)
+        (directory/'selection.json').write_text(json.dumps(data,indent=2))
+        return data
+
     if runtime.build_metadata.get('component_calibration_protocol')=='exact-capacity-v1':
         from .pipeline_cache import cache_identity,cache_path,read_profile,write_profile
         from . import adaptive_profiles as adaptive
@@ -87,11 +119,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         # An MLP launch uses the outer parent count itself. Changing it
         # changes the admitted kernel and invalidates its measured projection.
         adaptive_context['outer_may_group_forwards'] = not native_single
-        selector=None
-        if forward_depth_limit is not None:
-            from .bayesian_selector import FullStepSelector, POLICY
-            selector=FullStepSelector(initial_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
-                contract.move_count,forward_depth_limit,history=prior_work)
+        if selector is not None:
             adaptive_context['selector']=dict(policy=POLICY,forward_depth_limit=forward_depth_limit)
         from .owner_calibration import adapt_owner, alternatives
         routes=alternatives(options,environment) if (selector and options.calibration_full_frontier and world>1 and
@@ -131,34 +159,14 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 cached['owner_environment']=choose_route(cached,True)
                 (directory/'selection.json').write_text(json.dumps(cached,indent=2))
                 return cached
-        # GitHub records are proposals, not current-host timing receipts. Reuse
-        # requires fresh all-rank admission and exact-capacity component probes.
+        if no_work and not options.calibration_full_frontier:
+            return admitted_control(adaptive_context,adaptive.POLICY)
+        # Registry rows enter the same set of proposals and pay the same
+        # measurement cost as locally generated rows. Registry membership
+        # alone cannot select a schedule or replace current admission.
         from .shared_profiles import lookup, pipeline_environment
-        shared = lookup(contract, model, runtime, options, devices, beam_width)
+        shared = lookup(contract, model, runtime, options, devices, beam_width) if not no_work else None
         shared_env = pipeline_environment(shared, micro) if shared else None
-        if (shared_env is not None and not options.calibration_full_frontier
-                and session is not None and session.supports_components):
-            from .component_autotune import tune_components
-            try:
-                shared_plans = actual.admit(shared_env)
-                data = tune_components(actual, session, shared_plans, shared_env, [],
-                    moves=contract.move_count, inference=inference,
-                    candidate_factory=lambda *args: [])
-            except ValueError as error:
-                (directory/'shared-profile-rejected.json').write_text(json.dumps({
-                    'sha256':shared['registry_sha256'], 'reason':str(error)}))
-                initial_plans = actual.admit(baseline)
-            else:
-                verify_prepared_model(model, contract)
-                data.update(requested_beam_width=beam_width,
-                    shared_profile_sha256=shared['registry_sha256'],
-                    shared_profile_validated=True,
-                    search_policy='verified GitHub candidate; fresh exact-capacity validation')
-                if path is not None:write_profile(path, identity, data)
-                (directory/'selection.json').write_text(json.dumps(data, indent=2))
-                session.close()
-                actual.planning_session = None
-                return data
         control_cache = prior_control = None
         if options.calibration_full_frontier and grow and selector and identity is not None:
             from .reference_cache import reference_cache
@@ -189,26 +197,6 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment)
         pending=[]
         search_trace=dict(context=adaptive_context,rounds=[],stop_reason=None)
-        no_work=None
-        if selector is None or not selector.expected:
-            no_work=('unknown_forward_depth' if selector is None else
-                     'unknown_remaining_work' if selector.expected is None else 'no_exposed_full_steps')
-        if no_work and not options.calibration_full_frontier:
-            # No measured alternative can be purchased. Bind this actual
-            # all-rank admission, skip the isolated timing run and never
-            # write an unmeasured control as a selected performance profile.
-            verify_prepared_model(model,contract)
-            search_trace.update(stop_reason=no_work,component_purchase=dict(stop_reason=no_work))
-            if selector is not None:
-                search_trace['selector']=selector.trace
-            data=dict(phase='admitted_control', requested_beam_width=beam_width,
-                requested_beam_effective=initial['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
-                environment=baseline, selection='baseline', tested=[], plans=initial_plans,
-                measurement_scope='native_admission_only', search_policy=adaptive.POLICY,
-                adaptive_search=search_trace, search_complete=False, pipeline_verified=False,
-                cache_hit=False)
-            (directory/'selection.json').write_text(json.dumps(data,indent=2))
-            return data
         def candidate_factory(rows,plan,service):
             from .component_autotune import service_envelope
             from .profile_heuristics import narrow
@@ -217,7 +205,10 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 search_trace["stop_reason"] = no_work
                 return []
             proposed,trace=adaptive.proposals(shape,baseline,adaptive_context,
-                service=service,ring_limit=ring_pool_limit(environment))
+                service=service,ring_limit=ring_pool_limit(environment),shared=shared_env)
+            if any(name=='registry' for name,_ in proposed):
+                search_trace['shared_proposal']=dict(name='coarse-registry',
+                    registry_sha256=shared['registry_sha256'])
             pressure=service_envelope(rows,plan,moves=contract.move_count,
                 inference_seconds=inference['estimate']['median'],parent_batch=micro)
             proposed,heuristic=narrow(proposed,baseline,pressure,plan=plan,moves=contract.move_count)
@@ -427,6 +418,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         if delta:data['owner_environment']=delta
         (directory/'selection.json').write_text(json.dumps(data,indent=2))
         return data
+    if no_work and not options.calibration_full_frontier:
+        return admitted_control({},POLICY)
     # A measured small-frontier profile cannot certify or optimize a larger
     # frontier. If an explicit fixture budget is exceeded, decline calibration.
     workload=beam_width

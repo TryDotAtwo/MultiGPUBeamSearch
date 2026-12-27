@@ -52,6 +52,11 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(invalid)?;
+    if let Some(expected) = signature.get("probe_parents") {
+        if expected.as_u64() != Some(parents) {
+            return Err(invalid());
+        }
+    }
     let global = parents.checked_mul(world as u64).ok_or_else(invalid)?;
     let mut seen = BTreeSet::new();
     let mut peak = 0u64;

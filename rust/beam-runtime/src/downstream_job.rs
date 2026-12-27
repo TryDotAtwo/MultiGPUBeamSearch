@@ -194,7 +194,8 @@ fn run_impl(request: &Request, cancel: Arc<AtomicBool>, admitted: bool) -> Resul
         .cache_dir
         .join("pipeline-profiles")
         .join(format!("{}-components.json", prepared.key));
-    if admitted && !request.options.calibration_full_frontier && !cache.is_file() {
+    let ordinary_admission = admitted && !request.options.calibration_full_frontier;
+    let use_admission = || -> Result<Value> {
         let plans = request.inference["inference_admission"]["plans"]
             .as_array()
             .ok_or_else(|| Error::Message("missing live rank admission".into()))?;
@@ -209,7 +210,10 @@ fn run_impl(request: &Request, cancel: Arc<AtomicBool>, admitted: bool) -> Resul
         });
         remaining(deadline, &cancel)?;
         artifacts::atomic_json(&directory.join("selection.json"), &data)?;
-        return Ok(data);
+        Ok(data)
+    };
+    if ordinary_admission && !cache.is_file() {
+        return use_admission();
     }
     let command = vec![
         request.runner.path.to_string_lossy().into_owned(),
@@ -234,6 +238,10 @@ fn run_impl(request: &Request, cancel: Arc<AtomicBool>, admitted: bool) -> Resul
     let (components, current) = if let Some(hit) = hit {
         owner.close()?;
         (hit.selection, Some(hit.current_rank_plans))
+    } else if ordinary_admission {
+        // A stale or rejected file cannot buy a benchmark on a cold job.
+        owner.close()?;
+        return use_admission();
     } else {
         let initial = owner.admit(&prepared.overrides)?;
         let baseline = component_tuning::normalized_environment(&prepared.tuning, &initial)?;

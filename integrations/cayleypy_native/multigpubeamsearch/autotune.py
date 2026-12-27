@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import random
 import subprocess
@@ -260,11 +259,26 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     shared_used = False
     coarse_candidates=list(candidates)
     refined=[]
+    def publish(data):
+        # A rebound sweep is also an exact-width result. The original owner
+        # paid for it once. Persist the target key with its provenance so a
+        # later explicit K does not have to pay again.
+        from uuid import uuid4
+        payload=json.dumps(data,indent=2)
+        (directory/'inference-selection.json').write_text(payload)
+        cache.parent.mkdir(parents=True,exist_ok=True)
+        temporary=cache.with_suffix('.'+uuid4().hex+'.tmp')
+        try:
+            temporary.write_text(payload)
+            temporary.replace(cache)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return data
+
     if live_probe is not None and shared is None:
         same=_bind_same_probe(live_probe,signature,coarse_candidates,parents)
         if same is not None:
-            (directory/'inference-selection.json').write_text(json.dumps(same,indent=2))
-            return same
+            return publish(same)
     started=time.monotonic()
     deadline=started+(min(30.,options.calibration_seconds) if capacity_bootstrap else options.calibration_seconds)
     fastest_followup=None
@@ -402,11 +416,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
           'capacity_limited_search':capacity_limited,'initial_free_memory_mib':initial_free_memory,
           'probe_protocol':runtime.build_metadata.get('calibration_protocol','oneshot'),
           'pipeline_verified':False,'cache_hit':False,'measured_candidates':sorted({int(s.profile) for s in samples})}
-    (directory/'inference-selection.json').write_text(json.dumps(data,indent=2))
-    cache.parent.mkdir(parents=True,exist_ok=True)
-    temporary=cache.with_name(cache.name+'.'+str(os.getpid())+'.tmp')
-    temporary.write_text(json.dumps(data,indent=2));temporary.replace(cache)
-    return data
+    return publish(data)
 
 
 def valid_cached_profile(data, signature, max_batch):
@@ -432,6 +442,8 @@ def valid_cached_profile(data, signature, max_batch):
             return False
         parents={row['parents'] for row in rows}
         if len(parents)!=1 or any(type(n) is not int or n<=0 for n in parents):return False
+        if 'probe_parents' in signature and parents!={signature['probe_parents']}:
+            return False
         for row in rows:
             if row.get('correctness_passed') is not True or row.get('numeric_error')!=0:
                 return False
