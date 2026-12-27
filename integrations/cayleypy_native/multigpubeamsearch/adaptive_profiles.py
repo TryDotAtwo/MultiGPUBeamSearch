@@ -6,6 +6,7 @@ Inference microbatch is immutable; outer transactions may contain several forwar
 from dataclasses import replace
 from .beam_geometry import geometry, round_up, ceil_div
 from .profile_heuristics import POLICY
+from .pipeline_profiles import preserves_forward_batches
 
 def context(devices, plans, inference):
     import torch
@@ -134,10 +135,7 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
     # change inference or bypass the same feasibility checks and pricing.
     if shared and not fine:
         candidate=dict(baseline,**shared)
-        requested=int(candidate['BEAM_B_MICRO'])
-        if (candidate['BEAM_ENSEMBLE_INFERENCE_MICRO']==str(frozen)
-                and requested%row_factor==0
-                and (requested==outer or context.get('outer_may_group_forwards',True))):
+        if candidate['BEAM_ENSEMBLE_INFERENCE_MICRO']==str(frozen):
             pool.append(('registry',candidate))
     if fine:
         shard_values=range(max(min_shards,shards-1),min(max_shards,shards+1)+1)
@@ -196,7 +194,11 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
         if fingerprint in used:continue
         used.add(fingerprint)
         try:
-            g=geometry(replace(shape,native_b_micro=int(env['BEAM_B_MICRO'])//row_factor),
+            parents, remainder = divmod(int(env['BEAM_B_MICRO']), row_factor)
+            if remainder or not preserves_forward_batches(parents, frozen, local,
+                    may_group=context.get("outer_may_group_forwards", True)):
+                raise ValueError("outer slot changes the frozen inference partition")
+            g=geometry(replace(shape,native_b_micro=parents),
                 int(env['BEAM_SHARD_COUNT']),int(env['BEAM_STREAM3_RING_SLOTS']),
                 int(env['BEAM_STREAM4_ACTIVE_SORT_SLOTS']),physical_ring_limit=ring_limit,
                 flush_floor=int(env['BEAM_STREAM4_BATCH_CANDIDATES']))

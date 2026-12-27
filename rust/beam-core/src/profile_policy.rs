@@ -1,5 +1,9 @@
 //! Bounded scheduling proposals. Only the native planner can admit memory.
-use crate::{components::ServiceEnvelope, planning::TUNABLE_KEYS, ContractError};
+use crate::{
+    components::ServiceEnvelope,
+    planning::{preserves_forward_batches, TUNABLE_KEYS},
+    ContractError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 pub type Environment = BTreeMap<String, String>;
@@ -92,11 +96,14 @@ pub fn proposals(
     let quantum = micro
         .checked_mul(shape.row_factor)
         .ok_or(ContractError::Overflow("inference row quantum"))?;
-    if outer % quantum != 0 {
-        return Err(invalid());
-    }
     let local = shape.beam.div_ceil(shape.world as u64);
     let parents = outer / shape.row_factor;
+    if outer % shape.row_factor != 0
+        || !preserves_forward_batches(parents, micro, local)
+        || (shape.row_factor != 1 && outer % quantum != 0)
+    {
+        return Err(invalid());
+    }
     let jobs = local.div_ceil(parents);
     let candidates = parents
         .checked_mul(shape.moves as u64)
@@ -209,7 +216,12 @@ pub fn proposals(
         );
     }
     for n in outer_seeds {
-        if n == 0 || n > u32::MAX as u64 || n / shape.row_factor > local {
+        // A one-slot center can be unaligned. Its smaller neighbors
+        // must not inherit that remainder at an internal boundary.
+        if n > u32::MAX as u64
+            || n / shape.row_factor > local
+            || !preserves_forward_batches(n / shape.row_factor, micro, local)
+        {
             continue;
         }
         let grouped = (outer * staging).div_ceil(n);

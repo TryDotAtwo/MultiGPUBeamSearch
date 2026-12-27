@@ -90,6 +90,7 @@ def lookup(contract, model, runtime, options, devices, beam):
 
 def pipeline_environment(profile, parent_batch):
     from .pipeline_cache import KEYS
+    from .pipeline_profiles import preserves_forward_batches
     try:
         if profile['inference']['parent_batch'] != parent_batch:
             return None
@@ -101,6 +102,15 @@ def pipeline_environment(profile, parent_batch):
             return None
         if env.get('BEAM_ENSEMBLE_INFERENCE_MICRO') != str(parent_batch):
             return None
+        # Optional outer overrides are in rows. A scalar MLP keeps its
+        # original row budget. The bound scheduler checks that mapping.
+        if 'BEAM_B_MICRO' in env:
+            identity = profile.get('compatibility', {})
+            width, world = identity.get('beam'), identity.get('world_size')
+            local = ((width - 1) // world + 1 if type(width) is int and width > 0
+                     and type(world) is int and world > 0 else None)
+            if not preserves_forward_batches(int(env['BEAM_B_MICRO']), parent_batch, local):
+                return None
         return dict(env)
-    except (KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError):
         return None

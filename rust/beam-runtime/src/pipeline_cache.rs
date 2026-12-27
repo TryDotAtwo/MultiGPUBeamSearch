@@ -7,6 +7,7 @@ use crate::{
 use beam_core::{
     calibration::select_separated,
     components::{service_envelope, ComponentReceipt},
+    planning::preserves_forward_batches,
     profile_policy::{self, Environment},
 };
 use serde::{Deserialize, Serialize};
@@ -384,6 +385,36 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
         return false;
     };
     if !public_rank_plans_valid(plans) || plans.len() as u64 != world {
+        return false;
+    }
+    let Some(outer) = plans[0].get("B_MICRO").and_then(Value::as_u64) else {
+        return false;
+    };
+    let context = identity.get("adaptive_context");
+    if context.is_some_and(|value| !value.is_object()) {
+        return false;
+    }
+    let factor = match context.and_then(|c| c.get("outer_rows_per_parent")) {
+        Some(value) => value.as_u64().unwrap_or(0),
+        None => 1,
+    };
+    let may_group = match context.and_then(|c| c.get("outer_may_group_forwards")) {
+        Some(Value::Bool(value)) => *value,
+        None => true,
+        _ => return false,
+    };
+    let Some(rows) = environment
+        .get("BEAM_B_MICRO")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    if requested_width == 0
+        || !preserves_forward_batches(outer, micro, requested_width.div_ceil(world))
+        || (!may_group && outer != micro)
+        || outer.checked_mul(factor) != Some(rows)
+    {
         return false;
     }
     let Some(plan_width) = plans[0]

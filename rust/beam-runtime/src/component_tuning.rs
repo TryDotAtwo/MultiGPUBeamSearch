@@ -5,6 +5,7 @@ use beam_core::{
     components::{
         service_envelope, validate_components, ComponentPlan, ComponentReceipt, ServiceEnvelope,
     },
+    planning::preserves_forward_batches,
     profile_policy::{self, Environment, Hardware, Proposals, SearchGeometry},
     ContractError,
 };
@@ -90,15 +91,15 @@ pub fn checked_plans(config: &TuneConfig, raw: &[Value]) -> Result<Vec<Component
         )
     };
     // Native plans report parents; BEAM_B_MICRO is input rows for a scalar MLP.
-    let quantum = config.micro;
+    let local = config.beam.div_ceil(plans.len() as u64);
+    let outer = first.base.outer_batch;
     if config.device_indices.len() != plans.len()
-        || quantum == 0
+        || !preserves_forward_batches(outer, config.micro, local)
+        || (config.row_factor != 1 && outer % config.micro != 0)
         || plans.iter().enumerate().any(|(rank, p)| {
-            p.base.rank != Some(rank as u32)
-                || common(p) != common(first)
-                || p.base.outer_batch % quantum != 0
+            p.base.rank != Some(rank as u32) || common(p) != common(first)
         })
-        || first.frontier_state_capacity < config.beam.div_ceil(plans.len() as u64)
+        || first.frontier_state_capacity < local
         || [first.staging, first.flush, first.capacity, first.sort_slots].contains(&0)
     {
         return Err(contract(

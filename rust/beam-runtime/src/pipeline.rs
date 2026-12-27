@@ -8,7 +8,7 @@ use crate::{
 use crate::{Error, Result};
 use beam_core::{
     calibration::Measurement,
-    planning::{rank_frontier_counts, RankPlan},
+    planning::{preserves_forward_batches, rank_frontier_counts, RankPlan},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -287,6 +287,30 @@ impl ProfileEvaluator for PipelineProbe {
         let counts = rank_frontier_counts(&typed, self.config.beam)?;
         if counts.len() != self.config.world as usize {
             return Err(Error::Message("pipeline rank cohort changed".into()));
+        }
+        // PyO3 also exposes direct measurements outside tune_profiles.
+        let frozen = self.config.environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO");
+        let requested = environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO");
+        if let Some(value) = frozen.or(requested) {
+            let micro = value.parse().unwrap_or(0);
+            let outer = typed[0].outer_batch;
+            let rows = environment
+                .get("BEAM_B_MICRO")
+                .or_else(|| self.config.environment.get("BEAM_B_MICRO"));
+            let ensemble = self
+                .config
+                .environment
+                .get("BEAM_BLEND_DIR")
+                .is_some_and(|path| !path.is_empty());
+            if requested.is_some_and(|n| n != value)
+                || !preserves_forward_batches(outer, micro, counts[0])
+                || (ensemble && rows.is_some_and(|n| n.parse::<u64>().ok() != Some(outer)))
+            {
+                return Err(beam_core::ContractError::Invalid(
+                    "outer slot changes the frozen inference partition",
+                )
+                .into());
+            }
         }
         if !self.config.grow {
             for (path, count) in self.config.fixtures.iter().zip(&counts) {
