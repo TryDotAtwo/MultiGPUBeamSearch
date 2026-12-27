@@ -1,0 +1,19 @@
+name: Inference envelope at the public job and worker boundaries
+on:
+  push:
+    branches: [codex/owner-inference-domain-20261227]
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          cargo test --locked -p beam-core --test config --test inference --test profile_policy
+          cargo test --locked -p beam-runtime --test inference_job --test inference_tuning --test frontier_policy
+      - if: always()
+        run: rustfmt --edition 2021 --check rust/beam-core/src/inference.rs rust/beam-core/src/config.rs rust/beam-core/src/profile_policy.rs rust/beam-runtime/src/inference.rs rust/beam-runtime/src/inference_tuning.rs rust/beam-core/tests/inference.rs rust/beam-core/tests/config.rs rust/beam-runtime/src/inference_job.rs rust/beam-runtime/src/frontier_job.rs rust/beam-runtime/tests/inference_job.rs

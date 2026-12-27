@@ -49,7 +49,7 @@ impl Request {
             BeamWidth::Exact(n) => Ok(n),
             BeamWidth::Maximum => self.inference.signature["world_size"]
                 .as_u64()
-                .and_then(|n| n.checked_mul(self.inference.options.calibration_max_batch))
+                .and_then(|n| n.checked_mul(inference_job::proposal_limit(&self.inference).ok()?))
                 .map(|n| n.min(self.execution.frontier_ceiling.unwrap_or(u64::MAX)))
                 .filter(|n| *n > 0)
                 .ok_or_else(|| Error::Message("invalid inference bootstrap size".into())),

@@ -104,19 +104,25 @@ fn shuffle(values: &mut [u64], seed: u64) {
         values.swap(i, j);
     }
 }
+/// One parent generates at least one candidate. A single transaction
+/// must fit in either bank and both banks in one signed CUB union.
+/// The concrete move count and kernel layout can only tighten this limit.
+pub const MAX_PROBE_BATCH: u64 = i32::MAX as u64 / 2;
+
 pub fn coarse_batches(cap: u64) -> Result<Vec<u64>> {
-    if !(1..=65536).contains(&cap) {
+    if !(1..=MAX_PROBE_BATCH).contains(&cap) {
         return Err(ContractError::Invalid("inference cap"));
     }
     let baseline = cap.min(256);
-    let values = [
-        32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
-    ];
+    // Preserve the legacy warp-scale order for explicit caps, including
+    // old profiles. Include every coarser scale up to the actual bound.
+    let values = std::iter::successors(Some(32u64), |n| n.checked_mul(2))
+        .take_while(|v| *v <= cap);
     let mut larger: Vec<_> = values
-        .into_iter()
+        .clone()
         .filter(|v| *v > baseline && *v < cap)
         .collect();
-    let mut smaller: Vec<_> = values.into_iter().filter(|v| *v < baseline).collect();
+    let mut smaller: Vec<_> = values.filter(|v| *v < baseline).collect();
     shuffle(&mut larger, 20261009);
     shuffle(&mut smaller, 20261009);
     let mut result = vec![baseline];
@@ -128,7 +134,7 @@ pub fn coarse_batches(cap: u64) -> Result<Vec<u64>> {
     Ok(result)
 }
 pub fn refinement_batches(winner: u64, cap: u64, visited: &BTreeSet<u64>) -> Result<Vec<u64>> {
-    if winner == 0 || winner > cap || cap > 65536 {
+    if winner == 0 || winner > cap || cap > MAX_PROBE_BATCH {
         return Err(ContractError::Invalid("inference refinement bounds"));
     }
     let grain = (winner / 8).clamp(1, 32);

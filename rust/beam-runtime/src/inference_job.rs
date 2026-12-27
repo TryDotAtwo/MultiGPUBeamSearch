@@ -19,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-pub const POLICY: &str = "rust-calibration-owner-v3";
+pub const POLICY: &str = "rust-calibration-owner-v4";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -71,6 +71,35 @@ fn graph_samples(graph: &PermutationGraph) -> Vec<Vec<u8>> {
     }
     samples
 }
+pub fn proposal_limit(request: &Request) -> Result<u64> {
+    let moves = request.graph.generators.len() as u64;
+    let stride = (request.graph.center.len() as u64).div_ceil(16) * 16;
+    if moves == 0 || stride == 0 {
+        return Err(Error::Message("invalid inference action".into()));
+    }
+    let indices = beam_core::inference::MAX_PROBE_BATCH / moves;
+    // The benchmark builds its host staging tensor with unsigned offsets.
+    let mut limit = request
+        .options
+        .calibration_max_batch
+        .min(indices)
+        .min(u32::MAX as u64 / stride);
+    if let Some(domain) = request.signature.get("inference_domain") {
+        let work = domain["probe_cap"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| Error::Message("invalid inference probe envelope".into()))?;
+        limit = limit.min(work);
+    }
+    if request.capacity_bootstrap {
+        limit = limit.min(32);
+    }
+    if limit == 0 {
+        return Err(Error::Message("no representable inference batch".into()));
+    }
+    Ok(limit)
+}
+
 pub fn prepare(request: &Request) -> Result<Prepared> {
     request.options.validate()?;
     request.graph.validate()?;
@@ -94,15 +123,13 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
     {
         return Err(Error::Message("invalid inference device identities".into()));
     }
-    let maximum = if request.capacity_bootstrap {
-        request.options.calibration_max_batch.min(32)
-    } else {
-        request.options.calibration_max_batch
-    };
     let local = request.beam_width.div_ceil(world as u64);
-    let capacity = local.min(request.options.calibration_max_batch);
-    let cap = local.min(maximum);
-    let parents = local.min(8192.max(capacity));
+    let maximum = proposal_limit(request)?;
+    let capacity = local.min(maximum);
+    let cap = capacity;
+    // The common comparison workload is a complete largest proposal.
+    // Allocating a larger dummy workload distorts short or explicit probes.
+    let parents = capacity;
     let samples = graph_samples(&request.graph);
     let mut signature = request.signature.clone();
     let fields = signature.as_object_mut().unwrap();

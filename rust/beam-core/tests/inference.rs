@@ -15,7 +15,9 @@ fn bounded_inference_candidates_preserve_non_power_of_two_cap() {
     );
     assert_eq!(coarse_batches(17).unwrap(), vec![17]);
     assert!(coarse_batches(0).is_err());
-    assert!(coarse_batches(65537).is_err());
+    let larger = coarse_batches(131_073).unwrap();
+    assert!(larger.contains(&65_536) && larger.contains(&131_072) && larger.contains(&131_073));
+    assert!(coarse_batches(beam_core::inference::MAX_PROBE_BATCH + 1).is_err());
     let visited = coarse.into_iter().collect();
     let refined = refinement_batches(512, 1000, &visited).unwrap();
     assert_eq!(

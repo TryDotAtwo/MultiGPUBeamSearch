@@ -76,7 +76,7 @@ impl Default for NativeOptions {
             warn_on_fallback: true,
             autotune: true,
             calibration_seconds: 90.,
-            calibration_max_batch: 8192,
+            calibration_max_batch: crate::inference::MAX_PROBE_BATCH,
             calibration_pipeline_seconds: 600.,
             calibration_frontier_max_states: None,
             report_calibration: true,
@@ -127,7 +127,7 @@ impl NativeOptions {
         if self.cache_dir.as_os_str().is_empty() {
             return Err(ContractError::Invalid("cache_dir"));
         }
-        if !(1..=65536).contains(&self.calibration_max_batch)
+        if !(1..=crate::inference::MAX_PROBE_BATCH).contains(&self.calibration_max_batch)
             || self.calibration_frontier_max_states == Some(0)
         {
             return Err(ContractError::Invalid("calibration bounds"));
