@@ -3,6 +3,7 @@
 #include <fstream>
 #include "stream1_transformer_score_dump.hpp"
 #include "stream_benchmark_common.hpp"
+#include "../cuda/stream1_capture.hpp"
 
 namespace beam::bench {
 
@@ -280,7 +281,7 @@ std::vector<Stream1Result> benchmark_stream1_transformer(
                 std::vector<cudaGraph_t> graphs(concurrent, nullptr);
                 std::vector<cudaGraphExec_t> execs(concurrent, nullptr);
                 for (std::uint32_t i = 0; i < concurrent; ++i) {
-                    BEAM_CUDA_CHECK(cudaStreamBeginCapture(resources.streams[i], cudaStreamCaptureModeGlobal));
+                    Stream1Capture capture(resources.streams[i], cudaStreamCaptureModeGlobal);
                     stream1_transformer_inference_cuda(
                         states,
                         resources.parent_base[i],
@@ -291,8 +292,7 @@ std::vector<Stream1Result> benchmark_stream1_transformer(
                         b_micro,
                         0U,
                         resources.streams[i]);
-                    BEAM_CUDA_CHECK(cudaStreamEndCapture(resources.streams[i], &graphs[i]));
-                    BEAM_CUDA_CHECK(cudaGraphInstantiate(&execs[i], graphs[i], nullptr, nullptr, 0));
+                    capture.instantiate(graphs[i], execs[i]);
                 }
                 ms = time_transformer_graph_ms(resources.streams, iterations, execs);
                 for (cudaGraphExec_t exec : execs) {

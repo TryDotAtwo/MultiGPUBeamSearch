@@ -1,5 +1,6 @@
 #include "history_backpointer.hpp"
 #include "dispatcher.hpp"
+#include "stream1_capture.hpp"
 #include "stream1_transformer_chunk_launch.hpp"
 
 #include "config.hpp"
@@ -1426,9 +1427,8 @@ void instantiate_cuda_graph_job_templates(
             const std::uint64_t candidate_offset = static_cast<std::uint64_t>(graph_job) * candidates_per_slot;
             const std::uint32_t* graph_job_index =
                 graphs.ring_slot_windowed ? graphs.ring_slot_job_index + graph_job : nullptr;
-            check_cuda(cudaStreamBeginCapture(stream1_lane, cudaStreamCaptureModeGlobal), "cudaStreamBeginCapture ring_slot_graph");
+            Stream1Capture capture(stream1_lane, cudaStreamCaptureModeGlobal);
             check_cuda(cudaEventRecord(stream1_done, stream1_lane), "cudaEventRecord ring_slot_fork");
-            check_cuda(cudaStreamWaitEvent(stream2_lane, stream1_done, 0), "cudaStreamWaitEvent stream2_fork");
             if (network.uniform_score) {
                 check_cuda(cudaMemsetAsync(
                     memory.streams.score_ring + candidate_offset,
@@ -1461,6 +1461,9 @@ void instantiate_cuda_graph_job_templates(
             } else {
                 throw std::invalid_argument("unknown Stream1 dispatcher backend");
             }
+            // Fork from the original event only after Stream1 has been captured.
+            // A failed GEMM can then end capture without an unjoined branch.
+            check_cuda(cudaStreamWaitEvent(stream2_lane, stream1_done, 0), "cudaStreamWaitEvent stream2_fork");
             if (graphs.ring_slot_windowed) {
                 stream2_hash_goal_graph_job_cuda(
                     memory.current_frontier_states,
@@ -1495,7 +1498,7 @@ void instantiate_cuda_graph_job_templates(
             }
             check_cuda(cudaEventRecord(stream2_done, stream2_lane), "cudaEventRecord ring_slot_join");
             check_cuda(cudaStreamWaitEvent(stream1_lane, stream2_done, 0), "cudaStreamWaitEvent stream1_join");
-            instantiate_captured_graph(stream1_lane, graphs.ring_slot_graphs[graph_job], graphs.ring_slot_execs[graph_job]);
+            capture.instantiate(graphs.ring_slot_graphs[graph_job], graphs.ring_slot_execs[graph_job]);
         }
     }
     graphs.stream3_ring_graphs.resize(plan.config.ring_count, nullptr);
