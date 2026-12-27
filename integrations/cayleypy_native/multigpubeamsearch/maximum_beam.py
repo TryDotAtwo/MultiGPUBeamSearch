@@ -101,7 +101,7 @@ def parallel_plan(plans):
     return True
 
 
-def size_regular(upper, *, admit, deadline):
+def size_regular(upper, *, admit, deadline, try_ceiling=False):
     """Find a tested lower estimate near the fixed-width admission boundary.
 
     Automatic geometry can switch with K. Bisection is a proposal strategy,
@@ -115,7 +115,9 @@ def size_regular(upper, *, admit, deadline):
     winner=None
     checks=[]
     while high-low>1 and time.monotonic()<deadline:
-        k=(low+high)//2
+        # A finite graph or depth can cap K far below memory capacity.
+        # One ordinary admission of that value then proves maximality.
+        k=upper if try_ceiling and not checks else (low+high)//2
         try:
             plans=admit(k,{})
             validate_rank_plans(plans)
@@ -167,7 +169,7 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
     if deadline<=time.monotonic():
         raise TimeoutError('capacity planning deadline expired')
     with NativePlanSession(runner,environment,world,Path(run_dir)/'capacity-session',deadline=deadline) as session:
-        data=size_regular(upper,admit=session.admit,deadline=deadline)
+        data=size_regular(upper,admit=session.admit,deadline=deadline,try_ceiling=upper<physical)
     data.update(wall_seconds=time.monotonic()-started,upper_bound=upper,
         position_orbit_sizes=orbits,orbit_bound=arrangements,reachable_orbit_verified=False,
         layer_domain=domain,

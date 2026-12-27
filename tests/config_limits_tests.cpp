@@ -34,6 +34,20 @@ int main() {
         config.shard_count = UINT32_MAX;
         config.stream4_batch_alignment = UINT32_MAX;
         rejects([&] { derive_config(config); }, "beam alignment multiplication must not wrap");
+        RuntimeConfig scheduled;
+        scheduled.world_size = 128;
+        scheduled.b_micro = 7;
+        constexpr std::uint32_t group = 2;
+        const std::uint64_t slab = 128 * MOVE_COUNT;
+        scheduled.user_global_beam_width = scheduled.world_size * scheduled.b_micro * group;
+        require(useful_ring_count(scheduled, slab, group, 16) == 1, "one transaction per GPU");
+        ++scheduled.user_global_beam_width;
+        require(useful_ring_count(scheduled, slab, group, 16) == 2, "partial last transaction");
+        scheduled.local_rank = scheduled.world_size - 1;
+        require(useful_ring_count(scheduled, slab, group, 16) == 2, "all ranks need the same plan");
+        scheduled.user_global_beam_width = 3'000'000'000ULL;
+        require(useful_ring_count(scheduled, slab, group, 16) == 16, "full pool for a wide frontier");
+        require(useful_ring_count(scheduled, 7 * MOVE_COUNT, group, 16) == 1, "keep shard constraint");
         std::cout << "config_limits_tests=pass\n";
         return 0;
     } catch (const std::exception& error) {

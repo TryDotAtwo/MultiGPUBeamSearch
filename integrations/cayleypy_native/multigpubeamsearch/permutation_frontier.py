@@ -4,7 +4,7 @@ The solver never identifies two search states through these symmetries. All
 bounds affect automatic capacity only. Numeric requests and scoring are intact.
 """
 from collections import Counter, deque
-from math import factorial
+from math import comb, factorial
 
 
 def _blocks(reference, generators):
@@ -92,16 +92,65 @@ def _order_below(generators, ceiling):
     return order,len(basis)
 
 
-def _word_bound(degree,depth,cap):
-    if depth is None:
-        return cap
-    if depth<=0 or degree<=1:
+def _reduced_words(degree, paired, idle, depth, cap):
+    """Count words after deleting identity moves and adjacent inverse pairs.
+
+    Each exact-depth product has a reduced spelling. A deleted pair costs two
+    moves, so without an idle generator only lengths of the same parity count.
+    This counts spellings, which may still represent the same permutation.
+    """
+    if degree == 0:
         return 1
-    power=1
-    while depth and power<cap:
-        power*=degree
-        depth-=1
-    return min(power,cap)
+    if degree == 1:
+        if not idle:
+            return 1
+        return min(cap, 2 if paired else depth + 1)
+    if degree == paired == 2:
+        # Each nonempty length has two alternating or two directed words.
+        return min(cap, (2 * depth if idle else depth) + 1)
+
+    # p counts words ending in any one particular paired letter. Appending
+    # that letter is legal after every word except those ending in its inverse.
+    # Unpaired letters can follow all words. For degree >= 3 the total at
+    # least doubles. The two remaining binary cases grow at least as fast as
+    # Fibonacci. Stop as soon as no better capacity bound is possible.
+    total, p = 1, 0
+    count = 0
+    for length in range(depth + 1):
+        if idle or (depth - length) % 2 == 0:
+            count += total
+            if count >= cap:
+                return cap
+        p = total - p
+        total = paired * p + (degree - paired) * total
+    return count
+
+
+def _word_bound(generators, depth, cap):
+    if depth is None or cap == 1:
+        return cap
+    if depth <= 0 or len(generators) == 1:
+        return 1
+    identity = bytes(range(len(generators[0])))
+    letters = set(generators)
+    idle = identity in letters
+    letters.discard(identity)
+    paired = sum(identity.translate(bytes.maketrans(g, identity)) in letters
+                 for g in letters)
+    limit = _reduced_words(len(letters), paired, idle, depth, cap)
+
+    # If all distinct operations commute, a vector of multiplicities suffices.
+    # Test commutation only when the number of such vectors could help.
+    m = len(generators)
+    multisets = comb(depth + m - 1, m - 1)
+    if multisets < limit:
+        actions = [bytes.maketrans(identity, g) for g in generators]
+        for i, g in enumerate(generators):
+            for j in range(i):
+                if g.translate(actions[j]) != generators[j].translate(actions[i]):
+                    return limit
+        return multisets
+    return limit
 
 
 def layer_domain(contract, *, ceiling, depth=None):
@@ -117,10 +166,11 @@ def layer_domain(contract, *, ceiling, depth=None):
             terms//=factorial(count)
         arrangements*=terms
     # Duplicate generators still retain every original move ID at execution.
-    cap=_word_bound(len(generators),depth,min(ceiling,arrangements))
+    cap=_word_bound(generators,depth,min(ceiling,arrangements))
     order,basis_size=_order_below(generators,cap)
     return dict(upper_bound=cap if order is None else order,
         block_sizes=[len(block) for block in blocks], block_arrangements=arrangements,
         distinct_operations=len(generators),depth_limit=depth, external_ceiling=ceiling,
+        word_ceiling=cap,
         relative_action_order=order,basis_size=basis_size,
         closure_complete=order is not None, reachable_orbit_verified=False)
