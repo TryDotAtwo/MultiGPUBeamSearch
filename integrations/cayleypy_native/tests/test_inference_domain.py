@@ -86,6 +86,8 @@ def test_same_domain_drives_python_workers_and_rust_job(tmp_path, monkeypatch):
     assert request['options']['calibration_max_batch'] == first['parent_batch']
     assert request['signature']['inference_domain'] == first['signature']['inference_domain']
     before = len(calls)
-    rebound = autotune.tune_inference(*args, width * 3, tmp_path / 'resolved', {}, live_probe=first)
+    resolved = tmp_path / 'resolved'
+    resolved.mkdir()
+    rebound = autotune.tune_inference(*args, width * 3, resolved, {}, live_probe=first)
     assert rebound['probe_process_starts'] == 0 and len(calls) == before
     assert rebound['signature']['requested_beam_width'] == width * 3
