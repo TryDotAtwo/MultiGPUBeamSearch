@@ -29,12 +29,14 @@ class Shape:
     stream5_shared_slot:bool=False
     trigger_candidates:int | None=None
     single_frontier:bool=False
+    spill_capacity:int=0
 
     def __post_init__(self):
         for name,value in asdict(self).items():
             if name in ('stream3_owner_tiled','stream5_shared_slot','single_frontier'):
                 if type(value) is not bool:raise ValueError(name+' must be boolean')
                 continue
+            if name=='spill_capacity' and type(value) is int and value==0:continue
             if name in ('receive_ppm','trigger_candidates') and value is None:continue
             if type(value) is not int or value<=0:raise ValueError(name+' must be a positive integer')
         if self.requested_beam>=2**64 or self.gpus>=2**31:raise ValueError('native integer range exceeded')
@@ -46,6 +48,7 @@ class Shape:
         return cls(beam,world,parents,moves,storage,alignment=alignment,
             capacity_ppm=int(environment.get('BEAM_SHARD_CAPACITY_SCALE_PPM','1000000')),
             receive_ppm=None if receive is None else int(receive),
+            spill_capacity=int(environment.get('BEAM_GLOBAL_SPILL_CAPACITY','0')),
             trigger_candidates=None if trigger is None else int(trigger),
             stream3_owner_tiled=environment.get('BEAM_STREAM3_OWNER_TILED')=='1',
             stream5_shared_slot=environment.get('BEAM_STREAM5_SHARED_SLOT')=='1',
@@ -80,10 +83,11 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         rings=min(rings,physical_ring_limit)
     shared=shape.gpus>1 and shape.stream5_shared_slot
     tiled=shape.gpus>1 and shape.stream3_owner_tiled
-    receive_ppm=shape.receive_ppm or (1_000_000 if shared else 2_000_000)
+    receive_ppm=shape.receive_ppm or 1_000_000
     recv=max(q,ceil_div(q*receive_ppm,1_000_000))
     # Both contributions can reach the same shard before the next flush.
-    reserve=q+(recv if shape.gpus>1 else 0)
+    credit=min(recv,max(q,shape.spill_capacity),(shape.gpus-1)*q)
+    reserve=q+credit
     capacity=round_up(max(logical+reserve,flush_floor,shape.trigger_candidates or 0,
         ceil_div(logical*shape.capacity_ppm,1_000_000)),shape.alignment)
     if effective>=2**64 or q>=2**32 or rings>=2**32 or capacity>(2**31-1)//2:
@@ -133,7 +137,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         logical_shard=logical,physical_shard_capacity=capacity,ring_count=rings,
         stream3_rounds=rounds,
         physical_stream1_slots=rings*staging_slots,
-        owner_batch_reserve=reserve,owner_tiled_scan_items=scan_items,
+        owner_batch_reserve=reserve,receive_wave_credit=credit,owner_tiled_scan_items=scan_items,
         stream5_slot_count=network_slots,receive_aliases_local_pending=alias,
         local_pending_bytes=prefix_pending,
         receive_candidates_per_slot=recv,current_frontier_bytes=current_frontier,

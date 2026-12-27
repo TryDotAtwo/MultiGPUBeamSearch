@@ -277,9 +277,9 @@ void set_threshold_period(RuntimeConfig& config) {
 void set_shard_capacity_from_logical_shard(RuntimeConfig& config) {
     const std::uint64_t logical_shard_size = logical_shard_size_for(config);
     // A round appends the local contribution AND the remote receive slab.
-    const std::uint64_t receive_reserve = config.world_size > 1U ? std::max<std::uint64_t>(
+    const auto receive_reserve = owner_receive_credit(config, std::max<std::uint64_t>(
         config.stream3_batch_candidates,
-        scaled_round_up(config.stream3_batch_candidates, config.stream5_recv_capacity_scale_ppm)) : 0ULL;
+        scaled_round_up(config.stream3_batch_candidates, config.stream5_recv_capacity_scale_ppm)));
     const std::uint64_t owner_batch_reserve = config.stream3_batch_candidates + receive_reserve;
     if (logical_shard_size > UINT64_MAX - owner_batch_reserve)
         throw std::overflow_error("shard writable reserve exceeds uint64");
@@ -510,8 +510,8 @@ bool try_make_candidate(
         return false;
     }
     set_ring_count_from_logical_shard(config, ring_slot_count);
-    set_shard_capacity_from_logical_shard(config);
     set_global_spill_capacity(config);
+    set_shard_capacity_from_logical_shard(config);
     if (config.stream4_batch_candidates > config.shard_capacity_candidates ||
         config.stream4_trigger_candidates > config.shard_capacity_candidates) {
         return false;
@@ -773,7 +773,7 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     if (compact_wire > 1U) throw std::invalid_argument("BEAM_STREAM5_COMPACT_WIRE must be 0 or 1");
     config.stream5_compact_wire = world_size > 1 && compact_wire;
     config.stream5_recv_capacity_scale_ppm = env_u32("BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM",
-        config.stream5_shared_slot ? 1'000'000 : 2'000'000);
+        1'000'000);
     config.final_materialize_chunk_candidates = env_u32("BEAM_FINAL_MATERIALIZE_CHUNK_CANDIDATES", 0);
     config.single_frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U) != 0U;
     const auto reuse_banks = env_u32("BEAM_REUSE_RETIRED_SURVIVORS", 1U);
