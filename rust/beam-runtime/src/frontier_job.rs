@@ -2,7 +2,7 @@
 use crate::{
     artifacts::{self, Artifact},
     frontier_native::Owner,
-    inference_admission, inference_job, profile_cache, working_capacity, Error, Result,
+    inference_admission, inference_job, working_capacity, Error, Result,
 };
 use beam_core::{
     capacity::{search_ceiling, BeamWidth, FrontierCeiling},
@@ -150,14 +150,8 @@ pub fn refine_maximum(
                 "maximum inference is not bound to exact frontier".into(),
             ));
         }
-        let calibration = profile_cache::normalize(&measured, &measured["signature"], max_batch)?;
-        let old = previous["parent_batch"].to_string();
-        if calibration["rejected"][&old]
-            .as_str()
-            .is_some_and(|s| s.contains("GPU telemetry"))
-        {
-            return Err(Error::Message("cannot expand maximum by dropping a previous winner with missing/throttled GPU telemetry".into()));
-        }
+        let calibration =
+            inference_admission::capacity_control(&measured, max_batch, Some(&previous))?;
         let changed = ["parent_batch", "reserve_bytes"]
             .iter()
             .any(|key| calibration[*key] != previous[*key]);

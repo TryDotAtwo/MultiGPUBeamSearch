@@ -46,8 +46,10 @@ fn fixture_state_budget_does_not_silently_cap_symbolic_maximum() {
     .unwrap();
     request.inference.options.calibration_max_batch = 65_536;
     request.inference.signature["world_size"] = json!(128);
+    request.execution.gpu_memory_bytes = vec![1 << 30; 128];
     assert_eq!(request.initial_inference_width().unwrap(), 128 * 65_536);
     request.inference.signature["world_size"] = json!(1);
+    request.execution.gpu_memory_bytes.truncate(1);
     assert!(request.capacity_ceiling().unwrap().upper_bound > 8192);
     request.execution.frontier_ceiling = Some(8192);
     assert_eq!(request.initial_inference_width().unwrap(), 8192);
@@ -129,6 +131,58 @@ fn unsafe_or_incomplete_inference_cohorts_are_not_capacity_candidates() {
     assert_eq!(candidates[0].parent_batch, 16);
     data["records"][3]["device"] = json!(0);
     assert!(measured_candidates(&data, 32).unwrap().is_empty());
+}
+
+#[test]
+fn maximum_preserves_the_calibrated_control_across_overlapping_medians() {
+    use beam_core::calibration::select_separated;
+    use beam_runtime::{frontier_job::refine_maximum, inference_admission::capacity_seed};
+
+    let mut data = calibration();
+    data["records"][5]["seconds"][6] = json!(0.11);
+    let mut measurements = vec![];
+    for rows in data["records"].as_array().unwrap().chunks_exact(2) {
+        for i in 0..7 {
+            measurements.push(Measurement {
+                profile: rows[0]["batch"].to_string(),
+                parents: 2 * rows[0]["parents"].as_u64().unwrap(),
+                seconds_by_rank: rows
+                    .iter()
+                    .map(|r| r["seconds"][i].as_f64().unwrap())
+                    .collect(),
+                correctness_passed: true,
+                memory_admitted: true,
+                throttled: false,
+            });
+        }
+    }
+    let (winner, rejected) = select_separated(&measurements, "16").unwrap();
+    assert_eq!(winner.profile, "16");
+    assert!(rejected.contains_key("32"));
+    data["stat_rejected"] = json!(rejected);
+    let seed = capacity_seed(&data, 32).unwrap();
+    assert_eq!(seed["parent_batch"], data["parent_batch"]);
+    assert_eq!(seed["reserve_bytes"], data["reserve_bytes"]);
+    assert_eq!(seed["records"], data["records"]);
+
+    let (capacity, bound) = refine_maximum(
+        json!({"effective_beam":4096}),
+        seed,
+        32,
+        |width, _| {
+            let mut exact = data.clone();
+            exact["signature"]["requested_beam_width"] = json!(width);
+            Ok(exact)
+        },
+        |_, _| panic!("unchanged control must not trigger a second discovery"),
+    )
+    .unwrap();
+    assert_eq!(bound["signature"]["requested_beam_width"], 4096);
+    assert_eq!(bound["parent_batch"], 16);
+    assert_eq!(capacity["inference_refinement"][0]["readmitted"], false);
+
+    data["gpu_telemetry"]["16"] = Value::Null;
+    assert!(capacity_seed(&data, 32).is_err());
 }
 
 #[test]
