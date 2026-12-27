@@ -56,7 +56,11 @@ impl beam_native_sys::history::HistorySink for HistoryService {
         let input = Input::compact(&config, record_bytes, rank_bits, move_bits)?;
         self.open(config, input)
     }
-    fn write_compact(&self, depth: u32, batch: CompactBatch<'_>) -> std::result::Result<(), String> {
+    fn write_compact(
+        &self,
+        depth: u32,
+        batch: CompactBatch<'_>,
+    ) -> std::result::Result<(), String> {
         self.with(|store| store.write_compact(depth, batch))
     }
     fn write(&self, depth: u32, batch: &[CandidateMeta]) -> std::result::Result<(), String> {
@@ -116,7 +120,8 @@ impl Input {
         match width {
             4 if rank_bits <= u8::BITS
                 && move_bits == u32::BITS - (config.moves - 1).leading_zeros()
-                && u64::from(config.capacity) <= (1u64 << (u32::BITS - 2 * rank_bits - move_bits))
+                && u64::from(config.capacity)
+                    <= (1u64 << (u32::BITS - 2 * rank_bits - move_bits))
                 && !(config.prune && rank_bits != 0) =>
             {
                 Ok(Self::Word32 {
@@ -315,12 +320,19 @@ impl HistoryStore {
         file.flush()?;
         Ok(())
     }
-    fn write_ram(&mut self, offset: u64, batch: impl ExactSizeIterator<Item = Entry>) -> Result<()> {
+    fn write_ram(
+        &mut self,
+        offset: u64,
+        batch: impl ExactSizeIterator<Item = Entry>,
+    ) -> Result<()> {
         let end = offset
             .checked_add(batch.len() as u64)
             .ok_or(ContractError::Overflow("history RAM end"))?;
         require_capacity("history RAM entries", end, self.ram.len() as u64)?;
-        for (out, item) in self.ram[offset as usize..end as usize].iter_mut().zip(batch) {
+        for (out, item) in self.ram[offset as usize..end as usize]
+            .iter_mut()
+            .zip(batch)
+        {
             *out = item;
         }
         Ok(())

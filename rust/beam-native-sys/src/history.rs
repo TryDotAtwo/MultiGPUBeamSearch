@@ -96,10 +96,7 @@ impl Bridge {
         }
     }
 }
-unsafe fn guarded(
-    data: *mut c_void,
-    call: impl FnOnce(&Bridge) -> Result<(), String>,
-) -> i32 {
+unsafe fn guarded(data: *mut c_void, call: impl FnOnce(&Bridge) -> Result<(), String>) -> i32 {
     if data.is_null() {
         return 1;
     }
@@ -133,12 +130,10 @@ unsafe extern "C" fn initialize_compact(
             return Err("invalid compact history width".into());
         }
         let mut slot = bridge.compact.lock().map_err(|e| e.to_string())?;
-        let capacity = bridge.sink.initialize_compact(
-            config_view(json, len)?,
-            width,
-            rank_bits,
-            move_bits,
-        )?;
+        let capacity =
+            bridge
+                .sink
+                .initialize_compact(config_view(json, len)?, width, rank_bits, move_bits)?;
         *slot = Some((width, capacity));
         Ok(())
     })

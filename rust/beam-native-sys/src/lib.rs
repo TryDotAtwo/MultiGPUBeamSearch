@@ -251,7 +251,12 @@ impl NativeLibrary {
         if let Some((_, run)) = compact {
             let table = bridge.table_v2();
             return Ok(unsafe {
-                run(storage.len() as i32, views.as_ptr(), &table, std::ptr::null())
+                run(
+                    storage.len() as i32,
+                    views.as_ptr(),
+                    &table,
+                    std::ptr::null(),
+                )
             });
         }
         let run = self
