@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
+from math import isfinite
 from pathlib import Path
 import sqlite3
 
@@ -49,7 +50,24 @@ class Workload:
         except (OSError, sqlite3.Error):
             return WorkHistory()
 
-    def record(self, count, limit):
+    def observed_cost(self):
+        """Use completed jobs only. Missing older price data cannot buy a trial."""
+        if not self.database.is_file():
+            return None
+        try:
+            with closing(sqlite3.connect(self.database, timeout=0)) as db:
+                row = db.execute("SELECT calls, layers, seconds, admission FROM execution_cost "
+                                 "WHERE key = ?", (self.key,)).fetchone()
+            if row:
+                calls, layers, seconds, admission = row
+                if (calls > 0 and layers > 0 and isfinite(seconds) and seconds > 0
+                        and isfinite(admission) and admission > 0):
+                    return dict(full_step_seconds=seconds/layers, admission_seconds=admission/calls)
+        except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
+            pass
+        return None
+
+    def record(self, count, limit, *, layer_seconds=(), admission_seconds=None):
         if type(count) is not int or not 0 <= count <= limit:
             return False
         try:
@@ -62,6 +80,15 @@ class Workload:
                 db.execute("INSERT INTO work VALUES (?,1,?,?) ON CONFLICT(key) DO UPDATE SET "
                            "calls=calls+1,positive=positive+excluded.positive,layers=layers+excluded.layers",
                            (self.key, int(count > 0), count))
+                if (len(layer_seconds) == count and
+                        all(type(t) in (float, int) and isfinite(t) and t > 0
+                            for t in (admission_seconds, *layer_seconds))):
+                    db.execute("CREATE TABLE IF NOT EXISTS execution_cost (key TEXT PRIMARY KEY, "
+                               "calls INTEGER, layers INTEGER, seconds REAL, admission REAL)")
+                    db.execute("INSERT INTO execution_cost VALUES (?,1,?,?,?) ON CONFLICT(key) "
+                               "DO UPDATE SET calls=calls+1, layers=layers+excluded.layers, "
+                               "seconds=seconds+excluded.seconds, admission=admission+excluded.admission",
+                               (self.key, count, sum(layer_seconds), admission_seconds))
             return True
         except (OSError, sqlite3.Error):
             return False

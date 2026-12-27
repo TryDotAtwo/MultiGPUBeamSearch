@@ -1,4 +1,5 @@
 #include "stream1_ensemble_libtorch.hpp"
+#include "stream1_mlp_probe_session.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -111,6 +112,9 @@ int main(int argc,char** argv) {
         {"torch_allocated_peak_bytes",stats.allocated_bytes[0].peak},
         {"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},
         {"free_bytes_after",free},{"score_input",full_frontier?"full_frontier_file":identity.contains("calibration_states")?"graph_states":"synthetic_zero_labels"}};
+    beam::calibration::capture_comparison(argv[1],device,batch,keys,run);
+    if(std::getenv("MGB_INFERENCE_COMPARE_COUNTS") && flag.item<int>())
+        throw std::runtime_error("ensemble comparison produced nonfinite scores");
     std::cout<<output.dump()<<std::endl;
     cudaEventDestroy(start);cudaEventDestroy(end);
     if(error) return 2;

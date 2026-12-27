@@ -776,9 +776,37 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 reference_reserve=half['predicted_inference_seconds']
         # Identical admission, retained session, workload and controls for
         # both integer and automatically resolved widths.
+        challenger = None
+        trace = []
+        if (options.calibration_max_batch is None and objective != 'working'
+                and 'inference_domain' in calibration.get('signature', {})):
+            from .inference_extension import explore
+
+            def work_for(record):
+                batch = record['parent_batch']
+                applied = dict(env, BEAM_B_MICRO=str(batch * rows_per_parent),
+                               BEAM_ENSEMBLE_INFERENCE_MICRO=str(batch))
+                return workload(contract, model, runtime, options, devices, beam_width,
+                                forward_depth_limit, applied, signature=record['signature'])
+
+            def compare(pair, scope, seconds):
+                directory = run_dir / f'inference-comparison-{pair[1]}'
+                directory.mkdir()
+                bounded = replace(options, calibration_seconds=min(options.calibration_seconds, seconds))
+                return tune_inference(contract, model, runtime, bounded, devices, beam_width,
+                                      directory, probe_environment, domain=scope, pair=pair)
+
+            challenger, trace = explore(calibration, width=beam_width, moves=contract.move_count,
+                depth=forward_depth_limit, work_for=work_for, probe=compare,
+                deadline=pipeline_deadline)
+        admission_started = time.monotonic()
         calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
             beam_width,run_dir,env,runner,calibration,retain_session=True,
-            deadline=pipeline_deadline)
+            deadline=pipeline_deadline,challenger=challenger)
+        admission_seconds = time.monotonic() - admission_started
+        runtime.profile['inference_exploration'] = dict(decisions=trace,
+            elapsed_admission_seconds=admission_seconds,
+            deployed_batch=calibration['parent_batch'])
         try:
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                 run_dir,env,runner,calibration,planning_session=planning_session,
@@ -942,6 +970,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     _persist_native_outcome(run_dir, outcome)
     if work is not None and effective == beam_width and exposure.get("complete"):
         from .bayesian_selector import full_step_limit
-        work.record(len(reports), full_step_limit(effective, contract.move_count, forward_depth_limit))
+        work.record(len(reports), full_step_limit(effective, contract.move_count, forward_depth_limit),
+                    layer_seconds=[r['full_step_seconds'] for r in reports],
+                    admission_seconds=admission_seconds)
     return outcome
 

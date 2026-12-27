@@ -152,6 +152,7 @@ int main(int argc, char** argv) {
             float ms;BEAM_CUDA_CHECK(cudaEventElapsedTime(&ms,begin,end));seconds.push_back(ms/1000.);
         }
         beam::calibration::capture_mlp_keys(argv[1],device,batch,keys);
+        beam::calibration::capture_comparison(argv[1],device,batch,keys,replay);
         auto receipt=nlohmann::json({{"batch",batch},{"parents",parents},{"device",device},
             {"seconds",seconds},{"correctness_passed",true},{"numeric_error",0},
             {"backbone_oracle_max_key_error",error},{"torch_reserved_peak_bytes",0},

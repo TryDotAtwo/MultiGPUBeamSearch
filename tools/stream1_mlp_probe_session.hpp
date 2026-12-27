@@ -24,6 +24,30 @@ void capture_mlp_keys(const char* inputs, int device, unsigned batch, const Tens
     out.close();
 }
 
+
+// A paired request must compare equal inputs after the same kernel that
+// will score the frontier. Include the root and actual final rank tails.
+// Keep all these copies outside the timing events and allocator receipt.
+template<class Tensor, class Run>
+void capture_comparison(const char* inputs, int device, unsigned batch,
+                        const Tensor& keys, Run&& run) {
+    const auto* request = std::getenv("MGB_INFERENCE_COMPARE_COUNTS");
+    if (!request) return;
+    const auto counts = nlohmann::json::parse(request).at(std::to_string(batch));
+    for (const auto& value : counts) {
+        const auto count = value.get<unsigned>();
+        if (!count || count > batch) throw std::runtime_error("invalid probe comparison tail");
+        run(count);
+        auto host = keys.narrow(0, 0, count).cpu().contiguous();
+        const auto name = "compare-" + std::to_string(device) + "-" +
+            std::to_string(batch) + "-" + std::to_string(count) + ".bin";
+        std::ofstream out(std::filesystem::path(inputs) / name, std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out.write(static_cast<const char*>(host.data_ptr()), host.numel() * host.element_size());
+        out.close();
+    }
+}
+
 // The process owns the CUDA context and immutable model. The callback owns
 // everything whose allocation, capture or precision depends on the batch.
 // Reply only after it has released those objects, including on the last row.
