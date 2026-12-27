@@ -69,16 +69,25 @@ jobs:
           import json, os, time, urllib.request as u, urllib.parse, collections, decimal
           ids,receipts=json.load(open("owned.json"))
           sources={"instance-"+str(i):i for i in ids}
+          class SameOrigin(u.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  if not newurl.startswith('https://console.vast.ai/api/v0/charges'):
+                      raise RuntimeError("Cross-origin billing redirect")
+                  redirect=super().redirect_request(req,fp,code,msg,headers,newurl)
+                  if redirect:
+                      redirect.add_unredirected_header('Authorization','Bearer '+os.environ['VAST_API_KEY'])
+                  return redirect
+          opener=u.build_opener(SameOrigin)
           def get(path):
               req=u.Request('https://console.vast.ai/api/v0/'+path)
               req.add_unredirected_header('Authorization','Bearer '+os.environ['VAST_API_KEY'])
-              with u.urlopen(req,timeout=45) as f:return json.load(f)
+              with opener.open(req,timeout=45) as f:return json.load(f)
           print("ACTIVE_OWNED",sum(r["id"] in ids for r in get("instances/")["instances"]))
           params=dict(select_filters=json.dumps({"day":{"gte":1798284210//86400*86400,"lte":int(time.time())},"type":{"in":["instance"]}}),limit=500)
           items=collections.defaultdict(decimal.Decimal)
           billed=collections.defaultdict(decimal.Decimal)
           while True:
-              data=get("charges?"+urllib.parse.urlencode(params))
+              data=get("charges/?"+urllib.parse.urlencode(params))
               for row in data["results"]:
                   if row.get("source") not in sources:continue
                   billed[sources[row["source"]]]+=decimal.Decimal(str(row["amount"]))
