@@ -74,6 +74,27 @@ def test_incomplete_small_batch_cannot_seed_capacity():
     assert seed['parent_batch']==256
 
 
+def test_maximum_refreshes_on_rank_kernel_change_only():
+    def result(width, second_rank_ms):
+        rows = cohort(8192, 0, 1)
+        for row, t in zip(rows, (1, second_rank_ms)):
+            row["folded_input"] = dict(packed_ms=t, reference_ms=3, packed=t < 3)
+        return dict(signature=dict(world_size=2, requested_beam_width=width),
+                    records=rows, parent_batch=8192)
+    calls = []
+
+    def discover(chosen, index):
+        calls.append(index)
+        return {"effective_beam": 123}
+
+    seed = capacity_seed(result(100, 2))
+    cap, _ = refine_maximum({"effective_beam": 100}, seed,
+        tune=lambda width, i: result(width, 4 + i), discover=discover)
+    assert calls == [0]
+    assert cap["effective_beam"] == 123
+    assert [r["readmitted"] for r in cap["inference_refinement"]] == [True, False]
+
+
 def test_capacity_requires_a_verified_cohort():
     with pytest.raises(CapacityRejected):
         capacity_seed(dict(signature=dict(world_size=2),parent_batch=256,

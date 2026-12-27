@@ -32,10 +32,14 @@ class NativePlanSession:
                 if ready.get('ready') is not True or ready.get('rank')!=rank:
                     raise RuntimeError('native planning service did not acknowledge its rank')
                 capabilities.append(ready.get('component_protocol')=='persistent-exact-capacity-v1')
-                startup_modes.append(ready.get('startup_protocol') == 'cuda-setup-v1')
+                if 'startup_protocol' in ready and ready['startup_protocol'] != 'cuda-setup-v1':
+                    raise RuntimeError('unknown native startup protocol')
+                startup_modes.append('startup_protocol' in ready)
             if any(startup_modes) and not all(startup_modes):
                 raise RuntimeError('mixed native startup protocol cohort')
-            self._can_observe = all(startup_modes) and 'BEAM_GPU_HEADROOM_BYTES' not in environment
+            self._inherited_headroom = environment.get('BEAM_GPU_HEADROOM_BYTES')
+            self._has_setup_protocol = all(startup_modes)
+            self._can_observe = self._has_setup_protocol and self._inherited_headroom is None
             if any(capabilities) and not all(capabilities):raise RuntimeError('mixed native component service cohort')
             self.supports_components=all(capabilities)
             self.startup_seconds=time.monotonic()-started
@@ -60,6 +64,8 @@ class NativePlanSession:
             session.send_request(request)
         rows = [session.receive() for session in self.sessions]
         plans, failed = [], []
+        charged = environment.get('BEAM_GPU_HEADROOM_BYTES', getattr(self, '_inherited_headroom', None))
+        has_setup = getattr(self, '_has_setup_protocol', False)
         for rank, row in enumerate(rows):
             if not isinstance(row, dict):
                 raise RuntimeError('invalid native planning response')
@@ -70,11 +76,25 @@ class NativePlanSession:
                 failed.append(row['reason'])
                 continue
             plan = row.get('plan')
-            if row.get('admitted') is not True or not isinstance(plan, dict):
+            if (row.get('admitted') is not True or not isinstance(plan, dict)
+                    or row.get('capacity_rejected', False) is not False):
                 raise RuntimeError('native planner returned an invalid admission receipt')
             if ('LOCAL_RANK' in plan and (type(plan['LOCAL_RANK']) is not int or plan['LOCAL_RANK'] != rank)
                     or plan.get('WORLD_SIZE') != len(rows)):
                 raise ValueError('native plan has the wrong communicator rank')
+            if has_setup or 'final_history_entry_bytes' in plan:
+                width = plan.get('final_history_entry_bytes')
+                if (type(width) is not int or width not in ((32,) if len(rows) == 1 else (4, 8, 32))
+                        or (plans and plans[0].get('final_history_entry_bytes') != width)):
+                    raise ValueError('invalid native history storage layout')
+            if has_setup or 'gpu_headroom_bytes' in plan:
+                cost = plan.get('gpu_headroom_bytes')
+                if (type(cost) is not int or not 0 <= cost < 1 << 64
+                        or (charged is not None and cost != int(charged))
+                        or (plans and plans[0].get('gpu_headroom_bytes') != cost)):
+                    raise ValueError('invalid native setup charge')
+            if has_setup and plan.get('GLOBAL_BEAM_WIDTH_EFFECTIVE') != beam:
+                raise ValueError('native setup changed the requested beam')
             if measure:
                 amount = plan.get('startup_overhead_bytes')
                 if type(amount) is not int or not 0 <= amount < 1 << 64:
@@ -120,6 +140,8 @@ class NativePlanSession:
 
     def _environment(self,environment):
         environment=dict(environment)
+        if 'BEAM_GPU_HEADROOM_BYTES' in environment:
+            raise ValueError('planner cannot tune the device reserve')
         if 'BEAM_ENSEMBLE_INFERENCE_MICRO' in environment:
             if environment.pop('BEAM_ENSEMBLE_INFERENCE_MICRO')!=self.inference_micro:
                 raise ValueError('planner cannot change the frozen model inference microbatch')

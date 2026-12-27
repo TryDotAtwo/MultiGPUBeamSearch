@@ -38,10 +38,19 @@ def capacity_seed(calibration):
         unconstrained_batch=calibration['parent_batch']))
 
 
+def _admission_identity(calibration):
+    """Only changes to executed work or its memory invalidate this measurement."""
+    from .inference_admission import bind_folded_input
+    env = {}
+    bind_folded_input(env, calibration, calibration.get("signature", {}).get("world_size"))
+    return (calibration["parent_batch"], calibration["reserve_bytes"],
+            env.get("BEAM_STREAM1_FOLDED_PROFILE"))
+
+
 def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds=None):
     """Bootstrap an unknown width, then bind inference to its exact width.
 
-    A changed inference batch/reserve invalidates admission and requires a new
+    A changed batch, reserve or per-rank input kernel requires a new
     capacity search. Never label the bootstrap's small-beam cache as exact.
     """
     capacity=initial_capacity;previous=initial_inference;history=[]
@@ -49,7 +58,8 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
     while max_rounds is None or len(history)<max_rounds:
         round_index=len(history)
         beam=capacity['effective_beam']
-        state=(beam,previous['parent_batch'],previous['reserve_bytes'])
+        previous_identity = _admission_identity(previous)
+        state = (beam, previous_identity)
         if type(beam) is not int or beam<=0 or state in visited:
             raise RuntimeError('maximum inference/admission did not converge to a positive stable width')
         visited.add(state)
@@ -58,7 +68,7 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
         if type(requested) is not int or requested!=beam:
             raise ValueError('maximum inference receipt is not bound to the exact frontier')
         calibration=_capacity_control(measured,previous)
-        changed=any(calibration[key]!=previous[key] for key in ('parent_batch','reserve_bytes'))
+        changed = _admission_identity(calibration) != previous_identity
         if changed:capacity=discover(calibration,round_index)
         history.append(dict(beam=beam,parent_batch=calibration['parent_batch'],
                             reserve_bytes=calibration['reserve_bytes'],readmitted=changed))
