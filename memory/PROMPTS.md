@@ -1,3 +1,5 @@
+2026-12-27: Ivan requested removal of the unsupported 512 MiB additive Torch allowance, 768 MiB native allowance, 1.25 shard multiplier and 64-shard refresh period from ordinary planning. Preserve safe exhaustion behavior. Distinguish the runner's total blend minimum from an additive charge. Reuse existing evidence and test consequential changes only.
+
 2026-12-27: «Субагентов применяй чтобы помогали тебе». Use scoped contributions and integrate them in the project branch. Preserve remote execution and the original budget.
 
 2026-12-27: Ivan asked why development stopped at the audit. Continue the active algorithm work. Address the open proposal and selection limits on the general path, retaining the remote-only workflow, measured cost of information, and existing total budget.

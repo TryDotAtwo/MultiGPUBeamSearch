@@ -609,6 +609,11 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     from .persistent import current_session
     from .model_snapshot import requires_mlp_host_binding
     resident_session = current_session()
+    if len(devices) > 1 and getattr(resident_session, '_engine', None) == 'rust':
+        from .rust_resident import compact_history_supported
+        if not compact_history_supported(runtime, options, contract=contract, model=model, run_dir=run_dir):
+            # A separate planner cannot see the eventual worker's callback.
+            env["BEAM_COMPACT_HISTORY"] = "0"
     snapshot_cache = getattr(resident_session, 'model_snapshot_cache', None)
     mlp_host_binding = requires_mlp_host_binding(snapshot_cache, model, contract, build_metadata)
     if mlp_host_binding:
@@ -699,9 +704,11 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if not calibrate:raise NativeUnavailable('capacity discovery requires a supported inference calibrator')
         from .maximum_beam import discover_capacity,capacity_seed
         seed=capacity_seed(calibration)
+        from .inference_admission import bind_folded_input
         capacity_env=dict(env,BEAM_B_MICRO=str(seed['parent_batch']*rows_per_parent),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(seed['parent_batch']),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(seed['reserve_bytes']))
+        bind_folded_input(capacity_env,seed,len(devices))
         capacity=discover_capacity(contract,runtime,devices,capacity_env,runner,run_dir,
             deadline=pipeline_deadline)
         capacity.update(requested_execution_beam=beam_width,
@@ -713,6 +720,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         from .maximum_beam import capacity_seed,discover_capacity,refine_maximum
         live_probe=calibration
         calibration=capacity_seed(calibration)
+        from .inference_admission import bind_folded_input
+        bind_folded_input(env,calibration,len(devices))
         env.update(BEAM_B_MICRO=str(calibration['parent_batch']*rows_per_parent),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(calibration['parent_batch']),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(calibration['reserve_bytes']))
@@ -727,6 +736,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             # winner. Fixed-width admission would instead downgrade its batch.
             return chosen
         def readmit_inference(chosen,index):
+            bind_folded_input(env,chosen,len(devices))
             env.update(BEAM_B_MICRO=str(chosen['parent_batch']*rows_per_parent),
                 BEAM_ENSEMBLE_INFERENCE_MICRO=str(chosen['parent_batch']),
                 BEAM_ENSEMBLE_RESERVE_BYTES=str(chosen['reserve_bytes']))
@@ -741,8 +751,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         microbatch_metadata.update(configured_row_budget=calibration['parent_batch']*rows_per_parent,
             derived_parent_batch=calibration['parent_batch'],
             derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
-        # Only the integer crosses the sizing boundary. A diagnostic profile
-        # must never pin the fresh fixed-width admission or routing policy.
+        # Carry actual setup demand into admission and worker launch. Geometry
+        # is still chosen by the ordinary integer-width path.
         beam_width=capacity['effective_beam']
         runtime.profile['maximum_beam']=capacity
         if options.report_calibration:
@@ -812,10 +822,21 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 deadline=pipeline_deadline, trial_limit=options.calibration_seconds,
                 cached=cached, accepted=accepted)
             challenger = tuple(accepted) or None
+        def recovery_probe(batch):
+            directory = run_dir / f'inference-recovery-{batch}'
+            directory.mkdir()
+            signature = calibration['signature']
+            return tune_inference(contract, model, runtime, options, devices, beam_width,
+                                  directory, probe_environment, domain=signature['inference_domain'],
+                                  recovery_batch=batch, recovery_base=signature,
+                                  trial_deadline=pipeline_deadline)
+
         admission_started = time.monotonic()
+        sized = maximum_requested or getattr(options, 'calibration_discover_capacity', False)
         calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
             beam_width,run_dir,env,runner,calibration,retain_session=True,
-            deadline=pipeline_deadline,challenger=challenger)
+            deadline=pipeline_deadline,challenger=challenger, recovery_probe=recovery_probe,
+            capacity=capacity if sized else None, preserve_parallel=maximum_requested)
         admission_seconds = time.monotonic() - admission_started
         runtime.profile['inference_exploration'] = dict(decisions=trace,
             elapsed_admission_seconds=admission_seconds,

@@ -185,7 +185,16 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
     if deadline<=time.monotonic():
         raise TimeoutError('capacity planning deadline expired')
     with NativePlanSession(runner,environment,world,Path(run_dir)/'capacity-session',deadline=deadline) as session:
+        arm = getattr(session, "arm_startup_measurement", None)
+        if arm is not None:
+            arm()
         data=size_regular(upper,admit=session.admit,deadline=deadline,try_ceiling=upper<physical)
+        if getattr(session, 'startup', None) is not None:
+            data['startup'] = dict(session.startup, profile={
+                k: environment.get(k) for k in (
+                    'BEAM_B_MICRO', 'BEAM_ENSEMBLE_INFERENCE_MICRO', 'BEAM_ENSEMBLE_RESERVE_BYTES',
+                    'BEAM_STREAM1_FOLDED_PROFILE', 'BEAM_STREAM5_SHARED_SLOT', 'BEAM_COMPACT_HISTORY')
+            })
     data.update(wall_seconds=time.monotonic()-started,upper_bound=upper,
         position_orbit_sizes=orbits,orbit_bound=arrangements,reachable_orbit_verified=False,
         layer_domain=domain,

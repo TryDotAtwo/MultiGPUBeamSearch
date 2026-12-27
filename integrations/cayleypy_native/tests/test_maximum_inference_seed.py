@@ -15,7 +15,7 @@ def test_maximum_frontier_reserves_fastest_verified_batch_first():
         records=cohort(8192,8<<30,.5)+cohort(256,400<<20,.6))
     seed=capacity_seed(calibration)
     assert seed['parent_batch']==8192
-    assert seed['reserve_bytes']==(8<<30)+(512<<20)
+    assert seed['reserve_bytes']==(8<<30)
     assert calibration['parent_batch']==8192
     assert seed['capacity_bootstrap']['unconstrained_batch']==8192
 
@@ -34,7 +34,7 @@ def test_sizing_keeps_the_calibrated_control_when_the_faster_median_overlaps():
                                requested_beam_width=16384),
                 parent_batch=int(winner.profile), records=rows, stat_rejected=rejected)
     seed = capacity_seed(data)
-    assert seed['parent_batch'] == 256 and seed['reserve_bytes'] == ((400 + 512) << 20)
+    assert seed['parent_batch'] == 256 and seed['reserve_bytes'] == (512 << 20)
     assert seed['records'] == rows
 
     def tune(width, index):
@@ -55,7 +55,7 @@ def test_sizing_keeps_the_calibrated_control_when_the_faster_median_overlaps():
         calls.append(chosen['parent_batch'])
         return {'effective_beam': 32768}
     capacity, final = refine_maximum({'effective_beam': 32769},
-        dict(parent_batch=8192, reserve_bytes=(8 << 30) + (512 << 20)),
+        dict(parent_batch=8192, reserve_bytes=(8 << 30)),
         tune=tune, discover=discover)
     assert calls == [256]
     assert final['signature']['requested_beam_width'] == capacity['effective_beam'] == 32768

@@ -12,10 +12,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const HEADROOM: &str = "BEAM_GPU_HEADROOM_BYTES";
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct StartupMeasurement {
+    pub beam: u64,
+    pub overhead_by_rank: Vec<u64>,
+    pub headroom_bytes: u64,
+}
+
+fn startup_supported(ready: &[Value]) -> Result<bool> {
+    let mut supported = 0;
+    for row in ready {
+        match row.get("startup_protocol") {
+            None => {}
+            Some(v) if v == "cuda-setup-v1" => supported += 1,
+            Some(_) => return Err(Error::Message("invalid native startup protocol".into())),
+        }
+    }
+    if supported != 0 && supported != ready.len() {
+        return Err(Error::Message("mixed native startup service cohort".into()));
+    }
+    Ok(supported != 0)
+}
+
 pub struct PlanningSession {
     group: ProbeCohort,
     inference_micro: Option<String>,
     components: bool,
+    can_measure_startup: bool,
+    pub(crate) startup: Option<StartupMeasurement>,
     world: usize,
     deadline: Instant,
 }
@@ -109,7 +135,9 @@ impl PlanningSession {
                             .collect::<Vec<_>>()
                     })
                     .collect();
-                if !failures.is_empty()
+                if Instant::now() < deadline
+                    && !group.cancellation().load(Ordering::Acquire)
+                    && !failures.is_empty()
                     && failures
                         .iter()
                         .all(|s| s == "insufficient blend GPU reserve")
@@ -140,6 +168,8 @@ impl PlanningSession {
             group,
             inference_micro: environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO").cloned(),
             components,
+            can_measure_startup: startup_supported(&ready)? && !environment.contains_key(HEADROOM),
+            startup: None,
             world: world as usize,
             deadline,
         })
@@ -181,6 +211,10 @@ impl PlanningSession {
                 )));
             }
         }
+        // This is an internal charge, never a caller-tunable scheduling key.
+        if let Some(measurement) = &self.startup {
+            env.insert(HEADROOM.into(), measurement.headroom_bytes.to_string());
+        }
         Ok(env)
     }
     fn exchange(&mut self, request: Value) -> Result<Vec<Value>> {
@@ -188,22 +222,91 @@ impl PlanningSession {
         self.group
             .collect(self.deadline.saturating_duration_since(Instant::now()))
     }
+    /// The same frozen model is used throughout one width discovery.
+    /// An arithmetic rejection or setup OOM leaves the measurement pending.
+    pub(crate) fn admit_for_search(
+        &mut self,
+        beam: u64,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<Vec<Value>> {
+        if self.can_measure_startup && self.startup.is_none() {
+            self.request_admission(beam, environment, true)?;
+            // Re-admit this same K under the new cohort-wide budget.
+        }
+        self.admit(beam, environment)
+    }
+
     pub fn admit(
         &mut self,
         beam: u64,
         environment: &BTreeMap<String, String>,
     ) -> Result<Vec<Value>> {
+        self.request_admission(beam, environment, false)
+    }
+
+    fn request_admission(
+        &mut self,
+        beam: u64,
+        environment: &BTreeMap<String, String>,
+        measure_startup: bool,
+    ) -> Result<Vec<Value>> {
         if beam == 0 {
             return Err(Error::Message("beam must be positive".into()));
         }
         let env = self.overrides(environment)?;
-        let rows = self.exchange(json!({"beam":beam,"environment":env}))?;
+        let mut request = json!({"beam":beam,"environment":env});
+        if measure_startup {
+            request["measure_startup"] = json!(true);
+        }
+        let rows = self.exchange(request)?;
+        // Inspect *all* replies before interpreting any single-rank OOM.
+        let mut overhead_by_rank = Vec::new();
+        if measure_startup {
+            for row in &rows {
+                if row["capacity_rejected"] == true {
+                    if row.get("plan").is_some() {
+                        return Err(Error::Message("contradictory startup rejection".into()));
+                    }
+                    continue;
+                }
+                if row.get("capacity_rejected").is_some_and(|v| v != false) {
+                    return Err(Error::Message("invalid capacity rejection flag".into()));
+                }
+                let bytes = row["plan"]["startup_overhead_bytes"]
+                    .as_u64()
+                    .ok_or_else(|| Error::Message("invalid native startup measurement".into()))?;
+                overhead_by_rank.push(bytes);
+            }
+        }
         let reasons: Vec<_> = rows
             .iter()
             .filter(|r| r["capacity_rejected"] == true)
             .map(|r| r["reason"].as_str().unwrap_or("native capacity rejected"))
             .collect();
         if !reasons.is_empty() {
+            // A capacity rejection on one GPU must not hide a protocol
+            // failure on another and turn it into another calibration.
+            for (rank, row) in rows.iter().enumerate() {
+                if row["capacity_rejected"] == true {
+                    if row.get("admitted").is_some_and(|v| v != false) {
+                        return Err(Error::Message("contradictory admission receipt".into()));
+                    }
+                    continue;
+                }
+                let plan: RankPlan = serde_json::from_value(row["plan"].clone())?;
+                if row["admitted"] != true
+                    || plan.rank != Some(rank as u32)
+                    || plan.world as usize != self.world
+                    || plan.global_beam_width != beam
+                    || plan.required_bytes > plan.budget_bytes
+                    || plan.beam_alignment == 0
+                    || plan.batch_alignment == 0
+                    || plan.shards == 0
+                    || plan.outer_batch == 0
+                {
+                    return Err(Error::Message("invalid partial admission receipt".into()));
+                }
+            }
             return Err(Error::CapacityRejected(reasons.join("; ")));
         }
         if rows.iter().any(|r| r["admitted"] != true) {
@@ -224,6 +327,19 @@ impl PlanningSession {
                     "planning response has wrong communicator rank".into(),
                 ));
             }
+        }
+        if measure_startup {
+            // Native reports only the residual beyond model reserve and arena.
+            let headroom_bytes = overhead_by_rank
+                .iter()
+                .copied()
+                .max()
+                .ok_or_else(|| Error::Message("empty startup cohort".into()))?;
+            self.startup = Some(StartupMeasurement {
+                beam,
+                overhead_by_rank,
+                headroom_bytes,
+            });
         }
         Ok(values)
     }

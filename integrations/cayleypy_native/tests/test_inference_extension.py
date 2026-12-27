@@ -140,7 +140,7 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     deployed, plans = select_admitted(old, admit, challenger=trial)
     assert deployed['parent_batch'] == 512 and plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] == width
     deployed, _ = select_admitted(old, lambda c: [], challenger=trial)
-    assert deployed['parent_batch'] == 1024 and deployed['reserve_bytes'] == (512 << 20) + 1024
+    assert deployed['parent_batch'] == 1024 and deployed['reserve_bytes'] == (512 << 20)
     assert deployed['inference_admission']['unconstrained_batch'] == deployed['parent_batch']
     next_scale = dict(trial, parent_batch=2048, signature=dict(trial['signature'],
         probe_parents=2048, probe_capacity=2048, max_batch=2048),

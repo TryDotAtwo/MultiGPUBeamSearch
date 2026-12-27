@@ -17,6 +17,7 @@ pub mod history;
 pub mod inference;
 pub mod inference_admission;
 pub mod inference_job;
+mod inference_recovery;
 pub mod inference_tuning;
 pub mod maximum_beam;
 pub mod mlp_snapshot;

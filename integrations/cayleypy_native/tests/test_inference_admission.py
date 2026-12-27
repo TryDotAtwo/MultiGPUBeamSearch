@@ -24,12 +24,24 @@ def test_memory_fallback_keeps_frontier_and_uses_own_reserve():
         return [{"GLOBAL_BEAM_WIDTH_EFFECTIVE":1_048_576}]*2
     chosen,plans=select_admitted(calibration,admit)
     assert chosen["parent_batch"]==2048
-    assert chosen["reserve_bytes"]==(2<<30)+(512<<20)
-    assert calls==[(8192,(8<<30)+(512<<20),1_048_576),
-                   (2048,(2<<30)+(512<<20),1_048_576)]
+    assert chosen["reserve_bytes"]==(2<<30)
+    assert calls==[(8192,(8<<30),1_048_576),
+                   (2048,(2<<30),1_048_576)]
     assert calibration["parent_batch"]==8192
     assert plans[0]["GLOBAL_BEAM_WIDTH_EFFECTIVE"]==1_048_576
     assert chosen["inference_admission"]["unconstrained_batch"]==8192
+
+
+def test_reserve_uses_one_rank_at_a_time_and_keeps_the_total_floor():
+    from multigpubeamsearch.inference_admission import cohort_reserve
+
+    assert cohort_reserve([dict(torch_reserved_peak_bytes=0)]) == 512 << 20
+    rows = [dict(torch_reserved_peak_bytes=1 << 30, outside_allocator_bytes=1 << 30),
+            dict(torch_reserved_peak_bytes=1536 << 20, outside_allocator_bytes=0)]
+    assert cohort_reserve(rows) == 2 << 30
+    for invalid in (True, -1, 1 << 64):
+        with pytest.raises(ValueError):
+            cohort_reserve([dict(rows[0], outside_allocator_bytes=invalid)])
 
 
 def test_skip_incomplete_or_throttled_candidate():

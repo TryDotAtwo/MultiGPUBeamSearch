@@ -9,7 +9,31 @@ use std::{
     sync::Mutex,
 };
 
+/// Borrowed host slots. The native owner waits for D2H and does not recycle a
+/// slot until the callback returns. Neither variant contains CandidateMeta.
+pub enum CompactBatch<'a> {
+    Word32(&'a [u32]),
+    Word64(&'a [u64]),
+}
+
 pub trait HistorySink: Send + Sync {
+    fn accepts_compact(&self) -> bool {
+        false
+    }
+    /// Return the configured slot capacity so the bridge can reject an
+    /// oversized batch before constructing a slice.
+    fn initialize_compact(
+        &self,
+        _json: &[u8],
+        _record_bytes: u32,
+        _rank_bits: u32,
+        _move_bits: u32,
+    ) -> Result<u32, String> {
+        Err("compact history unsupported".into())
+    }
+    fn write_compact(&self, _depth: u32, _batch: CompactBatch<'_>) -> Result<(), String> {
+        Err("compact history unsupported".into())
+    }
     fn initialize(&self, json: &[u8]) -> Result<(), String>;
     fn write(&self, depth: u32, batch: &[CandidateMeta]) -> Result<(), String>;
     fn read(&self, depth: u32, index: u64) -> Result<Entry, String>;
@@ -28,7 +52,16 @@ pub(crate) struct Api {
     close: unsafe extern "C" fn(*mut c_void) -> i32,
     error: unsafe extern "C" fn(*mut c_void, *mut c_char, u64, *mut u64) -> i32,
 }
+#[repr(C)]
+pub(crate) struct ApiV2 {
+    version: u32,
+    size: u32,
+    base: Api,
+    initialize_compact: unsafe extern "C" fn(*mut c_void, *const c_char, u64, u32, u32, u32) -> i32,
+    write_compact: unsafe extern "C" fn(*mut c_void, u32, *const c_void, u64, u32, u64) -> i32,
+}
 pub(crate) struct Bridge {
+    compact: Mutex<Option<(u32, u32)>>,
     sink: Box<dyn HistorySink>,
     error: Mutex<String>,
 }
@@ -36,7 +69,17 @@ impl Bridge {
     pub(crate) fn new(sink: Box<dyn HistorySink>) -> Self {
         Self {
             sink,
+            compact: Mutex::new(None),
             error: Mutex::new(String::new()),
+        }
+    }
+    pub(crate) fn table_v2(&mut self) -> ApiV2 {
+        ApiV2 {
+            version: 2,
+            size: std::mem::size_of::<ApiV2>() as u32,
+            base: self.table(),
+            initialize_compact,
+            write_compact,
         }
     }
     pub(crate) fn table(&mut self) -> Api {
@@ -53,16 +96,13 @@ impl Bridge {
         }
     }
 }
-unsafe fn guarded(
-    data: *mut c_void,
-    call: impl FnOnce(&dyn HistorySink) -> Result<(), String>,
-) -> i32 {
+unsafe fn guarded(data: *mut c_void, call: impl FnOnce(&Bridge) -> Result<(), String>) -> i32 {
     if data.is_null() {
         return 1;
     }
     // Owner is boxed in Context and native joins all callbacks before drop.
     let bridge = &*data.cast::<Bridge>();
-    let result = catch_unwind(AssertUnwindSafe(|| call(bridge.sink.as_ref())));
+    let result = catch_unwind(AssertUnwindSafe(|| call(bridge)));
     let error = match result {
         Ok(Ok(())) => return 0,
         Ok(Err(error)) => error,
@@ -71,18 +111,75 @@ unsafe fn guarded(
     *bridge.error.lock().unwrap_or_else(|e| e.into_inner()) = error;
     3
 }
-unsafe extern "C" fn initialize(data: *mut c_void, json: *const c_char, len: u64) -> i32 {
-    guarded(data, |sink| {
-        if json.is_null() || len == 0 || len > 65536 {
-            return Err("invalid history configuration view".into());
+unsafe fn config_view<'a>(json: *const c_char, len: u64) -> Result<&'a [u8], String> {
+    if json.is_null() || len == 0 || len > 65536 {
+        return Err("invalid history configuration view".into());
+    }
+    Ok(std::slice::from_raw_parts(json.cast(), len as usize))
+}
+unsafe extern "C" fn initialize_compact(
+    data: *mut c_void,
+    json: *const c_char,
+    len: u64,
+    width: u32,
+    rank_bits: u32,
+    move_bits: u32,
+) -> i32 {
+    guarded(data, |bridge| {
+        if !matches!(width, 4 | 8) {
+            return Err("invalid compact history width".into());
         }
-        sink.initialize(std::slice::from_raw_parts(json.cast(), len as usize))
+        let mut slot = bridge.compact.lock().map_err(|e| e.to_string())?;
+        let capacity =
+            bridge
+                .sink
+                .initialize_compact(config_view(json, len)?, width, rank_bits, move_bits)?;
+        *slot = Some((width, capacity));
+        Ok(())
+    })
+}
+unsafe extern "C" fn write_compact(
+    data: *mut c_void,
+    depth: u32,
+    ptr: *const c_void,
+    count: u64,
+    width: u32,
+    bytes: u64,
+) -> i32 {
+    guarded(data, |bridge| {
+        let slot = *bridge.compact.lock().map_err(|e| e.to_string())?;
+        let (expected, capacity) = slot.ok_or("compact history not initialized")?;
+        if width != expected
+            || count > u64::from(capacity)
+            || count.checked_mul(u64::from(width)) != Some(bytes)
+            || bytes > isize::MAX as u64
+            || (count != 0 && (ptr.is_null() || (ptr as usize) % width as usize != 0))
+        {
+            return Err("invalid compact history batch view".into());
+        }
+        // Only borrow the validated, completed host slot for this callback.
+        let batch = match (width, count) {
+            (4, 0) => CompactBatch::Word32(&[]),
+            (8, 0) => CompactBatch::Word64(&[]),
+            (4, n) => CompactBatch::Word32(std::slice::from_raw_parts(ptr.cast(), n as usize)),
+            (8, n) => CompactBatch::Word64(std::slice::from_raw_parts(ptr.cast(), n as usize)),
+            _ => return Err("invalid compact history width".into()),
+        };
+        bridge.sink.write_compact(depth, batch)
+    })
+}
+unsafe extern "C" fn initialize(data: *mut c_void, json: *const c_char, len: u64) -> i32 {
+    guarded(data, |bridge| {
+        bridge.sink.initialize(config_view(json, len)?)
     })
 }
 unsafe extern "C" fn write(data: *mut c_void, depth: u32, ptr: *const c_void, len: u64) -> i32 {
-    guarded(data, |sink| {
+    guarded(data, |bridge| {
+        if bridge.compact.lock().map_err(|e| e.to_string())?.is_some() {
+            return Err("wide batch for compact history".into());
+        }
         if len == 0 {
-            return sink.write(depth, &[]);
+            return bridge.sink.write(depth, &[]);
         }
         if ptr.is_null()
             || (ptr as usize) % std::mem::align_of::<CandidateMeta>() != 0
@@ -92,29 +189,35 @@ unsafe extern "C" fn write(data: *mut c_void, depth: u32, ptr: *const c_void, le
         }
         // Native guarantees D2H completion and exclusive slot ownership until
         // this synchronous callback returns. No device pointer becomes a slice.
-        sink.write(depth, std::slice::from_raw_parts(ptr.cast(), len as usize))
+        bridge
+            .sink
+            .write(depth, std::slice::from_raw_parts(ptr.cast(), len as usize))
     })
 }
 unsafe extern "C" fn read(data: *mut c_void, depth: u32, index: u64, out: *mut Entry) -> i32 {
-    guarded(data, |sink| {
+    guarded(data, |bridge| {
         if out.is_null() {
             return Err("null history entry".into());
         }
-        *out = sink.read(depth, index)?;
+        *out = bridge.sink.read(depth, index)?;
         Ok(())
     })
 }
 unsafe extern "C" fn stats(data: *mut c_void, out: *mut Stats) -> i32 {
-    guarded(data, |sink| {
+    guarded(data, |bridge| {
         if out.is_null() {
             return Err("null history stats".into());
         }
-        *out = sink.stats()?;
+        *out = bridge.sink.stats()?;
         Ok(())
     })
 }
 unsafe extern "C" fn close(data: *mut c_void) -> i32 {
-    guarded(data, |sink| sink.close())
+    guarded(data, |bridge| {
+        bridge.sink.close()?;
+        *bridge.compact.lock().map_err(|e| e.to_string())? = None;
+        Ok(())
+    })
 }
 unsafe extern "C" fn error(
     data: *mut c_void,

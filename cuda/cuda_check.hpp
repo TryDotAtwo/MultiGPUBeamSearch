@@ -7,13 +7,19 @@
 
 namespace beam {
 
+// Only a CUDA allocation failure denotes a rejected physical setup.
+struct DeviceCapacityError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 inline void cuda_check(cudaError_t status, const char* expression, const char* file, int line) {
     if (status != cudaSuccess) {
-        throw std::runtime_error(
-            std::string("CUDA error: ") + expression +
+        const auto message = std::string("CUDA error: ") + expression +
             " file=" + file +
             " line=" + std::to_string(line) +
-            " message=" + cudaGetErrorString(status));
+            " message=" + cudaGetErrorString(status);
+        if (status == cudaErrorMemoryAllocation) throw DeviceCapacityError(message);
+        throw std::runtime_error(message);
     }
 }
 

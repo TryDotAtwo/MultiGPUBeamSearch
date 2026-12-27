@@ -76,12 +76,21 @@ impl InferenceEvaluator for PoolEvaluator<'_> {
 }
 impl InferencePool {
     pub fn tune(&mut self, config: &TuneConfig, timeout: Duration) -> Result<Selection> {
+        self.tune_scope(config, timeout, ProbeScope::Sweep)
+    }
+
+    pub(crate) fn tune_scope(
+        &mut self,
+        config: &TuneConfig,
+        timeout: Duration,
+        scope: ProbeScope,
+    ) -> Result<Selection> {
         if config.parents != self.parents() || config.world != self.world() {
             return Err(Error::Message(
                 "tuning workload does not match its inference pool".into(),
             ));
         }
-        let mut selection = tune_inference(&mut PoolEvaluator { pool: self }, config, timeout)?;
+        let mut selection = tune_owned(&mut PoolEvaluator { pool: self }, config, timeout, scope)?;
         selection.capacity_limited_search |= self.workspace_limited;
         crate::atomic_json(
             &self.log_directory().join("inference-selection.json"),
@@ -123,14 +132,35 @@ fn reserve_refinement(
         neighbors > 0 && remaining < allowance.max(cost) + neighbors as f64 * cost
     })
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ProbeScope {
+    Sweep,
+    // A single fresh workspace and measurement. Only capacity errors can
+    // advance the outer fixed-width recovery iterator.
+    Recovery,
+}
+
 pub fn tune_inference(
     evaluator: &mut impl InferenceEvaluator,
     config: &TuneConfig,
     timeout: Duration,
 ) -> Result<Selection> {
+    tune_owned(evaluator, config, timeout, ProbeScope::Sweep)
+}
+
+fn tune_owned(
+    evaluator: &mut impl InferenceEvaluator,
+    config: &TuneConfig,
+    timeout: Duration,
+    scope: ProbeScope,
+) -> Result<Selection> {
     let started = Instant::now();
-    let result = tune(evaluator, config, timeout);
+    let result = tune(evaluator, config, timeout, scope);
     let cleanup = evaluator.close();
+    if matches!(result, Err(Error::CapacityRejected(_))) {
+        cleanup?;
+        return result;
+    }
     let mut selection = result?;
     cleanup?;
     selection.probe_process_starts = evaluator.starts();
@@ -141,7 +171,9 @@ fn tune(
     evaluator: &mut impl InferenceEvaluator,
     config: &TuneConfig,
     timeout: Duration,
+    scope: ProbeScope,
 ) -> Result<Selection> {
+    let recovery = scope == ProbeScope::Recovery;
     if config.cap == 0
         || config.cap > evaluator.capacity()
         || config.cap > beam_core::inference::MAX_PROBE_BATCH
@@ -170,7 +202,9 @@ fn tune(
     let mut followups = 0;
     let mut admission = 0.;
     let mut usable = false;
-    let mut candidates = if config.capacity_bootstrap {
+    let mut candidates = if recovery {
+        vec![config.cap]
+    } else if config.capacity_bootstrap {
         std::iter::once(config.cap)
             .chain([16, 8, 4, 2, 1].into_iter().filter(|v| *v < config.cap))
             .collect()
@@ -180,14 +214,14 @@ fn tune(
     let baseline = candidates[0].to_string();
     let shared = config
         .shared_batch
-        .filter(|b| !config.capacity_bootstrap && *b > 0 && *b <= config.cap);
+        .filter(|b| !recovery && !config.capacity_bootstrap && *b > 0 && *b <= config.cap);
     if let Some(batch) = shared {
         candidates.retain(|v| *v != batch);
         candidates.insert(0, batch);
     }
     let mut coarse = candidates.clone();
     let mut refined = Vec::new();
-    let mut refinement_queued = config.capacity_bootstrap;
+    let mut refinement_queued = recovery || config.capacity_bootstrap;
     let mut index = 0;
     let mut samples = Vec::new();
     let mut records = Vec::new();
@@ -248,6 +282,21 @@ fn tune(
             .verified(&config.gpu_uuids, &config.device_indices);
         telemetry_records.insert(name.clone(), probe.telemetry);
         let complete = probe.batch.rows.len() == config.world as usize && failures.is_empty();
+        if recovery && !complete {
+            let detail = rejected.remove(&name).unwrap_or_else(|| {
+                format!("incomplete inference recovery cohort at batch {batch}")
+            });
+            return Err(if !failures.is_empty() && failures.iter().all(|f| f.capacity) {
+                Error::CapacityRejected(detail)
+            } else {
+                Error::Message(detail)
+            });
+        }
+        if recovery && !verified {
+            return Err(Error::Message(
+                "inference recovery GPU telemetry missing, incomplete or throttled".into(),
+            ));
+        }
         if complete {
             if verified {
                 let elapsed = probe_started.elapsed().as_secs_f64();
@@ -306,14 +355,10 @@ fn tune(
                 .batch
                 .rows
                 .iter()
-                .map(|r| r["torch_reserved_peak_bytes"].as_u64().unwrap())
-                .max()
-                .unwrap();
-            reserves.insert(
-                name.clone(),
-                peak.checked_add(512 << 20)
-                    .ok_or_else(|| Error::Message("inference reserve size overflow".into()))?,
-            );
+                .map(|r| crate::inference::rank_reserve(r)
+                    .ok_or_else(|| Error::Message("invalid inference memory observation".into())))
+                .try_fold(0u64, |peak, row| row.map(|value| peak.max(value)))?;
+            reserves.insert(name.clone(), peak);
         } else if !failures.is_empty() && failures.iter().all(|f| f.capacity) {
             if !usable {
                 // Workspace size may depend on the implementation for this
@@ -413,6 +458,10 @@ fn tune(
         cache_hit: false,
     })
 }
+
+#[cfg(test)]
+#[path = "inference_recovery_tests.rs"]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {

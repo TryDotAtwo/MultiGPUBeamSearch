@@ -26,7 +26,7 @@ fn downstream_identity_binds_quality_graph_geometry_and_semantic_environment() {
     let sample = json!([{"index":0,"uuid":"a","temperature":50,"throttled":false},
         {"index":1,"uuid":"b","temperature":50,"throttled":false}]);
     let inference = json!({"signature":signature,"phase":"inference_verified","parent_batch":16,
-        "reserve_bytes":1000+(512u64<<20),"records":[row(0),row(1)],"estimate":{"median":9999.},
+        "reserve_bytes":(512u64<<20),"records":[row(0),row(1)],"estimate":{"median":9999.},
         "gpu_telemetry":{"16":{"samples":[sample.clone(),sample],"errors":[],"interval_seconds":5.,"throttled":false}}});
     let request = Request {
         options: NativeOptions::default(),

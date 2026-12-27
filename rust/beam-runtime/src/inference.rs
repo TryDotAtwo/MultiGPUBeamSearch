@@ -68,6 +68,19 @@ pub fn cuda_capacity_rejection(text: &str) -> bool {
     .iter()
     .any(|s| text.contains(s))
 }
+// Calibrated LibTorch launchers require at least this much total reserve.
+// The helper samples the residual after subtracting the current allocator
+// footprint. Combine it with the same rank's allocator high-water mark.
+pub(crate) fn rank_reserve(row: &Value) -> Option<u64> {
+    const MIN_TOTAL: u64 = 512 << 20;
+    let peak = row["torch_reserved_peak_bytes"].as_u64()?;
+    let outside = match row.get("outside_allocator_bytes") {
+        Some(value) => value.as_u64()?,
+        None => 0, // Legacy helpers only report the allocator high-water mark.
+    };
+    peak.checked_add(outside).map(|n| n.max(MIN_TOTAL))
+}
+
 pub fn validate_receipt(row: &Value, rank: u32, batch: u64, parents: u64) -> Result<()> {
     let seconds = row["seconds"]
         .as_array()
@@ -81,7 +94,7 @@ pub fn validate_receipt(row: &Value, rank: u32, batch: u64, parents: u64) -> Res
         || seconds
             .iter()
             .any(|v| !v.as_f64().is_some_and(|n| n.is_finite() && n > 0.))
-        || row["torch_reserved_peak_bytes"].as_u64().is_none()
+        || rank_reserve(row).is_none()
     {
         return Err(Error::Message("invalid inference session receipt".into()));
     }

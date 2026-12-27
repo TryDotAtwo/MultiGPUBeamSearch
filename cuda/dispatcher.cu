@@ -1,5 +1,6 @@
 #include "history_backpointer.hpp"
 #include "dispatcher.hpp"
+#include "cuda_check.hpp"
 #include "stream1_capture.hpp"
 #include "stream1_transformer_chunk_launch.hpp"
 
@@ -7,6 +8,7 @@
 #include "distributed_rank.hpp"
 #include "final_materialize.hpp"
 #include "final_placement.hpp"
+#include "history_routes.hpp"
 #include "frontier_reuse_plan.cuh"
 #include "hash.hpp"
 #include "nvtx_ranges.hpp"
@@ -76,6 +78,8 @@ bool ring_graph_debug_sync_enabled_from_env() {
 }
 
 void check_cuda(cudaError_t status, const char* op) {
+    if (status == cudaErrorMemoryAllocation)
+        throw DeviceCapacityError(std::string(op) + ": " + cudaGetErrorString(status));
     if (status != cudaSuccess) {
         throw std::runtime_error(std::string(op) + ": " + cudaGetErrorString(status));
     }
@@ -764,6 +768,16 @@ void scan_tracked_prefinal_hash(
     const std::uint32_t block_count = static_cast<std::uint32_t>((item_count + block_size - 1ULL) / block_size);
     auto* block_first_index = reinterpret_cast<std::uint64_t*>(memory.final.final_keep_flags);
     auto* block_best_index = block_first_index + block_count;
+    // At W>1 the history receiver aliases final_keep_flags. Keep both
+    // index arrays and the per-block winners disjoint before selection.
+    const auto raw = reinterpret_cast<std::uintptr_t>(block_best_index + block_count);
+    const auto aligned = (raw + alignof(CandidateMeta) - 1U) &
+                         ~(static_cast<std::uintptr_t>(alignof(CandidateMeta)) - 1U);
+    const auto scratch_end = reinterpret_cast<std::uintptr_t>(
+        memory.final.final_keep_flags + plan.survivor_count);
+    if (aligned > scratch_end || block_count > (scratch_end - aligned) / sizeof(CandidateMeta))
+        throw std::runtime_error("tracked preselection scratch exceeds the flag allocation");
+    auto* block_best_candidate = reinterpret_cast<CandidateMeta*>(aligned);
     track_clean_survivor_hash_kernel<<<block_count, block_size, 0, streams.stream3>>>(
         memory.streams.survivor_shard,
         memory.streams.clean_count,
@@ -771,7 +785,7 @@ void scan_tracked_prefinal_hash(
         memory.final.final_block_offsets,
         block_first_index,
         block_best_index,
-        memory.final.final_candidate_buffer,
+        block_best_candidate,
         target_hash,
         plan.storage_shard_count,
         plan.config.shard_capacity_candidates,
@@ -787,7 +801,7 @@ void scan_tracked_prefinal_hash(
     check_cuda(cudaMemcpy(best_score.data(), memory.final.final_block_offsets, static_cast<std::uint64_t>(block_count) * sizeof(std::uint32_t), cudaMemcpyDeviceToHost), "cudaMemcpy tracked prefinal best score");
     check_cuda(cudaMemcpy(first_index.data(), block_first_index, static_cast<std::uint64_t>(block_count) * sizeof(std::uint64_t), cudaMemcpyDeviceToHost), "cudaMemcpy tracked prefinal first index");
     check_cuda(cudaMemcpy(best_index.data(), block_best_index, static_cast<std::uint64_t>(block_count) * sizeof(std::uint64_t), cudaMemcpyDeviceToHost), "cudaMemcpy tracked prefinal best index");
-    check_cuda(cudaMemcpy(best_candidate.data(), memory.final.final_candidate_buffer, static_cast<std::uint64_t>(block_count) * sizeof(CandidateMeta), cudaMemcpyDeviceToHost), "cudaMemcpy tracked prefinal best candidate");
+    check_cuda(cudaMemcpy(best_candidate.data(), block_best_candidate, static_cast<std::uint64_t>(block_count) * sizeof(CandidateMeta), cudaMemcpyDeviceToHost), "cudaMemcpy tracked prefinal best candidate");
 
     state.tracked_prefinal_enabled = true;
     state.tracked_prefinal_matches = 0;
@@ -2472,17 +2486,9 @@ DepthDispatchState run_depth_cuda_graphs(
         if (plan.config.shard_buffer_count <= 1U) {
             return true;
         }
-        const std::uint32_t average_shard_write =
-            plan.config.shard_count == 0U ? plan.config.stream3_batch_candidates :
-            plan.config.stream3_batch_candidates / plan.config.shard_count +
-                (plan.config.stream3_batch_candidates % plan.config.shard_count != 0U);
-        const std::uint32_t write_margin = average_shard_write / 4U + (average_shard_write % 4U != 0U);
-        const std::uint32_t unclamped_write_reserve =
-            average_shard_write > UINT32_MAX - write_margin ? UINT32_MAX : average_shard_write + write_margin;
-        const std::uint32_t write_reserve =
-            unclamped_write_reserve < plan.config.shard_capacity_candidates ?
-            unclamped_write_reserve :
-            plan.config.shard_capacity_candidates;
+        // All keys in a submission can land in the same shard.
+        const auto required_available = incoming_bound != 0ULL ? incoming_bound :
+            static_cast<std::uint64_t>(plan.config.stream3_batch_candidates);
         // During this host-side check S4 can release a bank but no new S4
         // work can claim it. Reject busy banks before sampling their counts.
         check_cuda(cudaMemcpy(
@@ -2502,19 +2508,6 @@ DepthDispatchState run_depth_cuda_graphs(
             cudaMemcpyDeviceToHost), "cudaMemcpy stream3 writable dirty");
         for (std::uint32_t logical_shard = 0; logical_shard < plan.config.shard_count; ++logical_shard) {
             bool writable = false;
-            bool logical_processing = false;
-            for (std::uint32_t buffer = 0; buffer < plan.config.shard_buffer_count; ++buffer) {
-                const std::uint32_t physical_shard =
-                    logical_shard * plan.config.shard_buffer_count + buffer;
-                logical_processing =
-                    logical_processing || host_processing[physical_shard] != 0U;
-            }
-            const std::uint64_t required_available = incoming_bound != 0ULL ? incoming_bound :
-                logical_processing
-                    ? std::min(
-                          plan.config.stream3_batch_candidates,
-                          plan.config.shard_capacity_candidates)
-                    : write_reserve;
             for (std::uint32_t buffer = 0; buffer < plan.config.shard_buffer_count; ++buffer) {
                 const std::uint32_t physical_shard =
                     logical_shard * plan.config.shard_buffer_count + buffer;
@@ -3322,10 +3315,7 @@ DepthDispatchState run_depth_cuda_graphs(
     };
 
     const auto periodic_threshold_due = [&]() -> bool {
-        const std::uint32_t local_period =
-            multi_rank
-                ? std::max(1U, plan.storage_shard_count)
-                : plan.config.global_threshold_update_period_shards;
+        const auto local_period = plan.config.global_threshold_update_period_shards;
         return local_period != 0U && stream4_jobs_since_threshold_update >= local_period;
     };
 
@@ -3333,9 +3323,6 @@ DepthDispatchState run_depth_cuda_graphs(
     std::function<void()> pressure_flush_stream4;
     const auto maybe_run_stream5_threshold_update = [&](bool force_local_request,
             bool capacity_pressure=true, std::uint64_t required=0) -> bool {
-        if (!multi_rank) {
-            return false;
-        }
         std::uint32_t local_request =
             force_local_request ? (capacity_pressure ? 2U : 1U) : (periodic_threshold_due() ? 1U : 0U);
 #if BEAM_DEBUG_DEPTH_FLOW_TRACE
@@ -3354,42 +3341,46 @@ DepthDispatchState run_depth_cuda_graphs(
                   << " local_request=" << local_request
                   << " force_local_request=" << (force_local_request ? 1 : 0)
                   << " stream4_jobs_since_update=" << stream4_jobs_since_threshold_update
-                  << " local_period=" << std::max(1U, plan.storage_shard_count)
+                  << " local_period=" << plan.config.global_threshold_update_period_shards
                   << "\n";
 #endif
-        check_cuda(cudaMemcpyAsync(
-            memory.streams.threshold_request_local,
-            &local_request,
-            sizeof(local_request),
-            cudaMemcpyHostToDevice,
-            streams.stream5), "cudaMemcpyAsync stream5 threshold local request");
-        check_nccl_dispatcher(
-            ncclAllReduce(
+        if (multi_rank) {
+            check_cuda(cudaMemcpyAsync(
                 memory.streams.threshold_request_local,
+                &local_request,
+                sizeof(local_request),
+                cudaMemcpyHostToDevice,
+                streams.stream5), "cudaMemcpyAsync stream5 threshold local request");
+            check_nccl_dispatcher(
+                ncclAllReduce(
+                    memory.streams.threshold_request_local,
+                    memory.streams.threshold_request_global,
+                    1,
+                    ncclUint32,
+                    ncclMax,
+                    collective->comm,
+                    streams.stream5),
+                "ncclAllReduce stream5 threshold request");
+            check_cuda(cudaMemcpyAsync(
+                &global_request,
                 memory.streams.threshold_request_global,
-                1,
-                ncclUint32,
-                ncclMax,
-                collective->comm,
-                streams.stream5),
-            "ncclAllReduce stream5 threshold request");
-        check_cuda(cudaMemcpyAsync(
-            &global_request,
-            memory.streams.threshold_request_global,
-            sizeof(global_request),
-            cudaMemcpyDeviceToHost,
-            streams.stream5), "cudaMemcpyAsync stream5 threshold global request");
-        check_cuda(cudaStreamSynchronize(streams.stream5), "cudaStreamSynchronize stream5 threshold request");
-        progress_trace("threshold-request-ready");
+                sizeof(global_request),
+                cudaMemcpyDeviceToHost,
+                streams.stream5), "cudaMemcpyAsync stream5 threshold global request");
+            check_cuda(cudaStreamSynchronize(streams.stream5), "cudaStreamSynchronize stream5 threshold request");
+            progress_trace("threshold-request-ready");
 #if BEAM_DEBUG_FINAL_EXCHANGE_TRACE
-        std::cout << "threshold_trace"
-                  << " rank=" << plan.config.local_rank
-                  << " label=stream5_collective_periodic"
-                  << " phase=request_done"
-                  << " local_request=" << local_request
-                  << " global_request=" << global_request
-                  << "\n";
+            std::cout << "threshold_trace"
+                      << " rank=" << plan.config.local_rank
+                      << " label=stream5_collective_periodic"
+                      << " phase=request_done"
+                      << " local_request=" << local_request
+                      << " global_request=" << global_request
+                      << "\n";
 #endif
+        } else {
+            global_request = local_request;
+        }
         if (global_request == 0U) {
             return false;
         }
@@ -3428,6 +3419,7 @@ DepthDispatchState run_depth_cuda_graphs(
             const auto pressure_vote = [&]() {
                 const bool failed = required && !stream3_has_writable_buffer(required);
                 const std::uint32_t local = (exact_pressure ? 0U : radix) + static_cast<unsigned>(failed);
+                if (!multi_rank) return local;
                 std::uint32_t total = 0;
                 check_cuda(cudaMemcpyAsync(v.threshold_request_local, &local, sizeof(local),
                     cudaMemcpyHostToDevice, streams.stream5), "copy pressure admission");
@@ -3448,10 +3440,11 @@ DepthDispatchState run_depth_cuda_graphs(
                 const auto threshold = read_committed_threshold_host(memory, "read pressure boundary");
                 stream4_pressure_counts_cuda(v.local_score_hist, v.global_score_hist,
                     threshold, streams.stream5);
-                check_nccl_dispatcher(ncclAllGather(v.local_score_hist, v.global_score_hist, 2,
-                    ncclUint64, collective->comm, streams.stream5), "agree exact pressure tie prefix");
+                if (multi_rank)
+                    check_nccl_dispatcher(ncclAllGather(v.local_score_hist, v.global_score_hist, 2,
+                        ncclUint64, collective->comm, streams.stream5), "agree exact pressure tie prefix");
                 std::array<std::uint64_t, 2 * max_world> counts{};
-                check_cuda(cudaMemcpyAsync(counts.data(), v.global_score_hist,
+                check_cuda(cudaMemcpyAsync(counts.data(), multi_rank ? v.global_score_hist : v.local_score_hist,
                     2ULL * world * sizeof(std::uint64_t), cudaMemcpyDeviceToHost, streams.stream5),
                     "read pressure prefixes");
                 check_cuda(cudaStreamSynchronize(streams.stream5), "wait pressure prefixes");
@@ -4062,7 +4055,9 @@ DepthDispatchState run_depth_cuda_graphs(
                 pending_stream4_count() != 0U || !stream4_busy_slots.empty()) {
                 return queued != 0U || launched != 0U;
             }
-            debug_pipeline_stats("stream3_backpressure_bypass", UINT32_MAX, UINT32_MAX);
+            // Waiting for outstanding sorts did not free a whole write.
+            // Merge both banks at the exact global cutoff and recheck.
+            maybe_run_stream5_threshold_update(true, true, plan.config.stream3_batch_candidates);
         }
         const std::uint32_t ring = stream3_ready_rings.front();
         stream3_ready_rings.pop_front();
@@ -4498,7 +4493,11 @@ FinalizeDepthState finalize_depth_single_gpu(
     NvtxRange range("Dispatcher_finalize_depth_single_gpu");
     const auto history_layout = history_options.layout;
     const bool compact_history = history_layout.is_compact();
-    if (compact_history != (history_options.compact_host != nullptr) ||
+    const bool direct_history = compact_history && history_options.direct_history;
+    const auto direct_layout = direct_history ? history_layout : HistoryBackpointerLayout{};
+    if (history_layout.entry_bytes() > plan.final_history_entry_bytes ||
+        (plan.config.compact_history_storage && history_layout.entry_bytes() != plan.final_history_entry_bytes) ||
+        compact_history != (history_options.compact_host != nullptr) ||
         (compact_history && history_host_buffer != nullptr) ||
         !history_layout.supports(plan.frontier_states, plan.config.world_size, MOVE_COUNT)) {
         throw std::invalid_argument("history layout and host destination do not match the frontier");
@@ -4987,7 +4986,7 @@ FinalizeDepthState finalize_depth_single_gpu(
         const std::uint32_t global_chunk_rounds =
             static_cast<std::uint32_t>((static_cast<std::uint64_t>(max_selected_count) + chunk_capacity - 1ULL) /
                                        chunk_capacity);
-        std::uint32_t history_recv_total_all = 0;
+        std::uint64_t history_recv_total_all = 0;
         std::uint32_t request_work_total_all = 0;
         std::uint32_t response_recv_total_all = 0;
 
@@ -5084,6 +5083,22 @@ FinalizeDepthState finalize_depth_single_gpu(
             response_recv_total_all += slot_response_recv_total[slot];
             slot_response_recv_total[slot] = 0U;
             slot_response_pending[slot] = false;
+        };
+
+        // After exact selection, destination intervals are fixed. Publish
+        // final words in place on stream5. The same per-slot completion
+        // event orders stream3 before reuse or any read of those words.
+        const auto place_history = [&](std::uint32_t slot, const history_routes::Plan& routes,
+                                       FinalHistoryRecord* staged, std::uint32_t count) {
+            if (count > chunk_capacity)
+                throw std::runtime_error("direct history exceeds send slot");
+            const auto traffic = stream5_place_history_nccl_cuda(routes, staged,
+                memory.final.final_candidate_buffer, count, local_target_count,
+                direct_layout.entry_bytes(), local_rank, world_size, collective->comm, streams.stream5);
+            check_cuda(cudaEventRecord(streams.final_history_done[slot], streams.stream5),
+                "cudaEventRecord direct history");
+            history_recv_total_all += traffic.received;
+            result.final_peer_payload_bytes += traffic.peer_bytes;
         };
 
         const auto exchange_history_chunk = [&](
@@ -5343,6 +5358,10 @@ FinalizeDepthState finalize_depth_single_gpu(
             spans.reserve(matrix);
             std::vector<std::uint32_t> chunk_rows(2U * matrix);
             std::vector<std::uint32_t> target_bases(world_size);
+            std::array<std::uint32_t, kFinalExchangeMaxWorldSize> receive_bases{}, receive_limits{};
+            // In one arena requests are regenerated only after all history
+            // is visible. A direct send needs no target-index array here.
+            const bool history_only = direct_history && plan.config.single_frontier;
             std::vector<std::size_t> route_cursor(world_size);
             std::vector<std::uint32_t> local_row(2U * world_size);
             final_placement::RoundSchedule schedule(world_size);
@@ -5354,6 +5373,14 @@ FinalizeDepthState finalize_depth_single_gpu(
                 const auto local_count = phase == 0U ? less_counts[local_rank] : selected_equal_counts[local_rank];
                 const auto row_offset = phase * matrix + local_rank * world_size;
                 std::copy_n(placement.target_bases.data() + row_offset, world_size, target_bases.begin());
+                if (direct_history) {
+                    for (std::size_t donor = 0; donor < world_size; ++donor) {
+                        const auto i = phase * matrix + donor * world_size + local_rank;
+                        receive_bases[donor] = placement.target_bases[i];
+                        receive_limits[donor] = i + world_size < placement.target_bases.size()
+                            ? placement.target_bases[i + world_size] : local_target_count;
+                    }
+                }
                 std::fill(route_cursor.begin(), route_cursor.end(), 0U);
                 for (std::uint64_t begin = 0; begin < phase_max[phase]; begin += stripe_capacity) {
                     const auto count = begin < local_count
@@ -5387,19 +5414,22 @@ FinalizeDepthState finalize_depth_single_gpu(
                         check_cuda(cudaMemcpyAsync(placement_spans, spans.data(),
                             spans.size() * sizeof(final_placement::Span), cudaMemcpyHostToDevice,
                             streams.stream3), "cudaMemcpyAsync final placement spans");
-                        check_cuda(cudaMemcpyAsync(device_bases, target_bases.data(),
-                            world_size * sizeof(*control), cudaMemcpyHostToDevice,
-                            streams.stream3), "cudaMemcpyAsync final placement target bases");
+                        if (!history_only)
+                            check_cuda(cudaMemcpyAsync(device_bases, target_bases.data(),
+                                world_size * sizeof(*control), cudaMemcpyHostToDevice,
+                                streams.stream3), "cudaMemcpyAsync final placement target bases");
                         final_index_targets_cuda(birth_order, count, placement_spans,
                             static_cast<std::uint32_t>(spans.size()), keys_in, target_order_in, streams.stream3);
                         final_sort_requests_by_key_cuda(
                             keys_in, keys_out, target_order_in, target_order, count,
                             memory.final.final_mat_cub_temp, memory.final.final_mat_cub_temp_bytes, streams.stream3);
-                        final_count_sorted_rank_keys_cuda(keys_out, count, memory.final.final_send_count,
-                            memory.final.final_send_offset, world_size, streams.stream3);
+                        if (!history_only)
+                            final_count_sorted_rank_keys_cuda(keys_out, count, memory.final.final_send_count,
+                                memory.final.final_send_offset, world_size, streams.stream3);
                         final_build_placed_chunk_cuda(input, birth_order, keys_out, target_order,
-                            memory.final.final_send_offset, device_bases, staged_requests, staged_history,
-                            count, streams.stream3);
+                            memory.final.final_send_offset, device_bases,
+                            history_only ? nullptr : staged_requests, staged_history,
+                            count, streams.stream3, direct_layout);
                         check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final placement stage");
                         for (std::uint32_t target = 0U; target < world_size; ++target) {
                             target_bases[target] += history.count[target];
@@ -5407,21 +5437,34 @@ FinalizeDepthState finalize_depth_single_gpu(
                     }
                     upload_control(local_row.data(), 2U * world_size);
                     gather_control(2U * world_size, chunk_rows.data());
-                    schedule.prepare(chunk_rows, exchange_caps);
-                    for (std::size_t round = 0; round < schedule.size(); ++round) {
+                    if (!history_only) schedule.prepare(chunk_rows, exchange_caps);
+                    const auto rounds = history_only ? 1U : schedule.size();
+                    for (std::size_t round = 0; round < rounds; ++round) {
                         drain_response_slot(work_slot);
-                        const bool send = schedule.sends(round, local_rank);
-                        const auto received = exchange_history_chunk(
-                            work_slot, send ? history : no_send, staged_history);
+                        const bool send = history_only || schedule.sends(round, local_rank);
+                        std::uint32_t received = 0;
+                        if (direct_history) {
+                            const auto routes = history_routes::placed(world_size, local_rank,
+                                chunk_rows.data(), history_only ? nullptr : &schedule, round,
+                                receive_bases.data(), receive_limits.data());
+                            place_history(work_slot, routes, staged_history, send ? count : 0U);
+                        } else {
+                            received = exchange_history_chunk(work_slot, send ? history : no_send, staged_history);
+                        }
                         if (plan.config.single_frontier) {
+                            // Zero means direct placement or an empty receiver.
+                            // Wait on the event even when there is no scatter.
                             scatter_history_chunk(work_slot, received);
-                            check_cuda(cudaStreamSynchronize(streams.stream3), "consume final history stripe");
+                            if (!direct_history)
+                                check_cuda(cudaStreamSynchronize(streams.stream3), "consume final history stripe");
                         } else {
                             run_materialize_round(
                                 work_slot, received, send ? requests : no_send, staged_requests);
                         }
                     }
                 }
+                if (direct_history && receive_bases != receive_limits)
+                    throw std::runtime_error("final history left a donor interval incomplete");
                 for (std::uint32_t birth = 0U; birth < world_size; ++birth) {
                     if (route_cursor[birth] != placement.cells[row_offset + birth].size()) {
                         throw std::runtime_error("final placement left unconsumed birth routes");
@@ -5565,7 +5608,7 @@ FinalizeDepthState finalize_depth_single_gpu(
                         key_a,
                         request_a,
                         history_send_slot,
-                        streams.stream3);
+                        streams.stream3, direct_layout);
                 }
                 check_cuda(
                     cudaEventRecord(streams.final_build_done[slot], streams.stream3),
@@ -5573,8 +5616,16 @@ FinalizeDepthState finalize_depth_single_gpu(
                 check_cuda(
                     cudaStreamWaitEvent(streams.stream5, streams.final_build_done[slot], 0),
                     "cudaStreamWaitEvent final chunk build done");
-                const FinalExchangePlan history_plan = fill_target_plan_for_chunk(chunk_begin, chunk_count);
-                const auto received = exchange_history_chunk(slot, history_plan, history_send_slot);
+                std::uint32_t received = 0;
+                if (direct_history) {
+                    const auto routes = history_routes::ordinal(world_size, local_rank,
+                        less_counts.data(), selected_equal_counts.data(), global_keep_count,
+                        chunk_begin, chunk_capacity);
+                    place_history(slot, routes, history_send_slot, chunk_count);
+                } else {
+                    const auto history_plan = fill_target_plan_for_chunk(chunk_begin, chunk_count);
+                    received = exchange_history_chunk(slot, history_plan, history_send_slot);
+                }
                 if (chunk_count != 0U) {
                     final_sort_requests_by_key_cuda(
                         key_a,

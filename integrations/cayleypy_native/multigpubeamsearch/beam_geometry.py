@@ -23,7 +23,7 @@ class Shape:
     moves:int
     state_bytes:int
     alignment:int=1024
-    capacity_ppm:int=1_250_000
+    capacity_ppm:int=1_000_000
     receive_ppm:int | None=None
     stream3_owner_tiled:bool=False
     stream5_shared_slot:bool=False
@@ -44,7 +44,7 @@ class Shape:
         receive=environment.get('BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM')
         trigger=environment.get('BEAM_STREAM4_TRIGGER_CANDIDATES')
         return cls(beam,world,parents,moves,storage,alignment=alignment,
-            capacity_ppm=int(environment.get('BEAM_SHARD_CAPACITY_SCALE_PPM','1250000')),
+            capacity_ppm=int(environment.get('BEAM_SHARD_CAPACITY_SCALE_PPM','1000000')),
             receive_ppm=None if receive is None else int(receive),
             trigger_candidates=None if trigger is None else int(trigger),
             stream3_owner_tiled=environment.get('BEAM_STREAM3_OWNER_TILED')=='1',
@@ -116,9 +116,13 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     records=survivors//32
     selected=32*(min(effective,records) if shape.gpus>1 else local)
     select_prefix=selected+4*records+8*ceil_div(records,256)
-    # A second local candidate array is live during multi-rank assembly.
+    # The caller may allow packed history. Use its smallest legal stride
+    # for this K even if a legacy consumer will need the full CandidateMeta.
+    # HistoryBackpointerLayout packs a parent index, two ranks and one move.
+    history_bits=(local-1).bit_length()+2*(shape.gpus-1).bit_length()+(shape.moves-1).bit_length()
+    history_stride=4 if history_bits<=32 else 8
     # Omit the per-rank exchange slots, solve gather, alignment and CUB.
-    publish_prefix=selected+(32*local if shape.gpus>1 else 0)
+    publish_prefix=selected+(history_stride*local if shape.gpus>1 else 0)
     active=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union,
                select_prefix,publish_prefix)
     scratch_named=max(active+survivors,publish_prefix+materialize)

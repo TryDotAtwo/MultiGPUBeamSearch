@@ -12,6 +12,9 @@ class NativePlanSession:
         started=time.monotonic()
         self.sessions=[]
         self.supports_components=False
+        self.startup = None
+        self._observe = False
+        startup_modes = []
         self.inference_micro=environment.get('BEAM_ENSEMBLE_INFERENCE_MICRO')
         directory=Path(directory);directory.mkdir(parents=True,exist_ok=False)
         try:
@@ -29,6 +32,10 @@ class NativePlanSession:
                 if ready.get('ready') is not True or ready.get('rank')!=rank:
                     raise RuntimeError('native planning service did not acknowledge its rank')
                 capabilities.append(ready.get('component_protocol')=='persistent-exact-capacity-v1')
+                startup_modes.append(ready.get('startup_protocol') == 'cuda-setup-v1')
+            if any(startup_modes) and not all(startup_modes):
+                raise RuntimeError('mixed native startup protocol cohort')
+            self._can_observe = all(startup_modes) and 'BEAM_GPU_HEADROOM_BYTES' not in environment
             if any(capabilities) and not all(capabilities):raise RuntimeError('mixed native component service cohort')
             self.supports_components=all(capabilities)
             self.startup_seconds=time.monotonic()-started
@@ -41,21 +48,68 @@ class NativePlanSession:
                 raise CapacityRejected('native planner initialization rejected measured blend reserve') from error
             raise
 
-    def admit(self, beam, environment):
-        environment=self._environment(environment)
+    def arm_startup_measurement(self):
+        """Measure the first usable layout on this target before sizing further."""
+        self._observe = self._can_observe
+
+    def _query(self, beam, environment, measure):
+        request = {'beam': beam, 'environment': environment}
+        if measure:
+            request['measure_startup'] = True
         for session in self.sessions:
-            session.send_request({'beam':beam,'environment':environment})
-        rows=[session.receive() for session in self.sessions]
-        if any(row.get('capacity_rejected') is True for row in rows):
-            raise CapacityRejected('; '.join(row.get('reason','') for row in rows
-                                            if row.get('capacity_rejected') is True))
-        if any(row.get('admitted') is not True for row in rows):
-            raise RuntimeError('native planner returned an invalid admission receipt')
-        plans=[row['plan'] for row in rows]
+            session.send_request(request)
+        rows = [session.receive() for session in self.sessions]
+        plans, failed = [], []
+        for rank, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise RuntimeError('invalid native planning response')
+            if row.get('capacity_rejected') is True:
+                if (row.get('admitted', False) is not False or 'plan' in row or
+                        not isinstance(row.get('reason'), str)):
+                    raise RuntimeError('contradictory native capacity rejection')
+                failed.append(row['reason'])
+                continue
+            plan = row.get('plan')
+            if row.get('admitted') is not True or not isinstance(plan, dict):
+                raise RuntimeError('native planner returned an invalid admission receipt')
+            if ('LOCAL_RANK' in plan and (type(plan['LOCAL_RANK']) is not int or plan['LOCAL_RANK'] != rank)
+                    or plan.get('WORLD_SIZE') != len(rows)):
+                raise ValueError('native plan has the wrong communicator rank')
+            if measure:
+                amount = plan.get('startup_overhead_bytes')
+                if type(amount) is not int or not 0 <= amount < 1 << 64:
+                    raise ValueError('invalid observed CUDA setup overhead')
+            plans.append(plan)
+        if failed:
+            # One capacity refusal must not hide another worker's protocol error.
+            for plan in plans:
+                for key in ('GLOBAL_BEAM_WIDTH_EFFECTIVE', 'BEAM_WIDTH_ALIGNMENT', 'B_MICRO',
+                            'SHARD_COUNT', 'STREAM4_BATCH_ALIGNMENT', 'WORLD_SIZE'):
+                    if (type(plan.get(key)) is not int or plan[key] <= 0 or
+                            plan[key] != plans[0][key]):
+                        raise ValueError('invalid partial rank plan')
+                required, budget = plan.get('estimated_required_device_bytes'), plan.get('gpu_budget_bytes')
+                if (type(required) is not int or type(budget) is not int or not 0 <= required <= budget
+                        or plan['GLOBAL_BEAM_WIDTH_EFFECTIVE'] < beam):
+                    raise ValueError('invalid partial admission')
+            raise CapacityRejected('; '.join(failed))
         validate_rank_plans(plans)
-        if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']<beam:
+        if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] < beam:
             raise ValueError('native planner shrank requested frontier')
         return plans
+
+    def admit(self, beam, environment):
+        environment = self._environment(environment)
+        measure = getattr(self, '_observe', False) and 'BEAM_GPU_HEADROOM_BYTES' not in environment
+        plans = self._query(beam, environment, measure)
+        if not measure:
+            return plans
+        observed = [plan['startup_overhead_bytes'] for plan in plans]
+        self.startup = dict(beam=beam, measured_by_rank=observed, headroom_bytes=max(observed))
+        self._observe = False
+        # The highest cost and the lowest free memory can be on different ranks.
+        environment = dict(environment, BEAM_GPU_HEADROOM_BYTES=str(max(observed)))
+        return self._query(beam, environment, False)
 
     def set_deadline(self, deadline):
         """Rebind the retained owner to the downstream phase's bounded budget."""
@@ -69,6 +123,8 @@ class NativePlanSession:
         if 'BEAM_ENSEMBLE_INFERENCE_MICRO' in environment:
             if environment.pop('BEAM_ENSEMBLE_INFERENCE_MICRO')!=self.inference_micro:
                 raise ValueError('planner cannot change the frozen model inference microbatch')
+        if getattr(self, 'startup', None) is not None:
+            environment['BEAM_GPU_HEADROOM_BYTES'] = str(self.startup['headroom_bytes'])
         return environment
 
     def measure_components(self,beam,environment):

@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/core/InferenceMode.h>
 #include "stream1_mlp_probe_session.hpp"
+#include "inference_footprint.hpp"
 
 int main(int argc,char** argv) {
     const bool session=argc==6 && std::string(argv[5])=="--session";
@@ -16,6 +17,7 @@ int main(int argc,char** argv) {
     const int device=std::stoi(argv[4]);
     if(!capacity||capacity>parents)throw std::runtime_error("invalid benchmark workload");
     c10::cuda::CUDAGuard guard(device);c10::InferenceMode inference;
+    const auto free_before_model=beam::calibration::free_device_bytes();
     const auto stream=c10::cuda::getCurrentCUDAStream(device).stream();
     const auto spec=nlohmann::json::parse(beam::stream1_libtorch::read_text_exact(
         std::filesystem::path(argv[1])/"calibration.json"));
@@ -84,11 +86,14 @@ int main(int argc,char** argv) {
             float ms;BEAM_CUDA_CHECK(cudaEventElapsedTime(&ms,begin,end));seconds.push_back(ms/1000.);
         }
         const auto stats=c10::cuda::CUDACachingAllocator::getDeviceStats(device);
+        const auto free=beam::calibration::free_device_bytes();
         beam::calibration::capture_mlp_keys(argv[1],device,batch,keys);
         beam::calibration::capture_comparison(argv[1],device,batch,keys,run);
         auto receipt=nlohmann::json({{"batch",batch},{"parents",parents},{"device",device},
             {"seconds",seconds},{"correctness_passed",true},{"numeric_error",0},
             {"batch_invariance_max_key_error",error},{"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},
+            {"outside_allocator_bytes",beam::calibration::outside_allocator(
+                free_before_model,free,stats.reserved_bytes[0].current)},
             {"model_count",1},{"executor","libtorch_eager"},{"score_input","graph_states"}});
         BEAM_CUDA_CHECK(cudaEventDestroy(begin));BEAM_CUDA_CHECK(cudaEventDestroy(end));
         return receipt;

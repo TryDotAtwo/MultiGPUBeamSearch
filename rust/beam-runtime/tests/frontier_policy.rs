@@ -11,7 +11,7 @@ fn calibration() -> Value {
     for (batch, seconds) in [(8, 0.2), (16, 0.1), (32, 0.09)] {
         for rank in 0..2 {
             rows.push(json!({"batch":batch,"parents":129,"device":rank,"seconds":vec![seconds;7],
-                "correctness_passed":true,"numeric_error":0,"torch_reserved_peak_bytes":batch*1000}));
+                "correctness_passed":true,"numeric_error":0,"torch_reserved_peak_bytes":batch*(128u64<<20)}));
         }
         let sample = json!([{"index":0,"uuid":"GPU-a","temperature":50,"throttled":false},
             {"index":1,"uuid":"GPU-b","temperature":51,"throttled":false}]);
@@ -23,7 +23,7 @@ fn calibration() -> Value {
     }
     json!({"signature":{"world_size":2,"device_indices":[0,1],"gpu_uuids":["a","b"],"max_batch":32,
         "requested_beam_width":4097},"phase":"inference_verified","parent_batch":16,
-        "reserve_bytes":16000+(512u64<<20),"records":rows,"gpu_telemetry":telemetry})
+        "reserve_bytes":(16u64*128<<20),"records":rows,"gpu_telemetry":telemetry})
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn maximum_rebinds_exact_width_after_inference_reserve_changes() {
             let mut value = previous.clone();
             value["signature"]["requested_beam_width"] = json!(beam);
             value["parent_batch"] = json!(8);
-            value["reserve_bytes"] = json!(8000 + (512u64 << 20));
+            value["reserve_bytes"] = json!(8u64*128 << 20);
             Ok(value)
         },
         |chosen, _| {

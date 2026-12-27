@@ -1,5 +1,6 @@
 #include "stream1_ensemble_libtorch.hpp"
 #include "stream1_mlp_probe_session.hpp"
+#include "inference_footprint.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -15,6 +16,7 @@ int main(int argc,char** argv) {
     const int device=std::stoi(argv[4]);
     if(!batch||!parents||batch>parents) throw std::runtime_error("invalid benchmark workload");
     c10::cuda::CUDAGuard guard(device);c10::InferenceMode inference;
+    const auto free_before_model=beam::calibration::free_device_bytes();
     torch::NoGradGuard no_grad;
     beam::stream1_libtorch::NativeEnsemble model(argv[1],torch::Device(torch::kCUDA,device),batch);
     auto stream=c10::cuda::getCurrentCUDAStream(device).stream();
@@ -105,12 +107,14 @@ int main(int argc,char** argv) {
     }
     auto error=flag.item<int>();
     auto stats=c10::cuda::CUDACachingAllocator::getDeviceStats(device);
-    std::size_t free,total;cudaMemGetInfo(&free,&total);
+    const auto free=beam::calibration::free_device_bytes();
     nlohmann::json output={{"batch",batch},{"parents",parents},{"device",device},
         {"seconds",samples},{"numeric_error",error},{"model_count",model.heads.size()},
         {"readout_oracle_max_key_error",max_key_error},{"correctness_passed",true},
         {"torch_allocated_peak_bytes",stats.allocated_bytes[0].peak},
         {"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},
+        {"outside_allocator_bytes",beam::calibration::outside_allocator(
+            free_before_model,free,stats.reserved_bytes[0].current)},
         {"free_bytes_after",free},{"score_input",full_frontier?"full_frontier_file":identity.contains("calibration_states")?"graph_states":"synthetic_zero_labels"}};
     beam::calibration::capture_comparison(argv[1],device,batch,keys,run);
     if(std::getenv("MGB_INFERENCE_COMPARE_COUNTS") && flag.item<int>())
