@@ -1,4 +1,4 @@
-name: Locate batch constraints in first-party search sources
+name: Map active inference launch ABI and input sizing
 on:
   push:
     branches: [codex/owner-logical-schedule-20261227]
@@ -20,11 +20,11 @@ jobs:
             tools
             src
             rust
-      - name: Read first-party batch limits from launch to device
+      - name: Read kernel addressing and actual batch consumers
         shell: bash
         run: |
           set -eu
-          git grep -nE 'calibration_max_batch|\b(65[_\x27]?536|8192|8_192)\b|\b(coarse_batches|refinement_batches|probe_capacity)\b' -- \
-             'integrations/cayleypy_native/*.py' 'rust/*.rs' 'src/*.hpp' 'src/*.cpp' \
-             'cuda/*' 'tools/stream1_*' 'tools/production_runner.cu' | grep -vE 'third_party/|\.json|\.lock|/vendor|\.csv|/fixtures/' | cut -c 1-230
-          git ls-files 'integrations/cayleypy_native/tests/*py' 'rust/*' | grep -Ei 'calib|options|profile|infer|tune|mlp|capacity|pressure|/Cargo.toml|steady|owner_|batch'
+          git grep -nE 'blockIdx\.[yz]|dim3|<<<|capacity.*batch|65535|INT_MAX|uint32_t rows|static_cast<int>\(.*rows|[a-z] \* (hidden|stride|dim)' -- 'cuda/stream1*' 'tools/stream1*' | cut -c 1-188
+          git grep -nE 'calibration_max_batch|65536|65_536|8192' -- 'integrations/*' 'rust/beam*' | grep -Ei 'mlp|batch|cap|tune|controller|calibration|manifest|profile|bindings|prepar|infer|config.rs' | grep -Ev 'test|cnot|\.md|\.ipynb' | cut -c 1-214
+          git grep -n 'coarse_batches\|refinement_batches\|parent_batch\|probe_capacity' -- 'rust/beam-runtime/src/*.rs' |grep -E 'coarse_batches|refinement_batches|probe_capacity|> |[0-9]{4}|min\(' | cut -c 1-218
+          git ls-files 'cuda/*' 'tools/*' | grep -E 'stream1.*(cpp|hpp|cu|cuh)$' | head -100
