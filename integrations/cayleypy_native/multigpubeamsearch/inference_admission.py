@@ -45,6 +45,9 @@ def matches_probe_work(signature, batch, rows):
     capacity = signature.get("probe_capacity", expected)
     if type(expected) is not int or type(capacity) is not int or not batch <= capacity <= expected:
         return False
+    limit = signature.get("max_batch", MAX_PROBE_BATCH)
+    if type(limit) is not int or not batch <= limit <= MAX_PROBE_BATCH:
+        return False
     return all(type(row.get("parents")) is int and row["parents"] == expected for row in rows)
 
 

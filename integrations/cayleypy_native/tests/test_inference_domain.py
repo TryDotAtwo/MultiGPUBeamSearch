@@ -73,7 +73,7 @@ def test_same_domain_drives_python_workers_and_rust_job(tmp_path, monkeypatch):
         def close(self): pass
         def measure(self, batch, parents, deadline):
             calls.append(batch)
-            return [dict(device=r, batch=batch, parents=parents, seconds=[parents/batch]*7,
+            return [dict(device=r, batch=batch, parents=parents, seconds=[(parents/batch) * 1e-6]*7,
                          correctness_passed=True, numeric_error=0, torch_reserved_peak_bytes=0)
                     for r in range(2)], []
     monkeypatch.setattr(autotune, 'CalibrationTelemetry', Telemetry)
