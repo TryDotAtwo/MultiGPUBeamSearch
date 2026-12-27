@@ -352,6 +352,8 @@ struct FinalHistoryCopyOptions {
     void* compact_host = nullptr;
     cudaEvent_t copy_started = nullptr;
     HistoryBackpointerLayout layout{};
+    // Set only after agreement by every participant in the communicator.
+    bool direct_history = false;
 };
 
 FinalizeDepthState finalize_depth_single_gpu(

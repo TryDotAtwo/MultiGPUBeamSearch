@@ -1135,16 +1135,10 @@ __global__ void stream3_build_ready_shard_queue_kernel(
     std::uint32_t out = 0;
     const std::uint32_t shard_capacity = shard_capacity_candidates;
     const std::uint32_t storage_shard_count = shard_count * shard_buffer_count;
-    const std::uint32_t average_shard_write =
-        shard_count == 0U ? stream3_batch_candidates :
-        (stream3_batch_candidates + shard_count - 1U) / shard_count;
-    const std::uint32_t write_margin = (average_shard_write + 3U) / 4U;
-    const std::uint32_t unclamped_write_reserve =
-        average_shard_write > UINT32_MAX - write_margin ? UINT32_MAX : average_shard_write + write_margin;
-    const std::uint32_t write_reserve =
-        unclamped_write_reserve < shard_capacity ? unclamped_write_reserve : shard_capacity;
-    const std::uint32_t clean_ready_threshold =
-        write_reserve < shard_capacity ? shard_capacity - write_reserve : 0U;
+    // A mean cannot bound a skewed submission.
+    const auto pending = static_cast<std::uint64_t>(stream3_batch_candidates) + receive_reserve;
+    const auto clean_ready_threshold = pending < shard_capacity
+        ? shard_capacity - static_cast<std::uint32_t>(pending) : 0U;
     for (std::uint32_t shard = 0; shard < storage_shard_count; ++shard) {
         ready_flag[shard] = 0;
     }
@@ -1172,12 +1166,12 @@ __global__ void stream3_build_ready_shard_queue_kernel(
             const std::uint32_t clean = clean_count[shard];
             const std::uint32_t dirty = dirty_count[shard];
             const std::uint32_t total = clean + dirty;
-            const bool near_capacity = total >= clean_ready_threshold;
+            const bool near_capacity = total > clean_ready_threshold;
             const bool dirty_ready =
                 dirty != 0U &&
                 (force_dirty_flush != 0U || dirty >= stream4_trigger_candidates || near_capacity);
             const bool clean_ready =
-                dirty == 0U && clean != 0U && (force_clean_flush != 0U || clean >= clean_ready_threshold);
+                dirty == 0U && clean != 0U && (force_clean_flush != 0U || (shard_buffer_count == 1U && near_capacity));
             if (!dirty_ready && !clean_ready) {
                 continue;
             }

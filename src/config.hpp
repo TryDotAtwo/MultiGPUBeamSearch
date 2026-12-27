@@ -78,7 +78,7 @@ struct RuntimeConfig {
     std::uint32_t shard_count = 64;
     std::uint32_t shard_buffer_count = 2;
     std::uint32_t shard_capacity_candidates = 131072;
-    std::uint32_t shard_capacity_scale_ppm = 1'250'000;
+    std::uint32_t shard_capacity_scale_ppm = 1'000'000;
     std::uint32_t global_spill_capacity = 1 << 20;
     std::uint32_t global_spill_scale_ppm = 2'000'000;
     std::uint32_t stream5_recv_capacity_scale_ppm = 2'000'000;
@@ -90,9 +90,11 @@ struct RuntimeConfig {
     bool single_frontier = false;
     bool reuse_retired_survivors = true;
     std::uint64_t user_global_beam_width = 1'000'000;
-    std::uint32_t global_threshold_update_period_shards = 64;
+    std::uint32_t global_threshold_update_period_shards = shard_count * shard_buffer_count;
     std::uint32_t solved_result_capacity = 1024;
     std::uint64_t solve_bucket_gather_scratch_bytes = 0;
+    // Opt in only when the caller can consume packed multi-rank history.
+    bool compact_history_storage = false;
 };
 
 struct DerivedConfig {

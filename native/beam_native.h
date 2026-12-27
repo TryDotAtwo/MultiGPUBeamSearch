@@ -77,6 +77,23 @@ typedef struct beam_history_api_v1 {
     int32_t (*error)(void*, char*, uint64_t capacity, uint64_t* required);
 } beam_history_api_v1;
 
+/* Optional history ABI 2. Only the v2 registration/entry points accept this
+ * table. The v1 base remains usable for a wide run. For a compact run call
+ * initialize_compact instead of base.initialize and write_compact instead of
+ * base.write. The slot lifetime and all remaining callbacks are unchanged.
+ * Native-endian words, least significant field first:
+ *   4 bytes: move, owner, source, parent (move_bits, rank_bits, rank_bits, rest).
+ *   8 bytes: parent[32], route[32] (rank_bits = move_bits = 0).
+ * route = source << 16 | owner << 8 | move. bytes = count * record_bytes. */
+typedef struct beam_history_api_v2 {
+    uint32_t abi_version, struct_size;
+    beam_history_api_v1 base;
+    int32_t (*initialize_compact)(void*, const char* json, uint64_t bytes,
+                                  uint32_t record_bytes, uint32_t rank_bits, uint32_t move_bits);
+    int32_t (*write_compact)(void*, uint32_t depth, const void* records, uint64_t count,
+                             uint32_t record_bytes, uint64_t bytes);
+} beam_history_api_v2;
+
 typedef enum beam_depth_checkpoint_v1 {
     BEAM_DEPTH_BEFORE_FRONTIER_COLLECTIVE = 1,
     BEAM_DEPTH_AFTER_FRONTIER_COLLECTIVE = 2
@@ -143,6 +160,7 @@ BEAM_API uint32_t beam_native_abi_version(void);
 BEAM_API beam_result beam_native_layout(beam_layout_v1*);
 BEAM_API beam_result beam_context_create(uint32_t abi_version, beam_context** out);
 BEAM_API beam_result beam_context_set_history(beam_context*, const beam_history_api_v1*);
+BEAM_API beam_result beam_context_set_history_v2(beam_context*, const beam_history_api_v2*);
 /* Optional ABI-1 extension. Must be set before prepare; native copies the
  * original two-checkpoint table. */
 BEAM_API beam_result beam_context_set_depth_control(beam_context*, const beam_depth_control_api_v1*);
@@ -175,6 +193,10 @@ BEAM_API int beam_native_main_with_history_and_depth_control(
 /* ABI-2 blocking entry, with coarse scalar depth control through solve-bucket. */
 BEAM_API int beam_native_main_with_history_and_depth_control_v2(
     int argc, const char* const* argv, const beam_history_api_v1*,
+    const beam_depth_control_api_v2*);
+/* Independent opt-in for compact history. The preceding symbol always takes v1 history. */
+BEAM_API int beam_native_main_with_history_v2_and_depth_control_v2(
+    int argc, const char* const* argv, const beam_history_api_v2*,
     const beam_depth_control_api_v2*);
 #ifdef __cplusplus
 }

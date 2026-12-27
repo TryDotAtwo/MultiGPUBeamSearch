@@ -265,6 +265,15 @@ void set_ring_count_from_logical_shard(RuntimeConfig& config, std::uint32_t stre
 }
 
 
+// One sweep worth of completed physical-bank jobs. Capacity pressure
+// independently forces an exact refresh before another write is admitted.
+void set_threshold_period(RuntimeConfig& config) {
+    const auto sweep = checked_u32(static_cast<std::uint64_t>(config.shard_count) *
+                                   config.shard_buffer_count, "threshold bank count");
+    config.global_threshold_update_period_shards =
+        env_u32("BEAM_GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS", sweep);
+}
+
 void set_shard_capacity_from_logical_shard(RuntimeConfig& config) {
     const std::uint64_t logical_shard_size = logical_shard_size_for(config);
     // A round appends the local contribution AND the remote receive slab.
@@ -490,6 +499,7 @@ bool try_make_candidate(
     RuntimeConfigCandidate& out) {
     RuntimeConfig config = base;
     config.shard_count = shard_count;
+    set_threshold_period(config);
     config.stream4_batch_candidates = stream4_batch;
     config.stream4_trigger_candidates = env_u32("BEAM_STREAM4_TRIGGER_CANDIDATES", stream4_batch);
     if (config.stream4_trigger_candidates == 0U) {
@@ -618,6 +628,7 @@ RuntimeConfigBuild build_manual_runtime_config(
     const std::uint32_t requested_stream3_ring_slots = required_env_u32("BEAM_STREAM3_RING_SLOTS");
     build.stream3_ring_slots = requested_stream3_ring_slots;
     build.config.shard_count = required_env_u32("BEAM_SHARD_COUNT");
+    set_threshold_period(build.config);
     build.config.shard_buffer_count = env_u32("BEAM_SHARD_BUFFER_COUNT", 2);
     build.config.stream4_batch_candidates = required_env_u32("BEAM_STREAM4_BATCH_CANDIDATES");
     build.config.stream4_trigger_candidates =
@@ -731,12 +742,14 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint32_t local_rank,
     const Stream1ModelConfig& stream1_model,
     std::uint64_t free_before_bytes,
-    std::uint64_t stream3_resident_candidates) {
+    std::uint64_t stream3_resident_candidates,
+    bool compact_history_storage) {
     RuntimeConfigBuild build;
     RuntimeConfig& config = build.config;
     config.user_global_beam_width = beam;
     config.world_size = world_size;
     config.local_rank = local_rank;
+    config.compact_history_storage = compact_history_storage && world_size > 1U;
     const std::uint32_t stream1_row_budget = env_u32("BEAM_B_MICRO", 8192);
     config.b_micro = stream1_parent_batch_from_row_budget(stream1_row_budget, stream1_model);
     config.stream4_batch_alignment =
@@ -746,7 +759,9 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     config.stream4_active_sort_slots = env_u32("BEAM_STREAM4_ACTIVE_SORT_SLOTS", 4);
     config.inference_parallelism = env_u32("BEAM_STREAM1_CONCURRENCY", 1);
     config.shard_buffer_count = env_u32("BEAM_SHARD_BUFFER_COUNT", 2);
-    config.shard_capacity_scale_ppm = env_u32("BEAM_SHARD_CAPACITY_SCALE_PPM", 1'250'000);
+    // By default the batch, receive and flush limits set the extra capacity.
+    // A caller may request a larger floor as a scale of the logical quota.
+    config.shard_capacity_scale_ppm = env_u32("BEAM_SHARD_CAPACITY_SCALE_PPM", 1'000'000);
     config.global_spill_scale_ppm = env_u32("BEAM_GLOBAL_SPILL_SCALE_PPM", 2'000'000);
     const auto tiled = env_u32("BEAM_STREAM3_OWNER_TILED", 0);
     const auto shared = env_u32("BEAM_STREAM5_SHARED_SLOT", 0);
@@ -768,12 +783,13 @@ RuntimeConfigBuild build_runtime_config_from_budget(
         world_size > UINT32_MAX / 1'000'000U ? UINT32_MAX : world_size * 1'000'000U;
     config.final_materialize_exchange_scale_ppm =
         env_u32("BEAM_FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM", default_final_exchange_scale_ppm);
-    config.global_threshold_update_period_shards =
-        env_u32("BEAM_GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS", 64);
     config.solved_result_capacity = env_u32("BEAM_SOLVED_RESULT_CAPACITY", 1024);
     config.solve_bucket_gather_scratch_bytes =
         env_u64("BEAM_SOLVE_BUCKET_GATHER_SCRATCH_BYTES", 0);
-    build.gpu_headroom_bytes = env_u64("BEAM_GPU_HEADROOM_BYTES", 768ULL * 1024ULL * 1024ULL);
+    // A cold layout is provisional until loaded. The session feeds back the
+    // largest observed startup cost outside static storage and the model.
+    // An explicitly requested reserve also applies to single-shot launches.
+    build.gpu_headroom_bytes = env_u64("BEAM_GPU_HEADROOM_BYTES", 0ULL);
     build.gpu_budget_bytes =
         free_before_bytes > build.gpu_headroom_bytes ? free_before_bytes - build.gpu_headroom_bytes : 0ULL;
     if (config.b_micro == 0U || config.inference_parallelism == 0U ||
@@ -929,13 +945,16 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t beam,
     std::uint32_t world_size,
     std::uint32_t local_rank,
-    std::uint64_t free_before_bytes) {
+    std::uint64_t free_before_bytes,
+    bool compact_history_storage) {
     return build_runtime_config_from_budget(
         beam,
         world_size,
         local_rank,
         Stream1ModelConfig{},
-        free_before_bytes);
+        free_before_bytes,
+        0,
+        compact_history_storage);
 }
 
 } // namespace beam
