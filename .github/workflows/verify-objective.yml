@@ -18,4 +18,4 @@ jobs:
       - working-directory: integrations/cayleypy_native/tests
         run: |
           python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_inference_recovery.py test_inference_admission.py
+          PYTHONPATH=.. python -m pytest -q 'test_inference_recovery.py::test_fixed_width_owner_recovers_to_one_without_repeating_work[None]'

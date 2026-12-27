@@ -134,7 +134,7 @@ def test_fixed_width_owner_recovers_to_one_without_repeating_work(monkeypatch, t
     class Delivered(Exception):
         pass
 
-    def downstream(contract, model, runtime, options, devices, beam, run_dir, env, evidence,
+    def downstream(contract, model, runtime, options, devices, beam, run_dir, env, runner, evidence,
                    *, planning_session, **kwargs):
         assert active == {planning_session}
         assert beam == 63 and evidence["parent_batch"] == 1
