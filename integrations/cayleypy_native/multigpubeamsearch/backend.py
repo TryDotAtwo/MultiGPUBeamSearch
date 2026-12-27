@@ -570,9 +570,6 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if not options.autotune:raise NativeUnavailable('maximum beam requires autotuning')
         from .working_capacity import maximum_options
         options=maximum_options(options)
-        # This is an inference probe envelope. The single-root action
-        # can lower it before any helper runs.
-        beam_width=options.calibration_max_batch * len(devices)
     if contract.replay(()):
         return NativeOutcome((), 0.0, None, None, {"already_solved": True, "replay_valid": True})
     if max_steps == 0:
@@ -628,7 +625,9 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         domain_started=time.monotonic()
         domain=layer_domain(contract,ceiling=((1<<32)-1)*len(devices),depth=forward_depth_limit)
         domain['wall_seconds']=time.monotonic()-domain_started
-        beam_width=min(beam_width,domain['upper_bound'])
+        from .inference_domain import probe_domain
+        envelope = probe_domain(contract, model, runtime, options, devices)
+        beam_width=min(envelope['probe_cap'] * len(devices), domain['upper_bound'])
     microbatch_env, microbatch_metadata = microbatch_environment(contract, model, beam_width, len(devices),
         row_limit=runtime.profile.get("inference_row_limit", 8192))
     env.update(microbatch_env)

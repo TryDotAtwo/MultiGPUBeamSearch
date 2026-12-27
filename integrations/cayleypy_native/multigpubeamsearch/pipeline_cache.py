@@ -6,6 +6,7 @@ import math
 import uuid
 from pathlib import Path
 
+from .inference_domain import MAX_PROBE_BATCH
 from .autotune import valid_cached_profile
 from .pipeline_profiles import TUNABLE_KEYS, validate_rank_plans
 
@@ -15,7 +16,7 @@ KEYS=TUNABLE_KEYS|{'BEAM_ENSEMBLE_INFERENCE_MICRO'}
 def cache_identity(inference, environment, *, beam, world, full_frontier):
     signature=inference.get('signature',{})
     if (signature.get('requested_beam_width')!=beam or signature.get('world_size')!=world
-            or not valid_cached_profile(inference,signature,signature.get('max_batch',65536))):
+            or not valid_cached_profile(inference,signature,signature.get('max_batch',MAX_PROBE_BATCH))):
         return None
     from .profile_heuristics import POLICY
     return dict(schema=6,policy=POLICY,signature=signature,

@@ -116,8 +116,7 @@ pub fn coarse_batches(cap: u64) -> Result<Vec<u64>> {
     let baseline = cap.min(256);
     // Preserve the legacy warp-scale order for explicit caps, including
     // old profiles. Include every coarser scale up to the actual bound.
-    let values = std::iter::successors(Some(32u64), |n| n.checked_mul(2))
-        .take_while(|v| *v <= cap);
+    let values = std::iter::successors(Some(32u64), |n| n.checked_mul(2)).take_while(|v| *v <= cap);
     let mut larger: Vec<_> = values
         .clone()
         .filter(|v| *v > baseline && *v < cap)

@@ -48,7 +48,10 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
         request.graph.validate_start(state).unwrap();
     }
     assert_eq!(first.samples, prepare(&request).unwrap().samples);
-    assert_eq!(first.signature["search_policy"], "rust-calibration-owner-v4");
+    assert_eq!(
+        first.signature["search_policy"],
+        "rust-calibration-owner-v4"
+    );
     let mut changed = request.clone();
     changed.options.calibration_max_batch = 16;
     assert_ne!(first.key, prepare(&changed).unwrap().key);

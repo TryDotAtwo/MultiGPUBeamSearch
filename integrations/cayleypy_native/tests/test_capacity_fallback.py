@@ -75,7 +75,7 @@ def test_planner_reserve_initialization_is_capacity_not_protocol_failure(tmp_pat
 
 def test_capacity_limited_cache_retries_when_memory_pressure_lifts(monkeypatch):
     data={'capacity_limited_search':True,'initial_free_memory_mib':{'gpu0':4000,'gpu1':4000}}
-    for current,expected in (({'gpu0':3990,'gpu1':4010},True),
+    for current,expected in (({'gpu0':3990,'gpu1':4000},True),({'gpu0':3990,'gpu1':4001},False),
             ({'gpu0':8000,'gpu1':4000},False),(None,False)):
         monkeypatch.setattr(autotune,'free_memory_snapshot',lambda signature:current)
         assert autotune.capacity_cache_reusable(data,{}) is expected
@@ -95,7 +95,7 @@ def test_maximum_bootstrap_measures_one_stable_small_cohort(tmp_path,monkeypatch
     monkeypatch.setattr(autotune,'CalibrationTelemetry',Telemetry)
     class Pool:
         starts=2
-        def __init__(self,*args):assert args[2]==8192
+        def __init__(self,*args):assert args[2:4]==(32,32)
         def close(self):pass
         def measure(self,batch,parents,deadline):
             calls.append(batch)
@@ -113,7 +113,7 @@ def test_maximum_bootstrap_measures_one_stable_small_cohort(tmp_path,monkeypatch
     assert calls==[32] and result['parent_batch']==32
     assert result['signature']['capacity_bootstrap_only'] is True
     assert result['signature']['max_batch']==32 and result['refinement_candidates']==[]
-    assert result['signature']['probe_capacity']==8192
+    assert result['signature']['probe_capacity']==32
     assert len(result['records'])==2 and all(len(r['seconds'])==7 for r in result['records'])
 
 

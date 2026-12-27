@@ -4,6 +4,7 @@ from collections import defaultdict
 import math
 import time
 from pathlib import Path
+from .inference_domain import MAX_PROBE_BATCH
 from .calibration_stats import Measurement, estimate
 from .beam_capacity import CapacityRejected
 from .errors import NativeBackendError
@@ -55,7 +56,7 @@ def measured_candidates(calibration):
         groups[row["batch"]].append(row)
     candidates=[]
     for batch,rows in groups.items():
-        if type(batch) is not int or not 0<batch<=calibration['signature'].get('max_batch',65536):
+        if type(batch) is not int or not 0<batch<=calibration['signature'].get('max_batch',MAX_PROBE_BATCH):
             continue
         if len(rows)!=world or {r["device"] for r in rows}!=set(range(world)):
             continue

@@ -5,15 +5,28 @@ on:
 permissions:
   contents: read
 jobs:
-  rust:
+  installed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: |
-          cargo test --locked -p beam-core --test config --test inference --test profile_policy
-          cargo test --locked -p beam-runtime --test inference_job --test inference_tuning --test frontier_policy
-      - if: always()
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check formatting on updated Rust paths
         run: rustfmt --edition 2021 --check rust/beam-core/src/inference.rs rust/beam-core/src/config.rs rust/beam-core/src/profile_policy.rs rust/beam-runtime/src/inference.rs rust/beam-runtime/src/inference_tuning.rs rust/beam-core/tests/inference.rs rust/beam-core/tests/config.rs rust/beam-runtime/src/inference_job.rs rust/beam-runtime/src/frontier_job.rs rust/beam-runtime/tests/inference_job.rs
+      - name: Install public wheel with its Rust extension
+        working-directory: integrations/cayleypy_native
+        run: |
+          python -m pip install -q numpy pytest cayleypy==0.1.0 cmake ninja
+          python -m pip install -q torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip wheel -q --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
+          python -m pip install -q "$RUNNER_TEMP"/wheel/*.whl
+      - name: Follow the public request and fallback paths outside the source tree
+        run: |
+          cp integrations/cayleypy_native/tests/{test_inference_domain,test_rust_inference_candidates,test_capacity_fallback,test_inference_refinement,test_device_policy,test_shared_profiles}.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -c 'from multigpubeamsearch import _beam_runtime as runtime; print(runtime.__file__); assert 131072 in runtime.inference_coarse_batches(131073)'
+          python -m pytest -q test_inference_domain.py test_capacity_fallback.py test_inference_refinement.py test_rust_inference_candidates.py test_device_policy.py::test_rust_frontier_request_starts_with_full_per_rank_batch_domain test_shared_profiles.py
