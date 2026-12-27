@@ -7,9 +7,8 @@ use beam_runtime::{
 use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 
-#[test]
-fn request_owns_bounds_cache_identity_and_legal_samples() {
-    let request = Request {
+fn request() -> Request {
+    Request {
         options: NativeOptions {
             calibration_max_batch: 32,
             ..NativeOptions::default()
@@ -37,7 +36,32 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
         run_dir: PathBuf::from("/run"),
         environment: BTreeMap::new(),
         shared_profile: None,
-    };
+    }
+}
+
+#[test]
+fn staging_reserves_final_response_before_alignment() {
+    let mut job = request();
+    job.options = NativeOptions::default();
+    job.beam_width = u64::MAX;
+    // Exactly four spare bytes, one missing, no padding, then a new block.
+    for (logical, stride) in [(12, 16u64), (13, 32), (16, 32), (17, 32)] {
+        job.graph.center = vec![0; logical];
+        job.graph.generators = vec![(0..logical as u32).collect()];
+        let plan = prepare(&job).unwrap();
+        let last = u64::from(u32::MAX) / stride;
+        assert_eq!((plan.capacity, plan.parents), (last, last));
+        assert!(u32::try_from(plan.parents * stride).is_ok());
+        assert!(u32::try_from((plan.parents + 1) * stride).is_err());
+    }
+    // An older adapter may provide just the observed cap, without shape.
+    job.signature["inference_domain"] = json!({"probe_cap":u32::MAX / 64});
+    assert_eq!(prepare(&job).unwrap().parents, u64::from(u32::MAX / 64));
+}
+
+#[test]
+fn request_owns_bounds_cache_identity_and_legal_samples() {
+    let request = request();
     let first = prepare(&request).unwrap();
     assert_eq!(
         (first.capacity, first.cap, first.parents, first.world),

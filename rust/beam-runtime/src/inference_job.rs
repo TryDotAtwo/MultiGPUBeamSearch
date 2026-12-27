@@ -71,13 +71,21 @@ fn graph_samples(graph: &PermutationGraph) -> Vec<Vec<u8>> {
     }
     samples
 }
+/// The adapter supplies a device-sized workload in inference_domain.
+/// A standalone request without it has only the caller's limit and ABI
+/// bounds. These do not guarantee that the probe fits in host or GPU memory.
 pub fn proposal_limit(request: &Request) -> Result<u64> {
-    let moves = request.graph.generators.len() as u64;
-    let stride = (request.graph.center.len() as u64).div_ceil(16) * 16;
-    if moves == 0 || stride == 0 {
-        return Err(Error::Message("invalid inference action".into()));
+    let moves = u32::try_from(request.graph.generators.len())
+        .map_err(|_| Error::Message("invalid inference move count".into()))?;
+    // Match build.shape_contract and the default in BeamStateSizing.cmake.
+    // A wider build's measured domain can only lower this staging limit.
+    let stride = beam_core::Domain::Permutation {
+        logical_bytes: request.graph.center.len() as u64,
+        moves,
+        alignment: 16,
     }
-    let indices = beam_core::inference::MAX_PROBE_BATCH / moves;
+    .state_bytes()?;
+    let indices = beam_core::inference::MAX_PROBE_BATCH / u64::from(moves);
     // The benchmark builds its host staging tensor with unsigned offsets.
     let mut limit = request
         .options
