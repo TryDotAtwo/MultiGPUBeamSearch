@@ -1,0 +1,135 @@
+name: History receiver CPU layout check
+on:
+  push:
+    branches: ['owner/history-receiver-cpu-20261227']
+    paths: ['.github/workflows/owner-history-receiver.yml']
+permissions:
+  contents: read
+jobs:
+  receiver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test physical cursors and planning with host allocation and parameterized CUB scratch
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir host
+          cat > host/cuda_runtime.h <<'CPP'
+          #pragma once
+          #include <cstddef>
+          #include <cstring>
+          #include <cstdlib>
+          using cudaError_t=int;
+          using cudaStream_t=void*;
+          constexpr int cudaSuccess=0, cudaMemcpyDeviceToHost=0, cudaStreamNonBlocking=1;
+          inline const char* cudaGetErrorString(int){return "host error";}
+          inline int cudaMalloc(void** p,std::size_t n){*p=std::aligned_alloc(256,n); return !*p;}
+          inline int cudaFree(void* p){std::free(p);return 0;}
+          inline int cudaSetDevice(int){return 0;}
+          inline int cudaStreamCreateWithFlags(cudaStream_t*,int){return 0;}
+          inline int cudaStreamDestroy(cudaStream_t){return 0;}
+          inline int cudaStreamSynchronize(cudaStream_t){return 0;}
+          inline int cudaDeviceSynchronize(){return 0;}
+          inline int cudaMemsetAsync(void* p,int x,std::size_t n,cudaStream_t=nullptr){std::memset(p,x,n);return 0;}
+          inline int cudaMemset(void* p,int x,std::size_t n){return cudaMemsetAsync(p,x,n);}
+          inline int cudaMemcpy(void* p,const void* q,std::size_t n,int){std::memcpy(p,q,n);return 0;}
+          CPP
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, sys
+          sys.path.insert(0, 'integrations/cayleypy_native/multigpubeamsearch')
+          from beam_geometry import Shape, geometry
+          # Keep the real sizing, allocation cursors and phase overlap. Replace device-only queries.
+          s=Path('cuda/static_memory.cu').read_text()
+          def substitute(first, last, part):
+              global s
+              i=s.index(first)
+              s=s[:i]+part+'\n'+s[s.index(last,i):]
+          substitute('#include "cub_compat.hpp"', '#include <algorithm>', '#include "stream3.hpp"')
+          substitute('struct Stream3HashLessForCubTemp', 'constexpr std::uint32_t FINAL_MATERIALIZE_SLOT_COUNT', '')
+          substitute('std::uint32_t shard_key_bits_for_count', 'std::uint32_t storage_shard_count_for',
+                     'std::size_t stream3_total_cub_temp_bytes(const RuntimeConfig&,std::uint32_t){return ::stream_temp;}')
+          substitute('std::size_t stream4_cub_temp_bytes', 'struct Cursor {', '''
+          std::size_t stream4_cub_temp_bytes(std::uint32_t n){return n==::union_n ? ::union_temp : ::stream_temp;}
+          std::size_t final_materialize_cub_temp_bytes(std::uint32_t){return ::final_temp;}
+          ''')
+          Path('host/arena.cpp').write_text('#include <cstddef>\nstd::size_t stream_temp=256, union_temp=0, union_n=0, final_temp=256;\n'+s)
+          for name,moves,logical,storage in [('lrx',3,120,128),('cube',30,150,160)]:
+              data=json.loads(Path('test_results/owner-exchange-20261226/retired-'+name+'-report.json').read_text())
+              mode=next(x for x in data['modes'] if x['single'] and x['retired'])
+              p=mode['plans'][0]
+              m=mode['measured']['ranks'][0]
+              values=[moves,logical,storage,mode['memory_width'],p['SHARD_COUNT'],p['STREAM4_BATCH_CANDIDATES'],m['materialize_bytes'],m['static_bytes']]
+              Path('host/'+name).write_text(' '.join(map(str,values)))
+              boundary=2*(1 << (30-(moves-1).bit_length()))
+              for k,h in ((boundary,4),(boundary+1,8)):
+                  shape=Shape(k,2,p['B_MICRO'],moves,storage,stream5_shared_slot=True,single_frontier=True)
+                  row=geometry(shape,p['SHARD_COUNT'],2,1,physical_ring_limit=p['RING_COUNT'])
+                  assert row['publication_prefix_bytes']==32*k+h*((k+1)//2), row
+              print(name, 'Python lower bound crosses the common-capacity boundary at', boundary+1)
+          PY
+          cat > host/check.cpp <<'CPP'
+          #include "runtime_config.hpp"
+          #include <cassert>
+          #include <cstdlib>
+          #define main run_arena_fixture
+          #include "static_memory_cuda_tests.cu"
+          #undef main
+          extern std::size_t stream_temp, union_temp, union_n, final_temp;
+          int main(int argc, char** argv){
+              assert(argc==6);
+              if (run_arena_fixture()) return 1;
+              const auto width=std::stoull(argv[1]);
+              const auto measured_m=std::stoull(argv[4]);
+              const auto measured_total=std::stoull(argv[5]);
+              setenv("BEAM_SHARD_COUNT",argv[2],1);
+              setenv("BEAM_STREAM4_BATCH_CANDIDATES",argv[3],1);
+              setenv("BEAM_STREAM3_RING_SLOTS","2",1);
+              setenv("BEAM_STREAM4_ACTIVE_SORT_SLOTS","1",1);
+              setenv("BEAM_STREAM5_SHARED_SLOT","1",1);
+              setenv("BEAM_STREAM5_COMPACT_WIRE","1",1);
+              setenv("BEAM_SINGLE_FRONTIER","1",1);
+              setenv("BEAM_REUSE_RETIRED_SURVIVORS","1",1);
+              setenv("BEAM_B_MICRO","8192",1);
+              setenv("BEAM_GPU_HEADROOM_BYTES","0",1);
+              Stream1ModelConfig model;
+              model.output_dim=1;
+              auto build=[&](bool compact,std::uint64_t budget=(64ULL<<30)){
+                  return build_runtime_config_from_budget(width,2,0,model,budget,0,compact);
+              };
+              stream_temp=0; final_temp=0;
+              auto nominal=build(false).plan;
+              std::cout<<"input K="<<width<<" historical M="<<measured_m<<" without CUB="<<nominal.layout_phase3_materialize_bytes<<std::endl;
+              assert(measured_m>=nominal.layout_phase3_materialize_bytes);
+              final_temp=measured_m-nominal.layout_phase3_materialize_bytes;
+              auto wide=build(false).plan;
+              auto test=build(true);
+              auto compact=test.plan;
+              assert(wide.total_device_bytes==measured_total && wide.final_history_entry_bytes==32);
+              assert(compact.final_history_entry_bytes==4 && compact.layout_phase2_select_bytes==wide.layout_phase2_select_bytes);
+              assert(compact.survivor_offset_bytes==wide.layout_phase2_select_bytes);
+              assert(compact.total_device_bytes < wide.total_device_bytes);
+              auto bound=test.estimated_required_device_bytes;
+              assert(build(true,bound).estimated_required_device_bytes==bound);
+              bool rejected=false;
+              try{build(false,bound);}catch(const std::runtime_error&){rejected=true;}
+              assert(rejected);
+              std::cout<<"alias K="<<width<<" totalWide="<<wide.total_device_bytes<<" totalPackedFloor="<<compact.total_device_bytes
+                       <<" deltaM="<<(wide.layout_phase3_materialize_bytes-compact.layout_phase3_materialize_bytes)
+                       <<" maxDelta="<<(wide.total_device_bytes-compact.total_device_bytes)
+                       <<" UBase="<<wide.layout_union_bytes<<" select="<<wide.layout_phase2_select_bytes
+                       <<" donorFloor="<<wide.survivor_offset_bytes<<" admissionSwitch=1"<<std::endl;
+              union_n=2ULL*wide.config.shard_capacity_candidates;
+              union_temp=wide.survivor_offset_bytes-wide.layout_union_bytes;
+              assert(build(true).plan.total_device_bytes==wide.total_device_bytes);
+              std::cout<<"competing union covers all savings at "<<union_temp<<" extra bytes"<<std::endl;
+          }
+          CPP
+          for fixture in host/lrx host/cube; do
+            read -r moves logical storage width shards batch phase total < <(cat "$fixture"; echo)
+            g++ -std=c++20 -Ihost -Icuda -Isrc -Itests -DBEAM_STATE_LOGICAL_BYTES="$logical" -DBEAM_STATE_PHYSICAL_BYTES="$storage" -DBEAM_STATE_ALIGNMENT=32 -DBEAM_MOVE_COUNT="$moves" src/config.cpp cuda/runtime_config.cpp host/arena.cpp host/check.cpp -o host/check
+            host/check "$width" "$shards" "$batch" "$phase" "$total"
+          done
