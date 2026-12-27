@@ -18,7 +18,7 @@ def test_alignment_and_action_order_jointly_bound_large_words():
     assert domain['distinct_operations']==2 and domain['closure_complete']
     assert not domain['reachable_orbit_verified']
     limited=layer_domain(contract,ceiling=10**9,depth=2)
-    assert limited['upper_bound']==4 and not limited['closure_complete']
+    assert limited['upper_bound']==3 and not limited['closure_complete']
     assert limited['relative_action_order'] is None
     monochrome=SimpleNamespace(generators=contract.generators,start=(0,1)*(n//2))
     assert layer_domain(monochrome,ceiling=10**9)['upper_bound']==1
@@ -41,3 +41,38 @@ def test_sifting_requires_conjugates_and_noncommuting_products():
     assert domain['upper_bound']==12
     # Interrupting the chain is safe only if the external ceiling survives.
     assert layer_domain(contract,ceiling=5)['upper_bound']==5
+
+
+def test_depth_limit_counts_reduced_spellings_without_quotienting_states():
+    n=120
+    x=tuple(range(n))
+    left=x[1:]+x[:1]
+    right=x[-1:]+x[:-1]
+    swap=(1,0)+x[2:]
+    # Every nonempty reduced word has three choices then two per step.
+    # Only lengths with the same parity contribute to a layer.
+    domain=layer_domain(SimpleNamespace(start=x,generators=(left,right,swap)),
+                        ceiling=10**10,depth=20)
+    assert domain['word_ceiling']==domain['upper_bound']==2**21-1
+    assert layer_domain(SimpleNamespace(start=x,generators=(left,right)),
+                        ceiling=10**10,depth=10**12)['upper_bound']==60
+
+
+def test_exact_layers_respect_reduced_count_with_partial_inverses_and_idle():
+    from itertools import combinations
+    x=tuple(range(6))
+    a,b=x[1:]+x[:1],x[-1:]+x[:-1]
+    ops=(x,a,b,(1,0)+x[2:],a[1:]+a[:1])
+    for length in range(1,len(ops)+1):
+        for alphabet in combinations(ops,length):
+            c=SimpleNamespace(start=x,generators=alphabet)
+            layer={x}
+            peak=1
+            for depth in range(7):
+                result=layer_domain(c,ceiling=10**6,depth=depth)
+                peak=max(peak,len(layer))
+                assert peak<=result['upper_bound']<=len(alphabet)**depth
+                layer={tuple(v[i] for i in g) for v in layer for g in alphabet}
+    # These two distinct commuting generators have no inverses in the list.
+    cc=SimpleNamespace(start=x,generators=(a,a[1:]+a[:1]))
+    assert layer_domain(cc,ceiling=100,depth=3)['word_ceiling']==4

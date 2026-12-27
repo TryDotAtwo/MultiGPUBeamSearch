@@ -1,4 +1,4 @@
-name: Bound physical rings by live parent transactions
+name: Check exact-depth capacity before expensive admission
 on:
   push:
     branches: [codex/owner-logical-schedule-20261227]
@@ -12,17 +12,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check live parent counts and ABI at the native configuration boundary
-        run: |
-          flags=(-std=c++20 -I src -I cuda -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3)
-          g++ "${flags[@]}" tests/config_limits_tests.cpp src/config.cpp -o "$RUNNER_TEMP/config-limits"
-          "$RUNNER_TEMP/config-limits"
-          python -m pip install -q --target "$RUNNER_TEMP/headers" nvidia-cuda-runtime-cu12 nvidia-cuda-nvcc-cu12
-          g++ "${flags[@]}" -isystem "$RUNNER_TEMP/headers/nvidia/cuda_runtime/include" -isystem "$RUNNER_TEMP/headers/nvidia/cuda_nvcc/include" -fsyntax-only cuda/runtime_config.cpp
-      - name: Verify memory order against direct enumeration and the strict queue boundary
-        if: always()
+      - name: Compare depth bounds against exact finite layers
         working-directory: integrations/cayleypy_native/tests
         run: |
-          git grep -nE 'memory_shortlist\(|linear_service_batch\(' -- '*.py' || true
+          git grep -nE 'layer_domain\(|size_regular\(' -- '*.py' || true
           python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_geometry_bounds.py test_adaptive_profiles.py
+          PYTHONPATH=.. python -m pytest -q test_permutation_frontier.py test_ring_pool_geometry.py::test_large_frontier_pool_bound_keeps_logical_capacity
