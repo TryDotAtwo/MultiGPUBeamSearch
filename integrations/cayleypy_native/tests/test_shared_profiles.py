@@ -78,8 +78,8 @@ def test_missing_runtime_identity_falls_back_without_gpu_probe():
     assert lookup(None,None,SimpleNamespace(build_metadata={}),SimpleNamespace(),[],1024) is None
 
 
-@pytest.mark.parametrize("reject_shared", [False, True])
-def test_shared_inference_is_measured_once_then_local_cache_wins(tmp_path, monkeypatch, reject_shared):
+@pytest.mark.parametrize("reject_shared,cap", [(False,1024),(True,1024),(True,17)])
+def test_shared_inference_is_measured_once_then_local_cache_wins(tmp_path, monkeypatch, reject_shared,cap):
     from types import SimpleNamespace as NS
     from multigpubeamsearch import autotune as a, calibration_session, shared_profiles
     helper=tmp_path/'stream1_ensemble_benchmark';helper.write_bytes(b'test')
@@ -93,7 +93,7 @@ def test_shared_inference_is_measured_once_then_local_cache_wins(tmp_path, monke
         def __init__(self,*args):pass
         def measure(self,batch,parents,deadline):
             calls.append(batch)
-            if reject_shared and batch == 512:
+            if reject_shared and (batch==512 or (cap==17 and batch>1)):
                 return [], ['CUDA capacity rejected']
             return [dict(batch=batch,device=rank,parents=parents,
                 seconds=[.1]*7,torch_reserved_peak_bytes=1024,
@@ -110,12 +110,15 @@ def test_shared_inference_is_measured_once_then_local_cache_wins(tmp_path, monke
     monkeypatch.setattr(shared_profiles,'lookup',lambda *args:{'inference':{'parent_batch':512},'registry_sha256':'a'*64})
     runtime=NS(runner=tmp_path/'runner',build_metadata={
         'calibration_binary_sha256':'hash','calibration_protocol':'json-session-v1'})
-    options=NS(cache_dir=tmp_path/'cache',calibration_max_batch=1024,calibration_seconds=90)
+    options=NS(cache_dir=tmp_path/'cache',calibration_max_batch=cap,calibration_seconds=5 if cap==17 else 90)
     model=NS(backend='mlp',weights_dir=tmp_path)
     contract=NS(generators=[])
     first=tmp_path/'first';first.mkdir()
     result=a.tune_inference(contract,model,runtime,options,[0,1],4096,first,{})
-    assert calls[0] == 512
+    assert calls[0] == min(512,cap)
+    if cap==17:
+        assert result['parent_batch']==1 and result['capacity_limited_search']
+        assert calls[:5]==[17,8,4,2,1]
     assert result['shared_profile_validated'] is (not reject_shared)
     assert not result['cache_hit']
     if reject_shared:
@@ -123,7 +126,7 @@ def test_shared_inference_is_measured_once_then_local_cache_wins(tmp_path, monke
     else:
         assert calls == [512] and result['parent_batch'] == 512
     measured = list(calls)
-    assert a.valid_cached_profile(result,result['signature'],1024)
+    assert a.valid_cached_profile(result,result['signature'],cap)
     def forbidden(*args):raise AssertionError('local cache must precede GitHub lookup')
     monkeypatch.setattr(shared_profiles,'lookup',forbidden)
     second=tmp_path/'second';second.mkdir()

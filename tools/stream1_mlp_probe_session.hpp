@@ -1,11 +1,28 @@
 #pragma once
 
 #include "../third_party/nlohmann/json.hpp"
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 
 namespace beam::calibration {
+
+// Optional paired benchmark evidence. Save exact emitted keys only on the
+// worker, outside the CUDA event interval. The public API leaves this off.
+template<class Tensor>
+void capture_mlp_keys(const char* inputs, int device, unsigned batch, const Tensor& keys) {
+    const char* enabled = std::getenv("MGB_CAPTURE_PROBE_KEYS");
+    if (!enabled || std::string(enabled) != "1") return;
+    auto host = keys.cpu().contiguous();
+    const auto name = "keys-" + std::to_string(device) + "-" + std::to_string(batch) + ".bin";
+    std::ofstream out(std::filesystem::path(inputs) / name, std::ios::binary);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out.write(static_cast<const char*>(host.data_ptr()), host.numel() * host.element_size());
+    out.close();
+}
 
 // The process owns the CUDA context and immutable model. The callback owns
 // everything whose allocation, capture or precision depends on the batch.

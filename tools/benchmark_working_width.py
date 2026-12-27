@@ -317,6 +317,9 @@ def main():
     path = exp.output / "report.json"
     report = dict(status="running", source_sha=os.environ["SOURCE_SHA"], scorer="Hamming",
                   graph=configure_graph(exp, args.graph), depth=args.depth, single=bool(args.single_frontier))
+    if args.check_process_lifetime:
+        # Paired key files live in the two remote calibration directories.
+        os.environ["MGB_CAPTURE_PROBE_KEYS"] = "1"
     try:
         run_max(exp, args, report)
         report["status"] = "passed"

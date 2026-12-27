@@ -1,6 +1,7 @@
 import copy
 import json
 import pytest
+from multigpubeamsearch.profile_heuristics import POLICY
 
 from multigpubeamsearch.pipeline_cache import read_profile,valid_receipt,write_profile,cache_identity
 
@@ -120,7 +121,7 @@ def test_full_cache_rejects_unmeasured_grid_bad_timings_and_wrong_winner():
         corrupt=copy.deepcopy(data);mutation(corrupt)
         assert not valid_receipt(corrupt,identity)
 
-@pytest.mark.parametrize('policy',['hardware-coarse-fine-v1','service-guided-shortlist-v2','work-priced-components-v3','work-priced-joint-components-v4'])
+@pytest.mark.parametrize('policy',['hardware-coarse-fine-v1','service-guided-shortlist-v2','work-priced-components-v3','work-priced-joint-components-v4',POLICY])
 def test_adaptive_cache_binds_search_trace_and_measured_subset(tmp_path,policy):
     identity,data,plans=full_receipt()
     identity.update(policy=policy,adaptive_context={'budget_bytes':1024})
@@ -129,6 +130,7 @@ def test_adaptive_cache_binds_search_trace_and_measured_subset(tmp_path,policy):
         stop_reason='no_statistically_separated_gain',coarse_full_tested=['baseline'],rounds=[])
     assert valid_receipt(data,identity)
     for mutation in (
+        lambda d:d.pop('adaptive_search'),
         lambda d:d['adaptive_search'].update(stop_reason='time_budget'),
         lambda d:d['adaptive_search'].update(context={'budget_bytes':2048}),
         lambda d:d['adaptive_search'].update(coarse_full_tested=[]),

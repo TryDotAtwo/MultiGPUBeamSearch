@@ -117,7 +117,7 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             '--format=csv,noheader'],capture_output=True,text=True,timeout=10,check=True).stdout
     except (OSError,subprocess.SubprocessError):hardware='unavailable'
     import platform
-    return {'schema':9,'search_policy':'upper-first-measured-window-v5','graph':contract.graph_hash,'models':model.artifact_hash,
+    return {'schema':9,'search_policy':'measured-workspace-v6','graph':contract.graph_hash,'models':model.artifact_hash,
             'inference_backend':runtime.build_metadata.get('inference_backend','cutlass'),
             'runner':runtime.build_metadata['binary_sha256'],
             'probe':runtime.build_metadata.get('calibration_binary_sha256'),
@@ -147,10 +147,12 @@ def free_memory_snapshot(signature):
 
 
 def _python_capacity_cache_decision(previous, current):
-    if not previous or not current or previous.keys() != current.keys():
+    if (not isinstance(previous,dict) or not isinstance(current,dict) or not previous
+            or previous.keys() != current.keys()):
         return False
-    # A previously rejected larger batch must be retried after pressure lifts.
-    return all(current[uuid] <= previous[uuid] + 32 for uuid in previous)
+    # Every observed increase may make a rejected allocation viable.
+    return all(type(current[u]) is int and type(previous[u]) is int and
+               0 <= current[u] <= previous[u] for u in previous)
 
 
 def capacity_cache_reusable(data, signature):
@@ -160,15 +162,17 @@ def capacity_cache_reusable(data, signature):
     current = free_memory_snapshot(signature)
     from .rust_control import inference_capacity_cache_reusable
 
+    if not _python_capacity_cache_decision(previous, current):
+        return False  # Older wheels accept a positive delta.
     native = inference_capacity_cache_reusable(previous, current)
-    return _python_capacity_cache_decision(previous, current) if native is None else native
+    return native is None or native
 
 
 def _reserve_refinement(remaining, allowance, marginal, neighbors):
     """Can one more coarse start still leave the declared neighborhood?
 
-    Forecast only from complete follow-on calls. A cold start includes
-    process setup. Every start still pays the existing admission allowance.
+    A resident worker pays process startup once. Subsequent costs include
+    the full request, rank synchronization and telemetry.
     """
     return bool(neighbors and marginal is not None and
                 remaining < max(allowance, marginal) + neighbors * marginal)
@@ -282,7 +286,10 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
             return publish(same)
     started=time.monotonic()
     deadline=started+(min(30.,options.calibration_seconds) if capacity_bootstrap else options.calibration_seconds)
-    fastest_followup=None
+    marginal=None
+    followups=0
+    admission=None
+    usable=False
     refinement_queued=capacity_bootstrap
     samples=[];records=[];rejected={};reserves={};telemetry_records={}
     probe_environment=dict(environment)
@@ -294,9 +301,9 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         runtime.build_metadata.get('calibration_protocol')=='json-session-v1') else None
     try:
         for index,batch in enumerate(candidates):
-            if time.monotonic()>=deadline:break
-            if index>0 and deadline-time.monotonic()<probe_time_allowance(records):break
             probe_start=time.monotonic()
+            remaining=deadline-probe_start
+            if remaining<=0 or (usable and admission is not None and remaining<admission):break
             candidate_deadline=deadline
             processes=[];rows=[];capacity_failures=[]
             telemetry=CalibrationTelemetry()
@@ -348,10 +355,16 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
             if any(capacity_failures):capacity_limited=True
             if len(rows)==len(devices):
                 telemetry_verified=verified_telemetry(telemetry_records[str(batch)],signature)
-                if telemetry_verified and index:
+                if telemetry_verified:
                     elapsed=time.monotonic()-probe_start
-                    if fastest_followup is None or elapsed < fastest_followup:
-                        fastest_followup=elapsed
+                    if index:
+                        followups+=1
+                        marginal=elapsed if marginal is None else marginal+(elapsed-marginal)/followups
+                        admission=marginal
+                    else:
+                        # Only one-shot workers repeat their initial setup.
+                        # Use rank service until a follow-up call is timed.
+                        admission=max(sum(row['seconds']) for row in rows) if pool else elapsed
                 if not telemetry_verified:
                     rejected[str(batch)]='GPU telemetry missing, incomplete or throttled'
                 for repeat in range(min(len(row['seconds']) for row in rows)):
@@ -359,33 +372,34 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                         tuple(row['seconds'][repeat] for row in rows),True,True,
                         throttled=not telemetry_verified))
                 reserves[str(batch)]=max(row['torch_reserved_peak_bytes'] for row in rows)+(512<<20)
-                if shared is not None and index == 0 and batch == shared_batch:
-                    try:
-                        estimate(str(batch), samples)
-                    except ValueError:
-                        pass  # Unstable/throttled remote proposal: ordinary tuning follows.
-                    else:
-                        shared_used = True
+                try:
+                    estimate(str(batch), samples)
+                except ValueError:
+                    pass
+                else:
+                    usable=True
+                    if shared is not None and index==0 and batch==shared_batch:
+                        shared_used=True
                         break
-                if capacity_bootstrap:
-                    try:estimate(str(batch),samples)
-                    except ValueError:continue
-                    # Verified capacity seed only. The final width receives a
-                    # separate unrestricted performance calibration and key.
-                    break
-            elif batch==baseline and not (shared is not None and index == 0):
-                if not capacity_failures or not all(capacity_failures):
-                    raise NativeBackendError('baseline inference calibration failed; see '+str(directory))
-                capacity_limited=True
-                # A proven CUDA allocation failure is a monotone capacity bound.
-                # Preserve the requested frontier; probe smaller inference rows.
-                smaller=sorted({value for value in candidates[index+1:] if value<batch},reverse=True)
-                candidates[index+1:]=smaller
-                coarse_candidates=list(candidates)
+                    if capacity_bootstrap:
+                        break
+            elif capacity_failures and all(capacity_failures):
+                if not usable:
+                    # A shape-dependent workspace can be nonmonotone. Try
+                    # smaller shapes first and retain all untested proposals.
+                    pending=candidates[index+1:]
+                    small=sorted((v for v in pending if v<batch),reverse=True)
+                    smallest=min(candidates[:index+1])
+                    if not small and smallest>1:
+                        small=[smallest//2]
+                    candidates[index+1:]=small+[v for v in pending if v>=batch]
+                    coarse_candidates=list(candidates)
+            elif batch==baseline and not (shared is not None and index==0):
+                raise NativeBackendError('baseline inference calibration failed; see '+str(directory))
             if refinement_queued or time.monotonic()>=deadline:
                 continue
             next_index=index+1
-            if next_index<len(coarse_candidates) and fastest_followup is None:
+            if next_index<len(coarse_candidates) and marginal is None:
                 continue
             try:
                 coarse_winner,_=select_inference(samples,baseline=str(baseline))
@@ -395,14 +409,16 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                 continue
             neighbors=refinement_batches(int(coarse_winner.profile),cap,set(candidates))
             if next_index==len(coarse_candidates) or _reserve_refinement(
-                    deadline-time.monotonic(), probe_time_allowance(records),
-                    fastest_followup, len(neighbors)):
+                    deadline-time.monotonic(), admission or 0.,
+                    marginal, len(neighbors)):
                 refined=neighbors
                 # Retain the unstarted coarse tail if refinement runs cheaply.
                 candidates[next_index:next_index]=refined
                 refinement_queued=True
     finally:
-        if pool is not None:pool.close()
+        if pool is not None:
+            capacity_limited |= getattr(pool,'workspace_limited',False)
+            pool.close()
     winner,stat_rejected=select_inference(samples,baseline=str(baseline))
     verify_prepared_model(model,contract)
     data={'shared_profile':shared if shared_used else None,

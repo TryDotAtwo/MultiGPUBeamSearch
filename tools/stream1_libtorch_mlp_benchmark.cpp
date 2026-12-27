@@ -84,6 +84,7 @@ int main(int argc,char** argv) {
             float ms;BEAM_CUDA_CHECK(cudaEventElapsedTime(&ms,begin,end));seconds.push_back(ms/1000.);
         }
         const auto stats=c10::cuda::CUDACachingAllocator::getDeviceStats(device);
+        beam::calibration::capture_mlp_keys(argv[1],device,batch,keys);
         auto receipt=nlohmann::json({{"batch",batch},{"parents",parents},{"device",device},
             {"seconds",seconds},{"correctness_passed",true},{"numeric_error",0},
             {"batch_invariance_max_key_error",error},{"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},

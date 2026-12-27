@@ -49,6 +49,8 @@ struct RankProcess {
 }
 pub struct InferencePool {
     config: PoolConfig,
+    workspace: u64,
+    pub(crate) workspace_limited: bool,
     ranks: Vec<Option<RankProcess>>,
     deadline: Instant,
     starts: u64,
@@ -111,6 +113,8 @@ impl InferencePool {
             .ok_or_else(|| Error::Message("inference deadline overflow".into()))?;
         let ranks = (0..config.world).map(|_| None).collect();
         Ok(Self {
+            workspace: config.capacity,
+            workspace_limited: false,
             config,
             ranks,
             deadline,
@@ -142,6 +146,9 @@ impl InferencePool {
     }
     pub fn capacity(&self) -> u64 {
         self.config.capacity
+    }
+    pub(crate) fn resident(&self) -> bool {
+        self.config.protocol == Protocol::Session
     }
     pub(crate) fn parents(&self) -> u64 {
         self.config.parents
@@ -214,7 +221,7 @@ impl InferencePool {
                 .join(format!("session-{}-rank-{rank}.log", self.starts));
             let mut command = self.config.command.clone();
             let capacity = if self.config.protocol == Protocol::Session {
-                self.config.capacity
+                self.workspace
             } else {
                 batch
             };
@@ -240,12 +247,7 @@ impl InferencePool {
         }
         Ok(starting)
     }
-    fn readiness(
-        &mut self,
-        starting: &[usize],
-        batch: u64,
-        deadline: Instant,
-    ) -> Result<Option<Batch>> {
+    fn readiness(&mut self, starting: &[usize], deadline: Instant) -> Result<Option<Batch>> {
         let mut pending = starting.to_vec();
         while !pending.is_empty() {
             self.remaining(deadline)?;
@@ -276,7 +278,7 @@ impl InferencePool {
                             error: format!("CUDA capacity rejected before readiness: {error}"),
                             capacity: true,
                         };
-                        self.config.capacity = self.config.capacity.min(batch);
+                        self.workspace_limited = true;
                         self.clear()?;
                         return Ok(Some(Batch {
                             rows: vec![],
@@ -327,10 +329,24 @@ impl InferencePool {
             .min(self.deadline);
         let result = (|| {
             self.remaining(deadline)?;
+            if self.workspace_limited
+                && (batch > self.workspace || self.ranks.iter().all(Option::is_none))
+            {
+                self.clear()?;
+                self.workspace = batch;
+            }
             let starting = self.start(batch, deadline)?;
             if self.config.protocol == Protocol::Session {
-                if let Some(rejected) = self.readiness(&starting, batch, deadline)? {
-                    return Ok(rejected);
+                if let Some(rejected) = self.readiness(&starting, deadline)? {
+                    if self.workspace == batch {
+                        return Ok(rejected);
+                    }
+                    // Only the arena failed. No rank received this request.
+                    self.workspace = batch;
+                    let starting = self.start(batch, deadline)?;
+                    if let Some(rejected) = self.readiness(&starting, deadline)? {
+                        return Ok(rejected);
+                    }
                 }
             }
             let mut failures = Vec::new();

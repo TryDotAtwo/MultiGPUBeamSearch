@@ -69,7 +69,7 @@ fn artifacts_hash_bound_and_cache_requires_complete_evidence() {
     assert_eq!(hit["cache_hit"], true);
     assert!((hit["estimate"]["median"].as_f64().unwrap() - 0.1 / 258.).abs() < 1e-12);
     let mut lifted = free.clone();
-    lifted.insert("a".into(), 8033);
+    lifted.insert("a".into(), 8001);
     assert!(read_inference(&path, &signature, 32, Some(&lifted))
         .unwrap()
         .is_none());

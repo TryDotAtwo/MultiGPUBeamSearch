@@ -8,6 +8,7 @@ import time
 
 def compare_process_lifetime(exp, prepared, args, report):
     from multigpubeamsearch.autotune import tune_inference
+    from multigpubeamsearch.models import prepare_model
     from multigpubeamsearch.backend import PreparedRuntime, child_environment
     from multigpubeamsearch.calibration_session import EnsembleProbePool
 
@@ -32,7 +33,10 @@ def compare_process_lifetime(exp, prepared, args, report):
     control = PreparedRuntime(prepared.options.runner_path,
         dict(meta,calibration_protocol="oneshot"), tuple(meta["cuda_architectures"]))
     opts = replace(prepared.options,cache_dir=root/"control-cache")
-    one = tune_inference(exp.contract, prepared.model, control, opts, device_ids,
+    # prepare_native exposes a public NativeModel descriptor. The internal
+    # tuner consumes the same validated snapshot type as ordinary search.
+    snapshot = prepare_model(prepared.model, exp.contract, opts, root)
+    one = tune_inference(exp.contract, snapshot, control, opts, device_ids,
         primary["signature"]["requested_beam_width"], root, env)
     def summary(data):
         rows=data["records"]
@@ -48,6 +52,25 @@ def compare_process_lifetime(exp, prepared, args, report):
     result=dict(oneshot=original, session=session, matched=matched,
                 same_winner=original["winner"]==session["winner"])
     report["process_comparison"]=result
+    def emitted(directory, batch):
+        parts = [(directory / f"keys-{device}-{batch}.bin").read_bytes()
+                 for device in range(len(device_ids))]
+        if any(len(row)!=batch*exp.contract.move_count*4 for row in parts):
+            raise RuntimeError("Incomplete integer key evidence")
+        return b"".join(parts)
+
+    common = sorted(set(original["batches"]) & set(session["batches"]))
+    compared = 0
+    primary_inputs = path.parent / "inputs"
+    for size in common:
+        a = emitted(root / "calibration" / "inputs", size)
+        b = emitted(primary_inputs, size)
+        if a != b:
+            raise RuntimeError(f"Process lifetime changed score keys at batch {size}")
+        compared += len(b)//4
+    if not compared:
+        raise RuntimeError("No comparable emitted MLP keys")
+    result.update(common_batches=common,identical_keys=compared)
     print("PROCESS_TIME",json.dumps(result),flush=True)
     if not session["complete"] or session["probes"]!=len(device_ids):
         raise RuntimeError("Missing complete persistent cohort")
@@ -65,15 +88,22 @@ def compare_process_lifetime(exp, prepared, args, report):
     samples=[]
     parents=primary["signature"]["probe_parents"]
     deadline=time.monotonic()+opts.calibration_seconds
-    pool=EnsembleProbePool(helper,path.parent/"inputs",hi,parents,len(device_ids),env,root,deadline)
+    pool=EnsembleProbePool(helper,primary_inputs,hi,parents,len(device_ids),env,root,deadline)
+    first = None
     try:
         for batch in counts:
             rows,err=pool.measure(batch,parents,deadline)
             if err or len(rows)!=len(device_ids):
                 raise RuntimeError("Incomplete eager observation")
+            if batch==lo:
+                keys=emitted(primary_inputs,batch)
+                if first is None:
+                    first=keys
+                elif keys!=first:
+                    raise RuntimeError("Eager keys changed after workspace regrowth")
             samples.append(dict(batch=batch,peak=[r["torch_reserved_peak_bytes"] for r in rows],
                 max_error=max(r["batch_invariance_max_key_error"] for r in rows)))
     finally:
         pool.close()
-    result.update(eager=samples,eager_starts=pool.starts)
+    result.update(eager=samples,eager_starts=pool.starts,eager_identical_keys=len(first)//4)
     print("EAGER_SESSION",json.dumps(samples),flush=True)

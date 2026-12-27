@@ -79,13 +79,23 @@ class EnsembleProbePool:
         self.helper=helper;self.inputs=inputs;self.capacity=capacity;self.parents=parents
         self.world=world;self.environment=environment;self.directory=Path(directory)
         self.deadline=deadline;self.sessions={};self.starts=0
+        self.workspace=capacity
+        self.workspace_limited=False
 
     def measure(self, batch, parents, deadline):
+        if not 0 < batch <= self.capacity or not batch <= parents < 1 << 32:
+            raise ValueError('inference request outside declared workload')
+        if self.workspace_limited and (not self.sessions or batch > self.workspace):
+            self.close()
+            self.workspace=batch
+        return self._measure(batch,parents,deadline)
+
+    def _measure(self, batch, parents, deadline):
         starting=[]
         for rank in range(self.world):
             if rank not in self.sessions:
                 self.starts+=1
-                session=InferenceSession([str(self.helper),str(self.inputs),str(self.capacity),
+                session=InferenceSession([str(self.helper),str(self.inputs),str(self.workspace),
                     str(self.parents),str(rank),'--session'],self.environment,
                     self.directory/f'session-{self.starts}-rank-{rank}.log',deadline=self.deadline)
                 self.sessions[rank]=session
@@ -100,7 +110,11 @@ class EnsembleProbePool:
             log=getattr(session,'log',None);path=Path(log.name) if log is not None else None
             self.close()
             if isinstance(error,RuntimeError) and path is not None and cuda_capacity_rejection(path.read_text(errors='replace')):
-                self.capacity=min(self.capacity,batch)
+                # Only the arena failed. No rank received this request.
+                self.workspace_limited=True
+                if self.workspace > batch:
+                    self.workspace=batch
+                    return self._measure(batch,parents,deadline)
                 return [],[f'rank {rank}: CUDA capacity rejected before readiness: {error}']
             raise
         for session in self.sessions.values():session.send(batch,parents)

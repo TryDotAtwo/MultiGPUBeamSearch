@@ -126,9 +126,7 @@ fn capacity_reusable(data: &Value, free: Option<&FreeMemory>, signature: &Value)
     {
         return false;
     }
-    previous
-        .iter()
-        .all(|(uuid, before)| current[uuid] <= before.saturating_add(32))
+    beam_core::inference::capacity_cache_reusable(Some(&previous), Some(current))
 }
 pub fn read_inference(
     path: &Path,
