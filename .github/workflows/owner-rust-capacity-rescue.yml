@@ -1,0 +1,14 @@
+name: Fixed K recovery (hosted Rust CPU)
+on:
+  push:
+    branches: [codex/owner-rust-capacity-rescue-20261227]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p beam-runtime --lib recovery
