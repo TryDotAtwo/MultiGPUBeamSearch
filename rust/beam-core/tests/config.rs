@@ -9,7 +9,10 @@ fn public_options_roundtrip_and_validation() {
     let value = serde_json::to_value(&options).unwrap();
     assert_eq!(value["inference_backend"], "auto");
     assert_eq!(value["solution_mode"], "first");
-    assert_eq!(value["calibration_max_batch"], 8192);
+    assert_eq!(
+        value["calibration_max_batch"],
+        beam_core::inference::MAX_PROBE_BATCH
+    );
     assert_eq!(value["experimental_index_sort"], false);
     let enabled: NativeOptions =
         serde_json::from_value(json!({"experimental_index_sort": true})).unwrap();

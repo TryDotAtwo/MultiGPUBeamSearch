@@ -68,6 +68,11 @@ fn artifacts_hash_bound_and_cache_requires_complete_evidence() {
         .unwrap();
     assert_eq!(hit["cache_hit"], true);
     assert!((hit["estimate"]["median"].as_f64().unwrap() - 0.1 / 258.).abs() < 1e-12);
+    for capacity in [15, 130] {
+        let mut claimed = data.clone();
+        claimed["signature"]["probe_capacity"] = json!(capacity);
+        assert!(write_inference(&path, &claimed, &claimed["signature"], 32).is_err());
+    }
     let mut lifted = free.clone();
     lifted.insert("a".into(), 8001);
     assert!(read_inference(&path, &signature, 32, Some(&lifted))

@@ -91,7 +91,7 @@ impl InferencePool {
     pub fn new(mut config: PoolConfig, timeout: Duration) -> Result<Self> {
         if config.command.is_empty()
             || config.capacity == 0
-            || config.capacity > 65536
+            || config.capacity > beam_core::inference::MAX_PROBE_BATCH
             || config.parents < config.capacity
             || config.parents > u32::MAX as u64
             || !(1..=65535).contains(&config.world)

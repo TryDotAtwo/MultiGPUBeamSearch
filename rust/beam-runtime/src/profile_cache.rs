@@ -57,6 +57,18 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
             return Err(invalid());
         }
     }
+    let capacity = match signature.get("probe_capacity") {
+        Some(value) => value.as_u64().ok_or_else(invalid)?,
+        None => parents,
+    };
+    if batch > capacity || capacity > parents {
+        return Err(invalid());
+    }
+    if let Some(limit) = signature.get("max_batch") {
+        if batch > limit.as_u64().ok_or_else(invalid)? {
+            return Err(invalid());
+        }
+    }
     let global = parents.checked_mul(world as u64).ok_or_else(invalid)?;
     let mut seen = BTreeSet::new();
     let mut peak = 0u64;

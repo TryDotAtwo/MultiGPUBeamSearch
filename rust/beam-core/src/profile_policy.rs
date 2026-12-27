@@ -34,7 +34,7 @@ fn invalid() -> ContractError {
 }
 pub fn validate_environment(env: &Environment, micro: u64) -> Result<(), ContractError> {
     if env.len() != 6
-        || !(1..=65536).contains(&micro)
+        || !(1..=crate::inference::MAX_PROBE_BATCH).contains(&micro)
         || env.get("BEAM_ENSEMBLE_INFERENCE_MICRO") != Some(&micro.to_string())
     {
         return Err(invalid());

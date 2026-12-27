@@ -15,7 +15,9 @@ fn bounded_inference_candidates_preserve_non_power_of_two_cap() {
     );
     assert_eq!(coarse_batches(17).unwrap(), vec![17]);
     assert!(coarse_batches(0).is_err());
-    assert!(coarse_batches(65537).is_err());
+    let larger = coarse_batches(131_073).unwrap();
+    assert!(larger.contains(&65_536) && larger.contains(&131_072) && larger.contains(&131_073));
+    assert!(coarse_batches(beam_core::inference::MAX_PROBE_BATCH + 1).is_err());
     let visited = coarse.into_iter().collect();
     let refined = refinement_batches(512, 1000, &visited).unwrap();
     assert_eq!(
@@ -56,14 +58,17 @@ fn noisy_baseline_does_not_disqualify_complete_stable_inference_cohort() {
 fn separated_sub_two_percent_gain_is_eligible_on_both_interfaces() {
     let mut rows = Vec::new();
     for (profile, seconds) in [("default", 1.0), ("challenger", 0.99)] {
-        rows.extend(vec![Measurement {
-            profile: profile.into(),
-            parents: 128,
-            seconds_by_rank: vec![seconds],
-            correctness_passed: true,
-            memory_admitted: true,
-            throttled: false,
-        }; 5]);
+        rows.extend(vec![
+            Measurement {
+                profile: profile.into(),
+                parents: 128,
+                seconds_by_rank: vec![seconds],
+                correctness_passed: true,
+                memory_admitted: true,
+                throttled: false,
+            };
+            5
+        ]);
     }
     let (a, _) = select_inference(&rows, "default").unwrap();
     let (b, _) = beam_core::inference::select_inference_compatible(&rows, "default").unwrap();

@@ -111,8 +111,8 @@ def test_shared_inference_is_measured_once_then_local_cache_wins(tmp_path, monke
     runtime=NS(runner=tmp_path/'runner',build_metadata={
         'calibration_binary_sha256':'hash','calibration_protocol':'json-session-v1'})
     options=NS(cache_dir=tmp_path/'cache',calibration_max_batch=cap,calibration_seconds=5 if cap==17 else 90)
-    model=NS(backend='mlp',weights_dir=tmp_path)
-    contract=NS(generators=[])
+    model=NS(backend='mlp',weights_dir=tmp_path,manifest={'output_dim':1})
+    contract=NS(start=(1,0),generators=((1,0),),move_count=1)
     first=tmp_path/'first';first.mkdir()
     result=a.tune_inference(contract,model,runtime,options,[0,1],4096,first,{})
     assert calls[0] == min(512,cap)

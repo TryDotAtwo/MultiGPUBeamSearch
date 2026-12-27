@@ -13,16 +13,17 @@ from .errors import NativeBackendError
 from .models import verify_prepared_model
 from .build import file_sha256
 from .inference_admission import matches_probe_work
+from .inference_domain import MAX_PROBE_BATCH, probe_domain
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
 
 def _python_coarse_batches(cap):
     """Compatibility policy for Python-only and older Rust extensions."""
-    if type(cap) is not int or not 1 <= cap <= 65536:
-        raise ValueError('inference cap must be in [1,65536]')
+    if type(cap) is not int or not 1 <= cap <= MAX_PROBE_BATCH:
+        raise ValueError(f'inference cap must be in [1,{MAX_PROBE_BATCH}]')
     baseline=min(256,cap)
-    values=[x for x in (32,64,128,256,512,1024,2048,4096,8192,16384,32768,65536)
-            if x<=cap and x!=baseline]
+    values=[1 << p for p in range((32).bit_length()-1, cap.bit_length())
+            if (1 << p) != baseline]
     larger=[x for x in values if x>=baseline and x!=cap]
     smaller=[x for x in values if x<baseline]
     random.Random(20261009).shuffle(larger)
@@ -31,8 +32,8 @@ def _python_coarse_batches(cap):
 
 
 def coarse_batches(cap):
-    if type(cap) is not int or not 1 <= cap <= 65536:
-        raise ValueError('inference cap must be in [1,65536]')
+    if type(cap) is not int or not 1 <= cap <= MAX_PROBE_BATCH:
+        raise ValueError(f'inference cap must be in [1,{MAX_PROBE_BATCH}]')
     from .rust_control import inference_coarse_batches
     native = inference_coarse_batches(cap)
     return _python_coarse_batches(cap) if native is None else native
@@ -118,7 +119,7 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             '--format=csv,noheader'],capture_output=True,text=True,timeout=10,check=True).stdout
     except (OSError,subprocess.SubprocessError):hardware='unavailable'
     import platform
-    return {'schema':9,'search_policy':'measured-workspace-v6','graph':contract.graph_hash,'models':model.artifact_hash,
+    return {'schema':10,'search_policy':'device-row-domain-v1','graph':contract.graph_hash,'models':model.artifact_hash,
             'inference_backend':runtime.build_metadata.get('inference_backend','cutlass'),
             'runner':runtime.build_metadata['binary_sha256'],
             'probe':runtime.build_metadata.get('calibration_binary_sha256'),
@@ -222,21 +223,23 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         raise NativeBackendError('verified Stream1 calibration executable is required for autotuning')
     verify_prepared_model(model,contract)
     signature=calibration_signature(contract,model,runtime,devices,beam_width)
-    max_batch=min(32,options.calibration_max_batch) if capacity_bootstrap else options.calibration_max_batch
+    domain=probe_domain(contract,model,runtime,options,devices,bootstrap=capacity_bootstrap)
+    signature['inference_domain']=domain
+    max_batch=domain['probe_cap']
     signature['max_batch']=max_batch
     signature['capacity_bootstrap_only']=capacity_bootstrap
-    workspace_capacity=min(options.calibration_max_batch,max(1,(beam_width+len(devices)-1)//len(devices)))
+    workspace_capacity=min(max_batch,max(1,(beam_width+len(devices)-1)//len(devices)))
     signature['probe_capacity']=workspace_capacity
     states=graph_samples(contract)
     signature['states_sha256']=hashlib.sha256(json.dumps(states,separators=(',',':')).encode()).hexdigest()
-    parents=min((beam_width+len(devices)-1)//len(devices),max(8192,workspace_capacity))
+    parents=workspace_capacity
     signature['probe_parents']=parents
     key=hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()
     cache=options.cache_dir/'profiles'/f'{key}.json'
     if cache.is_file():
         try:
             data=json.loads(cache.read_text())
-            if valid_cached_profile(data,signature,options.calibration_max_batch) and capacity_cache_reusable(data,signature):
+            if valid_cached_profile(data,signature,max_batch) and capacity_cache_reusable(data,signature):
                 return dict(data,cache_hit=True)
         except (OSError,ValueError):pass
     initial_free_memory=free_memory_snapshot(signature)
@@ -337,6 +340,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                                 if 'seconds' in row:parsed.append(row)
                             except ValueError:pass
                         if (code or len(parsed)!=1 or not parsed[0].get('correctness_passed')
+                                or parsed[0].get('device') != rank or parsed[0].get('batch') != batch
+                                or not matches_probe_work(signature, batch, parsed)
                                 or parsed[0].get('numeric_error') or len(parsed[0]['seconds'])<5):
                             from .calibration_session import cuda_capacity_rejection
                             capacity_failures.append(bool(code) and cuda_capacity_rejection(path.read_text(errors='replace')))

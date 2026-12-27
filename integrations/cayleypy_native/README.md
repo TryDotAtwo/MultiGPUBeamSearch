@@ -517,8 +517,14 @@ Manual configurations with an explicit `BEAM_RING_COUNT` retain that requested
 count and must pass their own native memory admission.
 
 The default reports best found Stream1 throughput and calibration duration.
-Inference search is bounded by `calibration_max_batch` (8192 by default).
-The cache includes this bound and the exact requested frontier. During sizing,
+By default `calibration_max_batch=None`. The first common observation covers
+the largest rank's resident thread count in model rows. A scalar head needs a
+row per move. An all-move head needs one row per parent. This proposal is a
+starting scale, not a proof of occupancy or peak throughput. A positive integer
+sets an explicit parent limit. The action, bank indices, state stride, native
+epilogue and available work still constrain the batch. The runtime verifies
+each selected allocation on every rank.
+The cache includes the observation domain and the exact requested frontier. During sizing,
 the same call may bind a complete live sweep to the resolved width when the
 inputs, active devices, probe shape, parent count and candidate sequence agree.
 A capacity rejection, shared proposal or earlier cache hit prevents that shortcut.

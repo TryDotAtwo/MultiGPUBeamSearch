@@ -8,6 +8,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from .inference_domain import MAX_PROBE_BATCH
+
 SCHEMA = 1
 MAX_BYTES = 2 << 20
 
@@ -68,7 +70,7 @@ def find_profile(source_dir, identity):
             if data.get('evidence',{}).get('status')!='verified':continue
             if not isinstance(data['evidence'].get('source_commit'),str):continue
             batch=data.get('inference',{}).get('parent_batch')
-            if type(batch) is not int or not 1<=batch<=65536:continue
+            if type(batch) is not int or not 1<=batch<=MAX_PROBE_BATCH:continue
             return dict(data,registry_sha256=digest)
     except (OSError,ValueError,KeyError,TypeError,AttributeError):
         return None

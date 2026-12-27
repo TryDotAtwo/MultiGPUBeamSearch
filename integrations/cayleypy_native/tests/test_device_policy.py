@@ -73,7 +73,7 @@ def test_rust_frontier_request_starts_with_full_per_rank_batch_domain(tmp_path, 
     monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda d: hardware)
     monkeypatch.setattr(models, 'verify_prepared_model', lambda *args: None)
     def inference(contract, model, runtime, options, devices, width, *args, capacity_bootstrap=False):
-        return dict(beam_width=width, capacity_bootstrap=capacity_bootstrap)
+        return dict(beam_width=width, capacity_bootstrap=capacity_bootstrap, options={})
     monkeypatch.setattr(rust_control, '_inference_request', inference)
     def receive(job):
         captured.append(json.loads(job))
@@ -81,10 +81,16 @@ def test_rust_frontier_request_starts_with_full_per_rank_batch_domain(tmp_path, 
     monkeypatch.setattr(rust_control, 'extension', lambda: SimpleNamespace(FrontierCalibration=receive))
     runtime = SimpleNamespace(build_metadata=dict(binary_sha256='runner', shape=dict(storage_len=16)))
     options = NativeOptions(calibration_max_batch=1792)
+    # The action must leave room for the requested initial domain.
+    start=tuple(range(10))
+    contract=SimpleNamespace(move_count=2, start=start,
+        generators=(start[1:] + start[:1], (1,0) + start[2:]))
+    model=SimpleNamespace(backend='ensemble',manifest={'ensemble': {'models': []}})
     for width in ('max', 123):
-        rust_control.calibrate_frontier(SimpleNamespace(), SimpleNamespace(backend='ensemble'),
+        rust_control.calibrate_frontier(contract, model,
             runtime, options, (1, 0), width, tmp_path, {}, tmp_path / 'runner')
     assert [row['beam_width'] for row in captured] == ['max', 123]
     assert [row['inference'] for row in captured] == [
-        dict(beam_width=2 * options.calibration_max_batch, capacity_bootstrap=False),
-        dict(beam_width=123, capacity_bootstrap=False)]
+        dict(beam_width=2 * options.calibration_max_batch, capacity_bootstrap=False,
+             options={'maximum_objective':'width'}),
+        dict(beam_width=123, capacity_bootstrap=False, options={})]

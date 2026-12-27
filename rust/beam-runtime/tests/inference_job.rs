@@ -41,7 +41,7 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
     let first = prepare(&request).unwrap();
     assert_eq!(
         (first.capacity, first.cap, first.parents, first.world),
-        (32, 32, 33, 2)
+        (32, 32, 32, 2)
     );
     assert_eq!(first.samples.len(), 128);
     for state in &first.samples {
@@ -50,7 +50,7 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
     assert_eq!(first.samples, prepare(&request).unwrap().samples);
     assert_eq!(
         first.signature["search_policy"],
-        "rust-calibration-owner-v2"
+        "rust-calibration-owner-v4"
     );
     let mut changed = request.clone();
     changed.options.calibration_max_batch = 16;
@@ -60,7 +60,15 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
     assert_ne!(first.key, prepare(&changed).unwrap().key);
     changed = request.clone();
     changed.beam_width = u64::MAX;
-    assert_eq!(prepare(&changed).unwrap().parents, 8192);
+    assert_eq!(prepare(&changed).unwrap().parents, 32);
+    changed.options = NativeOptions::default();
+    changed.signature["inference_domain"] = json!({"probe_cap":131_073});
+    let wide = prepare(&changed).unwrap();
+    assert_eq!((wide.parents, wide.cap), (131_073, 131_073));
+    changed.options.calibration_max_batch = 50_000;
+    assert_eq!(prepare(&changed).unwrap().cap, 50_000);
+    changed.signature["inference_domain"]["probe_cap"] = json!(0);
+    assert!(prepare(&changed).is_err());
     changed = request.clone();
     changed.signature["device_indices"] = json!([0, 0]);
     assert!(prepare(&changed).is_err());

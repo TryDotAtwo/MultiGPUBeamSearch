@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .inference_domain import MAX_PROBE_BATCH
+
 
 _OWNER_FLAGS = ("stream3_owner_tiled", "stream5_shared_slot")
 _CUDA_FLAGS = (*_OWNER_FLAGS, "stream5_compact_wire", "single_frontier", "final_birth_placement")
@@ -49,7 +51,8 @@ class NativeOptions:
     warn_on_fallback: bool = True
     autotune: bool = True
     calibration_seconds: float = 90.0
-    calibration_max_batch: int = 8192
+    # None requests an observation scale derived from the active cohort.
+    calibration_max_batch: int | None = None
     calibration_pipeline_seconds: float = 600.0
     calibration_frontier_max_states: int | None = None
     report_calibration: bool = True
@@ -119,8 +122,10 @@ class NativeOptions:
             raise ValueError('capacity discovery requires autotune')
         if type(self.calibration_full_frontier) is not bool:
             raise ValueError('calibration_full_frontier must be boolean')
-        if type(self.calibration_max_batch) is not int or not 1 <= self.calibration_max_batch <= 65536:
-            raise ValueError("calibration_max_batch must be in [1, 65536]")
+        if self.calibration_max_batch is not None and (
+                type(self.calibration_max_batch) is not int or
+                not 1 <= self.calibration_max_batch <= MAX_PROBE_BATCH):
+            raise ValueError(f"calibration_max_batch must be None or in [1, {MAX_PROBE_BATCH}]")
         if self.calibration_frontier_max_states is not None and (type(self.calibration_frontier_max_states) is not int or self.calibration_frontier_max_states<=0):
             raise ValueError('calibration_frontier_max_states must be positive')
         if type(self.touch_bfs_radius) is not int or not 0 <= self.touch_bfs_radius <= 12:

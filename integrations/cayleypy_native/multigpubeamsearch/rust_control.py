@@ -44,6 +44,8 @@ def worker_executable():
 def options_descriptor(options):
     from .options import _CUDA_FLAGS
     values = asdict(options)
+    if values.get("calibration_max_batch") is None:
+        values.pop("calibration_max_batch", None)
     # The strict beam-core options schema predates these CUDA runtime switches.
     # They are validated by NativeOptions and travel in the job environment.
     for name in _CUDA_FLAGS:
@@ -507,6 +509,12 @@ def _inference_request(contract, model, runtime, options, devices, beam_width,
         capacity_bootstrap=capacity_bootstrap, run_dir=str(Path(run_dir).resolve()),
         environment=dict(environment), shared_profile=None if capacity_bootstrap else
             lookup(contract, model, runtime, options, devices, beam_width))
+    from .inference_domain import probe_domain
+    domain = probe_domain(contract, model, runtime, options, devices, bootstrap=capacity_bootstrap)
+    request["signature"]["inference_domain"] = domain
+    # Carry the concrete value across the boundary even when the caller
+    # requested automatic sizing. The worker must not revert to its default.
+    request["options"]["calibration_max_batch"] = domain["probe_cap"]
     return request
 
 
@@ -528,7 +536,10 @@ def calibrate_frontier(contract, model, runtime, options, devices, beam_width,
     """Transfer one job; Rust owns all admission, calibration and width loops."""
     import torch
     from .models import verify_prepared_model
-    initial = options.calibration_max_batch * len(devices) if beam_width == 'max' else beam_width
+    initial = beam_width
+    if beam_width == 'max':
+        from .inference_domain import probe_domain
+        initial = probe_domain(contract, model, runtime, options, devices)["probe_cap"] * len(devices)
     domain = None
     if contract is not None and (beam_width == "max" or options.calibration_discover_capacity):
         from .permutation_frontier import layer_domain

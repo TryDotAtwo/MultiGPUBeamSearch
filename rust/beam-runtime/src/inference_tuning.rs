@@ -144,7 +144,7 @@ fn tune(
 ) -> Result<Selection> {
     if config.cap == 0
         || config.cap > evaluator.capacity()
-        || config.cap > 65536
+        || config.cap > beam_core::inference::MAX_PROBE_BATCH
         || config.parents < config.cap
         || config.parents > u32::MAX as u64
         || config.world == 0
