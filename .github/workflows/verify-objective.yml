@@ -23,4 +23,4 @@ jobs:
         env:
           PYTHONPATH: integrations/cayleypy_native
         run: |
-          python3 tools/replay_inference_envelope.py "$RUNNER_TEMP/evidence" --moves 3
+          python3 tools/replay_inference_envelope.py "$RUNNER_TEMP/evidence" --moves 3 --placed-single-abi 128 16 64

@@ -23,10 +23,24 @@ def replay(archive, report, arm):
     output = []
     ranks = []
     traffic = []
+    placements = {}
     for rank in range(world):
         log = archive.extractfile(f"{root}/rank-{rank}.log").read().decode(errors="replace")
         output.append(f"[rank {rank}]\n" + log + "\n")
         transfers = {}
+        if rank == 0 and report.get("placed_single_abi"):
+            # The placement summary precedes that depth's byte counters.
+            pending = None
+            for line in log.splitlines():
+                m = re.match(r"final_birth_placement winners=(\d+) moved=(\d+)\b", line)
+                if m:
+                    if pending is not None:
+                        raise ValueError("ambiguous placement sequence")
+                    pending = tuple(map(int, m.groups()))
+                m = re.match(r"owner_exchange_bytes depth=(\d+)\b", line)
+                if m and pending is not None:
+                    placements[int(m.group(1))] = pending
+                    pending = None
         for payload in re.findall(r"(?m)^owner_exchange_bytes (.+)$", log):
             fields = dict((k, int(v)) for k, v in re.findall(r"(\w+)=(\d+)", payload))
             if fields["rank"] != rank or fields["depth"] in transfers:
@@ -74,6 +88,18 @@ def replay(archive, report, arm):
             "sent", "received", "candidate_tx", "counts_tx", "final_payload_tx", "final_counts_tx")}
         if totals["sent"] != totals["received"]:
             raise ValueError("unbalanced candidate traffic")
+        if report.get("placed_single_abi"):
+            if not report["single"] or d not in placements:
+                raise ValueError("missing single-arena placement for the full depth")
+            winners, moved = placements[d]
+            state, request, record_bytes = report["placed_single_abi"]
+            # A state leaving its birth rank induces one remote request in
+            # the opposite direction. Everything else is donor history.
+            residual = totals["final_payload_tx"] - moved * (state + request)
+            records, remainder = divmod(residual, record_bytes)
+            if remainder or not 0 <= records <= winners or winners != width:
+                raise ValueError("final history does not reconcile with placement")
+            totals.update(moved=moved, history_records=records, history_bytes=residual)
         print("TRAFFIC", json.dumps(dict(arm=arm, depth=d, rank_s=[t[d] for t in ranks], **totals)))
     if arm == "automatic" and int(current.profile) == batch:
         price = offer(record, width, report["moves"], report["depth"],
@@ -88,9 +114,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact", type=Path)
     parser.add_argument("--moves", type=int, required=True)
+    parser.add_argument("--placed-single-abi", type=int, nargs=3,
+                        metavar=("STATE_BYTES", "REQUEST_BYTES", "RECORD_BYTES"))
     args = parser.parse_args()
+    if args.placed_single_abi and min(args.placed_single_abi) <= 0:
+        parser.error("the layout must have positive byte counts")
     report = json.loads((args.artifact/"report.json").read_text())
     report["moves"] = args.moves
+    report["placed_single_abi"] = args.placed_single_abi
     with tarfile.open(args.artifact/"remote-evidence.tar.gz") as archive:
         for arm in ("automatic", "control"):
             replay(archive, report, arm)
