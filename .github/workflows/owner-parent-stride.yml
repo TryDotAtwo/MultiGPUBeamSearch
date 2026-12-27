@@ -1,0 +1,15 @@
+name: Parent stride at the inference boundary
+on:
+  push:
+    branches: [codex/owner-parent-stride-20261227]
+permissions:
+  contents: read
+jobs:
+  stride:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: FrontierCalibration without an adapter domain
+        run: cargo test --locked -p beam-runtime --lib frontier_job::tests::frontier_storage_binds_each_probe_without_changing_the_search -- --exact
