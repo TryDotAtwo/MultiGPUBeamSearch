@@ -2,7 +2,6 @@
 from dataclasses import replace
 import json
 from pathlib import Path
-import subprocess
 import time
 
 
@@ -75,28 +74,49 @@ def compare_process_lifetime(exp, prepared, args, report):
     if not session["complete"] or session["probes"]!=len(device_ids):
         raise RuntimeError("Missing complete persistent cohort")
 
-    # The independent eager implementation shares the session protocol.
-    # Reuse the same CMake configuration. Exercise growth then shrinkage
-    # to expose stale state and high-water measurements between requests.
-    helper = build / "stream1_libtorch_mlp_benchmark"
-    t=time.monotonic()
-    subprocess.run(["cmake","--build",str(build),"--target",helper.name,
-                    "--parallel",str(args.build_jobs)],check=True,timeout=opts.build_timeout_seconds)
-    result["eager_build_seconds"]=time.monotonic()-t
-    lo,hi=min(session["batches"]),max(session["batches"])
-    counts=[lo,hi,lo]
+
+def check_prepared_eager(exp, prepared, report):
+    """Use the eager binary exported by prepare_native and the same input producer."""
+    from multigpubeamsearch.autotune import graph_samples
+    from multigpubeamsearch.backend import child_environment
+    from multigpubeamsearch.calibration_session import EnsembleProbePool
+
+    root = exp.root / "eager-lifetime"
+    root.mkdir()
+    build = prepared.options.runner_path.parent
+    meta = json.loads((build / "native-build.json").read_text())
+    if (meta["calibration_binary_name"] != "stream1_libtorch_mlp_benchmark"
+            or meta["calibration_protocol"] != "json-session-v1"):
+        raise ValueError("Wrong prepared eager executable")
+    helper = build / meta["calibration_binary_name"]
+    (root / "calibration.json").write_text(json.dumps(dict(
+        weights_dir=str(prepared.model.weights_dir),
+        calibration_states=graph_samples(exp.contract),
+        generators=[list(g) for g in exp.contract.generators])))
+    devices=prepared.options.devices
+    env=child_environment(devices,root)
+    hi=prepared.options.calibration_max_batch
+    deadline=time.monotonic()+prepared.options.calibration_seconds
+    pool=EnsembleProbePool(helper,root,hi,hi,len(devices),env,root,deadline)
+    def emitted(batch):
+        parts = [(root / f"keys-{device}-{batch}.bin").read_bytes()
+                 for device in range(len(devices))]
+        if any(len(row)!=batch*exp.contract.move_count*4 for row in parts):
+            raise RuntimeError("Incomplete integer key evidence")
+        return b"".join(parts)
     samples=[]
-    parents=primary["signature"]["probe_parents"]
-    deadline=time.monotonic()+opts.calibration_seconds
-    pool=EnsembleProbePool(helper,primary_inputs,hi,parents,len(device_ids),env,root,deadline)
-    first = None
+    first=None
     try:
-        for batch in counts:
-            rows,err=pool.measure(batch,parents,deadline)
-            if err or len(rows)!=len(device_ids):
-                raise RuntimeError("Incomplete eager observation")
+        # One warp's worth of rows is the bounded eager reference batch.
+        lo=min(32,hi)
+        for batch in (lo, hi, lo):
+            rows,err=pool.measure(batch,hi,deadline)
+            if err or len(rows)!=len(devices):
+                raise RuntimeError(f"Incomplete eager observation {err}")
+            keys=emitted(batch)
+            for device in range(len(devices)):
+                (root / f"keys-{device}-{batch}.bin").unlink()
             if batch==lo:
-                keys=emitted(primary_inputs,batch)
                 if first is None:
                     first=keys
                 elif keys!=first:
@@ -105,5 +125,7 @@ def compare_process_lifetime(exp, prepared, args, report):
                 max_error=max(r["batch_invariance_max_key_error"] for r in rows)))
     finally:
         pool.close()
-    result.update(eager=samples,eager_starts=pool.starts,eager_identical_keys=len(first)//4)
+    if pool.starts!=len(devices):
+        raise RuntimeError("Eager worker restarted")
+    report.update(eager=samples,eager_starts=pool.starts,eager_identical_keys=len(first)//4)
     print("EAGER_SESSION",json.dumps(samples),flush=True)

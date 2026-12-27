@@ -108,6 +108,10 @@ std::uint64_t stream1_inference_rows(std::uint32_t parent_batch, const Stream1Mo
 std::uint64_t round_up(std::uint64_t value, std::uint64_t alignment);
 DerivedConfig derive_config(const RuntimeConfig& config);
 std::uint64_t logical_rank_frontier(std::uint64_t width, std::uint32_t world, std::uint32_t rank);
+// Automatic pool only. The dispatcher consumes at most one ring per
+// transaction and starts a new depth only after the previous one drains.
+std::uint32_t useful_ring_count(const RuntimeConfig& config, std::uint64_t logical_shard_size,
+                                std::uint32_t staging_slots, std::uint32_t pool_limit);
 std::uint32_t q_to_score_key(float q);
 
 } // namespace beam

@@ -422,7 +422,7 @@ python -m pip install --disable-pip-version-check --no-index --find-links "$PWD/
   torch==2.7.1+cu128 cayleypy==0.2.0 nvidia-ml-py==12.575.51
 rm -rf wheelhouse cuda-debs
 run_trial() {
-  python -u source/tools/benchmark_working_width.py "$PWD" --graph "$3" --compare-staging --check-process-lifetime --single-frontier --verify-projection --depth "$4" --search-timeout "$5" "${@:6}"
+  python -u source/tools/check_eager_frontier.py "$PWD" --depth "$4" --search-timeout "$5"
 }
 run_trial "$@"
 """
@@ -552,7 +552,7 @@ def run():
     search_timeout = int(os.environ["SEARCH_TIMEOUT_SECONDS"])
     if not 60 <= search_timeout <= 7200:
         raise ValueError("Invalid individual native search timeout")
-    if graph not in ("lrx", "cube") or depth <= 0:
+    if graph != "inverse" or depth <= 0:
         raise ValueError("Invalid large-frontier measurement geometry")
     failed = {str(failed_delivery_machine(key)) for key in os.environ if key.startswith("PREVIOUS_")}
     occupied = {str(entry["machine_id"]) for entry in instances() if entry.get("machine_id") is not None}

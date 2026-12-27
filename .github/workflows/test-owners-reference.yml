@@ -1,4 +1,4 @@
-name: Match staging at the same width and measure MLP process lifetime
+name: Check prepared eager inference and a depth-limited search
 on:
   push:
     branches: [codex/owners-staging-rebind-20261227]
@@ -11,8 +11,8 @@ env:
   MAX_HOURLY_USD: '0.30'
   LEASE_MINUTES: '95'
   BENCH: cube
-  WIDTH_GRAPH: lrx
-  DEPTH: '36'
+  WIDTH_GRAPH: inverse
+  DEPTH: '127'
   SEARCH_TIMEOUT_SECONDS: '2200'
   FRONTIER_CUDA_ARTIFACT_ID: '17972658093'
   PREVIOUS_ACCESS: '17929663911'
@@ -24,7 +24,7 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 jobs:
   acceptance:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '7d936963b79ee0fcb982624175a6fc9997ddff86'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '5942c330503154c88173138dd382d677ca97c5f2'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -32,7 +32,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check supplied benchmark and controller
-        run: python3 -m py_compile tools/benchmark_working_width.py tools/benchmark_mlp_lifetime.py tools/benchmark_reference.py tools/owner_vast.py
+        run: python3 -m py_compile tools/check_eager_frontier.py tools/benchmark_mlp_lifetime.py tools/benchmark_reference.py tools/owner_vast.py
       - name: Package only tracked build sources
         run: |
           git archive --format=tar.gz HEAD CMakeLists.txt cmake third_party src cuda tests tools integrations native rust Cargo.toml Cargo.lock > "$RUNNER_TEMP/source.tar.gz"
@@ -76,7 +76,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   watchdog:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '7d936963b79ee0fcb982624175a6fc9997ddff86'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '5942c330503154c88173138dd382d677ca97c5f2'
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:
