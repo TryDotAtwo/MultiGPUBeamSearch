@@ -123,8 +123,12 @@ void boundaries() {
 // Stable target order within each stripe. IDs 3 and 4 were reversed by
 // target sorting. ID 4 has donor 2, parent source 1 and target 0.
 template <typename Word>
-void check_placed(beam::HistoryBackpointerLayout layout, bool history_only) {
+void check_placed(bool history_only) {
     constexpr U32 world = 3, width = 2;
+    constexpr auto layout = sizeof(Word) == sizeof(U32)
+        ? beam::HistoryBackpointerLayout::select(9, world, 3)
+        : beam::HistoryBackpointerLayout::word64();
+    static_assert(layout.entry_bytes() == sizeof(Word));
     const Counts quotas{3, 3, 2};
     const std::array<Counts, 2 * world> stripes{{{1, 2}, {}, {4, 3, 5}, {7, 6}, {8}, {}}};
     const U32 birth[] = {0, 1, 1, 1, 1, 1, 2, 0, 1};
@@ -224,8 +228,8 @@ int main() {
         check_ordinal(less, equal, 1);  // K < world, including empty target quotas
         boundaries();
         for (bool only : {true, false}) {
-            check_placed<U32>(beam::HistoryBackpointerLayout::select(9, 3, 3), only);
-            check_placed<U64>(beam::HistoryBackpointerLayout::word64(), only);
+            check_placed<U32>(only);
+            check_placed<U64>(only);
         }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
