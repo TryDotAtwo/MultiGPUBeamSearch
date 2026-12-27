@@ -1,0 +1,100 @@
+name: Stream1 CUTLASS host failure
+on:
+  push:
+    branches: [codex/owner-stream1-status-20261227]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: CUDA compiler and repository-pinned CUTLASS headers
+        run: |
+          set -eu
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-key.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/cuda-key.deb"
+          sudo apt-get -qq update -o Acquire::Retries=3
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8
+          mkdir "$RUNNER_TEMP/cutlass"
+          curl -fsSL --retry 3 https://codeload.github.com/NVIDIA/cutlass/tar.gz/afa1772203677c5118fcd82537a9c8fefbcc7008 -o "$RUNNER_TEMP/cutlass.tar.gz"
+          echo "e62fb320c2b61e7e0c7a1163c9c5a58f6dd86025adf7df4d124933152482997f  $RUNNER_TEMP/cutlass.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/cutlass.tar.gz" -C "$RUNNER_TEMP/cutlass" --strip-components=1
+      - name: Inject an immediate launch error consumed inside CUTLASS on a CPU runner
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/probe.cu" <<'CPP'
+          #include "stream1.cu"
+          #include <iostream>
+          #include <cassert>
+          static int reads, ends, drops, instantiations;
+          static bool fail;
+          extern "C" cudaError_t __wrap_cudaGetLastError() {
+              return ++reads == 1 && fail ? cudaErrorInvalidConfiguration : cudaSuccess;
+          }
+          extern "C" cudaError_t __wrap_cudaGetDevice(int* device) {
+              *device = 0; return cudaSuccess;
+          }
+          extern "C" cudaError_t __wrap_cudaGetDeviceProperties_v2(cudaDeviceProp* p, int) {
+              p->major=8; return cudaSuccess;
+          }
+          extern "C" cudaError_t __wrap_cudaGetDeviceProperties(cudaDeviceProp* p, int device) {
+              return __wrap_cudaGetDeviceProperties_v2(p,device);
+          }
+          extern "C" cudaError_t __wrap_cudaFuncSetAttribute(const void*, cudaFuncAttribute, int) {
+              return cudaSuccess;
+          }
+          extern "C" cudaError_t __wrap_cudaLaunchKernel(const void*,dim3,dim3,void**,size_t,cudaStream_t) {
+              return cudaSuccess;
+          }
+          static cudaError_t end_capture(cudaStream_t, cudaGraph_t* out) {
+              ++ends; *out=reinterpret_cast<cudaGraph_t>(1); return cudaSuccess;
+          }
+          #undef cudaStreamBeginCapture
+          #define cudaStreamBeginCapture(...) cudaSuccess
+          #define cudaStreamEndCapture end_capture
+          #define cudaGraphDestroy(...) (++drops,cudaSuccess)
+          #define cudaGraphInstantiate(...) (++instantiations,cudaSuccess)
+          #include "stream1_capture.hpp"
+          int main() {
+              for (int op=0;op<3;++op) for (int reject=0;reject<2;++reject) {
+                  fail=reject; reads=ends=drops=instantiations=0;
+                  bool caught=false;
+                  try {
+                      beam::Stream1Capture capture(nullptr,cudaStreamCaptureModeGlobal);
+                      if (op==2) beam::stream1_cutlass_linear_relu_cuda(nullptr,nullptr,nullptr,16,8,32,nullptr);
+                      else beam::stream1_cutlass_linear_cuda(nullptr,nullptr,nullptr,16,8,32,
+                           op ? beam::STREAM1_DTYPE_BF16 : beam::STREAM1_DTYPE_FP16,nullptr);
+                      cudaGraph_t g{}; cudaGraphExec_t e{}; capture.instantiate(g,e);
+                  } catch (const std::runtime_error& error) {
+                      const std::string msg(error.what()); std::cout << msg << std::endl;
+                      assert(msg.find("Error Internal M=16 N=32 K=8")!=std::string::npos);
+                      assert(msg.find("out of memory")==std::string::npos);
+                      caught=true;
+                  }
+                  std::cout << "op=" << op << " reject=" << reject << " reads=" << reads
+                            << " ends=" << ends << " drops=" << drops << " instantiations=" << instantiations << std::endl;
+                  assert(caught==fail && reads==1 && ends==1 && drops==reject && instantiations==1-reject);
+              }
+              try {
+                  beam::fail_stream1_gemm(cutlass::Status::kErrorMemoryAllocation,"test",16,8,32);
+              } catch(const std::runtime_error& e) {
+                  assert(std::string(e.what()).find("CUDA out of memory") != std::string::npos);
+                  std::cout << "explicit allocation fallback retained" << std::endl;
+                  return 0;
+              }
+              return 1;
+          }
+          CPP
+          cuda=/usr/local/cuda-12.8
+          "$cuda/bin/nvcc" -std=c++17 --expt-relaxed-constexpr -arch=sm_86 --cudart=shared \
+            -Icuda -Isrc -I"$RUNNER_TEMP/cutlass/include" -I"$RUNNER_TEMP/cutlass/tools/util/include" \
+            -DBEAM_HAS_CUTLASS=1 -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 \
+            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=24 \
+            -Xlinker --wrap=cudaGetLastError -Xlinker --wrap=cudaFuncSetAttribute \
+            -Xlinker --wrap=cudaGetDevice -Xlinker --wrap=cudaGetDeviceProperties \
+            -Xlinker --wrap=cudaGetDeviceProperties_v2 -Xlinker --wrap=cudaLaunchKernel \
+            "$RUNNER_TEMP/probe.cu" -o "$RUNNER_TEMP/probe"
+          LD_LIBRARY_PATH="$cuda/lib64" "$RUNNER_TEMP/probe"
