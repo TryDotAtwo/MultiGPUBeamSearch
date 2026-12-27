@@ -44,8 +44,8 @@ def test_parent_fanout_and_real_integer_bounds(tmp_path):
     assert select(MAX_PROBE_BATCH)['probe_cap'] == ((1 << 32) - 256) // (3 * (1 << 16))
     model.manifest['normalization'] = 'layernorm'
     assert 'hidden_epilogue' not in select()['bounds']
-    cohort[0] = device(8, 1024, memory=10_000 * (16 + 64))
-    assert select()['probe_cap'] == 10_000
+    cohort[0] = device(8, 1024, memory=10_000 * (16 + 2 * 32 * graph.move_count))
+    assert select()['probe_cap'] == select(131073)['probe_cap'] == 10_000
     with pytest.raises(ValueError):
         NativeOptions(calibration_max_batch=MAX_PROBE_BATCH + 1)
 

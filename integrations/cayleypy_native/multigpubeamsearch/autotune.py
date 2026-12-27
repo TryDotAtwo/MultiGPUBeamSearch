@@ -474,8 +474,15 @@ def valid_comparison(data, pair):
         return False
     from .inference_admission import measured_candidates
     try:
-        return (data['signature']['paired_batches'] == list(pair)
-                and {r['parent_batch'] for r in measured_candidates(data)} == set(pair))
+        if data['signature']['paired_batches'] != list(pair):
+            return False
+        estimates = {r['parent_batch']: r['estimate'] for r in measured_candidates(data)}
+        if set(estimates) != set(pair):
+            return False
+        if data['parent_batch'] == pair[0]:
+            return True
+        return (data['parent_batch'] == pair[1] and
+                estimates[pair[1]]['high'] < estimates[pair[0]]['low'])
     except (TypeError, KeyError, ValueError):
         return False
 

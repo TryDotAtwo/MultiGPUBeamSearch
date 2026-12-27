@@ -112,6 +112,7 @@ def _validate_ensemble(path: Path, contract: GraphContract) -> PreparedModel:
     files = ["ensemble.json"]
     first = None
     validated_bundles = {}
+    member_outputs = []
     for entry in manifest["models"]:
         if not isinstance(entry, dict) or set(entry) != {"weights_dir", "family", "coefficient", "artifact_hash"}:
             raise NativeBackendError("invalid ensemble member fields")
@@ -135,11 +136,14 @@ def _validate_ensemble(path: Path, contract: GraphContract) -> PreparedModel:
             raise NativeUnavailable("native ensemble members must use FP16")
         if member.artifact_hash != entry["artifact_hash"]:
             raise NativeBackendError("ensemble member changed after snapshot")
+        member_outputs.append(member.manifest["output_dim"])
         digest.update(member.artifact_hash.encode("ascii"))
         files.extend(str(relative / name) for name in member.artifact_files)
         first = first or member
-    return PreparedModel(path, dict(first.manifest, ensemble=manifest), "ensemble",
-                         digest.hexdigest(), tuple(files))
+    # The envelope describes the ensemble result, not the shape of the
+    # individual scorers. Keep the validated shapes on the private snapshot.
+    metadata = dict(first.manifest, ensemble=manifest, ensemble_output_dims=member_outputs)
+    return PreparedModel(path, metadata, "ensemble", digest.hexdigest(), tuple(files))
 
 
 def verify_prepared_model(model: PreparedModel, contract: GraphContract) -> None:

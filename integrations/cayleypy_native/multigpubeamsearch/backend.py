@@ -798,7 +798,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
 
             challenger, trace = explore(calibration, width=beam_width, moves=contract.move_count,
                 depth=forward_depth_limit, work_for=work_for, probe=compare,
-                deadline=pipeline_deadline)
+                deadline=pipeline_deadline, trial_limit=options.calibration_seconds)
         admission_started = time.monotonic()
         calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
             beam_width,run_dir,env,runner,calibration,retain_session=True,

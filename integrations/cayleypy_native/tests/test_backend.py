@@ -575,6 +575,7 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
     model.backend = model_backend
     if model_backend == 'ensemble':
         model.manifest['ensemble'] = {'models': [{'weights_dir': 'member'}]}
+        model.manifest['ensemble_output_dims'] = [1]
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: (7, 5))
     nccl_dir = tmp_path / "test-only-nccl"
     nccl_dir.mkdir()

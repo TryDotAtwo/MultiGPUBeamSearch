@@ -29,7 +29,7 @@ def artifact(path, *, normalization="batchnorm_folded", classes=4, **overrides):
     (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     sizes = dict(input_weight_hxk=4 * classes * 16, input_bias=16,
                  hidden_weight_hxk=16 * 8, hidden_bias=8,
-                 output_weight_hxk=8, output_bias=1)
+                 output_weight_hxk=8 * manifest['output_dim'], output_bias=manifest['output_dim'])
     for fc in (1, 2):
         sizes[f"residual0_fc{fc}_weight_hxk"] = 8 * 8
         sizes[f"residual0_fc{fc}_bias"] = 8
@@ -40,6 +40,22 @@ def artifact(path, *, normalization="batchnorm_folded", classes=4, **overrides):
     for name, count in sizes.items():
         (path / f"{name}.{manifest['dtype']}").write_bytes(b"\x00" * (count * 2))
     return path
+
+
+def test_model_rows_uses_every_verified_head_even_after_copy(tmp_path, contract):
+    from cayleypy_native.models import NativeEnsemble
+    from multigpubeamsearch.inference_domain import model_rows
+    direct = NativeModel(artifact(tmp_path / "vector", output_dim=contract.move_count),
+                         contract.graph_hash)
+    scalar = NativeModel(artifact(tmp_path / "scalar"), contract.graph_hash)
+    for i, members in enumerate(((direct, direct), (direct, scalar), (scalar, direct))):
+        prepared = prepare_model(NativeEnsemble(members, (.5, .5)), contract, NativeOptions(),
+                                 tmp_path / f"source-{i}")
+        pinned = NativeModel(prepared.weights_dir, contract.graph_hash, backend="ensemble",
+                             expected_artifact_hash=prepared.artifact_hash)
+        copied = prepare_model(pinned, contract, NativeOptions(), tmp_path / f"copy-{i}")
+        assert model_rows(contract, copied) == (contract.move_count if scalar in members else 1)
+        assert all("output_dim" not in row for row in copied.manifest["ensemble"]["models"])
 
 
 def test_valid_artifact_bound_to_graph_and_content_hash(tmp_path, contract):

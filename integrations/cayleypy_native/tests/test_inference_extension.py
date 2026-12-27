@@ -35,6 +35,10 @@ def test_late_search_termination_is_not_credit_for_another_sweep(tmp_path):
     assert history.record(20, 67, layer_seconds=[3.]*20, admission_seconds=1.)
     assert price()['expected_steps'] == 10.
     assert price()['reason'] == 'offer'
+    assert price()['avoided_dispatches'] == 977 - 489
+    bounded = offer(control(), 1_000_003, 3, 80, history.read(), history.observed_cost(),
+                    90., trial_limit=1.)
+    assert bounded['reason'] == 'insufficient_time_for_trial_and_admission'
     assert price(1.)['reason'] == 'insufficient_time_for_trial_and_admission'
     # Same exposure, but startup and scoring take too long to repay.
     data = control()
@@ -104,6 +108,11 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     # The next invocation can reuse only this exact comparison.
     again = probe((512, 1024), trial['signature']['inference_domain'], 120.)
     assert again['cache_hit'] and calls == [512, 1024]
+    # A cached winning label with a changed time series must not supersede
+    # the control. Both batches still passed every per-rank accuracy test.
+    for row in again['records']:
+        row['seconds'] = [.04]*len(row['seconds'])
+    assert not autotune.valid_comparison(again, (512, 1024))
     def admit(row):
         if row.get('extended_trial'):
             raise CapacityRejected('insufficient VRAM for the same K')
@@ -112,3 +121,4 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     assert deployed['parent_batch'] == 512 and plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] == width
     deployed, _ = select_admitted(old, lambda c: [], challenger=trial)
     assert deployed['parent_batch'] == 1024 and deployed['reserve_bytes'] == (512 << 20) + 1024
+    assert deployed['inference_admission']['unconstrained_batch'] == deployed['parent_batch']

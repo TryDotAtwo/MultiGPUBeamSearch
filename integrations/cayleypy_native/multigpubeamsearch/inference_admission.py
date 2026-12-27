@@ -94,7 +94,9 @@ def select_admitted(calibration, admit, *, challenger=None):
     """A rejection changes the measured batch, never the requested beam."""
     attempts=[]
     proposals=[]
+    preferred = calibration
     if challenger is not None:
+        preferred = challenger
         proposals.extend((challenger, dict(c, extended_trial=True))
                          for c in measured_candidates(challenger)
                          if c['parent_batch'] == challenger['parent_batch'])
@@ -107,8 +109,8 @@ def select_admitted(calibration, admit, *, challenger=None):
             continue
         attempts.append(dict(candidate,admitted=True))
         result=dict(evidence,**candidate,
-            inference_admission=dict(unconstrained_batch=calibration["parent_batch"],
-                unconstrained_estimate=calibration["estimate"],attempts=attempts))
+            inference_admission=dict(unconstrained_batch=preferred["parent_batch"],
+                unconstrained_estimate=preferred["estimate"],attempts=attempts))
         return result,plans
     raise NativeBackendError("no measured inference batch admits the requested frontier")
 

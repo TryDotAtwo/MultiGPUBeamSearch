@@ -9,7 +9,7 @@ from .bayesian_selector import FullStepSelector
 from .inference_admission import measured_candidates
 
 
-def offer(control, width, moves, depth, history, previous, remaining):
+def offer(control, width, moves, depth, history, previous, remaining, *, trial_limit=None):
     """Price a matched one-call vs two-call comparison.
 
     The first hardware scale is not a permanent cap. Repeat the previous
@@ -60,25 +60,34 @@ def offer(control, width, moves, depth, history, previous, remaining):
     # batches will be run. Reserve a fresh admission if the new shape fails.
     # Compilation is already sunk and the selected executable does not change.
     price = sweep * target / p + admission
-    # The observed interval separation estimates the magnitude, not the
-    # direction at a new scale. Use reciprocal changes in log service. Charge
-    # no saving for overlap, regression, or an unresolved timing interval.
-    ratio = max(1., split['low'] / single['high'], single['low'] / split['high'])
-    scale = (target - p) / p
+    # Estimate the cost of one additional dispatch from *equal work*.
+    # An interval gap in seconds per global parent must be converted back
+    # to the measured cohort. A partial last batch can eliminate a whole
+    # dispatch. Its cost cannot be inferred from its fill fraction.
+    gap = max(0., split['low'] - single['high'], single['low'] - split['high'])
+    dispatch = gap * p * world
+    current_jobs = (local + p - 1) // p
+    proposed_jobs = (local + target - 1) // target
+    avoided = current_jobs - proposed_jobs
+    # This is a local service model, not an occupancy or speed guarantee.
+    # Credit only work unavailable at the already observed scale. Discount
+    # the gap if an available plan already beats the one-call reference.
     weights = selector.weights
-    saved = 0.
-    for probability, response in zip(weights, (-1, 0, 1)):
-        forecast = single['high'] * ratio ** (response * scale)
-        delta = max(0., incumbent['low'] - forecast) * width
-        saved += probability * min(delta, step)
+    gap_to_incumbent = max(0., single['high'] - incumbent['low']) * width
+    exposed = min(step, incumbent['low'] * width)
+    saved = math.fsum(prob * min(exposed, max(0., response * avoided * dispatch - gap_to_incumbent))
+                      for prob, response in zip(weights, (-1, 0, 1)))
     gross = selector.expected * saved
     out.update(estimated_trial_seconds=price, expected_saving_per_step=saved,
                expected_net_seconds=gross-price, direction_weights=weights,
-               measured_launch_ratio=ratio, prior_step_seconds=step)
+               measured_dispatch_gap_seconds=dispatch, avoided_dispatches=avoided,
+               prior_step_seconds=step)
     if gross <= price:
         return dict(out, reason='cost_exceeds_expected_saving')
     # A positive estimate is not permission to consume the baseline's time.
     allowance = min(remaining - admission, gross - admission)
+    if trial_limit is not None:
+        allowance = min(allowance, trial_limit)
     if allowance < price - admission:
         return dict(out, reason='insufficient_time_for_trial_and_admission')
     return dict(out, reason='offer', trial_seconds=allowance)
@@ -124,7 +133,7 @@ def keys_agree(directory, devices, batches, moves, period, counts):
     return True
 
 
-def explore(control, *, width, moves, depth, work_for, probe, deadline):
+def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_limit=None):
     """Advance the observation scale only after evidence from an executed plan.
 
     The initial call is also the fallback. Cached comparisons can be followed
@@ -138,7 +147,7 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline):
     while True:
         work = work_for(current)
         decision = offer(current, width, moves, depth, work.read(), work.observed_cost(),
-                         deadline-time.monotonic())
+                         deadline-time.monotonic(), trial_limit=trial_limit)
         trace.append(decision)
         if decision['reason'] != 'offer':
             break
@@ -157,8 +166,10 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline):
         finally:
             decision['elapsed_seconds'] = time.monotonic()-started
         decision['cache_hit'] = measured.get('cache_hit', False)
-        if not valid_comparison(measured, pair):
-            decision['result'] = measured.get('comparison_status', 'unverified')
+        if (measured.get('signature', {}).get('requested_beam_width') != width
+                or not valid_comparison(measured, pair)):
+            state = measured.get('comparison_status')
+            decision['result'] = state if state and state != 'keys_equal' else 'unverified'
             break
         if measured.get('parent_batch') != pair[1]:
             decision['result'] = 'retained_reference'
