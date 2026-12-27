@@ -99,15 +99,18 @@ def test_resolved_width_is_an_exact_cache_key_for_the_next_integer_call(tmp_path
     monkeypatch.setattr(autotune,'free_memory_snapshot',lambda s: None)
     monkeypatch.setattr(autotune,'coarse_batches',lambda cap:[cap])
     monkeypatch.setattr(shared_profiles,'lookup',lambda *a: None)
+    graph=SimpleNamespace(start=(0,1),generators=[[1,0]],move_count=1)
+    model=SimpleNamespace(backend='mlp',weights_dir=tmp_path,manifest={'output_dim':1})
+    domain=autotune.probe_domain(graph,model,runtime,opts,[0,1])
     source=dict(signature,requested_beam_width=16384,max_batch=8192,probe_capacity=8192,
+        inference_domain=domain,
         probe_parents=8192,capacity_bootstrap_only=False,
         states_sha256=autotune.hashlib.sha256(b'[[0,1]]').hexdigest())
     live=dict(signature=source,records=cohort(8192,0,.6),parent_batch=8192,
         reserve_bytes=512<<20,phase='inference_verified',coarse_candidates=[8192],
         measured_candidates=[8192],capacity_limited_search=False,rejected={},
         shared_proposal=False,cache_hit=False,calibration_wall_seconds=2.,probe_process_starts=2)
-    args=(SimpleNamespace(generators=[[1,0]]),SimpleNamespace(backend='mlp',weights_dir=tmp_path),
-          runtime,opts,[0,1],240001)
+    args=(graph,model,runtime,opts,[0,1],240001)
     first=autotune.tune_inference(*args,tmp_path,{},live_probe=live)
     # No live source is available on the second call. A miss would start a
     # helper process and incorrectly charge the second user for the sweep.

@@ -524,6 +524,21 @@ starting scale, not a proof of occupancy or peak throughput. A positive integer
 sets an explicit parent limit. The action, bank indices, state stride, native
 epilogue and available work still constrain the batch. The runtime verifies
 each selected allocation on every rank.
+For an ensemble the adapter reads each verified member shape. One scalar
+head is enough to require the expanded rows. A forward budget of D steps
+uses the parent bound at D−1 for this observation. The final publication
+can still contain K states at D.
+
+In ordinary Python search the first scale can grow on a later call. A
+completed search must supply both exposed work and observed cost. The
+proposed comparison uses the same real parent count for both batches on
+every selected rank. It checks integer keys on the sampled states for the
+root, full batches and both possible final rank remainders. Failure to
+match, uncertain timing or insufficient space for the original width and
+concurrency retains the previous sweep. This finite check cannot establish
+numerical equivalence on all reachable inputs. An explicit batch limit
+disables this extension.
+
 The cache includes the observation domain and the exact requested frontier. During sizing,
 the same call may bind a complete live sweep to the resolved width when the
 inputs, active devices, probe shape, parent count and candidate sequence agree.

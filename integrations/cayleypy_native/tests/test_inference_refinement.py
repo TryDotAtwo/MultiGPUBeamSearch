@@ -62,7 +62,7 @@ def test_real_tuning_control_selects_refined_batch_with_all_rank_evidence(tmp_pa
         'calibration_binary_name':helper.name,'calibration_binary_sha256':module.file_sha256(helper)})
     graph=SimpleNamespace(start=(0,1),generators=((1,0),(0,1)),move_count=2)
     model=SimpleNamespace(backend='ensemble',weights_dir=tmp_path,manifest={
-        'ensemble':{'models':[{'weights_dir':'member-0','coefficient':1}]}})
+        'ensemble_output_dims':[2], 'ensemble':{'models':[{'weights_dir':'member-0','coefficient':1}]}})
     options=SimpleNamespace(cache_dir=tmp_path/'cache',calibration_max_batch=1024,calibration_seconds=120)
     monkeypatch.setattr(module,'verify_prepared_model',lambda *args:None)
     monkeypatch.setattr(module,'calibration_signature',lambda *args:{'world_size':2,'schema':7,

@@ -1,3 +1,9 @@
+## 2026-12-27 - Price inference expansion and preserve parent geometry
+
+- Bound the largest expanded input separately from the last publication. The [adapter checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52132022534) covered a one-step explicit request and a larger last layer.
+- Add a paired optional probe to ordinary Python search. Prior completed work, observed overhead, the measured launch contrast and both time budgets determine whether to start. Compare the actual integer keys for the available parent sample at the root, full batches and balanced final tails. The [first checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52132695492) covered changed keys and capacity fallback.
+- Preserve the validated output dimension of each ensemble member without changing its on-disk manifest. Count the two simultaneous candidate arrays with move fanout. Recheck a cached timing win before admission. [Six cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52134231339) exercised the mixed ensemble through a private copy and the revised pricing. [Fourteen adapter cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52134619496) exercised the current domain and request signatures.
+
 ## 2026-12-27 - Separate representable inference batches from first measured work
 
 - [Limits in active code](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52129393876) and [kernel addressing](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52129636945) distinguish parent count, expanded model rows and score candidates. Remove the 8,192 default parent limit and 65,536 rejection in the Python and Rust inference paths. Keep unrelated routing and model representation constraints. Charge the real common workload even at small explicit limits.

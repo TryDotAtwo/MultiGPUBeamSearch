@@ -30,8 +30,8 @@ def test_thin_adapter_passes_validated_model_and_options_to_one_rust_call(monkey
     helper=tmp_path/'stream1_native_mlp_benchmark';helper.write_bytes(b'helper')
     weights=tmp_path/'weights';weights.mkdir();(weights/'manifest.json').write_text('{}')
     (weights/'blob.fp16').write_bytes(b'weights')
-    contract=SimpleNamespace(center=(0,1),generators=((1,0),),graph_hash='a'*64)
-    model=SimpleNamespace(weights_dir=weights,backend='mlp',manifest={},artifact_hash='b'*64,
+    contract=SimpleNamespace(start=(0,1),center=(0,1),move_count=1,generators=((1,0),),graph_hash='a'*64)
+    model=SimpleNamespace(weights_dir=weights,backend='mlp',manifest={'output_dim':1},artifact_hash='b'*64,
         artifact_files=('manifest.json','blob.fp16'))
     runtime=SimpleNamespace(runner=tmp_path/'runner',build_metadata=dict(calibration_binary_name=helper.name,
         calibration_binary_sha256=hashlib.sha256(b'helper').hexdigest(),calibration_protocol='oneshot'))

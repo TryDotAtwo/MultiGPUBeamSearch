@@ -44,8 +44,8 @@ def test_parent_fanout_and_real_integer_bounds(tmp_path):
     assert select(MAX_PROBE_BATCH)['probe_cap'] == ((1 << 32) - 256) // (3 * (1 << 16))
     model.manifest['normalization'] = 'layernorm'
     assert 'hidden_epilogue' not in select()['bounds']
-    cohort[0] = device(8, 1024, memory=10_000 * (16 + 64))
-    assert select()['probe_cap'] == 10_000
+    cohort[0] = device(8, 1024, memory=10_000 * (16 + 2 * 32 * graph.move_count))
+    assert select()['probe_cap'] == select(131073)['probe_cap'] == 10_000
     with pytest.raises(ValueError):
         NativeOptions(calibration_max_batch=MAX_PROBE_BATCH + 1)
 
@@ -91,3 +91,22 @@ def test_same_domain_drives_python_workers_and_rust_job(tmp_path, monkeypatch):
     rebound = autotune.tune_inference(*args, width * 3, resolved, {}, live_probe=first)
     assert rebound['probe_process_starts'] == 0 and len(calls) == before
     assert rebound['signature']['requested_beam_width'] == width * 3
+
+
+def test_publication_ceiling_is_not_the_last_expanded_frontier(tmp_path):
+    from multigpubeamsearch.inference_domain import expansion_domain
+    from multigpubeamsearch.permutation_frontier import layer_domain
+    graph, model, runner = inputs(tmp_path, moves=2)
+    start = tuple(range(13))
+    graph.start = start
+    graph.generators = (start[1:] + start[:1], start[-1:] + start[:-1])
+    cohort = [device(8, 1024), device(16, 1024)]
+    domain = probe_domain(graph, model, runner, NativeOptions(), (0, 1), hardware=cohort)
+    # At d=4 the five distinct products would occupy ranks of size 3 and 2.
+    # Only d=3 supplies parents, with four products and a maximum quota of 2.
+    published = layer_domain(graph, ceiling=1000, depth=4)
+    assert published['upper_bound'] == 5
+    explicit = expansion_domain(domain, graph, 2, 4)
+    automatic = expansion_domain(domain, graph, 2, 4, published=published)
+    assert automatic == explicit and automatic['probe_cap'] == 2
+    assert expansion_domain(domain, graph, 2, 1)['probe_cap'] == 1

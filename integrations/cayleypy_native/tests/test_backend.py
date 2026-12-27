@@ -575,6 +575,7 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
     model.backend = model_backend
     if model_backend == 'ensemble':
         model.manifest['ensemble'] = {'models': [{'weights_dir': 'member'}]}
+        model.manifest['ensemble_output_dims'] = [1]
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: (7, 5))
     nccl_dir = tmp_path / "test-only-nccl"
     nccl_dir.mkdir()
@@ -608,10 +609,13 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
     monkeypatch.setattr(backend, "verify_prepared_model", lambda *args: None)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     if discover:
+        monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda d: SimpleNamespace(
+            multi_processor_count=10, max_threads_per_multi_processor=1536, total_memory=1 << 30))
         from multigpubeamsearch import autotune,maximum_beam,inference_admission,pipeline_autotune
         measured=[]
-        def inference(contract,model,runtime,options,devices,width,*args):
-            return dict(parent_batch=256,reserve_bytes=100,phase='inference_verified',
+        def inference(contract,model,runtime,options,devices,width,*args,domain):
+            assert width == 1000 and domain['probe_cap'] == 1
+            return dict(parent_batch=1,reserve_bytes=100,phase='inference_verified',
                 estimate={'median':.0001},signature={'requested_beam_width':width})
         monkeypatch.setattr(autotune,'tune_inference',inference)
         monkeypatch.setattr(maximum_beam,'capacity_seed',lambda x:dict(x))
@@ -630,7 +634,7 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
             if width==1000:assert 'BEAM_SHARD_COUNT' not in env
             return dict(phase='pipeline_measured',pipeline_verified=True,
                 measurement_scope='full_requested_frontier',
-                environment={'BEAM_B_MICRO':'256','BEAM_ENSEMBLE_INFERENCE_MICRO':'256'})
+                environment={'BEAM_B_MICRO':'1','BEAM_ENSEMBLE_INFERENCE_MICRO':'1'})
         monkeypatch.setattr(pipeline_autotune,'tune_downstream',downstream)
     options = NativeOptions(cache_dir=tmp_path, touch_bfs_radius=12, touch_bfs_max_entries=12345,
         autotune=discover,calibration_discover_capacity=discover,calibration_full_frontier=discover,

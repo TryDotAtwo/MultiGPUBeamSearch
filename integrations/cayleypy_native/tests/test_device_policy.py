@@ -85,7 +85,8 @@ def test_rust_frontier_request_starts_with_full_per_rank_batch_domain(tmp_path, 
     start=tuple(range(10))
     contract=SimpleNamespace(move_count=2, start=start,
         generators=(start[1:] + start[:1], (1,0) + start[2:]))
-    model=SimpleNamespace(backend='ensemble',manifest={'ensemble': {'models': []}})
+    model=SimpleNamespace(backend='ensemble',manifest={
+        'ensemble_output_dims':[2], 'ensemble':{'models':[{'weights_dir':'member'}]}})
     for width in ('max', 123):
         rust_control.calibrate_frontier(contract, model,
             runtime, options, (1, 0), width, tmp_path, {}, tmp_path / 'runner')

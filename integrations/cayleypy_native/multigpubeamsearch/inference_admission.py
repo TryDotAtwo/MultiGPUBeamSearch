@@ -90,25 +90,33 @@ def measured_candidates(calibration):
     return candidates
 
 
-def select_admitted(calibration, admit):
+def select_admitted(calibration, admit, *, challenger=None):
     """A rejection changes the measured batch, never the requested beam."""
     attempts=[]
-    for candidate in measured_candidates(calibration):
+    proposals=[]
+    preferred = calibration
+    if challenger is not None:
+        preferred = challenger
+        proposals.extend((challenger, dict(c, extended_trial=True))
+                         for c in measured_candidates(challenger)
+                         if c['parent_batch'] == challenger['parent_batch'])
+    proposals.extend((calibration,c) for c in measured_candidates(calibration))
+    for evidence,candidate in proposals:
         try:
             plans=admit(candidate)
         except CapacityRejected as error:
             attempts.append(dict(candidate,admitted=False,reason=str(error)))
             continue
         attempts.append(dict(candidate,admitted=True))
-        result=dict(calibration,**candidate,
-            inference_admission=dict(unconstrained_batch=calibration["parent_batch"],
-                unconstrained_estimate=calibration["estimate"],attempts=attempts))
+        result=dict(evidence,**candidate,
+            inference_admission=dict(unconstrained_batch=preferred["parent_batch"],
+                unconstrained_estimate=preferred["estimate"],attempts=attempts))
         return result,plans
     raise NativeBackendError("no measured inference batch admits the requested frontier")
 
 
 def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environment,runner,calibration,
-                    *, retain_session=False, deadline=None):
+                    *, retain_session=False, deadline=None, challenger=None):
     """Fresh native memory snapshots use each batch's own calibrated reserve."""
     from .plan_session import NativePlanSession
     from .models import verify_prepared_model
@@ -133,6 +141,10 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         try:
             plans=session.admit(beam,{"BEAM_B_MICRO":env["BEAM_B_MICRO"],
                 "BEAM_ENSEMBLE_INFERENCE_MICRO":env["BEAM_ENSEMBLE_INFERENCE_MICRO"]})
+            if candidate.get('extended_trial'):
+                from .maximum_beam import parallel_plan
+                if not parallel_plan(plans):
+                    raise CapacityRejected('extended inference reduces ordinary parallelism')
         except BaseException:
             session.close()
             raise
@@ -153,7 +165,7 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         candidate["shared_receive_admitted"]=True
         return plans
     try:
-        chosen,plans=select_admitted(calibration,admit)
+        chosen,plans=select_admitted(calibration,admit,challenger=challenger)
         verify_prepared_model(model,contract)
         chosen["inference_admission"]["requested_beam"]=beam
         chosen["inference_admission"]["plans"]=plans

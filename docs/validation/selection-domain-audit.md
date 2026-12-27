@@ -85,6 +85,15 @@ without a horizon receives the time-independent bound through
 [the adapter](../../integrations/cayleypy_native/multigpubeamsearch/rust_control.py)
 when the start is available.
 
+The last publication can be larger than any layer read by inference. The
+[expansion domain](../../integrations/cayleypy_native/multigpubeamsearch/inference_domain.py)
+bounds the latter at depth D−1. For a publication with N states, differences
+of consecutive ceil(rN/W) give at most ceil(N/W) parents per rank. An
+explicit user width stays intact. The observation also needs a simultaneous
+pair of Stream 3 partition arrays with one 32-byte entry per candidate
+and the state storage. The scalar scoring factor comes from each validated
+member, even when the ensemble result has one column per move.
+
 ## Work from one GPU instruction to a full layer
 
 | Scale | Constraint or observation | Effect on selection |
@@ -159,6 +168,31 @@ allows proportional response, hidden service and reversed response.
 Jeffreys half-counts are per response class. The choice of classes still
 models uncertainty imperfectly. It cannot certify arbitrary phase changes
 or extrapolate GPU speed to another host.
+
+### Crossing the initial inference scale
+
+Ordinary Python searches can price a [paired measurement](../../integrations/cayleypy_native/multigpubeamsearch/inference_extension.py)
+after observing a terminal call. A first observation of P parents per
+rank gives a one-call versus two-call timing gap for the same work, if
+both cohorts exist and their intervals separate. The proposed workload
+is at most 2P, the next whole group, bounded by the maximum real quota and
+the legal domain. The local model multiplies the observed interval gap
+in seconds per dispatch by the reduction in dispatch count at that quota.
+It subtracts any service already saved by the incumbent, caps exposed
+time at the observed step and the incumbent service, and prices aligned,
+hidden and reversed responses with the categorical reference prior above.
+This is a cost model. A different shape may change memory traffic, device
+utilization and overlap. The data do not establish linear scaling.
+
+The price includes the previous cold sweep scaled by the workload ratio
+and observed admission cost. The implementation uses the existing binary.
+It cannot charge saved time at the maximum depth as though it had occurred.
+Both the inference allowance and remaining pipeline deadline apply. After
+a probe the actual time is recorded, including comparison, outside the
+native event interval. Promotion requires a separated inference improvement,
+same integer score keys for each tested rank, shape and tail, and admission
+at the same K with ordinary concurrency. A faster isolated inference pass
+can still lose on a complete step. The first call has no prior duration.
 
 ## Measurements and decisions
 
