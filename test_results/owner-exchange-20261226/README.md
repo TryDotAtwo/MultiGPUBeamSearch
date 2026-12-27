@@ -52,6 +52,34 @@ cover the native computation, profile selection, comparisons and recovery.
   Cube555 measured and applied the rank-local projections. The runs
   compare throughput only.
 
+## End-to-end and calibration measurements
+
+All rows identify the GitHub Actions run and the source revision. Each run used
+two RTX 3060 devices on one host. Timings are in seconds unless a field names
+another unit. A full depth uses the slowest rank. Use each per-call field once.
+Changing the instance, inference path or geometry can change the outcome.
+
+| Table | Unit and scope |
+| --- | --- |
+| `reference` | One trained Cube555 call. A seed run supplied the evidence for the paired reuse and repeat calls. The reference time on a reuse row describes the previous observation. |
+| `kernels` | One full LRX layer per implementation. The packed projection and the parent hash change can be separated. |
+| `categorical` | One full Cube555 layer per input implementation. The proposed path scatters directly into the final input dtype. |
+| `merge` | One full LRX layer per bank reduction path. Finalize times are in milliseconds. This candidate remains experimental. |
+| `cls` | One rank and input size. A changed integer key rejects the proposed transformer simplification for exact use. |
+| `boundary` | One regular search followed by a diagnostic half-width comparison. The half-width measurement was unavailable during selection. |
+| `ordinary` | One full layer in the earlier unpaired width run. The wall time includes its own calibration. |
+| `staging` | One of seven full LRX layers on each side of the same-width comparison. Keep all seven for this median. The single-slot control reused the measured inference profile. |
+| `lifetime` | One complete calibration of the same native MLP at twelve sizes per rank. Matching keys count the entire pair once. |
+
+For `kernels`, `categorical` and `merge`, use the rows with `warmed=true` to
+reconstruct medians. Ordered-state comparisons and short path replay use
+separate validation inputs whose widths are reported separately from timing.
+In [run 52121731191](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52121731191)
+the two searches and native calibration comparison completed before a later
+eager diagnostic attempted to use an exported binary directory as a CMake
+build tree. Both tables retain the failed workflow status. Neither measures
+the eager backend. Neither search solved the reversed permutation in 36 moves.
+
 ## Published measurements
 
 The [public dataset](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results) includes the original configurations

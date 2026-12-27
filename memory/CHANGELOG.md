@@ -1,3 +1,7 @@
+## 2026-12-27 - Publish comparable observations with their failure boundaries
+
+- Added nine public tables for the trained call, CUDA alternatives, short decision studies, same-width staging and native calibration lifetime. The publisher uses a closed file list. The tables and notes distinguish separate inputs, diagnostic controls and the failed additional build in run 52121731191.
+
 ## 2026-12-27 - Count possible products and real parent transactions before sizing
 
 - An exact-depth layer contains at most one state per permutation product of the original start. Remove idle steps and inverse pairs for counting only. Preserve parity without an idle move. For a commuting set, multiplicities give another upper bound. These bounds precede the relative-action order test. Keep all original operations, path IDs, scores, user widths and device-side deduplication intact. Try a tighter graph ceiling directly before falling back to ordinary bisection.
