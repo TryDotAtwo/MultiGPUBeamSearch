@@ -8,14 +8,33 @@ from .beam_capacity import CapacityRejected
 from .plan_session import NativePlanSession
 
 
-def capacity_seed(calibration):
-    """Reserve the fastest verified inference cohort before sizing the frontier."""
+def _capacity_control(calibration, previous=None):
+    """Use the calibrated choice at every sizing boundary.
+
+    A lower median alone cannot override an overlapping timing interval.
+    Only fixed-width admission can fall back after a native rejection.
+    """
     from .inference_admission import measured_candidates
-    candidates=measured_candidates(calibration)
-    if not candidates:raise CapacityRejected('no verified inference batch for maximum frontier')
-    seed=min(candidates,key=lambda row:row['estimate']['median'])
-    return dict(calibration,**seed,capacity_bootstrap=dict(
-        objective='fastest verified inference first; frontier uses remaining memory',
+
+    batch = calibration['parent_batch']
+    protected = batch if previous is None else previous['parent_batch']
+    if 'GPU telemetry' in calibration.get('rejected', {}).get(str(protected), ''):
+        raise RuntimeError('cannot confirm inference winner: selected batch '
+                           'has missing, incomplete or throttled GPU telemetry')
+    if previous is not None and 'records' not in calibration:
+        # The standalone refinement callback can supply a bound summary.
+        return calibration
+    rows = [row for row in calibration['records'] if row['batch'] == batch]
+    verified = measured_candidates(dict(calibration, records=rows))
+    if type(batch) is not int or not verified:
+        raise CapacityRejected('selected inference batch lacks a verified cohort')
+    return dict(calibration, **verified[0])
+
+
+def capacity_seed(calibration):
+    """Reserve the selected inference cohort before sizing the frontier."""
+    return dict(_capacity_control(calibration), capacity_bootstrap=dict(
+        objective='reserve the verified calibration choice before sizing the frontier',
         unconstrained_batch=calibration['parent_batch']))
 
 
@@ -34,19 +53,16 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
         if type(beam) is not int or beam<=0 or state in visited:
             raise RuntimeError('maximum inference/admission did not converge to a positive stable width')
         visited.add(state)
-        calibration=tune(beam,round_index)
-        if calibration.get('signature',{}).get('requested_beam_width')!=beam:
+        measured=tune(beam,round_index)
+        requested=measured.get('signature',{}).get('requested_beam_width')
+        if type(requested) is not int or requested!=beam:
             raise ValueError('maximum inference receipt is not bound to the exact frontier')
-        rejection=calibration.get('rejected',{}).get(str(previous['parent_batch']), '')
-        if 'GPU telemetry' in rejection:
-            raise RuntimeError('cannot confirm inference winner: previous fastest batch '
-                'has missing, incomplete or throttled GPU telemetry; maximum frontier '
-                'must not expand by treating that cohort as a slower batch')
+        calibration=_capacity_control(measured,previous)
         changed=any(calibration[key]!=previous[key] for key in ('parent_batch','reserve_bytes'))
         if changed:capacity=discover(calibration,round_index)
         history.append(dict(beam=beam,parent_batch=calibration['parent_batch'],
                             reserve_bytes=calibration['reserve_bytes'],readmitted=changed))
-        if capacity['effective_beam']==beam:
+        if type(capacity['effective_beam']) is int and capacity['effective_beam']==beam:
             capacity['inference_refinement']=history
             return capacity,calibration
         previous=calibration

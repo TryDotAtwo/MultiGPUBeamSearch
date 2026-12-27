@@ -66,16 +66,32 @@ pub fn with_candidate(data: &Value, candidate: &Candidate) -> Value {
     result["estimate"] = json!(candidate.estimate);
     result
 }
+/// Size from the same control that ordinary inference calibration selected.
+/// A lower median can overlap the control's observed range. Do not rerank
+/// alternatives here, or silently drop a winner with missing telemetry.
+pub(crate) fn capacity_control(
+    data: &Value,
+    max_batch: u64,
+    previous: Option<&Value>,
+) -> Result<Value> {
+    let protected = previous.unwrap_or(data)["parent_batch"].to_string();
+    if data["rejected"][&protected]
+        .as_str()
+        .is_some_and(|s| s.contains("GPU telemetry"))
+    {
+        return Err(Error::Message(
+            "cannot confirm inference winner with missing or throttled GPU telemetry".into(),
+        ));
+    }
+    profile_cache::normalize(data, &data["signature"], max_batch)
+}
+
 pub fn capacity_seed(data: &Value, max_batch: u64) -> Result<Value> {
-    let candidate = measured_candidates(data, max_batch)?
-        .into_iter()
-        .min_by(|a, b| a.estimate.median.total_cmp(&b.estimate.median))
-        .ok_or_else(|| {
-            Error::CapacityRejected("no verified inference batch for maximum frontier".into())
-        })?;
-    let mut result = with_candidate(data, &candidate);
-    result["capacity_bootstrap"] = json!({"objective":"fastest verified inference first; frontier uses remaining memory",
-        "unconstrained_batch":data["parent_batch"]});
+    let mut result = capacity_control(data, max_batch, None)?;
+    result["capacity_bootstrap"] = json!({
+        "objective":"reserve the verified calibration choice before sizing the frontier",
+        "unconstrained_batch":data["parent_batch"]
+    });
     Ok(result)
 }
 pub fn select_admitted(

@@ -98,6 +98,27 @@ The first [published snapshot](https://huggingface.co/datasets/TryDotAtwo/MultiG
 The [publishing job](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51983281598) read back all ten uploaded files anonymously and compared their bytes.
 See the [source reports](https://github.com/TryDotAtwo/MultiGPUBeamSearch/tree/b7f1d4df3251849543a6922906c017dbea2cbfab/test_results/owner-exchange-20261226) for the associated JSON summaries.
 
+## Automatic inference scale
+
+- [Two RTX 3060 searches](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52135492038)
+  produced `envelope.jsonl`. Each row represents one full depth.
+  Rank durations are paired. The maximum is the elapsed depth time.
+  Sum peer bytes across depths, never across ranks a second time.
+  Wall time, calibration, memory peaks and shared preparation repeat on
+  every depth. Count shared preparation once for the entire pair.
+- The [placement logs](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52141184575)
+  supply `moved` on rank zero. Subtract a 16-byte request and a 128-byte
+  response per moved state from summed `final_payload_tx`. Each remaining
+  64 bytes encodes one remote history record in this build. The derived
+  `history_bytes` is included in the final payload. Logical peer bytes
+  exclude local copies and wire overhead.
+- `envelope_timings.jsonl` contains arrays of slowest-rank inference
+  samples for each tested batch. The separate matched probe compares equal
+  parent counts. Its key agreement applies only to the reported cohort.
+  Count its time and key count once across both arms.
+- Width discovery, cache state and run order also differed. See the
+  [audit](../../docs/validation/selection-domain-audit.md) for timing boundaries.
+
 ## Remote publication
 
 The account owner can run [one-time setup](../../tools/bootstrap_beam_publisher.py)

@@ -1,5 +1,8 @@
 // Actual native Stream1 timing, with an independent LibTorch FP16/BF16 oracle.
 #include "stream1_weight_io.hpp"
+#include "../cuda/stream1_capture.hpp"
+#include <exception>
+#include <iostream>
 #include "stream1_mlp_libtorch_backend.hpp"
 #include "../third_party/nlohmann/json.hpp"
 #include <c10/cuda/CUDAGuard.h>
@@ -8,7 +11,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include "stream1_mlp_probe_session.hpp"
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     const bool session=argc==6 && std::string(argv[5])=="--session";
     if(argc!=5 && !session)throw std::runtime_error("usage: native-mlp-benchmark input-dir batch parents device [--session]");
     const unsigned capacity=std::stoul(argv[2]),parents=std::stoul(argv[3]);
@@ -133,10 +136,9 @@ int main(int argc, char** argv) {
         }
         cudaGraph_t graph;cudaGraphExec_t executable;
         BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
-        BEAM_CUDA_CHECK(cudaStreamBeginCapture(stream,cudaStreamCaptureModeGlobal));
+        beam::Stream1Capture capture(stream,cudaStreamCaptureModeGlobal);
         run(batch);
-        BEAM_CUDA_CHECK(cudaStreamEndCapture(stream,&graph));
-        BEAM_CUDA_CHECK(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0));
+        capture.instantiate(graph,executable);
         auto replay=[&](unsigned n){
             if(n!=current_count){count.fill_(n);current_count=n;}
             BEAM_CUDA_CHECK(cudaGraphLaunch(executable,stream));
@@ -167,4 +169,8 @@ int main(int argc, char** argv) {
     });
     beam::stream1_weights::free_weights(weights);
     BEAM_CUDA_CHECK(cudaStreamDestroy(stream));
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << "Stream1 native MLP probe failed: " << error.what() << '\n';
+    return 1;
 }

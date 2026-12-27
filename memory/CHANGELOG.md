@@ -1,3 +1,9 @@
+## 2026-12-27 - Preserve the admitted inference seed and separate search time from calibration
+
+- Python and Rust retain the selected incumbent during initial and repeated width discovery. [Nine Python and three Rust cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52139444752) cover the decision and per-rank memory metadata.
+- Record the [remote envelope](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52135492038) and [CPU replay](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52141184575). The depth sums differed by 0.031 s. A follow-up 28,672 probe had negative expected value. Attributed lease charges so far total $2.260, including $0.022 for the [refused connection](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52133609687). Both allocations were released.
+- Propagate CUTLASS errors and close interrupted Stream 1 captures. [Hosted NVCC and intercepted launches](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52139174184) covered FP16, BF16 and activation failures.
+
 ## 2026-12-27 - Use completed requests and measured timing support
 
 - Credit resident work after terminal validation. A warm call updates its actual root and depth cost without another admission charge. Rebind the folded input and share ensemble exposure only across equivalent forward partitions. [Nine adapter cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52138343398) and the [public CPU owner](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52138343399) passed, the latter with four skips.

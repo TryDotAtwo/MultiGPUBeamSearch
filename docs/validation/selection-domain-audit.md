@@ -252,6 +252,49 @@ its stage are retained in both tables. The different
 [older ordinary run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52013592528)
 provides context only. A different K and host cannot establish a speedup.
 
+### Automatic inference scale at the same width
+
+[One comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52135492038)
+on two RTX 3060s used the same release binary, reversed LRX on S120, a scalar
+native Hamming MLP, birth placement and one frontier arena. The first search
+requested automatic width. The second fixed the resulting K = 72,622,080 and
+restored the earlier 8,192 parent batch ceiling. Neither found a path within
+36 depths. Each reached seven full depths (29–35).
+
+| Per search | Automatic | Limited |
+|---|---:|---:|
+| Parents per submission | 14,336 | 8,192 |
+| Candidates per staging slot | 43,008 | 24,576 |
+| Slots admitted / required for measured grid | 1 / 1 | 1 / 2 |
+| Median full depth, s | 16.4864 | 16.9784 |
+| Sum of seven full depths, s | 167.9409 | 167.1308 |
+| Sum of all reported depth maxima, s | 204.0757 | 204.1064 |
+| Calibration, s | 6.530 | 47.946 |
+| Wall after shared preparation, s | 235.049 | 308.075 |
+| Maximum sampled rank memory, bytes | 12,137,922,560 | 12,089,688,064 |
+
+Shared preparation cost 242.125 s. The control lost a staging opportunity
+at fixed K. It cannot establish whether two slots at 8,192 would be slower.
+A roughly 70 s outlier affected both ranks in each arm at different depths.
+Search totals are effectively tied. The wall gap also contains setup,
+different controls and run order. A subsequent equal-cohort probe (2.459 s)
+agreed on all 233,484 keys at the tested sizes. The original probe omitted
+a remainder of the smaller partition.
+
+[Replaying the recorded measurements](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52141184575)
+retained both original decisions. Given only one finished request and seven
+full depths, the next identical call has an estimated 5.25 full depths and
+a ceiling of 19. The proposed 28,672 trial was priced at 7.354 s for 0.075 s
+of expected benefit. No such GPU trial was run. The estimate is conditional
+on the replayed model and this call history.
+
+The placement rows recorded 60,320 remote state publications and 254,164,286
+remote history records across these seven depths in each arm. With this ABI,
+16,266,514,304 of the automatic arm's 39,956,558,880 accounted peer bytes
+were history. Direct four-byte words would remove 38.17% of those bytes with
+identical routing. A time comparison must still account for overlap and the
+cost of indexing. See the [tables](../../test_results/owner-exchange-20261226/README.md).
+
 ### Other observed boundaries
 
 | Run and input | Paired observation | Conclusion |
