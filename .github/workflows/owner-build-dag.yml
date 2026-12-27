@@ -1,0 +1,19 @@
+name: Owner runner build DAG
+on:
+  push:
+    branches: [codex/owner-build-dag-20261227]
+permissions:
+  contents: read
+jobs:
+  build-pairs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check real CMake pairs, legacy commands and FMHA cache identity
+        working-directory: integrations/cayleypy_native
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pair-check"
+          "$RUNNER_TEMP/pair-check/bin/python" -m pip install pytest
+          "$RUNNER_TEMP/pair-check/bin/python" -m pytest -v -s tests/test_build_pairs.py
