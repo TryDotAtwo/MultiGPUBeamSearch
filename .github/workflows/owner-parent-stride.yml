@@ -1,0 +1,19 @@
+name: Parent stride at the inference boundary
+on:
+  push:
+    branches: [codex/owner-parent-stride-20261227]
+permissions:
+  contents: read
+jobs:
+  stride:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python device and host limits
+        env:
+          PYTHONPATH: integrations/cayleypy_native
+        run: python3 -m unittest discover -s integrations/cayleypy_native/tests -p test_inference_stride.py -v
+      - name: Rust standalone and adapter requests
+        run: cargo test --locked -p beam-runtime --test inference_job
