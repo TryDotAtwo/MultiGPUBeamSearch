@@ -184,3 +184,80 @@ def test_torch_dependent_runner_requires_pytorch_identity(tmp_path, monkeypatch,
         native.ensure_native_library(graph, model, replace(options, inference_backend='auto'),
                                      (86,), tmp_path, runner, metadata)
     assert not calls
+
+@pytest.mark.parametrize('reported', [2, None, 1, 2.0])
+def test_history_preparation_uses_the_launched_pair_once(tmp_path, monkeypatch, reported):
+    from multigpubeamsearch import NativeSession, models, rust_control
+    from multigpubeamsearch.backend import PreparedRuntime
+    from multigpubeamsearch.options import NativeOutcome
+    from multigpubeamsearch.rust_resident import compact_history_supported
+
+    native, graph, model, options, runner, metadata, calls, layout = fixture(tmp_path, monkeypatch)
+    if reported is not None:
+        layout['history_callback_abi'] = reported
+    expected = type(reported) is int and reported == 2
+    runtime = PreparedRuntime(runner, metadata, (86,))
+    graph.graph_hash = 'a' * 64
+    graph.center = tuple(range(graph.state_len))
+    graph.start = graph.center[1:] + graph.center[:1]
+    graph.generators = tuple(graph.center[i:] + graph.center[:i] for i in range(1, graph.move_count + 1))
+    model.artifact_hash = 'b' * 64
+    monkeypatch.setattr(models, 'verify_prepared_model', lambda *args: None)
+    monkeypatch.setattr(rust_control, 'worker_executable', native.worker_executable)
+    probes, launches = [], []
+    inspect = native.subprocess.run
+
+    def probe(command, **kwargs):
+        assert kwargs['env']['BEAM_QUERY_COMPACT_HISTORY'] == '1'
+        probes.append(kwargs['env']['BEAM_NATIVE_LIBRARY'])
+        return inspect(command, **kwargs)
+    monkeypatch.setattr(native.subprocess, 'run', probe)
+
+    class Owner:
+        pids = [100, 101]
+
+        def run(self, identity, launch, *args):
+            identity, launch = json.loads(identity), json.loads(launch)
+            env = launch['environment']
+            assert 'BEAM_QUERY_COMPACT_HISTORY' not in env
+            assert env['BEAM_NATIVE_LIBRARY'] == probes[0]
+            assert launch['command'][0] == str(native.worker_executable())
+            assert env['BEAM_COMPACT_HISTORY'] == str(int(expected))
+            assert identity['options']['BEAM_COMPACT_HISTORY'] == env['BEAM_COMPACT_HISTORY']
+            launches.append(identity['beam_width'])
+            return json.dumps(dict(path=None, effective_beam_width=identity['beam_width'],
+                elapsed_seconds=0, metadata=dict(native_seconds=0, terminal_records=2,
+                    persistent_session=dict(reused=False, request_count=1))))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(rust_control, 'extension', lambda: SimpleNamespace(
+        SearchSession=Owner, SEARCH_TERMINAL_RESULT_VERSION=1))
+    assert compact_history_supported(runtime, options) is False
+    assert not calls
+    with NativeSession(engine='rust') as session:
+        def execute(contract, model, options, beam, depth, run_dir, devices, *, runtime):
+            supported = compact_history_supported(runtime, options, contract=contract, model=model,
+                                                  run_dir=run_dir)
+            assert supported is expected
+            assert len(probes) == 1 and len(calls) == 2
+            if beam == 128:
+                Path(probes[0]).write_bytes(b'changed after planning')
+            session.launch([str(runner), '0', str(depth), str(beam)], contract=contract,
+                           run_dir=run_dir, env={'BEAM_COMPACT_HISTORY': str(int(supported))},
+                           world=len(devices), timeout=5, runtime=runtime)
+            return NativeOutcome(None, 0, beam, run_dir, dict(terminal_records=2, profile={}))
+
+        def run(beam):
+            session.run(execute, graph, model, options, beam, 4, tmp_path / str(beam),
+                        (0, 1), runtime=runtime)
+
+        run(32)
+        run(64)  # New preparation, same two verified images.
+        with pytest.raises(NativeBackendError, match='changed after resident history planning'):
+            run(128)
+    assert launches == [32, 64] and len(probes) == 1 and len(calls) == 2
+    # Optional diagnostics must not alter the v1 layout on disk.
+    receipt = json.loads((runner.parent / 'native-library-build.json').read_text())
+    assert 'history_callback_abi' not in receipt['layout']

@@ -19,6 +19,73 @@ TERMINAL_FIELDS = (
 )
 
 
+def _terminal_extension():
+    from .rust_control import extension
+    module = extension()
+    if (not hasattr(module, 'SearchSession')
+            or getattr(module, 'SEARCH_TERMINAL_RESULT_VERSION', None) != 1):
+        raise NativeUnavailable('the matching Rust runtime lacks terminal-result v1; rebuild the PyO3 module')
+    return module
+
+
+def compact_history_supported(runtime, options, *, contract=None, model=None, run_dir=None):
+    """Prepare the actual resident image before memory planning, once per launch.
+
+    A worker-only capability is insufficient. Its native ABI query resolves both
+    registration symbols in the library the rank processes will load.
+    """
+    from .native_library import ensure_native_library
+    from .persistent import current_session
+
+    if (runtime is None or options is None or contract is None or model is None or run_dir is None
+            or getattr(options, 'runner_path', None) is not None
+            or not getattr(runtime, 'runner', None) or not getattr(runtime, 'architectures', None)
+            or not getattr(runtime, 'build_metadata', None)):
+        return False
+    session = current_session()
+    pending = getattr(session, '_pending', None)
+    if not isinstance(pending, dict) or getattr(session, '_engine', None) != 'rust':
+        return False
+    prepared = pending.get('native_history_image')
+    if prepared is None:
+        # Do not build a library for an extension unable to consume the result.
+        _terminal_extension()
+        previous = getattr(getattr(session, '_workers', None), '_native_inspection', None)
+        reuse = {} if previous is None else {'_previous_inspection': previous}
+        library, receipt = ensure_native_library(
+            contract, model, options, runtime.architectures, run_dir, runtime.runner,
+            runtime.build_metadata, **reuse)
+        prepared = runtime, Path(run_dir).resolve(), library, receipt
+        pending['native_history_image'] = prepared
+    previous_runtime, directory, _, receipt = prepared
+    if previous_runtime is not runtime or directory != Path(run_dir).resolve():
+        raise NativeBackendError('resident history preparation changed within one search')
+    abi = receipt.get('history_callback_abi')
+    return type(abi) is int and abi == 2
+
+
+def _launch_library(contract, model, options, runtime, run_dir, worker):
+    from .build import file_sha256
+    from .native_library import ensure_native_library
+    from .persistent import current_session
+
+    pending = getattr(current_session(), '_pending', None)
+    prepared = pending.get('native_history_image') if isinstance(pending, dict) else None
+    if prepared is None:
+        return ensure_native_library(contract, model, options, runtime.architectures,
+                                     run_dir, runtime.runner, runtime.build_metadata)
+    previous_runtime, directory, library, receipt = prepared
+    spec = receipt['specification']
+    # Calibration may take minutes. Rebind the actual executable bytes before
+    # launching. A changed pair cannot silently use the earlier memory plan.
+    if (previous_runtime is not runtime or directory != Path(run_dir).resolve()
+            or runtime.build_metadata.get('binary_sha256') != spec['runner_sha256']
+            or not library.is_file() or file_sha256(library) != receipt['library_sha256']
+            or not worker.is_file() or file_sha256(worker) != spec['worker_sha256']):
+        raise NativeBackendError('native image changed after resident history planning')
+    return library, receipt
+
+
 class RustResidentWorkers:
     """Submit whole searches; CUDA and the rank group live outside Python."""
 
@@ -40,23 +107,19 @@ class RustResidentWorkers:
                   runtime, run_dir, env, world, session_identity=None):
         if runtime is None or len(command) != 4 or world != len(devices):
             raise NativeBackendError("Rust resident launch has incomplete prepared inputs")
-        from .native_library import ensure_native_library
         from .options import _CUDA_FLAGS
-        from .rust_control import build_session_identity, extension, options_descriptor, worker_executable
+        from .rust_control import build_session_identity, options_descriptor, worker_executable
 
-        module = extension()
-        if (not hasattr(module, 'SearchSession')
-                or getattr(module, 'SEARCH_TERMINAL_RESULT_VERSION', None) != 1):
-            raise NativeUnavailable('the matching Rust runtime lacks terminal-result v1; rebuild the PyO3 module')
-        library, receipt = ensure_native_library(contract, model, options, runtime.architectures,
-            run_dir, runtime.runner, runtime.build_metadata)
+        module = _terminal_extension()
         worker = worker_executable()
+        library, receipt = _launch_library(contract, model, options, runtime, run_dir, worker)
+        self._native_inspection = receipt if 'history_callback_abi' in receipt else None
         build = dict(runtime.build_metadata, native_library_sha256=receipt['library_sha256'],
                      rust_worker_sha256=receipt['specification']['worker_sha256'], abi_version=1)
         identity_options = options_descriptor(options)
         # Track the admitted mode even when memory pressure or a timed trial
         # changed it after the requested options were parsed.
-        for flag in _CUDA_FLAGS:
+        for flag in (*_CUDA_FLAGS, 'compact_history', 'direct_history'):
             key = 'BEAM_' + flag.upper()
             if key in env:
                 identity_options[key] = env[key]
