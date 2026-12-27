@@ -67,12 +67,20 @@ def fixture(tmp_path, monkeypatch):
 
 def test_build_once_reuse_and_detect_library_tampering(tmp_path, monkeypatch):
     native, graph, model, options, runner, metadata, calls, _ = fixture(tmp_path, monkeypatch)
+    command = build.configure_command(options.source_dir, runner.parent, options.cutlass_dir,
+        graph, model.backend, (86,), native.prerequisites(options), nccl=metadata['nccl'])
+    metadata['configuration_sha256'] = build.configuration_identity(command, {'TORCH_CUDA_ARCH_LIST': '8.6'})
+    (runner.parent / "native-build.json").write_text(json.dumps(metadata))
     library, receipt = native.ensure_native_library(graph, model, options, (86,), tmp_path, runner, metadata)
     assert library.name == 'libbeam_native.so' and len(calls) == 2
     assert calls[0][:2] == ['cmake', '-S'] and calls[1][:2] == ['cmake', '--build']
     assert receipt['library_sha256'] == build.file_sha256(library)
     assert native.ensure_native_library(graph, model, options, (86,), tmp_path, runner, metadata) == (library, receipt)
     assert len(calls) == 2
+    with monkeypatch.context() as settings:
+        settings.setattr(native, 'child_environment', lambda *_: {'CXXFLAGS': '-DOTHER=1'})
+        with pytest.raises(NativeBackendError, match='settings changed'):
+            native.ensure_native_library(graph, model, options, (86,), tmp_path, runner, metadata)
     library.write_bytes(b'changed')
     with pytest.raises(NativeBackendError, match='SHA256'):
         native.ensure_native_library(graph, model, options, (86,), tmp_path, runner, metadata)

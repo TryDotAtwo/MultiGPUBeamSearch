@@ -456,7 +456,7 @@ def test_runtime_preparation_rechecks_cached_nccl_bytes(monkeypatch, tmp_path):
     library = libdir / "libnccl.so.2"
     library.write_bytes(b"first nccl bytes")
     monkeypatch.setattr(build, "_nccl_locations", lambda: [(include, libdir)])
-    monkeypatch.setattr(build, "prerequisites", lambda options: {})
+    monkeypatch.setattr(build, "prerequisites", lambda options: dict(cxx="c++", nvcc="nvcc", cmake="cmake"))
     monkeypatch.setattr(build, "source_digest", lambda *args, **kwargs: "source")
     monkeypatch.setattr(build, "toolchain_identity", lambda programs: {})
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: (8, 0))

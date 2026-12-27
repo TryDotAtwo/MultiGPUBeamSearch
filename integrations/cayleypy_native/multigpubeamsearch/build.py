@@ -29,17 +29,25 @@ def file_sha256(path: Path) -> str:
 
 
 def source_digest(source: Path, *, cutlass: bool = False) -> str:
-    """Hash source content, including dirty files; ignore build/output trees."""
-    roots = [source / "include"] if cutlass else [source / p for p in ("src", "cuda", "tools", "cmake", "native", "rust")]
+    """Hash native inputs, including local edits and the bundled headers.
+
+    CMake builds the runner, calibration tools and ABI library from native
+    sources. Python tools are launchers. Rust sources and Cargo metadata
+    remain part of the shared ABI provenance.
+    """
+    roots = [source / "include"] if cutlass else [
+        source / p for p in ("src", "cuda", "tools", "cmake", "native", "rust", "third_party")]
     if cutlass:
         roots.append(source / "tools" / "util" / "include")
     files = [source / "CMakeLists.txt"] if not cutlass else []
     if not cutlass:
         files.extend(source / name for name in ("Cargo.toml", "Cargo.lock") if (source / name).is_file())
-    extensions = {".h", ".hpp", ".cuh", ".c", ".cpp", ".cu", ".cmake", ".py", ".in", ".rs", ".toml"}
+    extensions = {".h", ".hpp", ".cuh", ".inl", ".inc", ".c", ".cpp", ".cu",
+                  ".cmake", ".py", ".in", ".rs", ".toml"}
     for root in roots:
         if root.is_dir():
             files.extend(p for p in root.rglob("*") if p.is_file() and p.suffix in extensions
+                         and not (root == source / "tools" and p.suffix == ".py")
                          and not any(part in ("target", "__pycache__", ".pytest_cache") for part in p.relative_to(root).parts))
     digest = hashlib.sha256()
     for path in sorted(set(files)):
@@ -218,6 +226,19 @@ def configure_command(source: Path, build_dir: Path, cutlass: Path, contract,
     return command
 
 
+def configuration_identity(command, env):
+    """Bind the effective CMake flags without hashing the output directory."""
+    normalized = list(command)
+    normalized[normalized.index("-B") + 1] = "<output>"
+    inherited = ("CXXFLAGS", "CPPFLAGS", "CUDAFLAGS", "LDFLAGS", "CMAKE_GENERATOR",
+                 "CMAKE_TOOLCHAIN_FILE", "CMAKE_PREFIX_PATH", "CMAKE_CUDA_HOST_COMPILER",
+                 "CUDAHOSTCXX", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
+                 "CPATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "TORCH_CUDA_ARCH_LIST")
+    raw = json.dumps([normalized, {k: env[k] for k in inherited if k in env}],
+                     sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_dir: Path, *, nccl_digest_cache=None) -> tuple[Path, dict[str, Any]]:
     if options.runner_path is not None:
         metadata = validate_runner(options.runner_path, contract, model.backend, architectures)
@@ -271,6 +292,17 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
         specification["torch"] = {"version": torch.__version__, "cuda": torch.version.cuda,
                                   "cxx11_abi": bool(torch._C._GLIBCXX_USE_CXX11_ABI),
                                   "cmake_prefix": str(torch.utils.cmake_prefix_path)}
+    from .backend import child_environment, run_process
+
+    env = child_environment((), run_dir)
+    env["CXX"], env["CUDACXX"] = programs["cxx"], programs["nvcc"]
+    env["TORCH_CUDA_ARCH_LIST"] = ";".join(f"{sm // 10}.{sm % 10}" for sm in architectures)
+    # Construct the actual configure command once. The cache key determines -B.
+    command = configure_command(source, Path("."), cutlass, contract, model.backend, architectures,
+                                programs, nccl=nccl, inference_backend=options.inference_backend,
+                                calibration=bool(calibration_target),
+                                experimental_index_sort=options.experimental_index_sort)
+    specification["configuration_sha256"] = configuration_identity(command, env)
     key = build_key(specification)
     build_dir = options.cache_dir / "builds" / key
     runner = build_dir / target
@@ -287,16 +319,9 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
     except FileExistsError as exc:
         raise NativeBackendError(f"native build is already active or has a retained lock: {lock}") from exc
     try:
-        from .backend import child_environment, run_process
         build_dir.mkdir(parents=True, exist_ok=True)
-        env = child_environment((), run_dir)
-        env["CXX"], env["CUDACXX"] = programs["cxx"], programs["nvcc"]
-        # FindTorch otherwise injects every architecture compiled into its
-        # wheel, overriding our device-specific CMake CUDA architecture list.
-        env["TORCH_CUDA_ARCH_LIST"] = ";".join(f"{sm // 10}.{sm % 10}" for sm in architectures)
-        run_process(configure_command(source, build_dir, cutlass, contract, model.backend, architectures, programs, nccl=nccl,
-                                     inference_backend=options.inference_backend, calibration=bool(calibration_target),
-                                     experimental_index_sort=options.experimental_index_sort),
+        command[command.index("-B") + 1] = str(build_dir)
+        run_process(command,
                     cwd=run_dir, env=env, timeout=options.build_timeout_seconds, log_path=run_dir / "cmake-configure.log")
         targets=[target]+([calibration_target] if calibration_target else [])
         run_process([programs["cmake"], "--build", str(build_dir), "--target", *targets,

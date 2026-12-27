@@ -167,3 +167,51 @@ def test_build_prerequisites_do_not_download_missing_source(tmp_path):
     with pytest.raises(NativeUnavailable, match="source_dir"):
         prerequisites(NativeOptions(source_dir=tmp_path, cache_dir=tmp_path / "cache"))
     assert list(tmp_path.iterdir()) == []
+
+
+
+def test_managed_build_uses_native_inputs_and_effective_flags(tmp_path, monkeypatch):
+    """Call the actual cache owner and execute a tiny host CMake consumer."""
+    import shutil
+    import subprocess
+    import sys
+    from multigpubeamsearch import build
+    from multigpubeamsearch.options import NativeOptions
+
+    cmake, cxx = shutil.which("cmake"), shutil.which("c++")
+    if sys.platform != "linux" or not cmake or not cxx:
+        pytest.skip("Linux CMake toolchain required")
+    root = tmp_path / "source"
+    (root / "tools").mkdir(parents=True)
+    (root / "third_party").mkdir()
+    header = root / "third_party" / "version.hpp"
+    header.write_text("#define VERSION 1\n")
+    (root / "tools" / "runner.cpp").write_text(
+        '#include "../third_party/version.hpp"\n#include <cstdio>\n'
+        'int main() { std::printf("%d", VERSION + OFFSET); }\n')
+    (root / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.18)\nproject(probe LANGUAGES CXX)\n"
+        "add_executable(production_runner tools/runner.cpp)\n")
+    (tmp_path / "nccl.h").write_text("unused header")
+    lib = tmp_path / "libnccl.so"
+    lib.write_text("unused library")
+    monkeypatch.setattr(build, "discover_nccl", lambda: build._nccl_identity(tmp_path, lib))
+    monkeypatch.setattr(build, "prerequisites", lambda _: dict(cmake=cmake, cxx=cxx, nvcc=cxx))
+    options = NativeOptions(source_dir=root, cutlass_dir=tmp_path, cache_dir=tmp_path / "cache",
+                            inference_backend="cutlass", autotune=False)
+    def prepare():
+        runner, _ = build.ensure_runner(contract(), SimpleNamespace(backend="mlp"),
+                                        options, (80,), tmp_path)
+        return runner, subprocess.check_output([runner])
+
+    monkeypatch.setenv("CXXFLAGS", "-DOFFSET=0")
+    original, value = prepare()
+    assert value == b"1"
+    (root / "tools" / "report.py").write_text("print('new report')")
+    assert prepare() == (original, b"1")
+    header.write_text("#define VERSION 2\n")
+    changed, value = prepare()
+    assert changed != original and value == b"2"
+    monkeypatch.setenv("CXXFLAGS", "-DOFFSET=1")
+    flagged, value = prepare()
+    assert flagged != changed and value == b"3"

@@ -1,4 +1,4 @@
-name: Trace runner cache identity to its native consumers
+name: Check native build cache and real CMake consumer
 on:
   push:
     branches: [codex/owner-logical-schedule-20261227]
@@ -12,10 +12,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Inspect build identity boundaries
+      - name: Exercise compiler inputs through runner and ABI consumers
+        working-directory: integrations/cayleypy_native/tests
         run: |
-          git grep -nE 'source_digest\(|"source_digest"|build_key\(' -- integrations/cayleypy_native rust/ | grep -vE 'Cargo.lock|/vendor/' | cut -c1-210 | head -150 || true
-          git grep -nE 'target_link_libraries|add_executable|add_library|include\(' -- CMakeLists.txt cmake/ | grep -E 'cuda|[Nn]ative|stream1|production_runner|cmake/' | head -70 || true
-          git grep -nE '#[[:space:]]*include[[:space:]]*[<"].*(rust/|\.rs[">]|\.py[">]|third_party/|tests/|configs/|/native/)' -- src/ cuda/ tools/ native/ | grep -vE '(.json|.log|.py):' | head -45 || true
-          git ls-files src cuda tools native cmake third_party | awk -F . '{ print $NF }' | sort | uniq -c | sort -rn | head -30 || true
-          git grep -nE 'BEAM_PUZZLE_INFO_JSON|BEAM_STATE_LOGICAL_BYTES|BEAM_MOVE_COUNT' -- cmake/ | head -20
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          PYTHONPATH=.. python -m pytest -q test_build.py::test_managed_build_uses_native_inputs_and_effective_flags test_build.py::test_abi_and_rust_changes_invalidate_native_cache test_native_library.py test_backend.py::test_runtime_preparation_rechecks_cached_nccl_bytes

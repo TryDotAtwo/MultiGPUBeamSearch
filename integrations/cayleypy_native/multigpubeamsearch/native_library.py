@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from .backend import child_environment, run_process
-from .build import (_validate_index_sort, configure_command, discover_nccl, file_sha256, prerequisites, source_digest,
+from .build import (_validate_index_sort, configuration_identity, configure_command, discover_nccl, file_sha256, prerequisites, source_digest,
                     toolchain_identity, validate_runner)
 from .errors import NativeBackendError, NativeUnavailable
 from .rust_control import worker_executable
@@ -90,6 +90,18 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
     programs = prerequisites(options)
     worker = worker_executable().resolve()
     _check_inputs(options, metadata, programs, worker)
+    env = child_environment((), run_dir)
+    env["CXX"], env["CUDACXX"] = programs["cxx"], programs["nvcc"]
+    env["TORCH_CUDA_ARCH_LIST"] = ";".join(
+        f"{sm // 10}.{sm % 10}" for sm in metadata["cuda_architectures"])
+    command = configure_command(options.source_dir, build_dir, options.cutlass_dir,
+                                contract, model.backend, tuple(metadata["cuda_architectures"]), programs,
+                                nccl=metadata["nccl"], inference_backend=resolved_backend,
+                                calibration=bool(metadata.get("calibration_binary_name")),
+                                experimental_index_sort=options.experimental_index_sort)
+    if ("configuration_sha256" in metadata and
+            configuration_identity(command, env) != metadata["configuration_sha256"]):
+        raise NativeBackendError("native build settings changed since the runner was built")
     target = 'beam_native_libtorch' if resolved_backend == 'libtorch' or model.backend != 'mlp' else 'beam_native'
     library = build_dir / f'lib{target}.so'
     sidecar = build_dir / 'native-library-build.json'
@@ -128,14 +140,7 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
     try:
         if sidecar.exists():
             return validated()
-        env = child_environment((), run_dir)
-        env['CXX'], env['CUDACXX'] = programs['cxx'], programs['nvcc']
-        env['TORCH_CUDA_ARCH_LIST'] = ';'.join(f'{sm // 10}.{sm % 10}' for sm in metadata['cuda_architectures'])
-        run_process(configure_command(options.source_dir, build_dir, options.cutlass_dir,
-                                      contract, model.backend, tuple(metadata['cuda_architectures']), programs,
-                                      nccl=metadata['nccl'], inference_backend=resolved_backend,
-                                      calibration=bool(metadata.get('calibration_binary_name')),
-                                      experimental_index_sort=options.experimental_index_sort),
+        run_process(command,
                     cwd=run_dir, env=env, timeout=options.build_timeout_seconds,
                     log_path=run_dir / 'native-library-configure.log')
         run_process([programs['cmake'], '--build', str(build_dir), '--target', target,
