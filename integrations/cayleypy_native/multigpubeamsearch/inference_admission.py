@@ -36,6 +36,17 @@ def bind_folded_input(environment, calibration, world):
     environment[key] = f"{batch}:" + "".join(mask)
 
 
+def matches_probe_work(signature, batch, rows):
+    """Match the helper workload for every candidate, including fallback batches."""
+    if type(batch) is not int or batch < 1 or not rows:
+        return False
+    expected = signature.get("probe_parents", rows[0].get("parents"))
+    capacity = signature.get("probe_capacity", expected)
+    if type(expected) is not int or type(capacity) is not int or not batch <= capacity <= expected:
+        return False
+    return all(type(row.get("parents")) is int and row["parents"] == expected for row in rows)
+
+
 def measured_candidates(calibration):
     """Discard incomplete cohorts, unsafe readouts and unstable measurements."""
     world=calibration["signature"]["world_size"]
@@ -56,10 +67,9 @@ def measured_candidates(calibration):
             continue
         if calibration['signature'].get('schema',0)>=6 and not verified_telemetry(telemetry,calibration['signature']):
             continue
-        if len({r["parents"] for r in rows})!=1:
+        if not matches_probe_work(calibration["signature"],batch,rows):
             continue
-        if any(type(r['parents']) is not int or r['parents']<=0 or
-               type(r.get('torch_reserved_peak_bytes')) is not int or
+        if any(type(r.get('torch_reserved_peak_bytes')) is not int or
                r['torch_reserved_peak_bytes']<0 for r in rows):
             continue
         repeats=min(len(r["seconds"]) for r in rows)

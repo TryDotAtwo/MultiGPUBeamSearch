@@ -1,4 +1,4 @@
-name: Locate timing decisions and their consumer boundaries
+name: Verify the workload of every memory fallback
 on:
   push:
     branches: [codex/owner-logical-schedule-20261227]
@@ -12,9 +12,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Separate evidence checks from inference eligibility
+      - name: Check resolved K and alternate inference admission
+        working-directory: integrations/cayleypy_native/tests
         run: |
-          git grep -nEi 'unstable timing|relative[_ -]?mad|no stable complete|unstable[_ -]?(cohort|inference|candidate|batch)|noisy[_ -]?(cohort|inference|batch)|reject.*noisy' -- integrations/cayleypy_native/ rust/ | grep -v -E 'Cargo.lock|\.jsonl?:' | cut -c1-220 || true
-          git grep -nE '\bestimate\(|\bselect_separated\(' -- 'rust/beam-runtime/src/*inference*.rs' 'integrations/cayleypy_native/multigpubeamsearch/*inference*.py' 'integrations/cayleypy_native/multigpubeamsearch/autotune.py' 'rust/beam-core/src/*inference*.rs' | cut -c1-200 || true
-          git grep -nE 'world_size.{0,30}(uint16_t|65535|UINT16_MAX|0xFFFF)|WORLD_SIZE.{0,30}(65535|UINT16_MAX|0xFFFF)' -- src/ cuda/ tools/ | cut -c1-200 || true
-          git grep -lE 'measured-workspace-v6|bayesian-full-step-v[0-9]' -- integrations/cayleypy_native/ rust/ | head -40 || true
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          PYTHONPATH=.. python -m pytest -q test_inference_admission.py test_maximum_inference_seed.py

@@ -100,3 +100,33 @@ def test_projection_follows_admitted_batch_and_rank_order():
         bind_folded_input(env, chosen, 2)
     bind_folded_input(env, fixture(), 2)
     assert "BEAM_STREAM1_FOLDED_PROFILE" not in env
+
+
+def test_capacity_and_admission_reject_a_faster_cohort_from_other_parent_work():
+    from multigpubeamsearch.maximum_beam import capacity_seed
+
+    data = fixture()
+    data["signature"].update(probe_parents=8192, probe_capacity=8192)
+    for row in data["records"]:
+        if row["batch"] == 2048:
+            # Consistent across ranks, yet a different total workload.
+            row.update(parents=4096, seconds=[.01]*7)
+    assert capacity_seed(data)["parent_batch"] == 8192
+    calls = []
+
+    def admit(candidate):
+        batch = candidate["parent_batch"]
+        calls.append(batch)
+        if batch == 8192:
+            raise CapacityRejected("large batch cannot fit")
+        return [{}]
+
+    selected, _ = select_admitted(data, admit)
+    assert selected["parent_batch"] == 256
+    assert calls == [8192, 256]
+
+
+def test_batch_must_fit_the_actual_probe_workspace():
+    data = fixture()
+    data["signature"].update(probe_parents=8192, probe_capacity=2048)
+    assert [row["parent_batch"] for row in measured_candidates(data)] == [2048, 256]
