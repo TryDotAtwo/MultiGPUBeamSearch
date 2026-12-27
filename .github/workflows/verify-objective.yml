@@ -1,0 +1,17 @@
+name: Trace active memory and cadence inputs
+on:
+  push:
+    branches: [codex/owner-reserve-inventory-20261227]
+permissions:
+  contents: read
+jobs:
+  callers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Find every default, typed binding, duplicated formula and cold cache reader
+        run: |
+          git grep -nEI '(BEAM_(GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS|GPU_HEADROOM_BYTES|SHARD_CAPACITY_SCALE_PPM|ENSEMBLE_RESERVE_BYTES)|shard_capacity_scale_ppm|global_threshold_update_period_shards|[15][0-9_]*[ ]*<<[ ]*20|5[[:punct:]]?36[[:punct:]]?870[[:punct:]]?912|1[[:punct:]]?25[[:punct:]]?0[[:punct:]]?000|512(ULL|UL|U)?[[:space:]]*[*(]\s*1024|768(ULL|UL|U)?[[:space:]]*[*(]\s*1024|805306368)' -- src cuda native rust tools integrations/cayleypy_native tests ':!*.md' ':!*.json*' ':!*.ipynb' ':!*.csv' | cut -c1-280
+          git grep -nE '(gpu_headroom|free_after_all_allocations|torch_reserved_peak_bytes|MAX_SHARD|DEFAULT_RESERVE|[rR]eserve.*512)' -- src cuda native rust tools integrations/cayleypy_native tests ':!*.md' ':!*.json*' ':!*.ipynb' ':!*.csv' | cut -c1-240
