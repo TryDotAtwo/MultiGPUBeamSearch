@@ -1,0 +1,31 @@
+name: Release only the paused history comparison
+on:
+  push:
+    branches: [codex/owner-stop-52146195457]
+    paths: [.github/workflows/release-history-lease.yml]
+permissions:
+  contents: read
+jobs:
+  release:
+    if: github.run_attempt == '1' && github.event.before == 'bbe03e4786d2d356e271e23443c2416bf4ceb84b' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free the original campaign lease and verify absence
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          python3 -u - <<'PY'
+          from tools import owner_vast as client
+          client.LABEL = 'mgb-owner-52146195457'
+          client.OUT.mkdir(exist_ok=True)
+          rows = client.owned()
+          print('OWNED_BEFORE', len(rows))
+          receipt = dict(label=client.LABEL)
+          client.cleanup(receipt)
+          print('LEASE_STATUS', receipt['cleanup'])
+          assert receipt['cleanup'] == 'verified_absent'
+          PY
