@@ -83,7 +83,10 @@ def offer(control, width, moves, depth, history, previous, remaining, *, trial_l
     # Credit only work unavailable at the already observed scale. Discount
     # the gap if an available plan already beats the one-call reference.
     weights = selector.weights
-    gap_to_incumbent = max(0., single['high'] - incumbent['low']) * width
+    # Already charged the spread of the one-call sample in the separated gap.
+    # A reference cannot be strictly faster than itself.
+    gap_to_incumbent = (0. if incumbent is single else
+                        max(0., single['high'] - incumbent['low']) * width)
     exposed = min(step, incumbent['low'] * width)
     saved = math.fsum(prob * min(exposed, max(0., response * avoided * dispatch - gap_to_incumbent))
                       for prob, response in zip(weights, (-1, 0, 1)))

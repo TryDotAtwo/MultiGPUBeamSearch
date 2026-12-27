@@ -1,0 +1,26 @@
+name: Replay paired admitted profiles without a device
+on:
+  push:
+    branches: [codex/owner-replay-envelopes-20261227]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: owner-inference-envelope
+          run-id: 52135492038
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/evidence
+      - name: Replay admitted measurements on the current controller
+        env:
+          PYTHONPATH: integrations/cayleypy_native
+        run: |
+          python3 tools/replay_inference_envelope.py "$RUNNER_TEMP/evidence" --moves 3
