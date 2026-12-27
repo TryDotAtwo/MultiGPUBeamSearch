@@ -1,0 +1,21 @@
+name: Maximum beam calibrated control
+on:
+  push:
+    branches: [codex/owner-admitted-seed-20261227]
+permissions:
+  contents: read
+jobs:
+  seed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python sizing and exact-width rebind
+        env:
+          PYTHONPATH: integrations/cayleypy_native
+        run: |
+          python3 -m pip install -q pytest
+          python3 -m pytest -q integrations/cayleypy_native/tests/test_maximum_inference_seed.py integrations/cayleypy_native/tests/test_capacity_report.py -k "not bind_only_live and not resolved_width and not report_slowest and not report_rejects and not capacity_fixed and not runtime_error"
+      - name: Rust sizing and exact-width rebind
+        run: cargo test --locked -p beam-runtime --test frontier_policy maximum
