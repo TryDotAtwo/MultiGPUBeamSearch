@@ -12,7 +12,7 @@ def test_noisy_baseline_uses_stable_complete_candidate():
              for value in (1.,2.,3.,4.,5.,6.,7.)]
     samples.extend(Measurement('8192',100,(.5,.5),True,True) for _ in range(7))
     chosen,rejected=module.select_inference(samples,baseline='256')
-    assert chosen.profile=='8192' and rejected['256']=='unstable timing samples'
+    assert chosen.profile=='8192' and '256' not in rejected
 
 
 def test_noisy_baseline_cannot_accept_throttled_fallback():
@@ -20,8 +20,19 @@ def test_noisy_baseline_cannot_accept_throttled_fallback():
     samples=[Measurement('256',100,(value,),True,True)
              for value in (1.,2.,3.,4.,5.,6.,7.)]
     samples.extend(Measurement('8192',100,(.5,),True,True,throttled=True) for _ in range(7))
-    with pytest.raises(module.NativeBackendError,match='no stable complete'):
-        module.select_inference(samples,baseline='256')
+    chosen,rejected=module.select_inference(samples,baseline='256')
+    assert chosen.profile=='256' and 'throttled' in rejected['8192']
+    assert chosen.low == .01 and chosen.high == .07
+    assert chosen.relative_mad > .10
+
+
+def test_observed_slow_tail_prevents_a_claim_of_separation():
+    from multigpubeamsearch.calibration_stats import Measurement
+    samples=[Measurement(name,1,(v,),True,True)
+             for name,values in (('control',[1.]*7), ('candidate',[.8]*6+[1.1]))
+             for v in values]
+    chosen,_=module.select_inference(samples,baseline='control')
+    assert chosen.profile=='control'
 
 
 def test_separated_one_percent_gain_and_no_switch_on_overlap():

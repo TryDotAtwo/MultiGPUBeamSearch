@@ -228,24 +228,10 @@ fn run(
     {
         return Err(contract("component tuning configuration/deadline"));
     }
-    let mut base = measure_profile(evaluator, config, "baseline", baseline)?;
+    // Never discard an observed control to buy an unpriced replacement.
+    let base = measure_profile(evaluator, config, "baseline", baseline)?;
     let mut samples = validate_trial(config, &base)?;
-    let mut initial_baseline = None;
-    let mut baseline_retry = "not_needed";
-    if let Err(error) = estimate("baseline", &samples) {
-        if !matches!(error, ContractError::Invalid("unstable timing samples"))
-            || Instant::now() >= deadline
-        {
-            return Err(error.into());
-        }
-        let retry = measure_profile(evaluator, config, "baseline", &base.environment)?;
-        let retry_samples = validate_trial(config, &retry)?;
-        estimate("baseline", &retry_samples)?;
-        initial_baseline = Some(base);
-        base = retry;
-        samples = retry_samples;
-        baseline_retry = "recovered_after_one_retry";
-    }
+    estimate("baseline", &samples)?;
     let plan = checked_plans(config, &base.plans)?.remove(0);
     let shape = SearchGeometry {
         beam: config.beam,
@@ -317,8 +303,8 @@ fn run(
         search_policy: profile_policy::POLICY.into(),
         search_complete,
         proposals,
-        baseline_retry: baseline_retry.into(),
-        initial_baseline,
+        baseline_retry: "not_needed".into(),
+        initial_baseline: None,
     })
 }
 pub fn tune_components(

@@ -52,7 +52,7 @@ def probe_time_allowance(records, default=12.0):
 
 
 def _python_select_inference(samples, *, baseline):
-    """A noisy reference cannot disqualify another complete, stable cohort."""
+    """An invalid reference cannot disqualify a complete measured cohort."""
     rejected={}
     try:
         estimate(baseline,samples)
@@ -119,7 +119,7 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             '--format=csv,noheader'],capture_output=True,text=True,timeout=10,check=True).stdout
     except (OSError,subprocess.SubprocessError):hardware='unavailable'
     import platform
-    return {'schema':10,'search_policy':'device-row-domain-v1','graph':contract.graph_hash,'models':model.artifact_hash,
+    return {'schema':10,'search_policy':'device-row-domain-v2','graph':contract.graph_hash,'models':model.artifact_hash,
             'inference_backend':runtime.build_metadata.get('inference_backend','cutlass'),
             'runner':runtime.build_metadata['binary_sha256'],
             'probe':runtime.build_metadata.get('calibration_binary_sha256'),
@@ -237,7 +237,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         if not (len(pair) == 2 and 0 < pair[0] < pair[1] == workspace_capacity
                 and not capacity_bootstrap and live_probe is None):
             raise ValueError('invalid common inference comparison')
-        states = states[:pair[0]]
+        # The one-parent replay must score the real root, not a random walk.
+        states = [list(map(int, contract.start)), *states][:pair[0]]
         counts = comparison_counts(beam_width, len(devices), pair)
         signature['paired_batches'] = list(pair)
         signature['paired_counts'] = counts

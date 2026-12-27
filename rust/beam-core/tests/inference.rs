@@ -47,7 +47,9 @@ fn noisy_baseline_does_not_disqualify_complete_stable_inference_cohort() {
     samples.extend(vec![row("512", 0.5); 7]);
     let (winner, rejected) = select_inference(&samples, "256").unwrap();
     assert_eq!(winner.profile, "512");
-    assert!(rejected.contains_key("256"));
+    assert!(!rejected.contains_key("256"));
+    let (unchanged, _) = select_inference(&samples[..5], "256").unwrap();
+    assert_eq!((unchanged.low, unchanged.high), (1. / 1024., 7. / 1024.));
     for sample in &mut samples {
         sample.throttled = true;
     }

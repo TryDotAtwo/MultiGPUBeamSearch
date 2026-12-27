@@ -458,8 +458,9 @@ def inference_select_compatible(samples, baseline):
         native = extension()
     except (NativeUnavailable, ImportError):
         return None
-    # Older wheels applied an extra two-percent hurdle to all cohorts.
-    if getattr(native, "INFERENCE_GAIN_POLICY", None) != "separated-v1":
+    # Older wheels reject complete cohorts by relative MAD or use an
+    # unrelated minimum gain. They must not set the live comparison policy.
+    if getattr(native, "INFERENCE_GAIN_POLICY", None) != "observed-range-v2":
         return None
     builder = getattr(native, "inference_select_compatible", None)
     if not callable(builder):

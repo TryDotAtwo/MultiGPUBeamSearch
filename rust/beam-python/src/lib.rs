@@ -149,6 +149,6 @@ fn _beam_runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
     configuration::register(module)?;
     mlp_snapshot::register(module)?;
     module.add("ABI_VERSION", 1)?;
-    module.add("INFERENCE_GAIN_POLICY", "separated-v1")?;
+    module.add("INFERENCE_GAIN_POLICY", "observed-range-v2")?;
     Ok(())
 }
