@@ -1,3 +1,8 @@
+## 2026-12-27 - Use the native build recipe for managed cache reuse
+
+- [Build inputs](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52125632958) include the vendored JSON and hashing headers. Cover these headers and the effective CMake settings, including compiler flags. Keep the existing source, dependency, Rust ABI and binary checks. A change to a standalone Python launcher under tools no longer recompiles the C++ runner. The ABI consumer checks the same recipe when the managed runner supplied it.
+- [22 existing and ABI checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52126118336) passed. The added C++ test was missing the production source required for protocol detection. After that fixture correction the [real CMake consumer](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52126247922) returned 1 both times across a reporting script edit, 2 after changing the vendored header and 3 after changing the compile flag. This tests cache decisions on Linux. It makes no cold CUDA compilation speed claim.
+
 ## 2026-12-27 - Publish comparable observations with their failure boundaries
 
 - Added nine public tables for the trained call, CUDA alternatives, short decision studies, same-width staging and native calibration lifetime. The publisher uses a closed file list. The tables and notes distinguish separate inputs, diagnostic controls and the failed additional build in run 52121731191.
