@@ -1,0 +1,21 @@
+name: Stream1 uncalibrated batch (hosted CPU)
+on:
+  push:
+    branches: [codex/owner-python-cold-batch-20261227]
+permissions:
+  contents: read
+jobs:
+  batch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - working-directory: integrations/cayleypy_native/tests
+        run: |
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          PYTHONPATH=.. python -m pytest -q test_backend.py -k 'microbatch or test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order'
