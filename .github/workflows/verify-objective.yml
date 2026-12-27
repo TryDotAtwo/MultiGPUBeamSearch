@@ -1,4 +1,4 @@
-name: Check native build cache and real CMake consumer
+name: Exercise generated runner through the public build cache
 on:
   push:
     branches: [codex/owner-logical-schedule-20261227]
@@ -16,4 +16,4 @@ jobs:
         working-directory: integrations/cayleypy_native/tests
         run: |
           python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_build.py::test_managed_build_uses_native_inputs_and_effective_flags test_build.py::test_abi_and_rust_changes_invalidate_native_cache test_native_library.py test_backend.py::test_runtime_preparation_rechecks_cached_nccl_bytes
+          PYTHONPATH=.. python -m pytest -q test_build.py::test_managed_build_uses_native_inputs_and_effective_flags

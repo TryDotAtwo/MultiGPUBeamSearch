@@ -186,7 +186,8 @@ def test_managed_build_uses_native_inputs_and_effective_flags(tmp_path, monkeypa
     (root / "third_party").mkdir()
     header = root / "third_party" / "version.hpp"
     header.write_text("#define VERSION 1\n")
-    (root / "tools" / "runner.cpp").write_text(
+    (root / "tools" / "runner.cpp").write_text('#include "production_runner.cu"\n')
+    (root / "tools" / "production_runner.cu").write_text(
         '#include "../third_party/version.hpp"\n#include <cstdio>\n'
         'int main() { std::printf("%d", VERSION + OFFSET); }\n')
     (root / "CMakeLists.txt").write_text(
@@ -200,8 +201,10 @@ def test_managed_build_uses_native_inputs_and_effective_flags(tmp_path, monkeypa
     options = NativeOptions(source_dir=root, cutlass_dir=tmp_path, cache_dir=tmp_path / "cache",
                             inference_backend="cutlass", autotune=False)
     def prepare():
-        runner, _ = build.ensure_runner(contract(), SimpleNamespace(backend="mlp"),
-                                        options, (80,), tmp_path)
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory(dir=tmp_path) as tmp:
+            runner, _ = build.ensure_runner(contract(), SimpleNamespace(backend="mlp"),
+                                            options, (80,), Path(tmp))
         return runner, subprocess.check_output([runner])
 
     monkeypatch.setenv("CXXFLAGS", "-DOFFSET=0")
