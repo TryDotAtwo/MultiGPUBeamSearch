@@ -67,9 +67,13 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     effective=shape.requested_beam
     aligned=round_up(effective,shape.gpus*shards*shape.alignment)
     local=ceil_div(effective,shape.gpus)
+    if local>=2**32 or 2*shards>=2**32:
+        raise ValueError('local index or physical shard count exceeds uint32')
     logical=ceil_div(ceil_div(aligned,shape.gpus),shards)
     q=staging_slots*shape.native_b_micro*shape.moves
-    rings=ceil_div(logical*staging_slots,q)
+    # The storage slab is aligned. Only real parents can consume rings.
+    rounds=ceil_div(local,shape.native_b_micro*staging_slots)
+    rings=min(ceil_div(logical*staging_slots,q),rounds)
     if physical_ring_limit is not None:
         if type(physical_ring_limit) is not int or not 1<=physical_ring_limit<2**32:
             raise ValueError('physical_ring_limit must be a positive uint32')
@@ -123,6 +127,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         padding=aligned-effective,local_parents=local,shards=shards,
         staging_slots=staging_slots,sort_slots=sort_slots,transaction_candidates=q,
         logical_shard=logical,physical_shard_capacity=capacity,ring_count=rings,
+        stream3_rounds=rounds,
         physical_stream1_slots=rings*staging_slots,
         owner_batch_reserve=reserve,owner_tiled_scan_items=scan_items,
         stream5_slot_count=network_slots,receive_aliases_local_pending=alias,
@@ -135,47 +140,76 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         histogram_bytes=histograms,named_memory_lower_bound_bytes=lower,
         native_admission_verified=False,performance_verified=False)
 
-def memory_shortlist(shape,*,staging_slots=2,sort_slots=1,limit=3,
+def memory_shortlist(shape,*,staging_slots=2,sort_slots=1,limit=None,
                      effective_beam=None,budget_bytes=None,physical_ring_limit=None,flush_floor=0):
-    """Cheap memory seed only. Never accept a row as native-admitted/fastest.
+    """Return the minimum named-storage seed or the caller's best N seeds.
 
-    All shard geometries preserve the exact requested logical frontier.
-    Alignment changes buffer capacity only. Reject ONLY known-impossible rows from the partial memory bound.
+    For fixed ceil(local / (alignment * shards)), the slab, ring count and
+    per-lane scratch are constant. The histogram grows strictly with every
+    shard. All other named terms are constant or nondecreasing. Only the first
+    N counts in each such interval can enter a top-N list. This argument is
+    about the named lower bound, never about actual device time or admission.
     """
-    if type(limit) is not int or not 1<=limit<=3:raise ValueError('limit must be1..3')
-    rows=[]
-    for s in range(1,129):
-        try:rows.append(geometry(shape,s,staging_slots,sort_slots,
-                                 physical_ring_limit=physical_ring_limit,flush_floor=flush_floor))
-        except ValueError:continue
+    import heapq
+    if limit is not None and (type(limit) is not int or limit<1):
+        raise ValueError('limit must be positive')
+    if effective_beam is not None and effective_beam!=shape.requested_beam:
+        return []
+    local=ceil_div(shape.requested_beam,shape.gpus)
+    if local>=2**32:
+        return []
+    count=1 if limit is None else limit
+    last=(2**32-1)//2  # two physical banks per logical shard
     if budget_bytes is not None:
-        rows=[r for r in rows if r['named_memory_lower_bound_bytes']<=budget_bytes]
-    if effective_beam is not None:
-        rows=[r for r in rows if r['effective_beam']==effective_beam]
-    rows.sort(key=lambda r:(r['named_memory_lower_bound_bytes'],r['padding'],r['shards']))
-    if not rows:return []
-    frozen=rows[0]['effective_beam'] if effective_beam is None else effective_beam
-    seed_bound=rows[0]['named_memory_lower_bound_bytes']
-    # Only a memory-oriented seed neighborhood. Performance probes may add a
-    # larger-memory candidate if the measured service curves justify it.
-    return [r for r in rows if r['effective_beam']==frozen and
-            r['named_memory_lower_bound_bytes']*5<=seed_bound*6][:limit]
+        # Two uint32 histograms per bank, even for an empty shard.
+        last=min(last,budget_bytes//(16*307201))
+    units=ceil_div(local,shape.alignment)
+    def seeds():
+        first=1
+        while first<=last:
+            slab=ceil_div(units,first)
+            end=min(last,(units-1)//(slab-1)) if slab>1 else last
+            for shards in range(first,min(end+1,first+count)):
+                try:
+                    row=geometry(shape,shards,staging_slots,sort_slots,
+                                 physical_ring_limit=physical_ring_limit,flush_floor=flush_floor)
+                except ValueError:
+                    # Invalid slab, transaction and ring limits are constant here.
+                    break
+                if budget_bytes is not None and row['named_memory_lower_bound_bytes']>budget_bytes:
+                    break
+                yield row
+            first=end+1
+    return heapq.nsmallest(count,seeds(),key=lambda r:(
+        r['named_memory_lower_bound_bytes'],r['padding'],r['shards']))
+
 
 def linear_service_batch(arrival_per_second,launch_seconds,seconds_per_item,
-                         *,utilization=.8,alignment=1024):
-    """Amortization bound for a measured LINEAR stage, e.g. transport.
+                         *,utilization=None,alignment=1024):
+    """Smallest aligned Q with stable linear service.
 
-    Queue stability with20% margin: lambda*(alpha/Q+beta)<=utilization.
-    This is not a MergeSort law or measured full-pipeline overlap throughput.
+    Without an explicit utilization target require lambda*(alpha/Q+beta)<1.
+    A caller-specified target below one uses a non-strict upper bound.
+    Work in exact ratios of the supplied values at the equality boundary.
     """
-    vals=(arrival_per_second,launch_seconds,seconds_per_item,utilization)
-    if not all(math.isfinite(v) for v in vals):raise ValueError('finite service inputs required')
-    if arrival_per_second<=0 or launch_seconds<0 or seconds_per_item<0 or not 0<utilization<1:
+    from fractions import Fraction
+    values=(arrival_per_second,launch_seconds,seconds_per_item)
+    if not all(math.isfinite(v) for v in values):raise ValueError('finite service inputs required')
+    if arrival_per_second<=0 or launch_seconds<0 or seconds_per_item<0:
         raise ValueError('invalid service inputs')
+    if utilization is not None and not 0<utilization<1:
+        raise ValueError('invalid utilization target')
     if type(alignment) is not int or alignment<=0:raise ValueError('positive alignment required')
-    slack=utilization-arrival_per_second*seconds_per_item
+    rate,launch,per_item=map(Fraction,values)
+    target=Fraction(1 if utilization is None else utilization)
+    slack=target-rate*per_item
+    if not slack and not launch and utilization is not None:
+        return alignment
     if slack<=0:raise ValueError('consumer throughput bottleneck; larger buffer cannot fix it')
-    return round_up(max(1,math.ceil(arrival_per_second*launch_seconds/slack)),alignment)
+    units=rate*launch/(slack*alignment)
+    required=math.floor(units)+1 if utilization is None else math.ceil(units)
+    return alignment*max(1,required)
+
 
 def staging_from_release_latency(release_p90_seconds,producer_batch_seconds):
     if not all(math.isfinite(x) and x>0 for x in (release_p90_seconds,producer_batch_seconds)):

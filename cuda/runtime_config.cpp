@@ -252,17 +252,13 @@ std::uint32_t set_stream3_batch_from_candidates(RuntimeConfig& config, std::uint
 void set_ring_count_from_logical_shard(RuntimeConfig& config, std::uint32_t stream3_staging_ring_slots) {
     const std::uint64_t local_capacity = local_frontier_capacity(config);
     const std::uint64_t logical_shard_size = ceil_div_u64(local_capacity, config.shard_count);
-    const std::uint64_t staging_slots = std::max<std::uint64_t>(1ULL, stream3_staging_ring_slots);
-    const std::uint64_t target_ring_candidates = logical_shard_size * staging_slots;
-    std::uint64_t physical_rings = ceil_div_u64(target_ring_candidates, config.stream3_batch_candidates);
-    // Dispatcher recycles Free rings until frontier_cursor reaches every parent.
-    // Bound physical buffers/graph executables independently of logical staging.
-    // CUDA graph executables are allocated outside the static arena, including
-    // for native heuristics. Reuse the established eager pool for all backends.
+    // Shard alignment reserves storage. Only real parents can start a
+    // transaction. Every rank uses the largest balanced count so the
+    // communication schedule is identical even when K is not divisible by W.
+    // The pool limit also bounds CUDA graph executables outside the arena.
     const auto limit = env_u32("BEAM_RING_COUNT_LIMIT", 16);
     if (limit == 0U) throw std::invalid_argument("BEAM_RING_COUNT_LIMIT must be nonzero");
-    physical_rings = std::min<std::uint64_t>(physical_rings, limit);
-    config.ring_count = checked_u32(physical_rings, "ring_count");
+    config.ring_count = useful_ring_count(config, logical_shard_size, stream3_staging_ring_slots, limit);
     if (config.ring_count == 0U) {
         throw std::invalid_argument("derived RING_COUNT must be nonzero");
     }
@@ -440,6 +436,7 @@ std::vector<std::uint32_t> stream4_batch_candidates(
     const std::uint64_t max_batch = std::min<std::uint64_t>(
         env_u64("BEAM_MAX_STREAM4_BATCH_CANDIDATES", std::max(logical_shard_size, stream3_batch)),
         static_cast<std::uint64_t>(std::numeric_limits<int>::max() / 2));
+    if (!min_batch) throw std::invalid_argument("BEAM_MIN_STREAM4_BATCH_CANDIDATES must be nonzero");
     if (min_batch > max_batch) {
         return {};
     }
@@ -642,7 +639,7 @@ RuntimeConfigBuild build_manual_runtime_config(
     if (env_present("BEAM_RING_COUNT")) {
         build.config.ring_count = env_u32("BEAM_RING_COUNT", 1);
     } else {
-        set_ring_count_from_logical_shard(build.config, requested_stream3_ring_slots);
+        set_ring_count_from_logical_shard(build.config, build.stream3_ring_slots);
     }
     if (build.config.stream4_batch_candidates % build.config.stream4_batch_alignment != 0U) {
         throw std::invalid_argument("manual BEAM_STREAM4_BATCH_CANDIDATES must be aligned to BEAM_STREAM4_BATCH_ALIGNMENT");
@@ -690,7 +687,8 @@ std::uint64_t logical_shard_size_for(const RuntimeConfig& config) {
 }
 
 std::uint64_t gross_generated_candidates_per_depth(const RuntimeConfig& config) {
-    return checked_product(local_frontier_capacity(config), MOVE_COUNT, "generated candidates");
+    return checked_product(logical_rank_frontier(config.user_global_beam_width, config.world_size, 0),
+                           MOVE_COUNT, "generated candidates");
 }
 
 std::uint64_t estimated_stream3_jobs_per_depth(const RuntimeConfig& config) {

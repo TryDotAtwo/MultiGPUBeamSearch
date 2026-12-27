@@ -83,6 +83,21 @@ std::uint64_t logical_rank_frontier(std::uint64_t width, std::uint32_t world, st
     return width / world + boundary(static_cast<std::uint64_t>(rank)+1) - boundary(rank);
 }
 
+std::uint32_t useful_ring_count(const RuntimeConfig& config, std::uint64_t logical_shard_size,
+                                std::uint32_t staging_slots, std::uint32_t pool_limit) {
+    if (!config.b_micro || !staging_slots || !pool_limit || !logical_shard_size)
+        throw std::invalid_argument("invalid automatic ring geometry");
+    const auto ceil_ratio = [](std::uint64_t n, std::uint64_t d) { return n / d + (n % d != 0); };
+    const auto parents = logical_rank_frontier(config.user_global_beam_width, config.world_size, 0);
+    const auto per_round = static_cast<std::uint64_t>(config.b_micro) * staging_slots;
+    const auto per_slot = static_cast<std::uint64_t>(config.b_micro) * MOVE_COUNT;
+    // Keep the existing shard target, in units of one submission. Staging
+    // cancels in that ratio but still governs the number of real rounds.
+    const auto target = ceil_ratio(logical_shard_size, per_slot);
+    const auto rounds = ceil_ratio(parents, per_round);
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>({target, rounds, pool_limit}));
+}
+
 std::uint32_t q_to_score_key(float q) {
     const float clamped = std::min(std::max(q, 0.0f), SCORE_MAX_Q);
     return static_cast<std::uint32_t>(std::lround(clamped * static_cast<float>(SCORE_SCALE)));
