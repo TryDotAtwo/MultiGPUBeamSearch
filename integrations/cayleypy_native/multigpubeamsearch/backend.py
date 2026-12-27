@@ -812,10 +812,21 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 deadline=pipeline_deadline, trial_limit=options.calibration_seconds,
                 cached=cached, accepted=accepted)
             challenger = tuple(accepted) or None
+        def recovery_probe(batch):
+            directory = run_dir / f'inference-recovery-{batch}'
+            directory.mkdir()
+            signature = calibration['signature']
+            return tune_inference(contract, model, runtime, options, devices, beam_width,
+                                  directory, probe_environment, domain=signature['inference_domain'],
+                                  recovery_batch=batch, recovery_base=signature,
+                                  trial_deadline=pipeline_deadline)
+
         admission_started = time.monotonic()
+        sized = maximum_requested or getattr(options, 'calibration_discover_capacity', False)
         calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
             beam_width,run_dir,env,runner,calibration,retain_session=True,
-            deadline=pipeline_deadline,challenger=challenger)
+            deadline=pipeline_deadline,challenger=challenger, recovery_probe=recovery_probe,
+            capacity=capacity if sized else None, preserve_parallel=maximum_requested)
         admission_seconds = time.monotonic() - admission_started
         runtime.profile['inference_exploration'] = dict(decisions=trace,
             elapsed_admission_seconds=admission_seconds,
