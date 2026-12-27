@@ -1,3 +1,5 @@
+2026-12-27: «Субагентов применяй чтобы помогали тебе». Use scoped contributions and integrate them in the project branch. Preserve remote execution and the original budget.
+
 2026-12-27: Ivan asked why development stopped at the audit. Continue the active algorithm work. Address the open proposal and selection limits on the general path, retaining the remote-only workflow, measured cost of information, and existing total budget.
 
 2026-12-27: Иван возобновил работу после остановки эксперимента. Продолжить от обработки нехватки памяти при подборе батча. Сохраняются требования к обычному выбору ширины, экономике измерений, общему лимиту в $30 и работе через GitHub и Hugging Face. Прерванный запуск не даёт измерения скорости.

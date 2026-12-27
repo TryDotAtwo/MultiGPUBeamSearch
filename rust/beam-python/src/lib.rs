@@ -7,13 +7,13 @@ mod cnot_native_checked;
 mod cnot_native_dedup_score;
 mod cnot_native_exchange;
 mod cnot_native_expand;
-mod cnot_native_redistribute;
 mod cnot_native_goal;
+mod cnot_native_redistribute;
 mod cnot_native_selection;
 mod cnot_native_stages;
 mod cnot_scorer_dispatch;
-mod cnot_tqp_scorer;
 mod cnot_stream5;
+mod cnot_tqp_scorer;
 mod configuration;
 mod inference;
 mod interrupt;
@@ -149,6 +149,6 @@ fn _beam_runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
     configuration::register(module)?;
     mlp_snapshot::register(module)?;
     module.add("ABI_VERSION", 1)?;
-    module.add("INFERENCE_GAIN_POLICY", "separated-v1")?;
+    module.add("INFERENCE_GAIN_POLICY", "observed-range-v2")?;
     Ok(())
 }

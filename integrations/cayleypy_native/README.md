@@ -101,9 +101,11 @@ MLP families; additional native families still require adapter registration.
 With autotuning enabled for an MLP or ensemble, Stream1 first measures inference batches on
 all selected GPUs. The bounded sweep includes power-of-two batches, the actual
 user/beam cap and a local refinement around the coarse winner. Selection uses
-the slowest rank, repeated timings and confidence intervals; it finds the best
-verified candidate within its time budget, not a guaranteed global optimum.
-The downstream stage retains that inference batch. When useful work justifies
+the slowest rank on each repeat. A challenger needs a faster worst observed
+time than the reference's best. The range describes this sample. It cannot
+certify future performance. An overlap keeps the reference eligible.
+The downstream stage retains that inference batch. A grouped ensemble slot
+must end on a microbatch boundary or hold all parents on the largest rank. When useful work justifies
 further measurements it can vary outer batching, rings, shards and sort buffers
 under the same admission rules. Complete-depth verification is optional.
 For an ordinary MLP, the native row budget remains fixed too; increasing it
@@ -533,11 +535,14 @@ In ordinary Python search the first scale can grow on a later call. A
 completed search must supply both exposed work and observed cost. The
 proposed comparison uses the same real parent count for both batches on
 every selected rank. It checks integer keys on the sampled states for the
-root, full batches and both possible final rank remainders. Failure to
+root, full batches, the timed remainder and both possible final rank remainders. Failure to
 match, uncertain timing or insufficient space for the original width and
 concurrency retains the previous sweep. This finite check cannot establish
 numerical equivalence on all reachable inputs. An explicit batch limit
-disables this extension.
+disables this extension. A later call can reuse matching comparisons without
+starting a worker. Admission still checks the current memory on each rank and
+can fall back to any previous verified batch in the chain. Resident searches
+record completed full layers separately for each root, including warm calls.
 
 The cache includes the observation domain and the exact requested frontier. During sizing,
 the same call may bind a complete live sweep to the resolved width when the

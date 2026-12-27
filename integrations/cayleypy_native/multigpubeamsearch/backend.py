@@ -786,19 +786,32 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 batch = record['parent_batch']
                 applied = dict(env, BEAM_B_MICRO=str(batch * rows_per_parent),
                                BEAM_ENSEMBLE_INFERENCE_MICRO=str(batch))
+                from .inference_admission import bind_folded_input
+                bind_folded_input(applied, record, len(devices))
                 return workload(contract, model, runtime, options, devices, beam_width,
                                 forward_depth_limit, applied, signature=record['signature'])
 
+            from .autotune import cached_comparison
+
+            def cached(pair, scope):
+                return cached_comparison(calibration['signature'], contract, options,
+                                         beam_width, devices, pair, scope)
+
             def compare(pair, scope, seconds):
+                end = min(pipeline_deadline, time.monotonic() + seconds)
                 directory = run_dir / f'inference-comparison-{pair[1]}'
                 directory.mkdir()
                 bounded = replace(options, calibration_seconds=min(options.calibration_seconds, seconds))
                 return tune_inference(contract, model, runtime, bounded, devices, beam_width,
-                                      directory, probe_environment, domain=scope, pair=pair)
+                                      directory, probe_environment, domain=scope, pair=pair,
+                                      pair_base=calibration['signature'], trial_deadline=end)
 
-            challenger, trace = explore(calibration, width=beam_width, moves=contract.move_count,
+            accepted = []
+            _, trace = explore(calibration, width=beam_width, moves=contract.move_count,
                 depth=forward_depth_limit, work_for=work_for, probe=compare,
-                deadline=pipeline_deadline, trial_limit=options.calibration_seconds)
+                deadline=pipeline_deadline, trial_limit=options.calibration_seconds,
+                cached=cached, accepted=accepted)
+            challenger = tuple(accepted) or None
         admission_started = time.monotonic()
         calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
             beam_width,run_dir,env,runner,calibration,retain_session=True,
@@ -968,10 +981,15 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     max_collected_solutions=options.max_collected_solutions)
     outcome = NativeOutcome(path, elapsed, effective, run_dir, metadata)
     _persist_native_outcome(run_dir, outcome)
-    if work is not None and effective == beam_width and exposure.get("complete"):
+    if work is not None and effective == beam_width:
         from .bayesian_selector import full_step_limit
-        work.record(len(reports), full_step_limit(effective, contract.move_count, forward_depth_limit),
-                    layer_seconds=[r['full_step_seconds'] for r in reports],
-                    admission_seconds=admission_seconds)
+        from .forward_work import SearchExposure
+        tracker = SearchExposure(work, forward_depth_limit,
+            full_step_limit(effective, contract.move_count, forward_depth_limit),
+            calibration['estimate']['median'])
+        if resident_session is None:
+            tracker.commit(contract.start, reports, exposure.get("complete"), admission_seconds)
+        else:
+            resident_session.stage_exposure(tracker, reports, exposure.get("complete"), admission_seconds)
     return outcome
 

@@ -19,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-pub const POLICY: &str = "rust-calibration-owner-v4";
+pub const POLICY: &str = "rust-calibration-owner-v5";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -71,19 +71,67 @@ fn graph_samples(graph: &PermutationGraph) -> Vec<Vec<u8>> {
     }
     samples
 }
-pub fn proposal_limit(request: &Request) -> Result<u64> {
-    let moves = request.graph.generators.len() as u64;
-    let stride = (request.graph.center.len() as u64).div_ceil(16) * 16;
-    if moves == 0 || stride == 0 {
-        return Err(Error::Message("invalid inference action".into()));
+
+/// Host staging counts bytes in u32, and both candidate banks share a
+/// signed CUB count. Use the compiled stride where the frontier provides it.
+fn staging_limit(request: &Request, physical_bytes: Option<u64>) -> Result<u64> {
+    let moves = u32::try_from(request.graph.generators.len())
+        .map_err(|_| Error::Message("invalid inference move count".into()))?;
+    // Match build.shape_contract and the default in BeamStateSizing.cmake.
+    let minimum = beam_core::Domain::Permutation {
+        logical_bytes: request.graph.center.len() as u64,
+        moves,
+        alignment: 16,
     }
-    let indices = beam_core::inference::MAX_PROBE_BATCH / moves;
-    // The benchmark builds its host staging tensor with unsigned offsets.
-    let mut limit = request
+    .state_bytes()?;
+    let stride = physical_bytes.unwrap_or(minimum);
+    if stride < minimum || stride % 16 != 0 {
+        return Err(Error::Message("invalid inference state stride".into()));
+    }
+    Ok(request
         .options
         .calibration_max_batch
-        .min(indices)
-        .min(u32::MAX as u64 / stride);
+        .min(beam_core::inference::MAX_PROBE_BATCH / u64::from(moves))
+        .min(u64::from(u32::MAX) / stride))
+}
+
+/// Fallback for FrontierCalibration callers without the adapter's domain.
+/// cuda/static_memory.cu keeps both Stream 3 partition arrays live beside
+/// the current frontier. Each parent creates one record per move per array,
+/// independent of how many model rows it scores. Total memory gives only a
+/// necessary storage bound. The native planner still owns actual admission.
+pub(crate) fn frontier_domain(
+    request: &Request,
+    stride: u64,
+    gpu_memory_bytes: &[u64],
+) -> Result<Value> {
+    let staging = staging_limit(request, Some(stride))?;
+    let memory = gpu_memory_bytes
+        .iter()
+        .min()
+        .filter(|_| {
+            request.signature["world_size"].as_u64() == Some(gpu_memory_bytes.len() as u64)
+        })
+        .ok_or_else(|| Error::Message("incomplete inference memory cohort".into()))?;
+    let moves = request.graph.generators.len() as u64;
+    let packet = 2 * std::mem::size_of::<beam_core::CandidateMeta>() as u64 * moves;
+    let per_parent = stride
+        .checked_add(packet)
+        .ok_or_else(|| Error::Message("inference storage overflow".into()))?;
+    let cap = staging.min(*memory / per_parent);
+    if cap == 0 {
+        return Err(Error::Message("no representable inference batch".into()));
+    }
+    Ok(json!({
+        "source": "frontier_storage", "storage_len": stride,
+        "gpu_memory_bytes": gpu_memory_bytes, "legal": cap, "probe_cap": cap
+    }))
+}
+
+/// A standalone request without a domain has only the caller's limit and ABI
+/// bounds. These do not guarantee that the probe fits in host or GPU memory.
+pub fn proposal_limit(request: &Request) -> Result<u64> {
+    let mut limit = staging_limit(request, None)?;
     if let Some(domain) = request.signature.get("inference_domain") {
         let work = domain["probe_cap"]
             .as_u64()

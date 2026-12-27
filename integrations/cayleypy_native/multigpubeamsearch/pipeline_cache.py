@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .inference_domain import MAX_PROBE_BATCH
 from .autotune import valid_cached_profile
-from .pipeline_profiles import TUNABLE_KEYS, validate_rank_plans
+from .pipeline_profiles import TUNABLE_KEYS, preserves_forward_batches, validate_rank_plans
 
 KEYS=TUNABLE_KEYS|{'BEAM_ENSEMBLE_INFERENCE_MICRO'}
 
@@ -52,11 +52,30 @@ def _native_component_receipt(data, identity):
     return result if result is None or type(result) is bool else None
 
 
+def _matches_forward_batches(data, identity):
+    """Bind the dispatched rows to admitted parents, even with an older wheel."""
+    try:
+        context = identity.get("adaptive_context", {})
+        factor = context.get("outer_rows_per_parent", 1)
+        signature = identity["signature"]
+        width, world = signature["requested_beam_width"], signature["world_size"]
+        if any(type(n) is not int or n < 1 for n in (width, world, factor)):
+            return False
+        chosen = next(row for row in data["tested"] if row["name"] == data["selection"])
+        outer = chosen["plans"][0]["B_MICRO"]
+        return (preserves_forward_batches(outer, identity["parent_batch"],
+                    (width - 1) // world + 1,
+                    may_group=context.get("outer_may_group_forwards", True))
+                and int(data["environment"]["BEAM_B_MICRO"]) == outer * factor)
+    except (AttributeError, IndexError, KeyError, StopIteration, TypeError, ValueError):
+        return False
+
+
 def valid_receipt(data,identity):
     """Use Rust for component receipts; retain Python as the compatibility path."""
     native = _native_component_receipt(data, identity)
     if native is not None:
-        return native
+        return native and _matches_forward_batches(data, identity)
     return _valid_receipt_python(data, identity)
 
 
@@ -74,7 +93,7 @@ def _valid_receipt_python(data,identity):
         chosen=[r for r in data['tested'] if r['name']==data['selection']]
         if len(chosen)!=1 or chosen[0]['environment']!=env:return False
         plans=chosen[0]['plans'];validate_rank_plans(plans)
-        if len(plans)!=world:return False
+        if len(plans)!=world or not _matches_forward_batches(data, identity):return False
         if data['requested_beam_width']!=identity['signature']['requested_beam_width']:return False
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']!=data['requested_beam_effective']:return False
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']!=data['requested_beam_width']:return False

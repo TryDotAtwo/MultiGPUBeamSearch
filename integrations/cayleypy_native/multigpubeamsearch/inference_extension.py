@@ -9,15 +9,7 @@ from .bayesian_selector import FullStepSelector
 from .inference_admission import measured_candidates
 
 
-def offer(control, width, moves, depth, history, previous, remaining, *, trial_limit=None):
-    """Price a matched one-call vs two-call comparison.
-
-    The first hardware scale is not a permanent cap. Repeat the previous
-    launch-count transition on twice the work, or on the last partial group.
-    A full-step observation limits credited service. The unknown response
-    can align, disappear under overlap or reverse. The selector's Jeffreys
-    predictive probabilities cover all three cases before any comparison.
-    """
+def _next(control, width):
     signature = control['signature']
     domain = signature.get('inference_domain')
     if not domain or domain['source'] in ('caller', 'bootstrap'):
@@ -28,6 +20,24 @@ def offer(control, width, moves, depth, history, previous, remaining, *, trial_l
     target = min(domain['legal'], local, p + p)
     if target <= p:
         return dict(reason='no_larger_real_workload')
+    return dict(parents=p, proposal=target)
+
+
+def offer(control, width, moves, depth, history, previous, remaining, *, trial_limit=None):
+    """Price a matched one-call vs two-call comparison.
+
+    The first hardware scale is not a permanent cap. Repeat the previous
+    launch-count transition on twice the work, or on the last partial group.
+    A full-step observation limits credited service. The unknown response
+    can align, disappear under overlap or reverse. The selector's Jeffreys
+    predictive probabilities cover all three cases before any comparison.
+    """
+    proposal = _next(control, width)
+    if 'reason' in proposal:
+        return proposal
+    p, target = proposal['parents'], proposal['proposal']
+    world = control['signature']['world_size']
+    local = (width + world - 1) // world
     selector = FullStepSelector(width, moves, depth, history=history)
     out = dict(parents=p, proposal=target, upper_steps=selector.limit,
                expected_steps=selector.expected, previous_calls=history.completed)
@@ -94,13 +104,13 @@ def offer(control, width, moves, depth, history, previous, remaining, *, trial_l
 
 
 def comparison_counts(width, world, batches):
-    """Cover both balanced quotas. Include a single-parent expansion."""
+    """Cover the real root, balanced K quotas and the timed comparison cohort."""
     low, extra = divmod(width, world)
-    quotas = {low, low + int(bool(extra))}
+    quotas = {low, low + int(bool(extra)), max(batches)}
     return {str(b): sorted({1, b, *(n % b for n in quotas if n % b)}) for b in batches}
 
 
-def keys_agree(directory, devices, batches, moves, period, counts):
+def keys_agree(directory, devices, batches, moves, period, counts, *, deadline=None):
     """Compare every represented integer key, including repeated sample rows.
 
     The helper fills state i with calibration_states[i % period] and emits
@@ -117,6 +127,8 @@ def keys_agree(directory, devices, batches, moves, period, counts):
             reference = None
             for batch in batches:
                 for n in reversed(counts[str(batch)]):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError('key comparison deadline')
                     path = Path(directory) / f'compare-{rank}-{batch}-{n}.bin'
                     if path.stat().st_size != n * stride:
                         return False
@@ -128,12 +140,24 @@ def keys_agree(directory, devices, batches, moves, period, counts):
                                 reference = chunk
                             if len(chunk) != size or chunk != reference[:size]:
                                 return False
+    except TimeoutError:
+        raise
     except OSError:
         return False
     return True
 
 
-def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_limit=None):
+def _same_reference(control, observation):
+    from .inference_admission import bind_folded_input
+    world = control['signature']['world_size']
+    before, during = {}, {}
+    bind_folded_input(before, control, world)
+    bind_folded_input(during, dict(observation, parent_batch=control['parent_batch']), world)
+    return before == during
+
+
+def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_limit=None,
+            cached=None, accepted=None):
     """Advance the observation scale only after evidence from an executed plan.
 
     The initial call is also the fallback. Cached comparisons can be followed
@@ -145,35 +169,58 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
     trace = []
     current = control
     while True:
-        work = work_for(current)
-        decision = offer(current, width, moves, depth, work.read(), work.observed_cost(),
-                         deadline-time.monotonic(), trial_limit=trial_limit)
-        trace.append(decision)
-        if decision['reason'] != 'offer':
+        proposal = _next(current, width)
+        if 'reason' in proposal:
+            trace.append(proposal)
             break
-        pair = current['parent_batch'], decision['proposal']
+        pair = current['parent_batch'], proposal['proposal']
         domain = dict(current['signature']['inference_domain'],
                       source='priced_launch_comparison', probe_cap=pair[1])
         started = time.monotonic()
-        try:
-            measured = probe(pair, domain, decision['trial_seconds'])
-        except (TimeoutError, NativeBackendError, RuntimeError) as error:
-            # A failed optional observation cannot validate a new plan. The
-            # original model and native memory are checked again at admission.
-            decision['result'] = 'unavailable'
-            decision['error_type'] = type(error).__name__
+        if started >= deadline:
+            trace.append(dict(proposal, reason="deadline"))
             break
-        finally:
-            decision['elapsed_seconds'] = time.monotonic()-started
+        measured = cached(pair, domain) if cached is not None else None
+        if measured is None:
+            work = work_for(current)
+            decision = offer(current, width, moves, depth, work.read(), work.observed_cost(),
+                             deadline-time.monotonic(), trial_limit=trial_limit)
+            trace.append(decision)
+            if decision['reason'] != 'offer':
+                break
+            issued = time.monotonic()
+            try:
+                measured = probe(pair, domain, decision['trial_seconds'])
+                if time.monotonic() > min(deadline, issued+decision['trial_seconds']):
+                    raise TimeoutError('trial overran its allowance')
+            except (TimeoutError, NativeBackendError, RuntimeError, OSError) as error:
+                # The verified original still undergoes current memory admission.
+                decision['result'] = 'unavailable'
+                decision['error_type'] = type(error).__name__
+                break
+            finally:
+                decision['elapsed_seconds'] = time.monotonic()-started
+        else:
+            decision = dict(proposal, reason='reuse', elapsed_seconds=time.monotonic()-started)
+            trace.append(decision)
         decision['cache_hit'] = measured.get('cache_hit', False)
         if (measured.get('signature', {}).get('requested_beam_width') != width
                 or not valid_comparison(measured, pair)):
             state = measured.get('comparison_status')
             decision['result'] = state if state and state != 'keys_equal' else 'unverified'
             break
+        try:
+            same = _same_reference(current, measured)
+        except NativeBackendError:
+            same = False
+        if not same:
+            decision['result'] = 'reference_projection_changed'
+            break
         if measured.get('parent_batch') != pair[1]:
             decision['result'] = 'retained_reference'
             break
         decision['result'] = 'faster_inference'
         current = measured
+        if accepted is not None:
+            accepted.append(current)
     return (None if current is control else current), trace

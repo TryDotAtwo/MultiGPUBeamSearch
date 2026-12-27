@@ -174,9 +174,9 @@ fn cancellation_or_rank_failure_does_not_become_capacity_and_bad_cohorts_never_s
         Instant::now() + Duration::from_secs(10),
     )
     .unwrap();
-    assert_eq!(engine.baseline_calls, 2);
-    assert!(result.initial_baseline.is_some());
-    assert_eq!(result.baseline_retry, "recovered_after_one_retry");
+    assert_eq!(engine.baseline_calls, 1);
+    assert!(result.initial_baseline.is_none());
+    assert_eq!(result.baseline_retry, "not_needed");
     assert!(engine.closed);
 }
 

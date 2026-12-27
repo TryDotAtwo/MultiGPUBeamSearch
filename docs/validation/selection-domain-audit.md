@@ -169,6 +169,13 @@ Jeffreys half-counts are per response class. The choice of classes still
 models uncertainty imperfectly. It cannot certify arbitrary phase changes
 or extrapolate GPU speed to another host.
 
+Grouped ensemble slots can reuse a measured inference partition only if
+every internal boundary falls on a microbatch boundary. One outer slot
+holding the largest rank has no internal boundary. Terminal history binds
+the actual start, folded-input projection and partition. Each complete
+resident request contributes its actual duration, while only a fresh
+admission contributes to the estimated price of another admission.
+
 ### Crossing the initial inference scale
 
 Ordinary Python searches can price a [paired measurement](../../integrations/cayleypy_native/multigpubeamsearch/inference_extension.py)
@@ -191,7 +198,13 @@ Both the inference allowance and remaining pipeline deadline apply. After
 a probe the actual time is recorded, including comparison, outside the
 native event interval. Promotion requires a separated inference improvement,
 same integer score keys for each tested rank, shape and tail, and admission
-at the same K with ordinary concurrency. A faster isolated inference pass
+at the same K with ordinary concurrency. The sampled sizes include the
+one-parent root, the timed control remainder and the possible tails of a
+full rank quota. Intermediate partially filled frontiers can have different
+remainders and content. Replay of a cached comparison validates its workload,
+telemetry, rank measurements and input projection before fresh admission.
+A rejected larger batch leaves earlier observed winners available.
+A faster isolated inference pass
 can still lose on a complete step. The first call has no prior duration.
 
 ## Measurements and decisions
@@ -302,9 +315,21 @@ from the repeated small request matched. Batch-invariance error was zero.
 The test records its peak through the PyTorch allocator, separately from
 the device-wide sampler used for the large staging comparison.
 
+### Which reserves affect admission
+
+The native planner on the measured host takes a free-memory snapshot after
+NCCL startup. The calibrated Torch path subtracts the maximum observed
+allocator peak plus 512 MiB and retains 768 MiB of headroom. The native
+CUTLASS MLP skips the Torch reserve and accounts its own weights and
+scratch. The separate 512 MiB minimum checks the total reserve and has no
+additional debit. The [runner](../../tools/production_runner.cu) can still
+create graph executables and touch tables after sizing. Historical failures
+at this stage mean that reclaiming all headroom without recovery could
+invalidate searches. The literal margins remain historical policy.
+
 ## Build and evidence boundaries
 
-- [Public archive verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52126536019)
+- [Public archive verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52135106142)
   downloaded the pinned native checkout on hosted Linux, verified offline
   extraction through the actual source resolver and matched the native input
   digest to the checkout. CUTLASS was an explicit path during this check.
@@ -356,7 +381,7 @@ without treating an older snapshot as the current contract.
 | Choice | Current basis and limitation |
 | --- | --- |
 | Inference proposals | The former 8,192 default and 65,536 API cutoff no longer delimit public calibration. The adapter computes model rows per parent and an initial device-dependent observation. Doubling scales, the 256 seed, warp-scale proposals and local refinement still form a search policy. Some interior optima may be missed. Workspace pressure can admit smaller batches below that scale. |
-| Timing quality | The existing protocol uses repeated observations, bootstrap intervals and a relative MAD cutoff of 10%. The MLP helper measures seven repeats and the evidence reader expects at least five. These conventions can reject a noisy candidate. A repeat count and a dispersion cutoff do not follow from the device ABI. |
+| Timing quality | Online selection uses every complete repeat's slowest rank. A timing improvement must survive any reweighting of the observed cohort. This can retain a slow reference after an outlier. The observed range is descriptive and cannot cover unseen operating conditions. Five repeats are the existing reader contract. The MLP helper emits seven. |
 | Default concurrency | The native scheduler starts with four Stream 4 sort slots and a physical ring ceiling of 16. Earlier [allocation evidence](../../memory/CHANGELOG.md) recorded failures at 1,406 and 1,623 rings and successful runs at 16. That justifies limiting graph owners on those workloads. It does not show that 16 or four sort lanes is optimal elsewhere. |
 | Buffer policy | 768 MiB of native headroom, the 512 MiB inference margin, 1.25× default shard scale, receive slack and the 64-shard threshold cadence are policies. Keep them distinct from exact CUB bounds, the 32-byte candidate representation and the measured rank-local reserve. Reducing a reserve needs runtime recovery or evidence for the affected allocation. |
 | Cold ranking | Serialized waves, job counts, sort work and locality break ties without the old overflowing scalar weights. This ordering is a starting hypothesis. Equal occupancy does not imply equal end-to-end service. |

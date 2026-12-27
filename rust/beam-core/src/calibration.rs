@@ -55,7 +55,8 @@ fn median(values: &mut [f64]) -> f64 {
         values[half]
     }
 }
-// Versioned deterministic PRNG independent of platform and Python's RNG ABI.
+// Retain the independent offline paired-promotion protocol. This RNG
+// and its historical thresholds do not participate in live selection.
 fn random(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut z = *state;
@@ -63,7 +64,7 @@ fn random(state: &mut u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     z ^ (z >> 31)
 }
-fn interval(values: &[f64]) -> (f64, f64) {
+fn promotion_interval(values: &[f64]) -> (f64, f64) {
     let mut state = 0;
     let mut bootstrap = Vec::with_capacity(2000);
     let mut sample = vec![0.; values.len()];
@@ -77,17 +78,19 @@ fn interval(values: &[f64]) -> (f64, f64) {
     bootstrap.sort_by(f64::total_cmp);
     (bootstrap[50], bootstrap[1950])
 }
-fn summarize(profile: &str, mut values: Vec<f64>) -> Result<Estimate> {
+fn summarize(profile: &str, values: &mut [f64]) -> Result<Estimate> {
     if values.len() < 5 {
         return Err(ContractError::Invalid("insufficient measured repeats"));
     }
-    let center = median(&mut values);
+    let center = median(values);
     let mut deviations: Vec<_> = values.iter().map(|v| (v - center).abs()).collect();
     let relative_mad = median(&mut deviations) / center;
-    if !relative_mad.is_finite() || relative_mad > 0.10 {
-        return Err(ContractError::Invalid("unstable timing samples"));
+    if !relative_mad.is_finite() {
+        return Err(ContractError::Invalid("nonfinite timing dispersion"));
     }
-    let (low, high) = interval(&values);
+    // median sorts in place. Every median under arbitrary reweighting of
+    // this cohort lies in the observed range, including both endpoints.
+    let (low, high) = (values[0], values[values.len() - 1]);
     Ok(Estimate {
         profile: profile.into(),
         median: center,
@@ -111,7 +114,7 @@ pub fn estimate(profile: &str, samples: &[Measurement]) -> Result<Estimate> {
         }
         values.push(row.seconds_per_parent()?);
     }
-    summarize(profile, values)
+    summarize(profile, &mut values)
 }
 /// Automatic tuning has no caller-specified minimum gain. Both the live
 /// decision and cache replay must still clear the measured timing intervals.
@@ -248,8 +251,13 @@ pub fn paired_promotion(rows: &[PairedMeasurement]) -> Result<Promotion> {
         }
         ratios.push(ratio);
     }
-    match summarize("candidate/baseline", ratios) {
-        Ok(estimate) => {
+    match summarize("candidate/baseline", &mut ratios) {
+        Ok(mut estimate) => {
+            if estimate.relative_mad > 0.10 {
+                decision.reason = ContractError::Invalid("unstable timing samples").to_string();
+                return Ok(decision);
+            }
+            (estimate.low, estimate.high) = promotion_interval(&ratios);
             if estimate.high <= 0.95 {
                 decision.accepted = true;
                 decision.reason = "full step at least 5% faster".into();

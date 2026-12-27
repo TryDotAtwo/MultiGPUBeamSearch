@@ -76,6 +76,14 @@ pub fn validate_rank_plans(plans: &[RankPlan], requested: u64) -> Result<(), Con
     Ok(())
 }
 
+/// NativeEnsemble restarts its forward loop at each outer slot. Only an
+/// internal boundary can split a frozen microbatch. Both sizes are parents.
+pub fn preserves_forward_batches(outer: u64, micro: u64, largest_rank: u64) -> bool {
+    (1..=u32::MAX as u64).contains(&outer)
+        && (1..=u32::MAX as u64).contains(&micro)
+        && (outer % micro == 0 || (largest_rank > 0 && outer >= largest_rank))
+}
+
 pub fn rank_frontier_counts(plans: &[RankPlan], requested: u64) -> Result<Vec<u64>, ContractError> {
     validate_rank_plans(plans, requested)?;
     let world = plans.len() as u128;

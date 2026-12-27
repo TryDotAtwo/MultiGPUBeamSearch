@@ -67,6 +67,8 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
             self.counts = json.loads(env['MGB_INFERENCE_COMPARE_COUNTS'])
             assert self.counts == comparison_counts(width, world, (512, 1024))
             self.directory = directory
+            actual = json.loads((directory/'calibration.json').read_text())
+            assert actual['calibration_states'][0] == list(graph.start)
         def close(self): pass
         def measure(self, batch, parents, deadline):
             calls.append(batch)
@@ -108,6 +110,24 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     # The next invocation can reuse only this exact comparison.
     again = probe((512, 1024), trial['signature']['inference_domain'], 120.)
     assert again['cache_hit'] and calls == [512, 1024]
+    # Lookup is separate from permission to pay for a fresh measurement.
+    # An already-verified response survives an exhausted trial budget.
+    base = dict(world_size=2, requested_beam_width=width)
+    def forbid(*args):
+        pytest.fail('must not launch or re-query hardware for an exact pair hit')
+    monkeypatch.setattr(autotune, "calibration_signature", forbid)
+    monkeypatch.setattr(autotune, "free_memory_snapshot", forbid)
+    def cached(pair, domain):
+        return autotune.cached_comparison(base, graph, options, width, (0, 1), pair, domain)
+    chain = []
+    reused, replay = explore(old, width=width, moves=moves, depth=80, work_for=work_for,
+                             probe=forbid, deadline=time.monotonic()+120, trial_limit=0.,
+                             cached=cached, accepted=chain)
+    assert replay[0]['reason'] == 'reuse' and replay[0]['cache_hit']
+    assert chain == [reused] and reused['parent_batch'] == 1024
+    graph.start = (2, 0, 1)
+    assert cached((512, 1024), trial['signature']['inference_domain']) is None
+    graph.start = (0, 1, 2)
     # A cached winning label with a changed time series must not supersede
     # the control. Both batches still passed every per-rank accuracy test.
     for row in again['records']:
@@ -122,3 +142,18 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     deployed, _ = select_admitted(old, lambda c: [], challenger=trial)
     assert deployed['parent_batch'] == 1024 and deployed['reserve_bytes'] == (512 << 20) + 1024
     assert deployed['inference_admission']['unconstrained_batch'] == deployed['parent_batch']
+    next_scale = dict(trial, parent_batch=2048, signature=dict(trial['signature'],
+        probe_parents=2048, probe_capacity=2048, max_batch=2048),
+        records=[dict(r, batch=2048, parents=2048) for r in trial['records'] if r['batch'] == 1024])
+    def fit_previous(row):
+        if row["parent_batch"] > 1024:
+            raise CapacityRejected('insufficient VRAM for this schedule')
+        return [dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=width)]
+    deployed, _ = select_admitted(old, fit_previous, challenger=(trial, next_scale))
+    assert deployed['parent_batch'] == 1024
+    assert [a['parent_batch'] for a in deployed['inference_admission']['attempts']] == [2048, 1024]
+
+
+def test_probe_tail_can_differ_from_both_search_quotas():
+    assert comparison_counts(96, 2, (6, 16)) == {'6': [1, 4, 6], '16': [1, 16]}
+

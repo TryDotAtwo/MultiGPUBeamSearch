@@ -91,11 +91,6 @@ impl PythonMt19937 {
             }
         }
     }
-    fn random_f64(&mut self) -> f64 {
-        let high = (self.next_u32() >> 5) as u64;
-        let low = (self.next_u32() >> 6) as u64;
-        ((high << 26) + low) as f64 * (1.0 / 9_007_199_254_740_992.0)
-    }
 }
 fn shuffle(values: &mut [u64], seed: u64) {
     let mut rng = PythonMt19937::seeded(seed);
@@ -241,29 +236,17 @@ fn compatible_estimate(
         values.push(slowest / sample.parents as f64);
     }
 
-    let center = compatible_median(&mut values.clone());
+    let center = compatible_median(&mut values);
     let mut deviations: Vec<_> = values.iter().map(|value| (value - center).abs()).collect();
     let relative_mad = compatible_median(&mut deviations) / center;
-    if relative_mad > 0.10 {
-        return Err("unstable timing samples".into());
+    if !relative_mad.is_finite() {
+        return Err("nonfinite timing dispersion".into());
     }
-
-    let mut rng = PythonMt19937::seeded(0);
-    let mut bootstrap = Vec::with_capacity(2000);
-    let mut resample = vec![0.0; values.len()];
-    for _ in 0..2000 {
-        for value in &mut resample {
-            let index = (rng.random_f64() * values.len() as f64).floor() as usize;
-            *value = values[index];
-        }
-        bootstrap.push(compatible_median(&mut resample));
-    }
-    bootstrap.sort_by(f64::total_cmp);
     Ok(Estimate {
         profile: profile.into(),
         median: center,
-        low: bootstrap[50],
-        high: bootstrap[1950],
+        low: values[0],
+        high: values[values.len() - 1],
         relative_mad,
         repeats: values.len(),
     })

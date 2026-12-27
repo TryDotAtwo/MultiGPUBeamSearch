@@ -45,8 +45,15 @@ class Estimate:
 
 
 def estimate(profile: str, samples: Sequence[Measurement], *, min_repeats=5,
-             bootstrap_repeats=2000, seed=0, max_relative_mad=0.10) -> Estimate:
-    if min_repeats < 3 or bootstrap_repeats < 100:
+             bootstrap_repeats=None, seed=0, max_relative_mad=None) -> Estimate:
+    """Summarize complete repeats without turning timing noise into a failed search.
+
+    The native full-step and component protocols supply five measured
+    repeats. With no requested tolerance, report the observed support.
+    These are the extreme medians obtainable by reweighting this cohort.
+    Additional caller restrictions affect only that explicit analysis.
+    """
+    if type(min_repeats) is not int or min_repeats < 1:
         raise ValueError("insufficient statistical repeats")
     selected = [x for x in samples if x.profile == profile]
     if len(selected) < min_repeats:
@@ -58,8 +65,16 @@ def estimate(profile: str, samples: Sequence[Measurement], *, min_repeats=5,
     values = [x.seconds_per_parent for x in selected]
     median = statistics.median(values)
     mad = statistics.median(abs(x - median) for x in values) / median
-    if mad > max_relative_mad:
+    if not math.isfinite(mad):
+        raise ValueError("nonfinite timing dispersion")
+    if max_relative_mad is not None and mad > max_relative_mad:
         raise ValueError("unstable timing samples")
+    if bootstrap_repeats is None:
+        return Estimate(profile, median, min(values), max(values), mad, len(values))
+    # Preserve the old percentile API only on explicit request. Online
+    # selection has no resampling count, seed or confidence cutoff.
+    if type(bootstrap_repeats) is not int or bootstrap_repeats < 1:
+        raise ValueError("insufficient statistical repeats")
     rng = random.Random(seed)
     boot = sorted(statistics.median(rng.choices(values, k=len(values)))
                   for _ in range(bootstrap_repeats))
@@ -71,7 +86,7 @@ def select(samples: Sequence[Measurement], *, baseline: str,
            min_improvement=0.0, **estimate_options) -> tuple[Estimate, dict[str, str]]:
     """Keep baseline unless an admitted candidate has a clear stable gain.
 
-    The default requires non-overlapping timing intervals. An explicit
+    The default requires non-overlapping observed timing ranges. An explicit
     caller margin may impose an additional cost. No warmup
     records belong in samples. A failing baseline aborts calibration.
     """

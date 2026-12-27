@@ -32,9 +32,24 @@ def probe_domain(contract, model, runtime, options, devices, *, hardware=None, b
     if type(moves) is not int or moves <= 0 or not devices:
         raise ValueError('inference needs moves and a nonempty GPU cohort')
     meta = runtime.build_metadata
-    storage = meta.get('shape', {}).get('storage_len')
+    shape = meta.get('shape') or {}
+    storage = shape.get('storage_len')
     if storage is None:
-        storage = ((len(contract.start) + 15) // 16) * 16
+        from types import SimpleNamespace
+
+        from .beam_geometry import round_up
+        from .build import shape_contract
+
+        # Older graph descriptors can expose start without state_len.
+        # Use the build contract, including the FinalResponse padding, before
+        # rounding for an explicitly wider native alignment (src/config.hpp).
+        graph = contract if hasattr(contract, 'state_len') else SimpleNamespace(
+            state_len=len(contract.start), move_count=moves)
+        layout = shape_contract(graph)
+        alignment = shape.get('alignment', layout['alignment'])
+        if type(alignment) is not int or alignment not in (16, 32, 64):
+            raise ValueError('invalid native state alignment')
+        storage = round_up(layout['storage_len'], alignment)
     if type(storage) is not int or storage <= 0:
         raise ValueError('invalid native state stride')
     factor = model_rows(contract, model)

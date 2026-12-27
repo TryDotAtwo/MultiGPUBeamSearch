@@ -115,7 +115,8 @@ def test_python_inference_selector_remains_fallback(monkeypatch):
 def test_new_python_does_not_restore_the_old_cutoff(monkeypatch):
     from types import SimpleNamespace
     samples = _measurements([1.] * 5, [.99] * 5)
-    old = SimpleNamespace(inference_select_compatible=lambda request: pytest.fail("stale gain policy"))
+    old = SimpleNamespace(INFERENCE_GAIN_POLICY="separated-v1",
+                          inference_select_compatible=lambda request: pytest.fail("stale gain policy"))
     monkeypatch.setattr(rust_control, "extension", lambda: old)
     chosen, _ = autotune.select_inference(samples, baseline="baseline")
     assert chosen.profile == samples[-1].profile != "baseline"

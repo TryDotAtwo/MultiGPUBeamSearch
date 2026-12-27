@@ -38,6 +38,14 @@ class WorkHistory:
 class Workload:
     database: Path
     key: str
+    context: str | None = None
+
+    def for_start(self, start):
+        """Resident workers retain the plan, while each request supplies a root."""
+        if self.context is None:
+            raise ValueError("unbound workload has no reusable plan")
+        payload = json.dumps((self.context, tuple(map(int, start))), separators=(",", ":"))
+        return Workload(self.database, hashlib.sha256(payload.encode()).hexdigest(), self.context)
 
     def read(self):
         if not self.database.is_file():
@@ -80,15 +88,17 @@ class Workload:
                 db.execute("INSERT INTO work VALUES (?,1,?,?) ON CONFLICT(key) DO UPDATE SET "
                            "calls=calls+1,positive=positive+excluded.positive,layers=layers+excluded.layers",
                            (self.key, int(count > 0), count))
-                if (len(layer_seconds) == count and
-                        all(type(t) in (float, int) and isfinite(t) and t > 0
-                            for t in (admission_seconds, *layer_seconds))):
+                # Reuse contributes depth times but pays no new admission.
+                paid = admission_seconds is not None
+                costs = (*layer_seconds, admission_seconds) if paid else layer_seconds
+                if (len(layer_seconds) == count and (paid or count)
+                        and all(type(t) in (float, int) and isfinite(t) and t > 0 for t in costs)):
                     db.execute("CREATE TABLE IF NOT EXISTS execution_cost (key TEXT PRIMARY KEY, "
                                "calls INTEGER, layers INTEGER, seconds REAL, admission REAL)")
-                    db.execute("INSERT INTO execution_cost VALUES (?,1,?,?,?) ON CONFLICT(key) "
-                               "DO UPDATE SET calls=calls+1, layers=layers+excluded.layers, "
+                    db.execute("INSERT INTO execution_cost VALUES (?,?,?,?,?) ON CONFLICT(key) "
+                               "DO UPDATE SET calls=calls+excluded.calls, layers=layers+excluded.layers, "
                                "seconds=seconds+excluded.seconds, admission=admission+excluded.admission",
-                               (self.key, count, sum(layer_seconds), admission_seconds))
+                               (self.key, int(paid), count, sum(layer_seconds), admission_seconds or 0.))
             return True
         except (OSError, sqlite3.Error):
             return False
@@ -102,14 +112,70 @@ def workload(contract, model, runtime, options, devices, width, depth, environme
     platform = tuple((k, signature.get(k)) for k in (
         "gpu_uuids", "hardware_sha256", "topology_sha256", "cuda", "torch",
         "inference_backend", "precision"))
-    identity = ("executed-plan-v2", platform,
-                contract.graph_hash, tuple(map(int, contract.start)), model.artifact_hash,
+    # A complete number of ensemble microbatches in each outer slot has
+    # identical forward splits. Share the exposure to full steps across
+    # these schedules. Their timings are prior observed costs only, never
+    # evidence of a head-to-head speedup for a different geometry.
+    if getattr(model, "backend", None) == "ensemble":
+        from .pipeline_profiles import preserves_forward_batches
+        outer = environment.get("BEAM_B_MICRO")
+        inner = environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO")
+        if (outer and inner and preserves_forward_batches(
+                int(outer), int(inner), (width + len(devices)-1)//len(devices))):
+            environment = dict(environment, BEAM_B_MICRO=inner)
+    identity = ("executed-plan-v3", platform,
+                contract.graph_hash, model.artifact_hash,
                 runtime.build_metadata.get("binary_sha256"), tuple(devices), width, depth,
                 options.solution_mode, options.collect_extra_depths, options.max_collected_solutions,
                 options.touch_bfs_radius, options.touch_bfs_max_entries,
                 *((k, environment.get(k)) for k in (
                     "BEAM_SOLVED_NEIGHBORHOOD_RADIUS", "BEAM_ENSEMBLE_BACKEND",
                     "BEAM_ENSEMBLE_INFERENCE_MICRO", "BEAM_B_MICRO", "BEAM_FINAL_BIRTH_PLACEMENT",
-                    "BEAM_SINGLE_FRONTIER", "BEAM_STREAM5_COMPACT_WIRE")))
-    key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
-    return Workload(Path(options.cache_dir) / "full-step-work-v1.sqlite", key)
+                    "BEAM_SINGLE_FRONTIER", "BEAM_STREAM5_COMPACT_WIRE",
+                    "BEAM_STREAM1_FOLDED_PROFILE")))
+    context = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    base = Workload(Path(options.cache_dir) / "full-step-work-v1.sqlite", "", context)
+    return base.for_start(contract.start)
+
+
+@dataclass(frozen=True)
+class SearchExposure:
+    """The plan survives request reuse. Only accepted terminals can update it."""
+    work: Workload
+    depth: int
+    limit: int
+    per_parent: float
+
+    def commit(self, start, reports, complete, admission_seconds):
+        if complete:
+            self.work.for_start(start).record(
+                len(reports), self.limit,
+                layer_seconds=[r["full_step_seconds"] for r in reports],
+                admission_seconds=admission_seconds)
+
+    def observe_reuse(self, outcome, world, directory, *, owns_profile):
+        from .runtime_report import observed_depths
+        from .working_capacity import record_width_observation
+
+        exposure = {}
+        reports = []
+        try:
+            log = (directory / "native.log").read_text(errors="replace")
+            reports = observed_depths(
+                log, world, outcome.effective_beam_width, self.per_parent,
+                exposure=exposure, solved=outcome.path is not None, depth_limit=self.depth)
+        except (OSError, KeyError, ValueError):
+            # Missing/invalid timings never count as a short search.
+            pass
+        if owns_profile:
+            profile = outcome.metadata["profile"]
+            profile["observed_saturated_depths"] = reports
+            capacity = profile.get("maximum_beam")
+            if capacity is not None:
+                capacity.pop("first_observed_layer", None)
+                if capacity.get("full_step_source") == "live_search":
+                    capacity.pop("full_step_boundary_beam", None)
+                    capacity.update(full_step_verified=False, full_step_source=None,
+                                    capacity_scope="native memory admission only")
+                record_width_observation(capacity, reports)
+        return self, reports, exposure.get("complete", False), None

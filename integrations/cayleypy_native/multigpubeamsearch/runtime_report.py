@@ -6,7 +6,7 @@ import re
 def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, exposure=None, solved=False, depth_limit=None):
     rank=0;starts={};done={};completed={}
     for line in text.splitlines():
-        marker=re.fullmatch(r'\[rank (\d+) stdout.log\]',line)
+        marker=re.fullmatch(r'\[rank (\d+)(?: stdout\.log)?\]',line)
         if marker:rank=int(marker[1]);continue
         if line.startswith('[rank ') or line=='[launcher]':rank=-1;continue
         if not 0<=rank<world:continue

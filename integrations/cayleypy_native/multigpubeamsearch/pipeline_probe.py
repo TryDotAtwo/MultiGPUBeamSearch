@@ -11,7 +11,7 @@ import time
 import uuid
 
 from .calibration_stats import Measurement
-from .pipeline_profiles import validate_rank_plans, rank_frontier_counts
+from .pipeline_profiles import validate_forward_batches, validate_rank_plans, rank_frontier_counts
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
 
@@ -228,9 +228,23 @@ class NativePipelineProbe:
         validate_rank_plans(plans)
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != self.beam:
             raise ValueError('native admission changes requested logical beam')
+        self._check_forwards(environment, plans)
         return plans
 
+    def _check_forwards(self, environment, plans):
+        key = "BEAM_ENSEMBLE_INFERENCE_MICRO"
+        micro = self.environment.get(key, environment.get(key))
+        if micro is not None:
+            if environment.get(key, micro) != micro:
+                raise ValueError("downstream cannot change measured inference microbatch")
+            validate_forward_batches(plans, int(micro))
+            if self.environment.get("BEAM_BLEND_DIR"):
+                rows = environment.get("BEAM_B_MICRO", self.environment.get("BEAM_B_MICRO"))
+                if rows is not None and int(rows) != plans[0]["B_MICRO"]:
+                    raise ValueError("ensemble outer slot differs from admitted parents")
+
     def measure(self, environment, plans):
+        self._check_forwards(environment, plans)
         for rank, path in enumerate(() if self.grow else self.fixtures):
             if path.stat().st_size != rank_frontier_counts(plans)[rank] * self.physical_bytes:
                 raise ValueError('fixture must fill the exact admitted rank frontier')
