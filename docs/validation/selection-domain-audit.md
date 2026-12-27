@@ -294,6 +294,29 @@ the device-wide sampler used for the large staging comparison.
   source revisions. No performance number here is attributed to an untested
   configuration.
 
+## Where the inherited limits entered
+
+The [history trace](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52128387123)
+searched additions in the runner, native scheduler and adapter paths.
+The links identify observed introductions in that history. A default in a
+commit establishes its use. A performance claim needs a comparison that
+isolates the setting.
+
+| Origin | Evidence and consequence for today's ordinary path |
+| --- | --- |
+| [Sort slots and cadence](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/412ba8ec27ab93a05ba3261d80c149026d8189ca) | The original single-GPU record at K = 4,194,304 changed Stream 3 staging from 16 to 32 together with a refresh period of 64 shards. Time through depth 20 went from 189.306 to 115.334 s. This comparison cannot isolate cadence. Four Stream 4 sort slots were already a default. They set the first native lane count and normally the first shard count. A reduction under pressure can reject an automatic K. The refresh period affects how early scores can suppress traffic. |
+| [Memory headroom](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/9c92b782e2f27f804d8c5c808c6e5ead2647c53b) | The request was to derive buffers from K, rank count, available memory and batch. The implementation left 768 MiB outside each static budget. A rank with less free memory can lower the admitted width for every rank. The request supplied no 768 MiB bound. |
+| [Shard reserve](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/f73cee074cdc2a83a48ec2f10dc3e673741cea6a) and [segmented receive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/2ddabc452bef70c42cbe0d2a722869224ba7917d) | Local residency and simultaneous arrivals require writable space. The historical defaults were 1.25 times the logical shard and twice a send batch for receive storage. The current automatic shard size takes the larger of scaled storage and the logical share plus possible local and remote arrivals, subject also to flush and alignment. The shared slot defaults to one receive batch. A smaller multiplier cannot erase the arrival requirement. |
+| [Inference floor](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/cf07b57f4f0f6307098c0240b98a6472f67e9562) and [profile calibration](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/e9b07ab6647742f56855bbb4bf028eec503e79d8) | The runner requires at least 512 MiB of **total** reserve on the affected Torch path. The adapter adds 512 MiB **on top of** the largest measured allocator peak. The floor alone cannot justify that increment. Native headroom still applies separately. Calibration also introduced the 8,192 default cap, 65,536 API limit, 10% relative MAD gate and 2,000 bootstrap draws. The seed 20261009 shuffles proposals to reduce order effects. A time limit can still make proposal order decide coverage. |
+| [Eager ring pool](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/d474763bcd7dd1130f3f1fc33a902f89b3aa9fff) and [extension to other backends](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/3131764cc8aaf4e63fa2ab1604e152c912122189) | Bounding simultaneous graph executables avoided the observed allocation failures with enormous pools. The newer real-round bound can make a smaller pool sufficient. The earlier success at 16 leaves open which pool best overlaps work on a different device. |
+
+Two older files contain literal truncation markers. The preceding
+[architecture](https://github.com/TryDotAtwo/MultiGPUBeamSearch/blob/0f4729b8a7d65fc1b4c41dfbccd83361e82044c0/ARCHITECTURE_NEED.md)
+and [change log](https://github.com/TryDotAtwo/MultiGPUBeamSearch/blob/25cc25d947a1b51d03b1b635f1d056f9a570099a/memory/CHANGELOG.md)
+preserve earlier evidence. The text adjacent to the markers did not give a
+unique matching splice in those revisions. These links preserve provenance
+without treating an older snapshot as the current contract.
+
 ## Remaining policy assumptions
 
 | Choice | Current basis and limitation |

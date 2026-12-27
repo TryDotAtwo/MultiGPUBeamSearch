@@ -1,3 +1,8 @@
+## 2026-12-27 - Trace the limits that precede schedule selection
+
+- The [history trace](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52128387123) and the [audit](../docs/validation/selection-domain-audit.md#where-the-inherited-limits-entered) distinguish user requirements, scheduler defaults and coupled experiments. The 64-shard refresh observation also changed Stream 3 staging. The Torch floor on total reserved bytes and the extra margin above a measured peak have different meanings. Linked prior revisions for two pre-existing gaps in the historical record.
+- [Publication](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52128086246) verified all 21 [public tables](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBeamSearch-results/tree/8727c1639c71219127a78ef401a6f2d5e7ed82d0) through anonymous reads at the published revision.
+
 ## 2026-12-27 - Check the finite action bound and bind fallback evidence
 
 - The [public eager run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52126328750) found a five-move solution with replay, two ranks and no full layer. One capacity proposal selected 128 parents, one ring per rank, on simultaneous inverse rotations. A 32 → 8192 → 32 probe used two workers, restored the small allocator peak and matched all 128 repeated keys. The earlier [unavailable host](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52124628676) was released before the retry.
