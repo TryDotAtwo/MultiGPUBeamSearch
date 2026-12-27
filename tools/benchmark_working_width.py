@@ -161,8 +161,22 @@ def run_max(exp, args, report):
         write_json(exp.output / "report.json", dict(report, status="primary_complete"))
         print("PRIMARY_WIDTH", width, report["wall_seconds"], report["calibration_seconds"],
               report["search"]["median_full_seconds"], flush=True)
-        compare_staging(exp, prepared, args, report, chosen, inf,
-                        exp.contract.move_count if output_dim == 1 else 1)
+    # Both diagnostics consume only the completed primary observation.
+    # Preserve either result if the other comparison turns out to be invalid.
+    failures=[]
+    if args.compare_staging:
+        try:
+            compare_staging(exp, prepared, args, report, chosen, inf,
+                            exp.contract.move_count if output_dim == 1 else 1)
+        except Exception as error:
+            report["staging_error"]=type(error).__name__+": "+str(error)[:250]
+            failures.append(error)
+    if args.check_process_lifetime:
+        write_json(exp.output / "report.json", dict(report,status="search_complete"))
+        from benchmark_mlp_lifetime import compare_process_lifetime
+        compare_process_lifetime(exp,prepared,args,report)
+    if failures:
+        raise failures[0]
     if args.diagnostic_half:
         # This diagnostic reuses the measured full boundary on the same
         # workers' devices. It has its own clock outside both search and
@@ -277,6 +291,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--verify-projection", action="store_true")
+    parser.add_argument("--check-process-lifetime", action="store_true")
     parser.add_argument("--compare-staging", action="store_true",
                         help="After ordinary automatic sizing, isolate Stream3 grouping at the same integer K.")
     parser.add_argument("--objective", choices=("width", "working"), default="width")

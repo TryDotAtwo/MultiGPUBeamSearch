@@ -462,7 +462,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     if grow:
         data['matched_stream1']={'measurement_scope':'unavailable',
             'reason':'natural search does not export its evolving frontier; isolated inference is a separate workload'}
-    elif runtime.build_metadata.get('calibration_protocol')=='json-session-v1':
+    elif (getattr(model,'backend',None)=='ensemble' and
+          runtime.build_metadata.get('calibration_protocol')=='json-session-v1'):
         from .matched_probe import measure_matched
         try:
             data['matched_stream1']=measure_matched(contract,model,runtime,probe_env,

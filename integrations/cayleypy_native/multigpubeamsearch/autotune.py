@@ -121,6 +121,7 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             'inference_backend':runtime.build_metadata.get('inference_backend','cutlass'),
             'runner':runtime.build_metadata['binary_sha256'],
             'probe':runtime.build_metadata.get('calibration_binary_sha256'),
+            'probe_protocol':runtime.build_metadata.get('calibration_protocol','oneshot'),
             'gpu_properties':[str(torch.cuda.get_device_properties(d)) for d in devices],
             'device_indices':list(devices),'world_size':len(devices),'torch':torch.__version__,
             'cuda':torch.version.cuda,'topology_sha256':hashlib.sha256(topology.encode()).hexdigest(),

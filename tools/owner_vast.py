@@ -136,7 +136,7 @@ def market():
 # Both archives pass directly from the GitHub-hosted runner to this run's
 # lease. Slow public object mirrors can otherwise keep a GPU idle until the
 # lease timer fires. Verify the large input on GitHub before opening a lease.
-CUDA_HASH = "f12f6f456d52e0e97a244f61ddf1008826f6f28390842c44746fbc0308fef91c"
+CUDA_HASH = "cf1ef2941e0fc328e97d5952ea9e18487465119b72c6653ee81f505324ef548b"
 CUDA_ZIP = TEMP / "cuda.zip"
 SOURCE_ZIP = TEMP / "src.zip"
 
@@ -264,12 +264,20 @@ def stage_inputs(ssh, directory, deadline):
     # The original job allowed 660s CDN + 1200s single-stream relay. Last
     # failed CDN lanes delivered 48-106 MB in 240s. Keep the total allowance
     # and move the former 1200s window to the more productive parallel leg.
-    signed = cuda_bundle_url()
-    first = min(1200, remaining())
-    remote = shlex.join(["python3", "-c", FETCH_CUDA, directory, str(size), str(lanes), str(first)])
-    got = subprocess.run(ssh + [remote], input=signed+"\n", text=True, capture_output=True,
-                         timeout=remaining(), check=True)
-    sizes = json.loads(got.stdout)
+    try:
+        signed = cuda_bundle_url()
+    except HTTPError as exc:
+        # GitHub can expire an artifact between the preflight and host
+        # readiness. Its verified bytes are already on this hosted runner.
+        if exc.code not in (404,410): raise
+        print("OWNER_RELAY verified archive after expiry", flush=True)
+        sizes = [(0,"expired")] * lanes
+    else:
+        first = min(1200, remaining())
+        remote = shlex.join(["python3", "-c", FETCH_CUDA, directory, str(size), str(lanes), str(first)])
+        got = subprocess.run(ssh + [remote], input=signed+"\n", text=True, capture_output=True,
+                             timeout=remaining(), check=True)
+        sizes = json.loads(got.stdout)
     if len(sizes) != lanes:
         raise RuntimeError("Missing transfer lanes")
     pending = []
@@ -414,7 +422,7 @@ python -m pip install --disable-pip-version-check --no-index --find-links "$PWD/
   torch==2.7.1+cu128 cayleypy==0.2.0 nvidia-ml-py==12.575.51
 rm -rf wheelhouse cuda-debs
 run_trial() {
-  python -u source/tools/benchmark_working_width.py "$PWD" --graph "$3" --compare-staging --single-frontier --verify-projection --depth "$4" --search-timeout "$5" "${@:6}"
+  python -u source/tools/benchmark_working_width.py "$PWD" --graph "$3" --compare-staging --check-process-lifetime --single-frontier --verify-projection --depth "$4" --search-timeout "$5" "${@:6}"
 }
 run_trial "$@"
 """
