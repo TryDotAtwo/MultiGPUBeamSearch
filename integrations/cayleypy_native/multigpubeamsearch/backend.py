@@ -786,6 +786,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 batch = record['parent_batch']
                 applied = dict(env, BEAM_B_MICRO=str(batch * rows_per_parent),
                                BEAM_ENSEMBLE_INFERENCE_MICRO=str(batch))
+                from .inference_admission import bind_folded_input
+                bind_folded_input(applied, record, len(devices))
                 return workload(contract, model, runtime, options, devices, beam_width,
                                 forward_depth_limit, applied, signature=record['signature'])
 
@@ -968,10 +970,15 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     max_collected_solutions=options.max_collected_solutions)
     outcome = NativeOutcome(path, elapsed, effective, run_dir, metadata)
     _persist_native_outcome(run_dir, outcome)
-    if work is not None and effective == beam_width and exposure.get("complete"):
+    if work is not None and effective == beam_width:
         from .bayesian_selector import full_step_limit
-        work.record(len(reports), full_step_limit(effective, contract.move_count, forward_depth_limit),
-                    layer_seconds=[r['full_step_seconds'] for r in reports],
-                    admission_seconds=admission_seconds)
+        from .forward_work import SearchExposure
+        tracker = SearchExposure(work, forward_depth_limit,
+            full_step_limit(effective, contract.move_count, forward_depth_limit),
+            calibration['estimate']['median'])
+        if resident_session is None:
+            tracker.commit(contract.start, reports, exposure.get("complete"), admission_seconds)
+        else:
+            resident_session.stage_exposure(tracker, reports, exposure.get("complete"), admission_seconds)
     return outcome
 

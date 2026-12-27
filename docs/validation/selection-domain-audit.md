@@ -304,7 +304,7 @@ the device-wide sampler used for the large staging comparison.
 
 ## Build and evidence boundaries
 
-- [Public archive verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52126536019)
+- [Public archive verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52135106142)
   downloaded the pinned native checkout on hosted Linux, verified offline
   extraction through the actual source resolver and matched the native input
   digest to the checkout. CUTLASS was an explicit path during this check.

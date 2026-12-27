@@ -80,6 +80,7 @@ class NativeSession:
         self._workers = None
         self._identity = None
         self._metadata = None
+        self._history_tracker = None
         self._rust_metadata_owned = False
         self._resolved_beam_width = None
         self._token = None
@@ -184,6 +185,7 @@ class NativeSession:
         self._workers = None
         self._identity = None
         self._metadata = None
+        self._history_tracker = None
         self._rust_metadata_owned = False
         self._resolved_beam_width = None
 
@@ -297,6 +299,12 @@ class NativeSession:
         self._workers = ResidentWorkers(command, world=world,
             directory=Path(run_dir)/'resident-session',cwd=run_dir,env=env)
         return self._workers.submit(contract.start, run_dir, timeout=timeout)
+
+    def stage_exposure(self, tracker, reports, complete, admission_seconds):
+        """Defer publication until the resident owner accepts this terminal."""
+        if self._pending is None:
+            raise NativeBackendError('missing resident preparation')
+        self._pending['exposure'] = tracker, reports, complete, admission_seconds
 
     def defer_native_outcome_write(self):
         """Let a capable Rust resident owner publish the outcome atomically."""
@@ -417,6 +425,7 @@ class NativeSession:
                 and callable(getattr(self._workers, 'configure', None)))
             if identity_changed and not preserve_rust_owner:self._release()
             rust_outcome_owned = False
+            observation = None
             remember_preparation = False
             if self._workers is None or identity_changed:
                 if (self.model_snapshot_cache is not None
@@ -443,6 +452,7 @@ class NativeSession:
                     outcome=execute(contract,model,options,beam_width,max_steps,run_dir,devices,runtime=runtime)
                 finally:
                     launch_started = self._pending['launch_started']
+                    observation = self._pending.get('exposure')
                     self._pending=None
                 self._cancel_if_requested()
                 if self._workers is not None:
@@ -450,6 +460,7 @@ class NativeSession:
                         self._release()
                     else:
                         remember_preparation = True
+                        self._history_tracker = observation[0] if observation else None
                 reused=bool(self._workers is not None
                     and getattr(self._workers, '_last_reused', False))
             else:
@@ -480,6 +491,9 @@ class NativeSession:
                     metadata['profile']['original_calibration_wall_seconds']=metadata['profile'].get('calibration_total_wall_seconds')
                     metadata['profile']['calibration_total_wall_seconds']=0.0
                     outcome=NativeOutcome(path,elapsed,effective,directory,metadata)
+                if self._history_tracker is not None:
+                    observation = self._history_tracker.observe_reuse(
+                        outcome, len(devices), directory, owns_profile=not rust_outcome_owned)
                 reused=True
             # Distributed reconstruction prints the solved path only on its
             # controller. Unsolved searches print one record on every rank.
@@ -520,6 +534,9 @@ class NativeSession:
                     elapsed_seconds=outcome.elapsed_seconds,effective_beam_width=outcome.effective_beam_width,
                     metadata=outcome.metadata),indent=2),encoding='utf-8')
             self._cancel_if_requested()
+            if observation is not None:
+                tracker, reports, complete, admission_seconds = observation
+                tracker.commit(contract.start, reports, complete, admission_seconds)
             return outcome
         except BaseException:
             self._release()

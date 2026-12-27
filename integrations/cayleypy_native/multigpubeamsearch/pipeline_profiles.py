@@ -8,6 +8,31 @@ TUNABLE_KEYS=frozenset({'BEAM_B_MICRO','BEAM_STREAM3_RING_SLOTS','BEAM_SHARD_COU
     'BEAM_STREAM4_BATCH_CANDIDATES','BEAM_STREAM4_ACTIVE_SORT_SLOTS'})
 
 
+def preserves_forward_batches(outer, micro, largest_rank=None, *, may_group=True):
+    """Compare parent counts, not a scalar scorer's input-row budget.
+
+    NativeEnsemble restarts its microbatch loop at every outer boundary.
+    A boundary before the last parent must land on a full microbatch.
+    If one outer slot covers a rank, there is no internal boundary, even
+    during growth. Single-launch scorers must retain the measured shape.
+    """
+    if (type(outer) is not int or not 0 < outer < 2**32 or
+            type(micro) is not int or not 0 < micro < 2**32 or
+            type(may_group) is not bool):
+        return False
+    if not may_group:
+        return outer == micro
+    return outer % micro == 0 or (type(largest_rank) is int and 0 < largest_rank <= outer)
+
+
+def validate_forward_batches(plans, micro):
+    """Use the native parent count from an already validated rank cohort."""
+    first = plans[0]
+    local = (first["GLOBAL_BEAM_WIDTH_EFFECTIVE"] - 1) // len(plans) + 1
+    if not preserves_forward_batches(first["B_MICRO"], micro, local):
+        raise ValueError("outer slot changes the frozen inference partition")
+
+
 def _scales(minimum, maximum):
     """Integral doubling scales, plus an exact partial endpoint."""
     if minimum <= 0 or maximum < minimum:
@@ -196,6 +221,7 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
     fixed = pipeline_candidates(inference_micro, baseline, max_outer=max_outer, tune_outer=tune_outer)[0][1]
     plans = admit(dict(fixed))
     validate_rank_plans(plans)
+    validate_forward_batches(plans, inference_micro)
     effective = plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']
     world = len(plans)
     if tune_outer:
@@ -228,6 +254,7 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
                 validate_rank_plans(plans)
                 if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != effective:
                     raise ValueError('candidate changes effective beam; timing is not comparable')
+                validate_forward_batches(plans, inference_micro)
                 rows = list(measure(dict(environment), plans))
                 if not rows or any(row.parents != workload or len(row.seconds_by_rank) != world for row in rows):
                     raise ValueError('candidate changes workload or omits rank timing')
@@ -263,6 +290,7 @@ def _tune_shortlist(micro,baseline,candidates,admit,measure,deadline,finish_plan
             if time.monotonic()>=deadline:break
             try:
                 plans=admit(dict(env));validate_rank_plans(plans)
+                validate_forward_batches(plans, micro)
                 value=plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']
                 if effective is not None and value!=effective:
                     raise ValueError('candidate changes exact frontier')

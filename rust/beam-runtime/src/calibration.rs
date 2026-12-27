@@ -2,7 +2,7 @@
 use crate::{Error, Result};
 use beam_core::{
     calibration::{select_separated, Estimate, Measurement},
-    planning::{validate_rank_plans, RankPlan, TUNABLE_KEYS},
+    planning::{preserves_forward_batches, validate_rank_plans, RankPlan, TUNABLE_KEYS},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,14 +12,14 @@ use std::{
 };
 pub type Environment = BTreeMap<String, String>;
 
-fn validate(plans: &[Value], beam: u64) -> Result<()> {
+fn validate(plans: &[Value], beam: u64) -> Result<Vec<RankPlan>> {
     let typed: Vec<RankPlan> = plans
         .iter()
         .cloned()
         .map(serde_json::from_value)
         .collect::<std::result::Result<_, _>>()?;
     validate_rank_plans(&typed, beam)?;
-    Ok(())
+    Ok(typed)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CapacityResult {
@@ -166,7 +166,14 @@ pub fn tune_profiles(
                 break;
             }
             let result = evaluator.admit(&profile.environment).and_then(|p| {
-                validate(&p, beam)?;
+                let plans = validate(&p, beam)?;
+                let largest = beam.div_ceil(plans.len() as u64);
+                if !preserves_forward_batches(plans[0].outer_batch, micro, largest) {
+                    return Err(beam_core::ContractError::Invalid(
+                        "outer slot changes the frozen inference partition",
+                    )
+                    .into());
+                }
                 Ok(p)
             });
             match result {
