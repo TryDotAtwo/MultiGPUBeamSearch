@@ -1,5 +1,6 @@
 #include "cuda_check.hpp"
 #include "../cuda/static_memory.hpp"
+#include "../src/distributed_rank.hpp"
 
 #include <cuda_runtime.h>
 
@@ -159,6 +160,49 @@ void require_final_layout_preserves_persistent_stream_storage(
         memory.streams.threshold_request_global,
         sizeof(std::uint32_t),
         "final layout must not overlap persistent threshold request global");
+}
+
+void require_packed_receiver(RuntimeConfig config) {
+    config.compact_history_storage = true;
+    require(make_static_memory_plan(config).final_history_entry_bytes == sizeof(CandidateMeta),
+            "single rank keeps full history scratch");
+    // Cross the packed parent boundary with one extra logical candidate.
+    // The last rank still has the old quota and must use the new common stride.
+    config.world_size = distributed::max_world_size;
+    config.local_rank = config.world_size - 1;
+    const auto bits = [](std::uint32_t count) {
+        unsigned n = 0;
+        for (--count; count; count >>= 1) ++n;
+        return n;
+    };
+    const auto capacity = 1U << (32 - 2 * bits(config.world_size) - bits(MOVE_COUNT));
+    config.shard_capacity_candidates = std::max(capacity + 1, config.stream3_batch_candidates);
+    for (unsigned extra : {0U, 1U}) {
+        config.single_frontier = extra != 0;
+        config.user_global_beam_width = std::uint64_t{capacity} * config.world_size + extra;
+        config.compact_history_storage = false;
+        const auto wide = make_static_memory_plan(config);
+        config.compact_history_storage = true;
+        const auto packed = make_static_memory_plan(config);
+        const auto stride = extra ? sizeof(std::uint64_t) : sizeof(std::uint32_t);
+        require(wide.final_history_entry_bytes == sizeof(CandidateMeta) &&
+                packed.final_history_entry_bytes == stride && packed.frontier_states == capacity + extra,
+                "incorrect receiver stride for the common rank capacity");
+        require(packed.layout_phase2_select_bytes == wide.layout_phase2_select_bytes &&
+                packed.layout_phase3_materialize_bytes < wide.layout_phase3_materialize_bytes &&
+                packed.total_device_bytes <= wide.total_device_bytes,
+                "packing must preserve exact filtering and only shrink materialization");
+        StaticDeviceMemory memory;
+        allocate_static_device_memory(packed, memory);
+        const auto start = addr(memory.final.final_candidate_buffer);
+        const auto next = addr(config.single_frontier ? memory.final.frontier_parent_snapshot
+                                                      : memory.final.next_frontier_states_tmp);
+        require(start == addr(memory.final.final_keep_flags) &&
+                next - start == round_up(stride * (capacity + extra), alignof(State128)),
+                "receiver reservation does not match the physical cursor");
+        require_final_layout_preserves_persistent_stream_storage(packed, memory);
+        free_static_device_memory(memory);
+    }
 }
 } // namespace
 
@@ -399,6 +443,7 @@ int main() {
     BEAM_CUDA_CHECK(cudaDeviceSynchronize());
     free_static_device_memory(multi_memory);
     require(multi_memory.allocation == nullptr, "free must reset multi-rank memory struct");
+    require_packed_receiver(config);
 
     report << "- pre_start_single_allocation=pass\n";
     report << "- current_frontier_outside_scratch=pass\n";

@@ -731,12 +731,14 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint32_t local_rank,
     const Stream1ModelConfig& stream1_model,
     std::uint64_t free_before_bytes,
-    std::uint64_t stream3_resident_candidates) {
+    std::uint64_t stream3_resident_candidates,
+    bool compact_history_storage) {
     RuntimeConfigBuild build;
     RuntimeConfig& config = build.config;
     config.user_global_beam_width = beam;
     config.world_size = world_size;
     config.local_rank = local_rank;
+    config.compact_history_storage = compact_history_storage && world_size > 1U;
     const std::uint32_t stream1_row_budget = env_u32("BEAM_B_MICRO", 8192);
     config.b_micro = stream1_parent_batch_from_row_budget(stream1_row_budget, stream1_model);
     config.stream4_batch_alignment =
@@ -929,13 +931,16 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t beam,
     std::uint32_t world_size,
     std::uint32_t local_rank,
-    std::uint64_t free_before_bytes) {
+    std::uint64_t free_before_bytes,
+    bool compact_history_storage) {
     return build_runtime_config_from_budget(
         beam,
         world_size,
         local_rank,
         Stream1ModelConfig{},
-        free_before_bytes);
+        free_before_bytes,
+        0,
+        compact_history_storage);
 }
 
 } // namespace beam

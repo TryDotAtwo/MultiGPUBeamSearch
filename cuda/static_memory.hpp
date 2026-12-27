@@ -30,6 +30,11 @@ struct StaticMemoryPlan {
     std::uint64_t final_materialize_chunk_capacity = 0;
     std::uint64_t final_materialize_exchange_capacity = 0;
     std::uint64_t final_selected_candidate_capacity = 0;
+    // Physical receiver stride. The selected donor array stays full width.
+    std::size_t final_history_entry_bytes = sizeof(CandidateMeta);
+    std::size_t final_history_buffer_bytes() const {
+        return frontier_states * final_history_entry_bytes;
+    }
     std::uint32_t frontier_parent_chunk = 0;
     std::uint32_t frontier_group_count = 0;
     std::size_t post_depth_scratch_bytes = 0;
@@ -156,6 +161,7 @@ struct LayoutFinalView {
     std::uint32_t* final_block_counts = nullptr;
     std::uint32_t* final_block_offsets = nullptr;
     CandidateMeta* final_selected_buffer = nullptr;
+    // Aligned base only. Packed multi-rank storage has no CandidateMeta stride.
     CandidateMeta* final_candidate_buffer = nullptr;
     std::uint32_t* final_candidate_count = nullptr;
     FinalRequest* final_request_buffer = nullptr;

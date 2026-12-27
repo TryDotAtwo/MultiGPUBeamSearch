@@ -93,6 +93,8 @@ struct RuntimeConfig {
     std::uint32_t global_threshold_update_period_shards = 64;
     std::uint32_t solved_result_capacity = 1024;
     std::uint64_t solve_bucket_gather_scratch_bytes = 0;
+    // Opt in only when the caller can consume packed multi-rank history.
+    bool compact_history_storage = false;
 };
 
 struct DerivedConfig {
