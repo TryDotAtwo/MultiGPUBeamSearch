@@ -1746,7 +1746,7 @@ void instantiate_cuda_graph_job_templates(
             false,
             false,
             streams.stream3,
-            plan.config.world_size > 1U ? plan.stream5_recv_slot_capacity : 0ULL);
+            owner_receive_credit(plan.config, plan.stream5_recv_slot_capacity));
         instantiate_captured_graph(streams.stream3, graphs.stream3_ring_graphs[ring], graphs.stream3_ring_execs[ring]);
     }
 
@@ -2481,14 +2481,12 @@ DepthDispatchState run_depth_cuda_graphs(
                 static_cast<std::uint32_t>(stream4_busy_slots.size()));
     };
 
-    const auto stream3_has_writable_buffer = [&](std::uint64_t incoming_bound = 0ULL) -> bool {
+    const auto stream3_has_writable_buffer = [&](std::uint64_t local, std::uint64_t remote = 0ULL) -> bool {
         NvtxRange service_range("Dispatcher_Stream3_writable_metadata");
         if (plan.config.shard_buffer_count <= 1U) {
             return true;
         }
         // All keys in a submission can land in the same shard.
-        const auto required_available = incoming_bound != 0ULL ? incoming_bound :
-            static_cast<std::uint64_t>(plan.config.stream3_batch_candidates);
         // During this host-side check S4 can release a bank but no new S4
         // work can claim it. Reject busy banks before sampling their counts.
         check_cuda(cudaMemcpy(
@@ -2507,20 +2505,19 @@ DepthDispatchState run_depth_cuda_graphs(
             static_cast<std::uint64_t>(plan.storage_shard_count) * sizeof(std::uint32_t),
             cudaMemcpyDeviceToHost), "cudaMemcpy stream3 writable dirty");
         for (std::uint32_t logical_shard = 0; logical_shard < plan.config.shard_count; ++logical_shard) {
-            bool writable = false;
+            std::uint32_t largest = 0, second = 0;
             for (std::uint32_t buffer = 0; buffer < plan.config.shard_buffer_count; ++buffer) {
                 const std::uint32_t physical_shard =
                     logical_shard * plan.config.shard_buffer_count + buffer;
                 const std::uint32_t occupied =
                     host_clean[physical_shard] + host_dirty[physical_shard];
-                if (host_processing[physical_shard] == 0U &&
-                    occupied < plan.config.shard_capacity_candidates &&
-                    plan.config.shard_capacity_candidates - occupied >= required_available) {
-                    writable = true;
-                    break;
-                }
+                if (host_processing[physical_shard] || occupied >= plan.config.shard_capacity_candidates)
+                    continue;
+                const auto available = plan.config.shard_capacity_candidates - occupied;
+                second = std::max(second, std::min(largest, available));
+                largest = std::max(largest, available);
             }
-            if (!writable) {
+            if (!owner_writes_fit(largest, second, local, remote)) {
                 debug_pipeline_stats("stream3_backpressure", logical_shard, UINT32_MAX);
                 return false;
             }
@@ -3322,7 +3319,8 @@ DepthDispatchState run_depth_cuda_graphs(
     std::uint64_t completed_exchange_rounds = 0;
     std::function<void()> pressure_flush_stream4;
     const auto maybe_run_stream5_threshold_update = [&](bool force_local_request,
-            bool capacity_pressure=true, std::uint64_t required=0) -> bool {
+            bool capacity_pressure=true, std::uint64_t local_rows=0, std::uint64_t remote_rows=0) -> bool {
+        const auto required = local_rows + remote_rows;
         std::uint32_t local_request =
             force_local_request ? (capacity_pressure ? 2U : 1U) : (periodic_threshold_due() ? 1U : 0U);
 #if BEAM_DEBUG_DEPTH_FLOW_TRACE
@@ -3417,7 +3415,7 @@ DepthDispatchState run_depth_cuda_graphs(
             static_assert(2ULL * max_world <= SCORE_BIN_COUNT);
             const auto radix = world + 1U;
             const auto pressure_vote = [&]() {
-                const bool failed = required && !stream3_has_writable_buffer(required);
+                const bool failed = required && !stream3_has_writable_buffer(local_rows, remote_rows);
                 const std::uint32_t local = (exact_pressure ? 0U : radix) + static_cast<unsigned>(failed);
                 if (!multi_rank) return local;
                 std::uint32_t total = 0;
@@ -3502,14 +3500,14 @@ DepthDispatchState run_depth_cuda_graphs(
     };
 
     bool stream3_round_reserved = false;
-    const auto reserve_stream3_round = [&]() {
+    const auto receive_credit = owner_receive_credit(plan.config, plan.stream5_recv_slot_capacity);
+    const auto reserve_stream3_round = [&](std::uint64_t local_rows) {
         if (!multi_rank || stream3_round_reserved) return;
         release_completed_stream4_slots_nonblocking();
-        const std::uint64_t required = plan.config.stream3_batch_candidates + plan.stream5_recv_slot_capacity;
-        const bool room = stream3_has_writable_buffer(required);
+        const bool room = stream3_has_writable_buffer(local_rows, receive_credit);
         // Move the existing once-per-round collective to admission, before any
         // local append. Stream1 keeps its independent lane/ring ownership.
-        maybe_run_stream5_threshold_update(!room, true, required);
+        maybe_run_stream5_threshold_update(!room, true, local_rows, receive_credit);
         stream3_round_reserved = true;
     };
     const auto run_stream5_exchange_and_collect = [&](std::uint32_t ring, bool zero_send) {
@@ -3518,7 +3516,7 @@ DepthDispatchState run_depth_cuda_graphs(
             return;
         }
         // Ranks with no remaining local work still participate in round admission.
-        if (zero_send) reserve_stream3_round();
+        if (zero_send) reserve_stream3_round(0);
         if (!stream3_round_reserved) throw std::runtime_error("unreserved Stream3 exchange");
         if(calibration_progress) std::cerr << "calibration_progress rank=" << plan.config.local_rank
             << " phase=exchange-start round=" << completed_exchange_rounds
@@ -3529,9 +3527,7 @@ DepthDispatchState run_depth_cuda_graphs(
         auto* recv_buffer = memory.streams.remote_recv_buffer + slot * plan.stream5_recv_slot_capacity;
         const auto world = plan.config.world_size;
         const auto rank = plan.config.local_rank;
-        const auto partition = std::max(plan.config.stream3_batch_candidates, plan.config.global_spill_capacity);
-        const auto credit = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(partition, plan.stream5_recv_slot_capacity));
+        const auto credit = static_cast<std::uint32_t>(receive_credit);
         if (!wave_exchange) {
             if (zero_send) {
                 std::fill(host_send_count.begin(), host_send_count.end(), 0U);
@@ -4023,11 +4019,18 @@ DepthDispatchState run_depth_cuda_graphs(
         if (stream3_active || stream3_ready_rings.empty()) {
             return false;
         }
-        reserve_stream3_round();
+        const std::uint32_t ring = stream3_ready_rings.front();
+        // Slot jobs in a ready ring received consecutive parents. Charge
+        // only the rows that this ring can generate, including a partial tail.
+        const auto base = host_parent_base[ring * plan.derived.ring_slot_count];
+        const auto parents = std::min<std::uint64_t>(frontier_size - base,
+            static_cast<std::uint64_t>(plan.derived.ring_slot_count) * plan.config.b_micro);
+        const auto local_rows = parents * MOVE_COUNT;
+        reserve_stream3_round(local_rows);
         // Local shard capacity applies before owner exchange as well. Waiting
         // for local Stream4 slots adds no collective and preserves Stream5's
         // exchange-round order across ranks.
-        if (!multi_rank && !stream3_has_writable_buffer()) {
+        if (!multi_rank && !stream3_has_writable_buffer(local_rows)) {
             if (stop_stage != DepthDispatchStopStage::Full) {
                 throw std::runtime_error("dispatcher stop-stage smoke hit Stream3 shard backpressure; increase BEAM_SHARD_CAPACITY_CANDIDATES or reduce BEAM_PIPELINE_SMOKE_RINGS");
             }
@@ -4057,9 +4060,8 @@ DepthDispatchState run_depth_cuda_graphs(
             }
             // Waiting for outstanding sorts did not free a whole write.
             // Merge both banks at the exact global cutoff and recheck.
-            maybe_run_stream5_threshold_update(true, true, plan.config.stream3_batch_candidates);
+            maybe_run_stream5_threshold_update(true, true, local_rows);
         }
-        const std::uint32_t ring = stream3_ready_rings.front();
         stream3_ready_rings.pop_front();
         if (ring_state[ring] != RingState::ReadyForStream3) {
             throw std::runtime_error("stream3 ready queue contains a non-ready ring");

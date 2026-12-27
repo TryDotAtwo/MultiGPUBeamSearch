@@ -81,7 +81,9 @@ struct RuntimeConfig {
     std::uint32_t shard_capacity_scale_ppm = 1'000'000;
     std::uint32_t global_spill_capacity = 1 << 20;
     std::uint32_t global_spill_scale_ppm = 2'000'000;
-    std::uint32_t stream5_recv_capacity_scale_ppm = 2'000'000;
+    // One full incoming batch. Extra receiver storage can only help
+    // when the partition workspace can accept more than one batch.
+    std::uint32_t stream5_recv_capacity_scale_ppm = 1'000'000;
     bool stream3_owner_tiled = false;
     bool stream5_shared_slot = false;
     bool stream5_compact_wire = false;
@@ -96,6 +98,26 @@ struct RuntimeConfig {
     // Opt in only when the caller can consume packed multi-rank history.
     bool compact_history_storage = false;
 };
+
+// All ranks agree on L in the startup protocol. Every peer sends at
+// most L rows. One wave is additionally limited by partition scratch
+// and the posted receive slot, even if that slot is overprovisioned.
+constexpr std::uint64_t owner_receive_credit(const RuntimeConfig& c, std::uint64_t slot) {
+    if (c.world_size <= 1U) return 0;
+    const std::uint64_t local = c.stream3_batch_candidates;
+    const auto peers = local * (c.world_size - 1U);
+    const auto scratch = local > c.global_spill_capacity ? local : c.global_spill_capacity;
+    const auto writable = scratch < slot ? scratch : slot;
+    return writable < peers ? writable : peers;
+}
+
+// S3 chooses the first bank with room for each append. With two free
+// banks a local write can use either, so reserve the remote credit in
+// both unless a single bank can accept the two appends together.
+constexpr bool owner_writes_fit(std::uint64_t largest, std::uint64_t second,
+                                std::uint64_t local, std::uint64_t remote) {
+    return largest >= local && (largest - local >= remote || second >= remote);
+}
 
 struct DerivedConfig {
     std::uint32_t ring_slot_count = 0;

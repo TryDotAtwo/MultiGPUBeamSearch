@@ -912,10 +912,13 @@ __global__ void stream3_prepare_partition_counts_kernel(
         std::uint32_t sibling_processing = 0;
         std::uint32_t physical_shard = shard;
         // Acquire S4's completed counts before computing the writable span.
-        const auto free_space = [&](std::uint32_t bank, std::uint32_t& occupied) {
+        const auto bank_busy = [&](std::uint32_t bank) {
             cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device> busy(
                 const_cast<std::uint32_t&>(processing_flag[bank]));
-            if (busy.load(cuda::memory_order_acquire) != 0U) {
+            return busy.load(cuda::memory_order_acquire);
+        };
+        const auto free_space = [&](std::uint32_t bank, std::uint32_t& occupied) {
+            if (bank_busy(bank)) {
                 occupied = shard_capacity;
                 return 0U;
             }
@@ -960,9 +963,9 @@ __global__ void stream3_prepare_partition_counts_kernel(
                 }
                 const std::uint32_t candidate_physical_shard =
                     shard * shard_buffer_count + candidate_buffer;
-                const std::uint32_t candidate_clean = clean_count[candidate_physical_shard];
-                const std::uint32_t candidate_dirty = dirty_count[candidate_physical_shard];
-                const std::uint32_t candidate_processing = processing_flag[candidate_physical_shard];
+                const auto candidate_processing = bank_busy(candidate_physical_shard);
+                const auto candidate_clean = candidate_processing ? 0U : clean_count[candidate_physical_shard];
+                const auto candidate_dirty = candidate_processing ? 0U : dirty_count[candidate_physical_shard];
                 const std::uint32_t candidate_existing = candidate_clean + candidate_dirty;
                 const std::uint32_t candidate_available =
                     candidate_processing == 0U && candidate_existing < shard_capacity ?
@@ -1009,9 +1012,10 @@ __global__ void stream3_prepare_partition_counts_kernel(
             fatal_error_trace[FatalTraceSpillOffset] = spill_running;
             fatal_error_trace[FatalTraceSpillEnd] = spill_end;
             fatal_error_trace[FatalTraceSpillCapacity] = global_spill_capacity;
-            fatal_error_trace[FatalTraceCleanCount] = clean_count[physical_shard];
-            fatal_error_trace[FatalTraceDirtyCount] = dirty_count[physical_shard];
-            fatal_error_trace[FatalTraceProcessingFlag] = processing_flag[physical_shard];
+            const auto busy = bank_busy(physical_shard);
+            fatal_error_trace[FatalTraceCleanCount] = busy ? 0U : clean_count[physical_shard];
+            fatal_error_trace[FatalTraceDirtyCount] = busy ? 0U : dirty_count[physical_shard];
+            fatal_error_trace[FatalTraceProcessingFlag] = busy;
             fatal_error_trace[FatalTraceShardCapacity] = shard_capacity;
             fatal_error_trace[FatalTraceStream4Batch] = stream4_batch_candidates;
             fatal_error_trace[FatalTraceAppendToActiveSpill] = append_to_active_spill;
@@ -1146,7 +1150,13 @@ __global__ void stream3_build_ready_shard_queue_kernel(
         const std::uint32_t base = logical_shard * shard_buffer_count;
         bool logical_processing = false;
         for (std::uint32_t buffer = 0; buffer < shard_buffer_count; ++buffer) {
-            logical_processing = logical_processing || processing_flag[base + buffer] != 0U;
+            // S4 releases this flag after publishing the new counters.
+            // Only this serialized queue claims a bank for the next S4 job.
+            cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device> busy(processing_flag[base + buffer]);
+            if (busy.load(cuda::memory_order_acquire)) {
+                logical_processing = true;
+                break;
+            }
         }
         if (logical_processing) {
             continue;
@@ -1183,7 +1193,7 @@ __global__ void stream3_build_ready_shard_queue_kernel(
                 const std::uint32_t sibling_shard = base + sibling_buffer;
                 const std::uint32_t sibling_total =
                     clean_count[sibling_shard] + dirty_count[sibling_shard];
-                if (processing_flag[sibling_shard] == 0U && sibling_total < shard_capacity) {
+                if (sibling_total < shard_capacity) {
                     const std::uint32_t available = shard_capacity - sibling_total;
                     sibling_available = available > sibling_available ? available : sibling_available;
                 }
@@ -1216,7 +1226,8 @@ __global__ void stream3_build_ready_shard_queue_kernel(
             }
         }
         if (selected_shard != UINT32_MAX) {
-            processing_flag[selected_shard] = 1;
+            cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device> selected(processing_flag[selected_shard]);
+            selected.store(1U, cuda::memory_order_release);
             ready_flag[selected_shard] = 1;
             ready_shard_list[out] = selected_shard;
             ++out;
@@ -1229,7 +1240,7 @@ __global__ void stream3_build_ready_shard_queue_kernel(
                     }
                     const std::uint32_t shard = base + buffer;
                     const std::uint32_t total = clean_count[shard] + dirty_count[shard];
-                    if (processing_flag[shard] == 0U && total < shard_capacity) {
+                    if (total < shard_capacity) {
                         const std::uint32_t available = shard_capacity - total;
                         if (best_write_buffer == UINT32_MAX ||
                             available > best_write_available ||

@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 from statistics import median
+from types import SimpleNamespace
 import time
 from unittest.mock import patch
 import uuid
@@ -137,7 +138,44 @@ def worker(output, rank, mode):
     return data
 
 
-def search(exp, prepared, contract, case, mode, depth):
+def run_boundary(exp, prepared, contract, invocation, report, path):
+    """Use the deployed planner and a real grown layer on the same binary."""
+    from benchmark_capacity import full_step
+    from multigpubeamsearch.maximum_beam import discover_capacity
+
+    directory = prepared.options.cache_dir / "capacity-check"
+    directory.mkdir()
+    build = json.loads((prepared.options.runner_path.parent / "native-build.json").read_text())
+    env = dict(invocation["env"])
+    # The action runs after the pair. Its elapsed time is outside both arms.
+    env.pop("BEAM_PROFILE_HISTORY_COPY", None)
+    started = time.monotonic()
+    result = discover_capacity(contract, SimpleNamespace(build_metadata=build), RANKS, env,
+                               invocation["runner"], directory, seconds=exp.args.search_timeout)
+    setup = result["startup"]
+    headroom = setup["headroom_bytes"]
+    if headroom != max(setup["measured_by_rank"]) or any(
+            p["gpu_headroom_bytes"] != headroom for p in result["plans"]):
+        raise ValueError("Startup charge was not propagated to every sizing worker")
+    env["BEAM_GPU_HEADROOM_BYTES"] = str(headroom)
+    data = report["boundary"] = {k: result[k] for k in (
+        "effective_beam", "probes", "search_complete", "wall_seconds", "plans",
+        "startup", "upper_rejected_beam", "global_optimum_proven")}
+    write_json(path, report)
+    print("HISTORY_BOUNDARY", result["effective_beam"], setup["measured_by_rank"], flush=True)
+    measured = full_step(exp, invocation, result, env, directory)
+    data.update(full_step=measured, total_seconds=time.monotonic()-started)
+    for rank in RANKS:
+        stdout = directory / "workers" / "native" / "attempt_0" / str(rank) / "stdout.log"
+        fields = dict(re.findall(r"^(\w+)=(\d+)$", stdout.read_text(errors="replace"), re.M))
+        plan = result["plans"][rank]
+        if int(fields["gpu_headroom_bytes"]) != headroom or (
+                int(fields["FINAL_HISTORY_STORAGE_BYTES"]) != plan["final_history_entry_bytes"]):
+            raise ValueError("Search did not use the observed headroom and history format")
+    print("HISTORY_BOUNDARY_LAYER", measured["full_layer_seconds"], flush=True)
+
+
+def search(exp, prepared, contract, case, mode, depth, invocation):
     from multigpubeamsearch.models import prepare_model
 
     width = exp.args.beam_width
@@ -154,7 +192,16 @@ def search(exp, prepared, contract, case, mode, depth):
     # The one-shot adapter runs the verified executable and retains one disk
     # file per rank/depth. A resident Rust session owns a different history.
     model = prepare_model(None if case == "replay" else prepared.model, contract, options, work)
-    out = exp.backend.run_native(contract, model, options, width, depth, work, RANKS)
+    from multigpubeamsearch import local_launcher
+    launch = local_launcher.run_local_ranks
+
+    def capture(command, **kwargs):
+        if case == "performance" and mode == 1:
+            invocation.update(runner=command[0], env=dict(kwargs["env"]))
+        return launch(command, **kwargs)
+
+    with patch.object(local_launcher, "run_local_ranks", capture):
+        out = exp.backend.run_native(contract, model, options, width, depth, work, RANKS)
     meta = out.metadata
     if (meta["devices"] != list(RANKS) or not meta["worker_logs_complete"]
             or out.effective_beam_width != width or meta["build"]["binary_sha256"] != prepared.runner_sha256):
@@ -340,11 +387,12 @@ def main():
         primary = GraphContract.from_graph(exp.graph, exp.start)
         prepared = prepare(exp, args, report)
         write_json(path, report)
+        invocation = {}
         for case, contract, depth in (("replay", short, 3), ("performance", primary, args.depth)):
             data = report[case] = {}
             pair, directories = [], []
             for mode, name in enumerate(("wide", "auto")):
-                row, base = search(exp, prepared, contract, case, mode, depth)
+                row, base = search(exp, prepared, contract, case, mode, depth, invocation)
                 pair.append(row)
                 directories.append(base)
                 data[name] = dict(record_bytes=row["ranks"]["0"]["wire_bytes"],
@@ -365,6 +413,7 @@ def main():
             write_json(path, report)
             print("HISTORY_MATCH", case, data["saved_peer_bytes"],
                   json.dumps(data.get("profile", data.get("reconstruction"))), flush=True)
+        run_boundary(exp, prepared, primary, invocation, report, path)
         report["status"] = "passed"
     except Exception as exc:
         report.update(status="failed", error=f"{type(exc).__name__}: {exc}")

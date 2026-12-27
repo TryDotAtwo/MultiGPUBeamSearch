@@ -1,3 +1,9 @@
+## 2026-12-27 - Reserve real exchange waves and check the measured boundary
+
+- The first wave can carry at most the minimum of the posted receiver, partition scratch and aggregate peer limit. The ordinary two-bank route needs one incoming batch. Admit partial rings by their actual parent count and permit separate banks for local and received writes. Acquire S4 completion before inspecting counts. [Hosted first-fit oracle and CUDA sources](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52145887058).
+- The Torch helper corrects for memory already in the allocator pool at each observation. [Hosted Torch CUDA header compilation and accounting fixture](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52145772604). Transient external peaks remain unobserved.
+- The matched history trial now checks all physical receiver strides and decoded references, reports all traffic including changes to early filtering and exercises one naturally filled layer after persistent sizing on the same production binary.
+
 ## 2026-12-27 - Measure setup before sizing and encode history at the donor
 
 - Charge the paired allocator peak and external device delta per rank, with the blend ABI floor applied once. Observe real native startup through graph upload in the planning process. Reuse the cohort maximum for compatible admission and retain explicit operator budgets. Scope: observed setup, not a bound on later unrelated allocations.
