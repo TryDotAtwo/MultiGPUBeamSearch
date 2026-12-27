@@ -1,7 +1,7 @@
 //! One coarse job owns inference admission, downstream policy and symbolic width.
 use crate::{
     artifacts::{self, Artifact},
-    frontier_native::Owner,
+    frontier_native::{refinement_profile, Owner},
     inference_admission, inference_job, working_capacity, Error, Result,
 };
 use beam_core::{
@@ -131,17 +131,14 @@ pub fn refine_maximum(
 ) -> Result<(Value, Value)> {
     let mut history = vec![];
     let mut visited = std::collections::BTreeSet::new();
+    let mut profile = refinement_profile(&previous)?;
     loop {
         let round = history.len();
         let beam = capacity["effective_beam"]
             .as_u64()
             .filter(|n| *n > 0)
             .ok_or_else(|| Error::Message("missing admitted maximum width".into()))?;
-        if !visited.insert((
-            beam,
-            previous["parent_batch"].to_string(),
-            previous["reserve_bytes"].to_string(),
-        )) {
+        if !visited.insert((beam, profile.clone())) {
             return Err(Error::Message("maximum inference/admission cycle".into()));
         }
         let measured = tune(beam, round)?;
@@ -152,9 +149,8 @@ pub fn refine_maximum(
         }
         let calibration =
             inference_admission::capacity_control(&measured, max_batch, Some(&previous))?;
-        let changed = ["parent_batch", "reserve_bytes"]
-            .iter()
-            .any(|key| calibration[*key] != previous[*key]);
+        let next = refinement_profile(&calibration)?;
+        let changed = next != profile;
         if changed {
             capacity = discover(&calibration, round)?;
         }
@@ -167,6 +163,7 @@ pub fn refine_maximum(
             return Ok((capacity, calibration));
         }
         previous = calibration;
+        profile = next;
     }
 }
 pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {

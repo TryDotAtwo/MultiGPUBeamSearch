@@ -35,6 +35,31 @@ fn startup_profile(env: &Environment) -> StartupProfile {
     .map(|key| env.get(key).cloned())
 }
 
+// Discovery, fixed-width re-admission and the launch must use one model
+// profile. Only the per-rank folded kernel decision matters, not its timings.
+fn bind_profile(env: &mut Environment, inference: &Value, world: usize) -> Result<u64> {
+    let micro = inference["parent_batch"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| Error::Message("missing inference microbatch".into()))?;
+    let reserve = inference["reserve_bytes"]
+        .as_u64()
+        .ok_or_else(|| Error::Message("missing verified inference reserve".into()))?;
+    env.insert("BEAM_ENSEMBLE_INFERENCE_MICRO".into(), micro.to_string());
+    env.insert("BEAM_ENSEMBLE_RESERVE_BYTES".into(), reserve.to_string());
+    inference_admission::bind_folded_input(env, inference, world)?;
+    Ok(micro)
+}
+
+pub(crate) fn refinement_profile(inference: &Value) -> Result<StartupProfile> {
+    let world = inference["signature"]["device_indices"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let mut env = Environment::new();
+    bind_profile(&mut env, inference, world)?;
+    Ok(startup_profile(&env))
+}
+
 pub(crate) struct Owner<'a> {
     request: &'a Request,
     pub root: PathBuf,
@@ -101,23 +126,12 @@ impl<'a> Owner<'a> {
         inference_job::run_with_probe(&request, self.cancel.clone(), live)
     }
     pub fn environment(&self, inference: &Value) -> Result<Environment> {
-        let micro = inference["parent_batch"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| Error::Message("missing inference microbatch".into()))?;
-        let reserve = inference["reserve_bytes"]
-            .as_u64()
-            .ok_or_else(|| Error::Message("missing verified inference reserve".into()))?;
+        let mut env = self.request.inference.environment.clone();
+        let micro = bind_profile(&mut env, inference, self.world as usize)?;
         let outer = micro
             .checked_mul(self.request.execution.row_factor)
             .ok_or_else(|| Error::Message("input row count overflow".into()))?;
-        let mut env = self.request.inference.environment.clone();
-        env.extend([
-            ("BEAM_B_MICRO".into(), outer.to_string()),
-            ("BEAM_ENSEMBLE_INFERENCE_MICRO".into(), micro.to_string()),
-            ("BEAM_ENSEMBLE_RESERVE_BYTES".into(), reserve.to_string()),
-        ]);
-        inference_admission::bind_folded_input(&mut env, inference, self.world as usize)?;
+        env.insert("BEAM_B_MICRO".into(), outer.to_string());
         // This same environment reaches re-admission, downstream and the worker.
         if let Some(bytes) = self.startup.borrow().get(&startup_profile(&env)) {
             env.entry(HEADROOM.into()).or_insert_with(|| bytes.to_string());
