@@ -281,10 +281,6 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     started = time.monotonic()
     if (pair is not None and live_probe is not None) or (pair is None and pair_base is not None):
         raise ValueError('invalid comparison source')
-    deadline = started + (min(30., options.calibration_seconds) if capacity_bootstrap
-                          else options.calibration_seconds)
-    if trial_deadline is not None:
-        deadline = min(deadline, trial_deadline)
     helper=runtime.runner.parent/runtime.build_metadata.get('calibration_binary_name','stream1_ensemble_benchmark')
     if not helper.is_file() or file_sha256(helper)!=runtime.build_metadata.get('calibration_binary_sha256'):
         raise NativeBackendError('verified Stream1 calibration executable is required for autotuning')
@@ -303,9 +299,6 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     if pair is not None:
         from .inference_extension import keys_agree
         counts = signature['paired_counts']
-        if time.monotonic() >= deadline:
-            raise TimeoutError('comparison preparation exhausted its allowance')
-    initial_free_memory = free_memory_snapshot(signature) if pair is None else None
     capacity_limited=False
     directory=Path(run_dir)/'calibration';directory.mkdir(exist_ok=False)
     probe_dir=directory/'inputs';probe_dir.mkdir()
@@ -354,6 +347,13 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         same=_bind_same_probe(live_probe,signature,coarse_candidates,parents)
         if same is not None:
             return publish(same)
+    deadline = started + (min(30., options.calibration_seconds) if capacity_bootstrap
+                          else options.calibration_seconds)
+    if trial_deadline is not None:
+        deadline = min(deadline, trial_deadline)
+    if pair is not None and time.monotonic() >= deadline:
+        raise TimeoutError('comparison preparation exhausted its allowance')
+    initial_free_memory = free_memory_snapshot(signature) if pair is None else None
     marginal=None
     followups=0
     admission=None
