@@ -27,6 +27,8 @@ def replay(archive, report, arm):
     for rank in range(world):
         log = archive.extractfile(f"{root}/rank-{rank}.log").read().decode(errors="replace")
         output.append(f"[rank {rank}]\n" + log + "\n")
+        items = {k:int(v) for k,v in re.findall(r"(?m)^([\w]+)=(\d+)$",log) if k.startswith(("gpu_", "estimated_", "static_", "GLOBAL_", "RING_", "SHARD_", "cuda_", "runtime_ring_", "STREAM4_", "threshold_update"))}
+        print("RESIDENCE",arm,rank,json.dumps(items))
         transfers = {}
         if rank == 0 and report.get("placed_single_abi"):
             # The placement summary precedes that depth's byte counters.
