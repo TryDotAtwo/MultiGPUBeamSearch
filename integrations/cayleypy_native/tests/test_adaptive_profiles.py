@@ -72,3 +72,16 @@ def test_memory_limits_and_joint_profiles_replace_legacy_menu():
     assert limited and all(3<=int(e["BEAM_STREAM3_RING_SLOTS"])<=9
         and int(e["BEAM_SHARD_COUNT"])<=15 and e['BEAM_B_MICRO']==base['BEAM_B_MICRO']
         for _,e in limited)
+
+
+def test_registry_geometry_is_a_proposal_with_the_same_pruning_rules():
+    shape,base,ctx=fixture()
+    shared=dict(base,BEAM_B_MICRO='512',BEAM_SHARD_COUNT='4',BEAM_STREAM3_RING_SLOTS='2',
+                BEAM_STREAM4_ACTIVE_SORT_SLOTS='2',BEAM_STREAM4_BATCH_CANDIDATES='8192')
+    rows,_=proposals(shape,base,ctx,shared=shared,ring_limit=16)
+    assert dict(rows)['registry']==shared
+    assert sum(env==shared for _,env in rows)==1 and len(rows)>1
+    # Native single-MLP calls cannot use a different outer launch just
+    # because a registry proposal happens to have the same model batch.
+    single,_=proposals(shape,base,dict(ctx,outer_may_group_forwards=False),shared=shared,ring_limit=16)
+    assert all(env['BEAM_B_MICRO']==base['BEAM_B_MICRO'] for _,env in single)

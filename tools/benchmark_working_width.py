@@ -157,8 +157,26 @@ def run_max(exp, args, report):
             raise ValueError("Invalid path")
         report["solution_length"] = len(moves)
     if args.compare_staging:
-        compare_staging(exp, prepared, args, report, chosen, inf,
-                        exp.contract.move_count if output_dim == 1 else 1)
+        # Keep a complete first-arm record even if the second search fails.
+        write_json(exp.output / "report.json", dict(report, status="primary_complete"))
+        print("PRIMARY_WIDTH", width, report["wall_seconds"], report["calibration_seconds"],
+              report["search"]["median_full_seconds"], flush=True)
+    # Both diagnostics consume only the completed primary observation.
+    # Preserve either result if the other comparison turns out to be invalid.
+    failures=[]
+    if args.compare_staging:
+        try:
+            compare_staging(exp, prepared, args, report, chosen, inf,
+                            exp.contract.move_count if output_dim == 1 else 1)
+        except Exception as error:
+            report["staging_error"]=type(error).__name__+": "+str(error)[:250]
+            failures.append(error)
+    if args.check_process_lifetime:
+        write_json(exp.output / "report.json", dict(report,status="search_complete"))
+        from benchmark_mlp_lifetime import compare_process_lifetime
+        compare_process_lifetime(exp,prepared,args,report)
+    if failures:
+        raise failures[0]
     if args.diagnostic_half:
         # This diagnostic reuses the measured full boundary on the same
         # workers' devices. It has its own clock outside both search and
@@ -178,10 +196,7 @@ def compare_staging(exp, prepared, args, report, chosen, inf, rows_per_parent):
     scheduling settings constant. Only change the number of submissions
     grouped in a Stream3 transaction. Never feed this result to the tuner.
     """
-    from copy import deepcopy
     from dataclasses import replace
-    from unittest.mock import patch
-    from multigpubeamsearch import autotune
     from multigpubeamsearch.results import resolve_move_path
 
     width = report["width"]
@@ -203,17 +218,12 @@ def compare_staging(exp, prepared, args, report, chosen, inf, rows_per_parent):
     exp.fixed.update(chosen["environment"])
     exp.fixed.update(BEAM_STREAM3_RING_SLOTS=str(slots),
                      BEAM_SHARD_CAPACITY_CANDIDATES=str(plan["SHARD_CAPACITY_CANDIDATES"]))
-    def same_curve(contract, model, runtime, options, devices, beam, *args, **kwargs):
-        if (beam != width or runtime.build_metadata["binary_sha256"] != inf["signature"]["runner"]
-                or contract.graph_hash != inf["signature"]["graph"]
-                or model.artifact_hash != inf["signature"]["models"]
-                or list(devices) != inf["signature"]["device_indices"]):
-            raise ValueError("Control runner, model, input or rank set changed")
-        curve = deepcopy(inf)
-        curve.pop("inference_admission", None)
-        return curve
+    # Move only the verified helper evidence. The control must read it
+    # through the ordinary cache path and repeat admission at this exact K.
+    # No prior work counts or downstream measurements cross the comparison.
+    shutil.copytree(prepared.options.cache_dir / "profiles", opts.cache_dir / "profiles")
     try:
-        with patch.object(autotune, "tune_inference", same_curve), VramSampler(range(2)) as sampler:
+        with VramSampler(range(2)) as sampler:
             started = time.monotonic()
             result = exp.beam.beam_search(
                 exp.graph, native_options=opts, start_state=exp.start, predictor=prepared.model,
@@ -229,6 +239,11 @@ def compare_staging(exp, prepared, args, report, chosen, inf, rows_per_parent):
     profile = meta["profile"]
     downstream = profile["pipeline_calibration"]
     calibration = profile["inference_calibration"]
+    if (not calibration["cache_hit"] or calibration["signature"] != inf["signature"]
+            or calibration["records"] != inf["records"]
+            or calibration["inference_admission"]["requested_beam"] != width):
+        raise ValueError("Integer call did not recover the identical sweep and admit its exact K")
+    control["exact_cache_hit"] = True
     plans = calibration["inference_admission"]["plans"]
     control.update(calibration_seconds=profile["calibration_total_wall_seconds"],
                    phase=downstream["phase"], vram=sampler.report())
@@ -276,6 +291,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--verify-projection", action="store_true")
+    parser.add_argument("--check-process-lifetime", action="store_true")
     parser.add_argument("--compare-staging", action="store_true",
                         help="After ordinary automatic sizing, isolate Stream3 grouping at the same integer K.")
     parser.add_argument("--objective", choices=("width", "working"), default="width")
@@ -301,6 +317,9 @@ def main():
     path = exp.output / "report.json"
     report = dict(status="running", source_sha=os.environ["SOURCE_SHA"], scorer="Hamming",
                   graph=configure_graph(exp, args.graph), depth=args.depth, single=bool(args.single_frontier))
+    if args.check_process_lifetime:
+        # Paired key files live in the two remote calibration directories.
+        os.environ["MGB_CAPTURE_PROBE_KEYS"] = "1"
     try:
         run_max(exp, args, report)
         report["status"] = "passed"

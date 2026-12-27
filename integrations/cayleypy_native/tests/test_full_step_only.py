@@ -57,7 +57,7 @@ def test_full_only_closes_planner_prices_remaining_layers_and_keeps_all_schedule
                               supports_components=False, startup_seconds=.1) if persistent else None
     result=pipeline_autotune.tune_downstream(SimpleNamespace(move_count=3), SimpleNamespace(backend="ensemble"),
         SimpleNamespace(build_metadata=dict(shape={"storage_len":32}, frontier_calibration_protocol="natural-growth-v1")),
-        SimpleNamespace(calibration_pipeline_seconds=600,calibration_max_batch=micro),
+        SimpleNamespace(calibration_pipeline_seconds=600,calibration_max_batch=micro,calibration_full_frontier=True),
         [0,1],width,tmp_path,{},"runner",dict(parent_batch=micro,phase="inference_verified",
         reserve_bytes=64,estimate=dict(median=.1/width)),planning_session=session,
         forward_depth_limit=12000,prior_work=history)

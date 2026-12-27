@@ -1,7 +1,7 @@
 """Schedule estimates for distinct profiles. Only measurements may choose a winner."""
 import math
 
-POLICY = 'work-priced-joint-components-v4'
+POLICY = 'work-priced-joint-components-v5'
 
 
 def job_counts(parents, moves, outer_parents, inference_parents, staging, shards, flush):

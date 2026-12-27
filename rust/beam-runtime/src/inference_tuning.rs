@@ -35,6 +35,9 @@ pub trait InferenceEvaluator {
     fn measure(&mut self, batch: u64, parents: u64, timeout: Duration) -> Result<ProbeResult>;
     fn capacity(&self) -> u64;
     fn starts(&self) -> u64;
+    fn resident(&self) -> bool {
+        false
+    }
     fn close(&mut self) -> Result<()>;
 }
 struct PoolEvaluator<'a> {
@@ -64,6 +67,9 @@ impl InferenceEvaluator for PoolEvaluator<'_> {
     fn starts(&self) -> u64 {
         self.pool.starts()
     }
+    fn resident(&self) -> bool {
+        self.pool.resident()
+    }
     fn close(&mut self) -> Result<()> {
         self.pool.close()
     }
@@ -75,7 +81,8 @@ impl InferencePool {
                 "tuning workload does not match its inference pool".into(),
             ));
         }
-        let selection = tune_inference(&mut PoolEvaluator { pool: self }, config, timeout)?;
+        let mut selection = tune_inference(&mut PoolEvaluator { pool: self }, config, timeout)?;
+        selection.capacity_limited_search |= self.workspace_limited;
         crate::atomic_json(
             &self.log_directory().join("inference-selection.json"),
             &selection,
@@ -105,16 +112,7 @@ pub struct Selection {
     pub pipeline_verified: bool,
     pub cache_hit: bool,
 }
-fn probe_allowance(records: &[Value]) -> f64 {
-    records
-        .iter()
-        .filter_map(|r| r["seconds"].as_array())
-        .flatten()
-        .filter_map(Value::as_f64)
-        .fold(12., |limit, seconds| limit.max(10. * seconds + 3.))
-}
-// Only a complete follow-on probe provides a price free of the first
-// process startup. The final projected start must also pass admission.
+// Follow-up times include the complete transaction and telemetry.
 fn reserve_refinement(
     remaining: f64,
     allowance: f64,
@@ -168,7 +166,10 @@ fn tune(
     let deadline = started
         .checked_add(budget)
         .ok_or_else(|| Error::Message("inference deadline overflow".into()))?;
-    let mut fastest_followup: Option<f64> = None;
+    let mut marginal: Option<f64> = None;
+    let mut followups = 0;
+    let mut admission = 0.;
+    let mut usable = false;
     let mut candidates = if config.capacity_bootstrap {
         std::iter::once(config.cap)
             .chain([16, 8, 4, 2, 1].into_iter().filter(|v| *v < config.cap))
@@ -200,9 +201,7 @@ fn tune(
         let current = index;
         index += 1;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero()
-            || (current > 0 && remaining.as_secs_f64() < probe_allowance(&records))
-        {
+        if remaining.is_zero() || (usable && remaining.as_secs_f64() < admission) {
             break;
         }
         if batch > evaluator.capacity() {
@@ -250,11 +249,32 @@ fn tune(
         telemetry_records.insert(name.clone(), probe.telemetry);
         let complete = probe.batch.rows.len() == config.world as usize && failures.is_empty();
         if complete {
-            if verified && current > 0 {
+            if verified {
                 let elapsed = probe_started.elapsed().as_secs_f64();
-                fastest_followup = Some(fastest_followup.map_or(elapsed, |old| old.min(elapsed)));
-            }
-            if !verified {
+                if current > 0 {
+                    followups += 1;
+                    let previous = marginal.unwrap_or(elapsed);
+                    admission = previous + (elapsed - previous) / f64::from(followups);
+                    marginal = Some(admission);
+                } else if evaluator.resident() {
+                    // Do not charge process setup a second time.
+                    admission = probe
+                        .batch
+                        .rows
+                        .iter()
+                        .map(|r| {
+                            r["seconds"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter_map(Value::as_f64)
+                                .sum::<f64>()
+                        })
+                        .fold(0., f64::max);
+                } else {
+                    admission = elapsed;
+                }
+            } else {
                 rejected.insert(
                     name.clone(),
                     "GPU telemetry missing, incomplete or throttled".into(),
@@ -294,26 +314,29 @@ fn tune(
                 peak.checked_add(512 << 20)
                     .ok_or_else(|| Error::Message("inference reserve size overflow".into()))?,
             );
-        } else if name == baseline && !(current == 0 && shared.is_some()) {
-            if failures.is_empty() || !failures.iter().all(|f| f.capacity) {
-                return Err(Error::Message(
-                    "baseline inference calibration failed; inspect rank logs".into(),
-                ));
+        } else if !failures.is_empty() && failures.iter().all(|f| f.capacity) {
+            if !usable {
+                // Workspace size may depend on the implementation for this
+                // particular shape. Preserve larger alternatives for later.
+                let (mut small, rest): (Vec<_>, Vec<_>) =
+                    candidates.drain(index..).partition(|v| *v < batch);
+                small.sort_unstable_by(|a, b| b.cmp(a));
+                let smallest = *candidates.iter().min().unwrap();
+                if small.is_empty() && smallest > 1 {
+                    small.push(smallest / 2);
+                }
+                candidates.extend(small);
+                candidates.extend(rest);
+                coarse = candidates.clone();
             }
-            let mut smaller: Vec<_> = candidates[index..]
-                .iter()
-                .copied()
-                .filter(|b| *b < batch)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            candidates.truncate(index);
-            candidates.append(&mut smaller);
-            coarse = candidates.clone();
+        } else if name == baseline && !(current == 0 && shared.is_some()) {
+            return Err(Error::Message(
+                "baseline inference calibration failed; inspect rank logs".into(),
+            ));
         }
         records.extend(probe.batch.rows);
         if complete && estimate(&name, &samples).is_ok() {
+            usable = true;
             if current == 0 && shared == Some(batch) {
                 shared_used = true;
                 break;
@@ -325,7 +348,7 @@ fn tune(
         if refinement_queued || Instant::now() >= deadline {
             continue;
         }
-        if index < coarse.len() && fastest_followup.is_none() {
+        if index < coarse.len() && marginal.is_none() {
             continue;
         }
         let Ok((winner, _)) = select_inference(&samples, &baseline) else {
@@ -342,9 +365,11 @@ fn tune(
         )?;
         if index == coarse.len()
             || reserve_refinement(
-                deadline.saturating_duration_since(Instant::now()).as_secs_f64(),
-                probe_allowance(&records),
-                fastest_followup,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64(),
+                admission,
+                marginal,
                 neighbors.len(),
             )
         {
@@ -367,7 +392,7 @@ fn tune(
         .into_iter()
         .collect();
     Ok(Selection {
-        search_policy: "rust-inference-v2-measured-window".into(),
+        search_policy: "rust-inference-v3-measured-workspace".into(),
         phase: "inference_verified".into(),
         parent_batch,
         reserve_bytes,

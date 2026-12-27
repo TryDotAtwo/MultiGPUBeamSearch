@@ -19,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-pub const POLICY: &str = "rust-calibration-owner-v2";
+pub const POLICY: &str = "rust-calibration-owner-v3";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -241,6 +241,14 @@ pub(crate) fn run_with_probe(
         .and_then(|old| bind_live_probe(old, &prepared.signature))
     {
         check_cancel()?;
+        // Persist the target binding exactly as for a fresh measurement.
+        // A later integer request will still run all-rank native admission.
+        profile_cache::write_inference(
+            &cache,
+            &data,
+            &prepared.signature,
+            request.options.calibration_max_batch,
+        )?;
         artifacts::atomic_json(&directory.join("inference-selection.json"), &data)?;
         return Ok(data);
     }

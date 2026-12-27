@@ -52,6 +52,11 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(invalid)?;
+    if let Some(expected) = signature.get("probe_parents") {
+        if expected.as_u64() != Some(parents) {
+            return Err(invalid());
+        }
+    }
     let global = parents.checked_mul(world as u64).ok_or_else(invalid)?;
     let mut seen = BTreeSet::new();
     let mut peak = 0u64;
@@ -121,9 +126,7 @@ fn capacity_reusable(data: &Value, free: Option<&FreeMemory>, signature: &Value)
     {
         return false;
     }
-    previous
-        .iter()
-        .all(|(uuid, before)| current[uuid] <= before.saturating_add(32))
+    beam_core::inference::capacity_cache_reusable(Some(&previous), Some(current))
 }
 pub fn read_inference(
     path: &Path,

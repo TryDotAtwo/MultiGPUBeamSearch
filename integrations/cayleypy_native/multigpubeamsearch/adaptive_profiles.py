@@ -110,7 +110,7 @@ def key(env):
 
 
 def proposals(shape, baseline, context, *, service=None, fine=False, round_index=0,
-              ring_limit=None, seen=()):
+              ring_limit=None, seen=(), shared=None):
     """Generate bounded, memory-pruned neighbors; native admission is mandatory."""
     budget=context['budget_bytes']
     sms=min(p['sm_count'] for p in context['hardware'])
@@ -130,6 +130,15 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
     def add(label, **updates):
         pool.append((label,dict(baseline,**{k:str(v) for k,v in updates.items()})))
     quantum=frozen*row_factor
+    # A compatible remote record can add a missing coupled geometry, never
+    # change inference or bypass the same feasibility checks and pricing.
+    if shared and not fine:
+        candidate=dict(baseline,**shared)
+        requested=int(candidate['BEAM_B_MICRO'])
+        if (candidate['BEAM_ENSEMBLE_INFERENCE_MICRO']==str(frozen)
+                and requested%row_factor==0
+                and (requested==outer or context.get('outer_may_group_forwards',True))):
+            pool.append(('registry',candidate))
     if fine:
         shard_values=range(max(min_shards,shards-1),min(max_shards,shards+1)+1)
         sort_values=range(max(1,lanes-1),min(max_lanes,lanes+1)+1)

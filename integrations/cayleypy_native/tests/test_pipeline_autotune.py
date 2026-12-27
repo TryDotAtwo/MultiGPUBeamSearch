@@ -42,7 +42,7 @@ def setup_probe(monkeypatch, fail_actual=False, fail_fixture=False):
 
 
 def invoke(tmp_path, grow=False):
-    options = SimpleNamespace(calibration_pipeline_seconds=600,
+    options = SimpleNamespace(calibration_pipeline_seconds=600,calibration_full_frontier=True,
                               calibration_frontier_max_states=None,
                               calibration_max_batch=1024)
     runtime = SimpleNamespace(build_metadata={'shape': {'storage_len': 112},
@@ -139,7 +139,7 @@ def test_native_scalar_inference_parent_batch_maps_to_child_row_budget(tmp_path,
         assert baseline['BEAM_B_MICRO']=='768'
         return dict(environment=baseline,workload_parents=1000000)
     monkeypatch.setattr(module,'tune_pipeline',select)
-    options=SimpleNamespace(calibration_pipeline_seconds=600,
+    options=SimpleNamespace(calibration_pipeline_seconds=600,calibration_full_frontier=True,
         calibration_frontier_max_states=None,calibration_max_batch=1024)
     runtime=SimpleNamespace(build_metadata={'shape':{'storage_len':16}})
     result=module.tune_downstream(SimpleNamespace(move_count=3),
@@ -219,34 +219,8 @@ def test_natural_growth_tuner_never_builds_python_frontier(tmp_path,monkeypatch)
     assert result['requested_beam_effective']==1000000
 
 
-def test_shared_pipeline_validates_exact_beam_without_parameter_sweep(tmp_path, monkeypatch):
-    from multigpubeamsearch import pipeline_cache, adaptive_profiles, shared_profiles, component_autotune
-    calls = setup_probe(monkeypatch)
-    env={'BEAM_B_MICRO':'512','BEAM_ENSEMBLE_INFERENCE_MICRO':'256',
-         'BEAM_STREAM3_RING_SLOTS':'2','BEAM_SHARD_COUNT':'4',
-         'BEAM_STREAM4_BATCH_CANDIDATES':'8192','BEAM_STREAM4_ACTIVE_SORT_SLOTS':'2'}
-    shared={'inference':{'parent_batch':256},'pipeline':{'environment':env},'registry_sha256':'a'*64}
-    monkeypatch.setattr(shared_profiles,'lookup',lambda *args:shared)
-    monkeypatch.setattr(adaptive_profiles,'context',lambda *args:{})
-    monkeypatch.setattr(pipeline_cache,'cache_identity',lambda *args,**kw:None)
-    measured=[]
-    def components(probe,session,plans,baseline,candidates,**kwargs):
-        measured.append((probe.beam,baseline,candidates))
-        assert kwargs['candidate_factory']([],plans[0],{})==[]
-        return dict(phase='component_calibrated',environment=baseline,pipeline_verified=False,cache_hit=False)
-    monkeypatch.setattr(component_autotune,'tune_components',components)
-    session=SimpleNamespace(supports_components=True,set_deadline=lambda *args:None,close=lambda:None)
-    result=module.tune_downstream(SimpleNamespace(move_count=3),SimpleNamespace(backend='ensemble'),
-        SimpleNamespace(build_metadata={'shape':{'storage_len':32},'component_calibration_protocol':'exact-capacity-v1'}),
-        SimpleNamespace(calibration_pipeline_seconds=600,calibration_full_frontier=False),
-        [0,1],1000000,tmp_path,{},'runner',{'parent_batch':256,'phase':'inference_verified'},planning_session=session)
-    assert measured==[(1000000,env,[])]
-    assert calls[-1]==(1000000,env)
-    assert result['shared_profile_validated'] and not result['pipeline_verified']
-    assert not result['cache_hit']
-
-
-def test_no_component_timing_or_cache_publication_without_exposed_work(tmp_path,monkeypatch):
+@pytest.mark.parametrize('exact', [True,False])
+def test_no_component_timing_or_cache_publication_without_exposed_work(tmp_path,monkeypatch,exact):
     from multigpubeamsearch import pipeline_cache, adaptive_profiles, shared_profiles, component_autotune
     calls=setup_probe(monkeypatch)
     def plans(self, env):
@@ -258,12 +232,15 @@ def test_no_component_timing_or_cache_publication_without_exposed_work(tmp_path,
         raise AssertionError("no optional measurements or unmeasured profile writes")
     monkeypatch.setattr(module.NativePipelineProbe,'admit',plans)
     monkeypatch.setattr(pipeline_cache,'cache_identity',lambda *a,**kw:None)
-    monkeypatch.setattr(shared_profiles,'lookup',lambda *a:None)
+    monkeypatch.setattr(shared_profiles,'lookup',forbidden)
+    monkeypatch.setattr(module,'write_frontiers',forbidden)
+    monkeypatch.setattr(module,'tune_pipeline',forbidden)
     monkeypatch.setattr(pipeline_cache,'write_profile',forbidden)
     monkeypatch.setattr(component_autotune,'tune_components',forbidden)
     monkeypatch.setattr(adaptive_profiles,'context',lambda *a:{})
     result=module.tune_downstream(SimpleNamespace(move_count=3),SimpleNamespace(backend='ensemble'),
-        SimpleNamespace(build_metadata={'shape':{'storage_len':32},'component_calibration_protocol':'exact-capacity-v1'}),
+        SimpleNamespace(build_metadata={'shape':{'storage_len':32},
+            'component_calibration_protocol':'exact-capacity-v1' if exact else None}),
         SimpleNamespace(calibration_pipeline_seconds=60,calibration_full_frontier=False),
         [0,1],1000000,tmp_path,{},'runner',{'parent_batch':256,'phase':'inference_verified'},
         forward_depth_limit=30)

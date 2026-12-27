@@ -129,14 +129,17 @@ for line in sys.stdin:
         protocol: Protocol::Session,
     };
     let mut pool = InferencePool::new(config, Duration::from_secs(20)).unwrap();
-    let oom = pool.measure(8, 64, Duration::from_secs(5)).unwrap();
+    let oom = pool.measure(16, 64, Duration::from_secs(5)).unwrap();
     assert!(oom.failures.iter().all(|failure| failure.capacity));
     assert!(!oom.failures.is_empty());
-    assert_eq!(pool.capacity(), 8);
+    assert_eq!(pool.starts(), 4);
+    assert_eq!(pool.capacity(), 32);
     assert_eq!(pool.pids(), vec![None, None]);
     let good = pool.measure(4, 64, Duration::from_secs(5)).unwrap();
     assert_eq!(good.rows.len(), 2);
+    assert_eq!(pool.starts(), 6);
     let bad = pool.measure(8, 64, Duration::from_secs(5)).unwrap();
+    assert_eq!(pool.starts(), 8);
     assert_eq!(bad.failures.len(), 2);
     assert!(bad.failures.iter().all(|failure| !failure.capacity));
     assert_eq!(pool.pids(), vec![None, None]);

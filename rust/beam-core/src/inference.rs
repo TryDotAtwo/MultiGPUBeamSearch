@@ -156,7 +156,7 @@ pub fn capacity_cache_reusable(
     }
     current
         .iter()
-        .all(|(uuid, free_memory)| free_memory.saturating_sub(previous[uuid]) <= 32)
+        .all(|(uuid, free_memory)| *free_memory <= previous[uuid])
 }
 
 pub fn probe_time_allowance(records: &[Vec<f64>], default: f64) -> Result<f64> {
