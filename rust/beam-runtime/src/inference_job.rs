@@ -414,7 +414,7 @@ mod tests {
                 "correctness_passed":true,"numeric_error":0,"torch_reserved_peak_bytes":1000}],
             "gpu_telemetry":{"16":{"samples":[sample.clone(),sample],"errors":[],
                 "interval_seconds":5.,"throttled":false}},
-            "parent_batch":16,"reserve_bytes":1000+(512u64<<20),
+            "parent_batch":16,"reserve_bytes":(512u64<<20),
             "measured_candidates":[16],"coarse_candidates":[16],"refinement_candidates":[],
             "cache_hit":false,"capacity_limited_search":false,"shared_proposal":false,"rejected":{}});
         let mut target = signature.clone();

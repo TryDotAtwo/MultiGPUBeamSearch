@@ -51,6 +51,26 @@ def matches_probe_work(signature, batch, rows):
     return all(type(row.get("parents")) is int and row["parents"] == expected for row in rows)
 
 
+# The native calibrated Torch interface checks the total, not a margin on
+# top of the peak. CUTLASS charges its actual native weights and scratch.
+MIN_RUNNER_RESERVE_BYTES = 512 << 20
+
+
+def cohort_reserve(rows):
+    """Worst simultaneous per-rank demand, including observed non-Torch use."""
+    if not rows:
+        raise ValueError("missing rank memory observations")
+    reserve = MIN_RUNNER_RESERVE_BYTES
+    for row in rows:
+        peak = row.get("torch_reserved_peak_bytes")
+        outside = row.get("outside_allocator_bytes", 0)
+        if (type(peak) is not int or type(outside) is not int or
+                min(peak, outside) < 0 or peak + outside >= 1 << 64):
+            raise ValueError("invalid inference memory observation")
+        reserve = max(reserve, peak + outside)
+    return reserve
+
+
 def measured_candidates(calibration):
     """Discard incomplete cohorts, unsafe readouts and unstable measurements."""
     world=calibration["signature"]["world_size"]
@@ -73,8 +93,9 @@ def measured_candidates(calibration):
             continue
         if not matches_probe_work(calibration["signature"],batch,rows):
             continue
-        if any(type(r.get('torch_reserved_peak_bytes')) is not int or
-               r['torch_reserved_peak_bytes']<0 for r in rows):
+        try:
+            reserve = cohort_reserve(rows)
+        except ValueError:
             continue
         repeats=min(len(r["seconds"]) for r in rows)
         samples=[Measurement(str(batch),rows[0]["parents"]*world,
@@ -83,7 +104,6 @@ def measured_candidates(calibration):
             value=estimate(str(batch),samples)
         except (ValueError,TypeError,KeyError):
             continue
-        reserve=max(r["torch_reserved_peak_bytes"] for r in rows)+(512<<20)
         candidates.append(dict(parent_batch=batch,reserve_bytes=reserve,estimate=value.__dict__))
     candidates.sort(key=lambda x:(x["parent_batch"]!=calibration["parent_batch"],
                                   x["estimate"]["median"],x["reserve_bytes"]))

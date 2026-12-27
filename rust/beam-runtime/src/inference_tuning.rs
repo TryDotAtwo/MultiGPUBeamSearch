@@ -306,14 +306,10 @@ fn tune(
                 .batch
                 .rows
                 .iter()
-                .map(|r| r["torch_reserved_peak_bytes"].as_u64().unwrap())
-                .max()
-                .unwrap();
-            reserves.insert(
-                name.clone(),
-                peak.checked_add(512 << 20)
-                    .ok_or_else(|| Error::Message("inference reserve size overflow".into()))?,
-            );
+                .map(|r| crate::inference::rank_reserve(r)
+                    .ok_or_else(|| Error::Message("invalid inference memory observation".into())))
+                .try_fold(0u64, |peak, row| row.map(|value| peak.max(value)))?;
+            reserves.insert(name.clone(), peak);
         } else if !failures.is_empty() && failures.iter().all(|f| f.capacity) {
             if !usable {
                 // Workspace size may depend on the implementation for this

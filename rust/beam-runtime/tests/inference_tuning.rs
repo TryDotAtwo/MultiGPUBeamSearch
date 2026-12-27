@@ -84,7 +84,7 @@ fn inference_control_owns_coarse_refinement_reserve_and_complete_rank_statistics
     let result = tune_inference(&mut engine, &config(), Duration::from_secs(60)).unwrap();
     assert!(engine.closed);
     assert_eq!(result.parent_batch, 384);
-    assert_eq!(result.reserve_bytes, 384000 + (512 << 20));
+    assert_eq!(result.reserve_bytes, 512 << 20);
     assert_eq!(result.estimate.repeats, 7);
     assert_eq!(result.estimate.median, 0.5 / 16384.);
     assert_eq!(result.probe_process_starts, 2);

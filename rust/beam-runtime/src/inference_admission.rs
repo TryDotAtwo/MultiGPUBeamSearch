@@ -33,9 +33,9 @@ pub fn measured_candidates(data: &Value, max_batch: u64) -> Result<Vec<Candidate
         let peak = rows
             .iter()
             .filter(|r| r["batch"].as_u64() == Some(batch))
-            .filter_map(|r| r["torch_reserved_peak_bytes"].as_u64())
+            .filter_map(crate::inference::rank_reserve)
             .max();
-        let Some(reserve) = peak.and_then(|n| n.checked_add(512 << 20)) else {
+        let Some(reserve) = peak else {
             continue;
         };
         let mut candidate = data.clone();

@@ -12,7 +12,7 @@ from .calibration_stats import Measurement, estimate, select
 from .errors import NativeBackendError
 from .models import verify_prepared_model
 from .build import file_sha256
-from .inference_admission import matches_probe_work
+from .inference_admission import cohort_reserve, matches_probe_work
 from .inference_domain import MAX_PROBE_BATCH, probe_domain
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
@@ -444,7 +444,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                     samples.append(Measurement(str(batch),parents*len(devices),
                         tuple(row['seconds'][repeat] for row in rows),True,True,
                         throttled=not telemetry_verified))
-                reserves[str(batch)]=max(row['torch_reserved_peak_bytes'] for row in rows)+(512<<20)
+                reserves[str(batch)]=cohort_reserve(rows)
                 try:
                     estimate(str(batch), samples)
                 except ValueError:
@@ -569,7 +569,7 @@ def valid_cached_profile(data, signature, max_batch):
                 return False
             if len(row['seconds'])<5 or any(not math.isfinite(x) or x<=0 for x in row['seconds']):
                 return False
-        expected_reserve=max(row['torch_reserved_peak_bytes'] for row in rows)+(512<<20)
+        expected_reserve=cohort_reserve(rows)
         return data['reserve_bytes']==expected_reserve
     except (KeyError,TypeError,ValueError):
         return False

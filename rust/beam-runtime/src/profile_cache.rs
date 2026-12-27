@@ -82,10 +82,10 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
             return Err(invalid());
         }
         validate_receipt(row, rank, batch, parents)?;
-        peak = peak.max(row["torch_reserved_peak_bytes"].as_u64().unwrap());
+        peak = peak.max(crate::inference::rank_reserve(row).ok_or_else(invalid)?);
         repeats = repeats.min(row["seconds"].as_array().unwrap().len());
     }
-    if data["reserve_bytes"].as_u64() != peak.checked_add(512 << 20) {
+    if data["reserve_bytes"].as_u64() != Some(peak) {
         return Err(invalid());
     }
     let measurements: Vec<_> = (0..repeats)

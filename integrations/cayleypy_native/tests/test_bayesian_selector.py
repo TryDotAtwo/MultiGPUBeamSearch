@@ -86,7 +86,7 @@ def test_public_search_prices_probes_and_applies_measured_environment(
             out.update(signature=dict(world_size=1, requested_beam_width=16,
                 hardware_sha256="hardware", topology_sha256="topology", gpu_uuids=["gpu"],
                 models="fixture", runner="runner", probe="probe", graph="graph"),
-                reserve_bytes=(512 << 20) + 10,
+                reserve_bytes=(512 << 20),
                 records=[dict(batch=4, device=0, parents=16, correctness_passed=True,
                               numeric_error=0, seconds=[.016]*5, torch_reserved_peak_bytes=10)])
         return out
