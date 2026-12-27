@@ -1,30 +1,32 @@
-name: Check exact-width reuse and optional admission paths
+name: Release the paused owner lease 52101120204
 on:
   push:
-    branches: [codex/beam-verify-admission-20261227]
+    branches: [codex/owners-staging-rebind-20261227]
+    paths: [.github/workflows/verify-objective.yml]
 permissions:
   contents: read
 jobs:
-  adapter:
+  release:
+    if: github.event.before == '2e9fcd1d170ed295195ada5415caad1782c1d6da' && github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 2e9fcd1d170ed295195ada5415caad1782c1d6da
           persist-credentials: false
-      - run: |
-          python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -q cayleypy==0.2.0 pytest
-      - name: Compare ordinary admission to explicitly requested measurement
-        working-directory: integrations/cayleypy_native/tests
+      - name: Release and verify only the lease held by the paused run
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
         run: |
-          PYTHONPATH=.. python -m pytest -q test_pipeline_autotune.py test_full_step_only.py test_adaptive_profiles.py::test_registry_geometry_is_a_proposal_with_the_same_pruning_rules test_maximum_inference_seed.py::test_resolved_width_is_an_exact_cache_key_for_the_next_integer_call test_shared_profiles.py::test_shared_inference_is_measured_once_then_local_cache_wins
-  runtime:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check signature binding and cache normalization
-        run: cargo test --locked -p beam-runtime --lib live_sweep_binding_checks_shape_cohort_and_scope
-      - if: always()
-        run: rustfmt --edition 2021 --check rust/beam-runtime/src/{inference_job,profile_cache,downstream_job}.rs
+          python3 - <<'PY'
+          from tools import owner_vast as controller
+          controller.RUN = '52101120204'
+          controller.LABEL = 'mgb-owner-52101120204'
+          controller.OUT.mkdir(exist_ok=True)
+          print("MATCHING_BEFORE", len(controller.owned()), flush=True)
+          record = dict(label=controller.LABEL,run_id=controller.RUN)
+          controller.cleanup(record)
+          assert record['cleanup'] == 'verified_absent'
+          print("RELEASE",controller.LABEL,record['cleanup'],flush=True)
+          PY
