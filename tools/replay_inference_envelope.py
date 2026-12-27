@@ -22,9 +22,17 @@ def replay(archive, report, arm):
     root = "test_results/owner/" + arm
     output = []
     ranks = []
+    traffic = []
     for rank in range(world):
         log = archive.extractfile(f"{root}/rank-{rank}.log").read().decode(errors="replace")
         output.append(f"[rank {rank}]\n" + log + "\n")
+        transfers = {}
+        for payload in re.findall(r"(?m)^owner_exchange_bytes (.+)$", log):
+            fields = dict((k, int(v)) for k, v in re.findall(r"(\w+)=(\d+)", payload))
+            if fields["rank"] != rank or fields["depth"] in transfers:
+                raise ValueError("ambiguous rank counters")
+            transfers[fields["depth"]] = fields
+        traffic.append(transfers)
         ranks.append({int(d): float(t) for d, t in re.findall(
             r"(?m)^runtime_depth_done=(\d+).*?depth_sec=([0-9.eE+-]+)", log)})
     evidence = []
@@ -60,6 +68,13 @@ def replay(archive, report, arm):
         rank_seconds=[t[slowest] for t in ranks],
         total_by_rank=[sum(rows.values()) for rows in ranks],
         wall_outside_depth_maxima=data["wall_seconds"]-sum(max(t[d] for t in ranks) for d in ranks[0]))))
+    for row in depths:
+        d = row["depth"]
+        totals = {k: sum(t[d][k] for t in traffic) for k in (
+            "sent", "received", "candidate_tx", "counts_tx", "final_payload_tx", "final_counts_tx")}
+        if totals["sent"] != totals["received"]:
+            raise ValueError("unbalanced candidate traffic")
+        print("TRAFFIC", json.dumps(dict(arm=arm, depth=d, rank_s=[t[d] for t in ranks], **totals)))
     if arm == "automatic" and int(current.profile) == batch:
         price = offer(record, width, report["moves"], report["depth"],
                       WorkHistory(1, int(bool(full)), len(full)),
