@@ -620,27 +620,34 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             env["BEAM_ENSEMBLE_BACKEND"] = runtime.build_metadata['inference_backend']
         first = model.manifest["ensemble"]["models"][0]
         env["BEAM_WEIGHT_DIR"] = str(model.weights_dir / first["weights_dir"])
-    if maximum_requested:
-        from .permutation_frontier import layer_domain
-        domain_started=time.monotonic()
-        domain=layer_domain(contract,ceiling=((1<<32)-1)*len(devices),depth=forward_depth_limit)
-        domain['wall_seconds']=time.monotonic()-domain_started
-        from .inference_domain import probe_domain
-        envelope = probe_domain(contract, model, runtime, options, devices)
-        beam_width=min(envelope['probe_cap'] * len(devices), domain['upper_bound'])
-    microbatch_env, microbatch_metadata = microbatch_environment(contract, model, beam_width, len(devices),
-        row_limit=runtime.profile.get("inference_row_limit", 8192))
-    env.update(microbatch_env)
     calibrate=options.autotune and (model.backend=='ensemble' or
         (model.backend=='mlp' and runtime.build_metadata.get('calibration_binary_name') in
             ('stream1_native_mlp_benchmark','stream1_libtorch_mlp_benchmark')))
+    if maximum_requested and not calibrate:
+        raise NativeUnavailable('maximum beam requires a supported inference calibrator')
+    domain_started=time.monotonic()
+    domain=None
+    if maximum_requested:
+        from .permutation_frontier import layer_domain
+        domain=layer_domain(contract,ceiling=((1<<32)-1)*len(devices),depth=forward_depth_limit)
+        domain['wall_seconds']=time.monotonic()-domain_started
+    if calibrate:
+        from .inference_domain import expansion_domain, probe_domain
+        envelope = expansion_domain(probe_domain(contract, model, runtime, options, devices),
+                                    contract, len(devices), forward_depth_limit, published=domain)
+        if maximum_requested:
+            beam_width=min(envelope['probe_cap'] * len(devices), domain['upper_bound'])
+    microbatch_env, microbatch_metadata = microbatch_environment(contract, model, beam_width, len(devices),
+        row_limit=runtime.profile.get("inference_row_limit", 8192))
+    env.update(microbatch_env)
     if calibrate:
         from .autotune import tune_inference
-        calibration_started=domain_started if maximum_requested else time.monotonic()
+        calibration_started=domain_started
         # Both calls use this identical helper environment. Later mutations
         # configure the search runner, not the measured inference executable.
         probe_environment=dict(env)
-        calibration=tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,probe_environment)
+        calibration=tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,
+                                   probe_environment,domain=envelope)
         # Native admission may reject this microbatch under the current beam
         # footprint. Never silently shrink the winner or the requested beam.
         rows_per_parent=contract.move_count if model.backend=='mlp' and model.manifest['output_dim']==1 else 1
@@ -703,7 +710,6 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         runtime.profile['maximum_beam']=capacity
         (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
     if maximum_requested:
-        if not calibrate:raise NativeUnavailable('maximum beam requires a supported inference calibrator')
         from .maximum_beam import capacity_seed,discover_capacity,refine_maximum
         live_probe=calibration
         calibration=capacity_seed(calibration)
@@ -716,7 +722,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             directory=run_dir/f'maximum-inference-{index}';directory.mkdir()
             bounded = replace(options, calibration_seconds=min(options.calibration_seconds, pipeline_left()))
             chosen=tune_inference(contract,model,runtime,bounded,devices,width,directory,
-                                  probe_environment,live_probe=live_probe)
+                                  probe_environment,live_probe=live_probe,domain=envelope)
             # A maximum frontier must shrink to accommodate the inference
             # winner. Fixed-width admission would instead downgrade its batch.
             return chosen

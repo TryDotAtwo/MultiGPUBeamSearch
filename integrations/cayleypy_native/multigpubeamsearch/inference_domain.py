@@ -93,3 +93,31 @@ def probe_domain(contract, model, runtime, options, devices, *, hardware=None, b
         source = 'route' if rows else 'single_parent'
     return dict(bounds=bounds, rows_per_parent=factor, rank_waves=waves,
                 legal=legal, probe_cap=min(legal, target), source=source)
+
+
+def expansion_domain(domain, contract, world, forward_depth, *, published=None):
+    """Bound the parents of the last expansion, leaving requested K untouched.
+
+    Exact-depth permutation layers cannot shrink before pruning. The native
+    publication quotas are differences of consecutive ceil(r * N / W), also
+    with birth placement, so a rank has at most ceil(N/W) real parents.
+    """
+    from .permutation_frontier import _word_bound, layer_domain
+    if type(forward_depth) is not int or forward_depth <= 0 or world <= 0:
+        raise ValueError('positive forward horizon and rank count required')
+    d = forward_depth - 1
+    ceiling = domain['legal'] * world
+    if d == 0:
+        parents = 1
+    elif published is None:
+        parents = layer_domain(contract, ceiling=ceiling, depth=d)['upper_bound']
+    else:
+        # The block and relative-group bounds are independent of depth.
+        # Only the reduced-word count needs a shorter horizon here.
+        letters = tuple(dict.fromkeys(bytes(g) for g in contract.generators))
+        parents = _word_bound(letters, d, min(ceiling, published['upper_bound']))
+    local = (parents + world - 1) // world
+    if local >= domain['legal']:
+        return domain
+    return dict(domain, bounds=dict(domain['bounds'], parent_layer=local),
+                legal=local, probe_cap=min(local, domain['probe_cap']))

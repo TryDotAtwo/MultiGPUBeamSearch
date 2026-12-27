@@ -210,7 +210,7 @@ def _bind_same_probe(prior, signature, candidates, parents):
 
 
 def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,
-                   capacity_bootstrap=False, live_probe=None):
+                   capacity_bootstrap=False, live_probe=None, domain=None):
     """Use the actual ensemble executable, all selected GPUs, and graph states.
 
     Cache hits retain complete source-bound measurement evidence. The native
@@ -223,7 +223,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         raise NativeBackendError('verified Stream1 calibration executable is required for autotuning')
     verify_prepared_model(model,contract)
     signature=calibration_signature(contract,model,runtime,devices,beam_width)
-    domain=probe_domain(contract,model,runtime,options,devices,bootstrap=capacity_bootstrap)
+    if domain is None:
+        domain=probe_domain(contract,model,runtime,options,devices,bootstrap=capacity_bootstrap)
     signature['inference_domain']=domain
     max_batch=domain['probe_cap']
     signature['max_batch']=max_batch
