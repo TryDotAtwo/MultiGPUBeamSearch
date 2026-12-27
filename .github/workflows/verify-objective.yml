@@ -1,0 +1,92 @@
+name: Reconcile owned campaign receipts after the pause
+on:
+  push:
+    branches: [codex/beam-reconcile-20261227]
+    paths: [.github/workflows/verify-objective.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  invoices:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Read owned receipts without checking out or running trial code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, io, zipfile, urllib.request as u, time
+          from pathlib import Path
+          base = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/'
+          # GitHub redirects the zip request to a signed object. Do not forward the header.
+          def gh(path, raw=False):
+              for n in range(3):
+                  try:
+                      req=u.Request(base+path)
+                      req.add_unredirected_header("Authorization","Bearer "+os.environ["GH_TOKEN"])
+                      with u.urlopen(req,timeout=60) as f:
+                          return f.read() if raw else json.load(f)
+                  except OSError:
+                      if n==2: raise
+                      time.sleep(2**n)
+          owned = {68105895,68106182,68107014,68107448,68112430,68112437,68114193,68114207,68120211,68120212,68123277,68126825,68128045,68128386,68128223,68129742,68131192,68131905,68133074,68134150}
+          revisions = set(["b05c87ef3a6d5972b1b0b2a5ea3112404c2ffc57","f8c7bb15d50169f20f738a80326bead06dfa17e9","712c76624f162d194a99bc4896f0b9f2e657dcb1","f8b0ae9ed09e5bb7060336199e79b05e5c61212f","8ccfa6038c4b873c41a5cca8bd957e1b427a0117","e92e5ee8053cd9bf70756a7bcc02b4cf6e924524","32243c039336199df7130b0c48cae0f7bd6edabc","ef06cf58b2308350eb3e36dac5c36efdeb429d8a","df9dd7ccec027c8b77826b8803d79d0dc1c21e54","318a4e57f9c83c6f1d152154da085cd52664a1cd","73221ffe81df9b09c5e35b9912ee7a3e7ee31eeb","1ef3fa14f7a719bfeafb88070de4e43fb22698df","2c6194b95a9414d3fed92ece86a899ddfe769007","69ac961037526186f9d245e66a083dc8565b4b99","0e410fa73b1a1bfed506183cbd0d1b53b2244b90","b88231d205d57bb5d43b139565fa1bca0559d53f","ce36b0ecf788e0ce5824890675c84ebdf16ab750","90d57c002119fa5d416b771da0db7f9b168e3696","f277720d1ea80f9d1cf1f98495d9269a4a8637f5","0c5cafe0475c692c820e539872d1f9f12d105a9d","7cbbc9b95e9e80f3677cdcbaf31e457588d51bc5","37bd5c1ac8533a3628197bb1844b05359a71fef8"])
+          found=set()
+          receipts={}
+          page=1
+          while True:
+              runs=gh(f'runs?event=push&created=2026-12-26..2026-12-27&per_page=100&page={page}')["workflow_runs"]
+              for run in runs:
+                  rid=run['id']
+                  if rid <= 51963146271 or rid > 52017227272: continue
+                  if not (run['head_sha'] in revisions or rid==51987559383 or
+                          (run['head_branch'].startswith('codex/owners-') and run['path'].endswith('/test-owners-reference.yml'))): continue
+                  found.add(run['head_sha'])
+                  artifacts=gh(f'runs/{rid}/artifacts')['artifacts']
+                  for art in artifacts:
+                      if not art["name"].startswith("owner-") or art['name']=='owner-sources' or art['expired']: continue
+                      with zipfile.ZipFile(io.BytesIO(gh(f'artifacts/{art["id"]}/zip',True))) as z:
+                          if "lease.json" not in z.namelist():continue
+                          l=json.loads(z.read("lease.json"))
+                          if int(l["run_id"])!=rid or l.get("source_sha")!=run['head_sha'] or l['label']!=f'mgb-owner-{rid}':
+                              raise ValueError(f'Unmatched receipt for {rid}')
+                          if l.get("instance_id"):
+                              owned.add(int(l['instance_id']))
+                              receipts[rid]=int(l['instance_id'])
+                          print("RECEIPT",rid,art["id"],l.get("status"),l.get("cleanup"),"report.json" in z.namelist())
+                          if rid==52017227272:
+                              print("PAUSED_REPORT", "report.json" in z.namelist(), "worker_log", "rank-0.log" in z.namelist())
+              if len(runs)<100 or min(r['id'] for r in runs)<51963146271:break
+              page+=1
+          print("COUNT",len(owned),len(receipts),"MISSING_REVISIONS",sorted(revisions-found))
+          Path('owned.json').write_text(json.dumps([sorted(owned),receipts]))
+          PY
+      - name: Attribute only these contracts including storage and bandwidth
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request as u, urllib.parse, collections, decimal
+          ids,receipts=json.load(open("owned.json"))
+          sources={"instance-"+str(i):i for i in ids}
+          def get(path):
+              req=u.Request('https://console.vast.ai/api/v0/'+path)
+              req.add_unredirected_header('Authorization','Bearer '+os.environ['VAST_API_KEY'])
+              with u.urlopen(req,timeout=45) as f:return json.load(f)
+          print("ACTIVE_OWNED",sum(r["id"] in ids for r in get("instances/")["instances"]))
+          params=dict(select_filters=json.dumps({"day":{"gte":1798284210//86400*86400,"lte":int(time.time())},"type":{"in":["instance"]}}),limit=500)
+          items=collections.defaultdict(decimal.Decimal)
+          billed=collections.defaultdict(decimal.Decimal)
+          while True:
+              data=get("charges?"+urllib.parse.urlencode(params))
+              for row in data["results"]:
+                  if row.get("source") not in sources:continue
+                  billed[sources[row["source"]]]+=decimal.Decimal(str(row["amount"]))
+                  for item in row.get("items",[]):items[item["type"]]+=decimal.Decimal(str(item["amount"]))
+              if not data.get("next_token"):break
+              params["after_token"]=data["next_token"]
+          for run,i in sorted(receipts.items()):print("ATTRIBUTED",run,billed.get(i,'pending'))
+          total=sum(billed.values())
+          print("ACCOUNTED",len(billed),"PENDING",len(set(ids)-billed.keys()),"USD",total,"REMAINING",30-total)
+          print("BREAKDOWN",json.dumps({k:str(v) for k,v in items.items()}))
+          PY
