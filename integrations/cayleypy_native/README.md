@@ -103,9 +103,9 @@ all selected GPUs. The bounded sweep includes power-of-two batches, the actual
 user/beam cap and a local refinement around the coarse winner. Selection uses
 the slowest rank, repeated timings and confidence intervals; it finds the best
 verified candidate within its time budget, not a guaranteed global optimum.
-The downstream stage freezes that inference batch and measures isolated native
-services at the exact admitted capacities while varying outer batch, rings,
-shards and sort buffers. Complete-depth verification is optional.
+The downstream stage retains that inference batch. When useful work justifies
+further measurements it can vary outer batching, rings, shards and sort buffers
+under the same admission rules. Complete-depth verification is optional.
 For an ordinary MLP, the native row budget remains fixed too; increasing it
 would change the inference batch that was just calibrated.
 Every candidate must pass native memory admission for the actual requested beam.
@@ -191,10 +191,18 @@ options = setup_sources(options=NativeOptions(devices=(0, 1)))
 
 `setup_sources()` downloads immutable native and CUTLASS archives to
 `~/.cache/cayleypy-native/sources/`, checks their pinned SHA256, safely extracts
-them, and verifies cached source bytes on reuse. It returns `NativeOptions`;
-it does not build, search, install packages, download weights or modify the
-environment. Downloads happen only in this explicit call. The native pin is the
-tested `a1db0e6d9bb5458c8a842b37dfa99572d3025667`, not moving `main`.
+them, and verifies cached source bytes on reuse. It returns `NativeOptions`.
+The [native archive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/f4feaff3fd0ac79bdde9cf46a95a007601762f89)
+matches the managed native build inputs. Ordinary search uses the colocated
+checkout or the wheel's verified bundle and can obtain missing CUTLASS sources.
+Explicit setup prepares dependencies without compiling or launching a search.
+
+The managed build cache covers native sources, vendored headers, Rust ABI
+sources, dependencies, target shape, architectures and the configure recipe.
+The output path is excluded from that recipe. Changing a reporting script
+under `tools/` leaves the native cache intact. An exported prepared runner
+is an executable snapshot. Request the required backend during preparation
+to obtain its matching calibration program.
 
 Use `setup_sources(offline=True)` to require an existing cache, or provide your
 own `source_dir` and `cutlass_dir` for a network-free installation. Explicit
@@ -423,11 +431,10 @@ devices, timings and log paths. An unavailable effective width stays `None`;
 the adapter does not invent it. `debug_scores` is empty because native layer
 scores are not currently exported through CayleyPy's diagnostic interface.
 
-For tiny beams the adapter reduces inference microbatch when the native default
-cannot fit its intermediate buffers. It does not set shard top-k or change the
-requested global beam. Native may round the effective beam upward: the two-T4
-LRX8 check requested7 and observed8192. Always use the recorded effective width
-when comparing workloads.
+The current runner preserves an explicit positive global width even for a
+partial batch. Storage alignment affects allocation only. For historical
+comparisons check the effective width in the original logs. An older two-T4
+LRX8 run requested 7 and expanded the logical width to 8192.
 
 ## Verification
 
@@ -486,11 +493,11 @@ not a GPU performance result.
 
 Native automatic calibration first selects a numerically verified inference
 microbatch using repeated slowest-rank measurements. Cache identity includes the
-exact requested beam; a 10M profile does not certify 100M. It then asks the native
-planner to admit that beam on every selected GPU, measures Stream3, concurrent
-Stream4 jobs, final union and NCCL transport at those exact buffer capacities,
-and builds proposals from arrival rates, measured service and memory
-constraints. Outer dispatch batching, staging slots, shard counts, flush
+exact requested beam. The planner checks that beam on every selected GPU.
+A first call can run directly after admission. When the history supports
+further measurements, the tuner can measure Stream 3, concurrent Stream 4
+jobs, final union and NCCL transport at those buffer capacities and build
+proposals from the observed rates. Outer batching, staging slots, shard counts, flush
 sizes and concurrent sort lanes can vary with a fixed inference microbatch.
 The Python scheduler prices each additional measurement before it launches.
 Component-only mode compares the measured service proxy. Full mode can
@@ -500,30 +507,30 @@ component probes share persistent per-GPU processes and use an allocation
 acknowledgement barrier before entering transport collectives.
 The five-stream architecture and global selection semantics remain unchanged.
 
-Automatic eager native inference limits the reusable physical ring pool to 16 by default;
-`BEAM_RING_COUNT_LIMIT` can set another positive uint32 limit. This bounds graph
-and buffer owners independently of the logical frontier: the dispatcher keeps
-recycling rings until every parent has been processed. The Python memory
-shortlist uses the same bound, while final admission still comes from the native
-planner on every rank. An older prepared runner can reject a shortlisted profile;
-the pruning hint never overrides its actual memory calculation. This upper bound
-does not guarantee that the derived ring count hides communication latency.
+Automatic dispatch caps the reusable physical pool at the number of real
+transactions on the busiest rank. Padded storage adds no dispatch work.
+The default pool limit is 16. `BEAM_RING_COUNT_LIMIT` sets another positive
+uint32 limit. The dispatcher recycles rings until all parents are processed.
+The Python estimate is a pruning hint. The native planner owns admission on
+every rank. Actual overlap depends on arrival and service times.
 Manual configurations with an explicit `BEAM_RING_COUNT` retain that requested
 count and must pass their own native memory admission.
 
 The default reports best found Stream1 throughput and calibration duration.
-Inference search is bounded by `calibration_max_batch` (8192 by default); its
-winner is the best verified candidate in that search, not an unbounded optimum.
-The cache includes this bound as well as the exact requested frontier.
-An explicit CUDA allocation failure rejects that inference candidate. If the
-first candidate cannot fit, calibration tries smaller measured batches without
-reducing the requested frontier. Numerical, protocol and timeout failures are
-not treated as allocation failures. If the native planner rejects the selected
-inference reserve, admission can choose another verified batch from the same
-calibration receipt. A cache produced under allocation pressure is recalibrated
-when selected-GPU free memory increases by more than 32 MiB, or its memory
-snapshot cannot be verified; freeing VRAM must not permanently retain a slower
-pressure-limited profile. Ordinary cache hits still require fresh admission.
+Inference search is bounded by `calibration_max_batch` (8192 by default).
+The cache includes this bound and the exact requested frontier. During sizing,
+the same call may bind a complete live sweep to the resolved width when the
+inputs, active devices, probe shape, parent count and candidate sequence agree.
+A capacity rejection, shared proposal or earlier cache hit prevents that shortcut.
+A persistent MLP process keeps the model and CUDA context. Each new batch
+recreates its scratch and any graph capture. The one-shot CLI remains available.
+
+An oversized initial workspace gets a retry at the actual requested size.
+If it fails for capacity before any usable result, the tuner prioritizes
+smaller shapes and retains the untested larger ones. The planner can admit
+a different verified batch from the same sweep. Any observed increase in
+free memory on a participating GPU, or an unverifiable snapshot, invalidates a
+pressure-limited cache. All cache hits require fresh memory admission.
 Component profiles are cached for the same trained model, GPU cohort, precision,
 frontier and inference reserve. Every reuse requires fresh all-rank native memory
 admission with unchanged buffer geometry. Cached component timings remain a
@@ -554,17 +561,22 @@ integer-width admission, tuning and search. Owner layout, single-frontier
 storage, the inference reserve, cache rules, the prior-work key and the
 choice to measure extra full layers follow the same rules at that K.
 
-Sizing uses the verified inference batch. The graph bound counts the
-arrangements of the start labels within each position orbit. Coupled moves
-can make that bound loose. The storage bound charges one current state and
-both live metadata banks per parent. Each proposed K still needs native
-admission with CUB scratch, NCCL, the model reserve and GPU headroom.
-All planner ranks use the minimum memory snapshot, like the workers.
+Sizing uses the verified inference batch. For permutation actions on one
+start it bounds a single layer using label counts in position blocks and
+the relative group. With a known horizon it also counts words after idle
+moves and inverse pairs cancel. Commuting actions admit a multiset bound.
+The search still expands every original move. A smaller graph ceiling can
+be admitted in one proposal. The storage bound charges a current state
+and two live metadata banks per parent. Each proposal needs native admission
+with CUB scratch, NCCL, the model reserve and GPU headroom. Ranks use the
+same minimum memory snapshot as the workers.
 
 The ordinary scheduler tracks the sort lanes and physical rings it would
 prefer before applying the memory budget. Width proposals that lose either
-are discarded. Inference concurrency is preserved independently. The count
-of sequential submissions per ring may change. It is a batching parameter.
+are discarded. Stream 3 targets at least one resident wave of the compiled
+marking kernel when enough work is available. The cohort uses the largest
+resident work requirement among its ranks. The group size can change above
+this target. Inference concurrency is preserved independently.
 There is no requirement that a larger top-K cost the same per parent.
 
 The resolver closes an integer bracket. It never rounds K to a multiple of
@@ -583,7 +595,7 @@ smaller reference trial or throughput ratio is required.
 
 For historical comparisons, `maximum_objective="working"` distinguishes the admitted
 memory ceiling, the full-step boundary and the chosen working width.
-[FrontierCalibration](../../ARCHITECTURE_NEED.md#L467-L485)
+[FrontierCalibration](../../ARCHITECTURE_NEED.md)
 requires a fresh half-width run with the same profile and at least one full
 model microbatch per rank. Starting at the full-step boundary, retain the
 larger width if its parents per second are at least four fifths of the
@@ -732,7 +744,7 @@ maximum possible depth is only an upper bound. Without an exposure history
 the scheduler keeps the required reference. It can also work with older
 full-step-only runners, using whole-layer costs and a schedule model.
 
-See the [audit and model assumptions](../../docs/validation/beam-pipeline-audit.md).
+See the [selection audit and measurements](../../docs/validation/selection-domain-audit.md).
 
 Publication validation: [Cube555 adaptive acceptance](../../docs/validation/cube555-adaptive-20261025.md). GPU scope and limits are recorded there.
 

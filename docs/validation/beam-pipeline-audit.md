@@ -1,5 +1,9 @@
 # Beam pipeline audit and Bayesian measurement policy
 
+For current admission and control costs see the
+[selection audit](selection-domain-audit.md). Historical measurements below
+retain the policy that was active on each experimental revision.
+
 Scope is the permutation search on MultiGPUBeamSearch main at `dfa62e9d`, the
 CayleyPy native entry point and its active CUDA code. The Rust migration branch,
 the separate single-frontier branch and custom CNOT scoring have separate
@@ -441,12 +445,11 @@ deadline stops the search. Failed measurements remain ineligible.
 With one, reserve the declared local neighborhood only when starting
 another coarse probe would jeopardize its coverage. For n eligible
 neighbors, the earliest estimated cost of the extra probe followed by
-the local sweep is n·t + max(t, A). Here t is the fastest complete
-telemetry-verified follow-on wall observation on this host, including
-measurement overhead. The first call includes cold setup and gives
-no such observation. A is the existing per-start
-[allowance](../../ARCHITECTURE_NEED.md#L3269-L3274). Each new launch
-checks admission again. Unstarted coarse probes stay in the queue.
+the local sweep is n·t + max(t, A). Here t is the mean wall time of verified follow-on
+transactions, including measurement overhead. Initially the one-shot
+worker pays its full setup. A persistent worker can use the slowest rank's
+timed service as a first estimate. Each verified follow-on supplies
+an updated allowance A. Unstarted coarse probes stay in the queue.
 
 This is resource planning inside the requested inference sweep. It
 gives breadth priority while the declared local sweep appears to fit.
@@ -469,7 +472,8 @@ winner because it can stop after the first admissible small batch.
 For a full layer let T(K) be the median slowest-rank duration and let
 h = floor(K/2). The legacy policy compares parents per second,
 R = (K/h) T(h)/T(K). It keeps K when R ≥ 4/5. At even K this is exactly
-T(K) ≤ 2.5 T(h). The factor follows from a throughput requirement.
+T(K) ≤ 2.5 T(h). That factor follows from the historical choice of 4/5.
+The ordinary width objective has no such throughput requirement.
 Timing observations alone cannot derive a solve-quality threshold.
 
 The [older paired measurement](working-frontier-20261026.json) used a
@@ -529,7 +533,7 @@ changed profile. [Rust and Python checks](https://github.com/TryDotAtwo/MultiGPU
 cover the inference bootstrap size, device capability routing and the
 working boundary. The 128-rank case validates arithmetic on a CPU.
 
-### Working width on the public path
+### Historical working-width experiment on the public path
 
 Each search on two RTX 3060s used the scalar Hamming scorer, one
 frontier buffer with birth placement and the ordinary maximum request.

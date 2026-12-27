@@ -67,7 +67,7 @@ def main():
               "projection": "projection", "hash": "hash", "working": "working",
               "kernels": "kernels", "categorical": "categorical", "merge": "merge",
               "cls": "cls", "boundary": "boundary", "ordinary": "ordinary",
-              "staging": "staging", "lifetime": "lifetime"}
+              "staging": "staging", "lifetime": "lifetime", "eager": "eager"}
     for table in tables.values():
         name = table + ".jsonl"
         path = source / name

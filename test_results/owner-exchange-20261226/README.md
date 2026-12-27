@@ -70,6 +70,7 @@ Changing the instance, inference path or geometry can change the outcome.
 | `ordinary` | One full layer in the earlier unpaired width run. The wall time includes its own calibration. |
 | `staging` | One of seven full LRX layers on each side of the same-width comparison. Keep all seven for this median. The single-slot control reused the measured inference profile. |
 | `lifetime` | One complete calibration of the same native MLP at twelve sizes per rank. Matching keys count the entire pair once. |
+| `eager` | One workspace request on each of two resident LibTorch processes. The subsequent ordinary search is reported once across the three rows. |
 
 For `kernels`, `categorical` and `merge`, use the rows with `warmed=true` to
 reconstruct medians. Ordered-state comparisons and short path replay use
@@ -79,6 +80,15 @@ the two searches and native calibration comparison completed before a later
 eager diagnostic attempted to use an exported binary directory as a CMake
 build tree. Both tables retain the failed workflow status. Neither measures
 the eager backend. Neither search solved the reversed permutation in 36 moves.
+
+The [dedicated eager run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52126328750)
+used the public LibTorch preparation path and two disjoint cycles of lengths
+59 and 61 advanced together by +1 or −1. The workspace probe was separate
+from the search. Its peaks describe CUDA allocator reservations per process,
+while `staging` sampled device-wide memory. The depth budget was 127, and
+the search ended after five moves before any full layer. The independent
+replay succeeded. This trial checks capacity and restoration, not throughput
+on a saturated layer.
 
 ## Published measurements
 

@@ -12,6 +12,7 @@ from .calibration_stats import Measurement, estimate, select
 from .errors import NativeBackendError
 from .models import verify_prepared_model
 from .build import file_sha256
+from .inference_admission import matches_probe_work
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
 
@@ -457,12 +458,12 @@ def valid_cached_profile(data, signature, max_batch):
         world=signature['world_size']
         if len(rows)!=world or {row['device'] for row in rows}!=set(range(world)):
             return False
-        parents={row['parents'] for row in rows}
-        if len(parents)!=1 or any(type(n) is not int or n<=0 for n in parents):return False
-        if 'probe_parents' in signature and parents!={signature['probe_parents']}:
+        if not matches_probe_work(signature,batch,rows):
             return False
         for row in rows:
             if row.get('correctness_passed') is not True or row.get('numeric_error')!=0:
+                return False
+            if type(row.get('torch_reserved_peak_bytes')) is not int or row['torch_reserved_peak_bytes']<0:
                 return False
             if len(row['seconds'])<5 or any(not math.isfinite(x) or x<=0 for x in row['seconds']):
                 return False

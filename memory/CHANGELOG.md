@@ -1,3 +1,10 @@
+## 2026-12-27 - Check the finite action bound and bind fallback evidence
+
+- The [public eager run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52126328750) found a five-move solution with replay, two ranks and no full layer. One capacity proposal selected 128 parents, one ring per rank, on simultaneous inverse rotations. A 32 → 8192 → 32 probe used two workers, restored the small allocator peak and matched all 128 repeated keys. The earlier [unavailable host](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52124628676) was released before the retry.
+- [Fallback tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52127720231) passed 15 cases. Recheck the declared parent count and workspace across every Python admission alternative. One internally consistent but mismatched batch can otherwise change the capacity seed. These checks were added after the physical run.
+- Updated the explicit source resolver to the [verified native archive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52126536019). The [audit](../docs/validation/selection-domain-audit.md) separates resource bounds, policy assumptions, the historical throughput experiment and open portability questions. The original source includes already truncated historical text. It has not been used to infer missing acceptance results.
+- Three owned attempts in this continuation recorded verified release and observed charges of USD 0.041, 0.002 and 0.035. With the earlier USD 2.084, the recorded total is USD 2.162 of the existing USD 30 project limit.
+
 ## 2026-12-27 - Use the native build recipe for managed cache reuse
 
 - [Build inputs](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52125632958) include the vendored JSON and hashing headers. Cover these headers and the effective CMake settings, including compiler flags. Keep the existing source, dependency, Rust ABI and binary checks. A change to a standalone Python launcher under tools no longer recompiles the C++ runner. The ABI consumer checks the same recipe when the managed runner supplied it.

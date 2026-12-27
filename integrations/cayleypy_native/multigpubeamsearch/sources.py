@@ -28,11 +28,11 @@ class SourceArchive:
         return f"https://codeload.github.com/{self.repository}/tar.gz/{self.revision}"
 
 
-# Immutable source snapshots. Native ensemble/autotune development is validated
-# on RTX3060; this pin is not an additional T4 hardware acceptance claim.
+# The explicit archive and the colocated build share native sources.
+# Verification of the public tarball is recorded in the selection audit.
 NATIVE_SOURCE = SourceArchive(
-    "native", "TryDotAtwo/MultiGPUBeamSearch", "c1917b6c99c0048bd1f309915f7e3cac677be3dd",
-    "805b6df956ce53421d08ae044b83d9b653e1ea16cf7a4f1c3dc1b4188d635e78", "MultiGPUBeamSearch-c1917b6c99c0048bd1f309915f7e3cac677be3dd",
+    "native", "TryDotAtwo/MultiGPUBeamSearch", "f4feaff3fd0ac79bdde9cf46a95a007601762f89",
+    "ad79800649c2f430618c566923fa6c836cabe38314060480b37214b9864e944a", "MultiGPUBeamSearch-f4feaff3fd0ac79bdde9cf46a95a007601762f89",
 )
 CUTLASS_SOURCE = SourceArchive(
     "cutlass", "NVIDIA/cutlass", "afa1772203677c5118fcd82537a9c8fefbcc7008",
