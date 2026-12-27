@@ -1,4 +1,14 @@
 #include "../src/history_routes.hpp"
+
+// Standalone builds need a state shape for the production backpointer codec.
+// Three moves on four positions fit the smallest aligned response buffer.
+#if !defined(BEAM_STATE_LOGICAL_BYTES) && !defined(BEAM_STATE_PHYSICAL_BYTES) && \
+    !defined(BEAM_STATE_ALIGNMENT) && !defined(BEAM_MOVE_COUNT)
+#define BEAM_STATE_LOGICAL_BYTES 4
+#define BEAM_STATE_PHYSICAL_BYTES 16
+#define BEAM_STATE_ALIGNMENT 16
+#define BEAM_MOVE_COUNT 3
+#endif
 #include "../src/history_backpointer.hpp"
 
 #include <algorithm>
