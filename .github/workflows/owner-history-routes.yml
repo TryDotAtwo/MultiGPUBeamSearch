@@ -1,0 +1,17 @@
+name: Check packed history addresses on CPU
+on:
+  push:
+    branches: [codex/owner-history-routes-20261227]
+permissions:
+  contents: read
+jobs:
+  routes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and exercise both address plans
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic tests/history_routes_test.cpp -o "$RUNNER_TEMP/history_routes"
+          "$RUNNER_TEMP/history_routes"
