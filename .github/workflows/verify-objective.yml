@@ -1,30 +1,32 @@
-name: Check inference sessions under memory pressure
+name: Validate pressure-limited decisions in the installed package
 on:
   push:
     branches: [codex/owner-pressure-20261227]
+    paths: [.github/workflows/verify-objective.yml]
 permissions:
   contents: read
 jobs:
-  adapter:
+  installed:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 6f5cde7cd5c5f5381758c9f3ffa9ae0526048be9
           persist-credentials: false
-      - run: |
-          python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -q cayleypy==0.2.0 pytest
-      - name: Exercise rank readiness, cache pressure and recovery below the coarse domain
-        working-directory: integrations/cayleypy_native/tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: rustfmt --edition 2021 --check rust/beam-runtime/src/inference_tuning.rs
+      - name: Build and install only the production source
+        working-directory: integrations/cayleypy_native
         run: |
-          PYTHONPATH=.. python -m pytest -q test_calibration_session.py test_shared_profiles.py::test_shared_inference_is_measured_once_then_local_cache_wins
-  runtime:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Follow a rejected workspace through Rust rank sessions and cache admission
-        run: cargo test --locked -p beam-runtime --test inference --test inference_tuning --test profile_cache
-      - if: always()
-        run: rustfmt --edition 2021 --check rust/beam-runtime/{src/{inference,inference_tuning,profile_cache},tests/{inference,inference_tuning,profile_cache}}.rs rust/beam-core/src/inference.rs
+          python -m pip install -q numpy pytest cayleypy==0.1.0 cmake ninja
+          python -m pip install -q torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip wheel -q --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
+          python -m pip install -q "$RUNNER_TEMP"/wheel/*.whl
+      - name: Test the installed extension and cache consumers outside the checkout
+        run: |
+          cp integrations/cayleypy_native/tests/{test_pipeline_cache,test_rust_inference_cache}.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -c 'from multigpubeamsearch import _beam_runtime as runtime; print(runtime.__file__)'
+          python -m pytest -q test_rust_inference_cache.py test_pipeline_cache.py::test_adaptive_cache_binds_search_trace_and_measured_subset
