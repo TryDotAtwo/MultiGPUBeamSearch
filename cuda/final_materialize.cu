@@ -109,7 +109,7 @@ __global__ void final_build_materialize_chunk_kernel(
     std::uint32_t world_size,
     std::uint32_t* source_rank_keys,
     FinalRequest* requests,
-    FinalHistoryRecord* history_records) {
+    FinalHistoryRecord* history_records, HistoryBackpointerLayout direct_layout) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= chunk_count || global_keep_count == 0ULL || world_size == 0U) {
         return;
@@ -136,7 +136,11 @@ __global__ void final_build_materialize_chunk_kernel(
     request.return_rank = static_cast<std::uint16_t>(target_rank);
     request.move = unpack_move_final_device(candidate.route_packed);
     requests[i] = request;
-    history_records[i] = FinalHistoryRecord{candidate, target_local_idx, 0U, {0ULL, 0ULL, 0ULL}};
+    if (direct_layout.is_compact()) {
+        direct_layout.store(history_records, i, candidate);
+    } else {
+        history_records[i] = FinalHistoryRecord{candidate, target_local_idx, 0U, {0ULL, 0ULL, 0ULL}};
+    }
 }
 
 // One histogram per CUDA block. A sentinel detects malformed source ranks
@@ -189,17 +193,24 @@ __global__ void build_placed_chunk_kernel(
     const std::uint32_t* sorted_targets, const FinalRequest* target_order,
     const std::uint32_t* target_offsets, const std::uint32_t* target_bases,
     FinalRequest* requests_by_birth, FinalHistoryRecord* history_by_target,
-    std::uint32_t count) {
+    std::uint32_t count, HistoryBackpointerLayout direct_layout) {
     const auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto source_pos = target_order[i].parent_idx;
     const auto candidate = candidates[birth_order[source_pos].parent_idx];
+    if (direct_layout.is_compact()) {
+        // A warp of target-ordered lanes writes one consecutive word each.
+        // Parent reuse later derives all materialization work from these words.
+        direct_layout.store(history_by_target, i, candidate);
+        if (!requests_by_birth) return;
+    }
     const auto target = sorted_targets[i];
     const auto target_idx = target_bases[target] + (i - target_offsets[target]);
     requests_by_birth[source_pos] = FinalRequest{
         candidate.parent_idx, target_idx, static_cast<std::uint16_t>(target),
         unpack_move_final_device(candidate.route_packed), 0U};
-    history_by_target[i] = FinalHistoryRecord{candidate, target_idx, 0U, {0ULL, 0ULL, 0ULL}};
+    if (!direct_layout.is_compact())
+        history_by_target[i] = FinalHistoryRecord{candidate, target_idx, 0U, {0ULL, 0ULL, 0ULL}};
 }
 
 __device__ std::uint32_t lower_bound_rank_key_device(
@@ -391,7 +402,7 @@ void final_build_materialize_chunk_cuda(
     std::uint32_t* source_rank_keys,
     FinalRequest* requests,
     FinalHistoryRecord* history_records,
-    cudaStream_t stream) {
+    cudaStream_t stream, HistoryBackpointerLayout direct_layout) {
     (void)local_rank;
     NvtxRange range("Final_build_materialize_chunk_launch");
     const dim3 block(128);
@@ -409,7 +420,7 @@ void final_build_materialize_chunk_cuda(
             world_size,
             source_rank_keys,
             requests,
-            history_records);
+            history_records, direct_layout);
     }
 }
 
@@ -450,11 +461,13 @@ void final_build_placed_chunk_cuda(
     const std::uint32_t* sorted_targets, const FinalRequest* target_order,
     const std::uint32_t* target_offsets, const std::uint32_t* target_bases,
     FinalRequest* requests_by_birth, FinalHistoryRecord* history_by_target,
-    std::uint32_t count, cudaStream_t stream) {
+    std::uint32_t count, cudaStream_t stream, HistoryBackpointerLayout direct_layout) {
+    if (!requests_by_birth && !direct_layout.is_compact() && count != 0U)
+        throw std::invalid_argument("skipping final requests requires a packed history destination");
     if (count != 0U) {
         build_placed_chunk_kernel<<<1U + (count - 1U) / 128U, 128, 0, stream>>>(
             candidates, birth_order, sorted_targets, target_order, target_offsets, target_bases,
-            requests_by_birth, history_by_target, count);
+            requests_by_birth, history_by_target, count, direct_layout);
     }
 }
 

@@ -11,6 +11,7 @@
 
 #if BEAM_HAS_CUTLASS
 #include <cutlass/bfloat16.h>
+#include <cutlass/cutlass.h>
 #include <cutlass/gemm/device/gemm.h>
 #include <cutlass/epilogue/thread/linear_combination_relu.h>
 #include <cutlass/layout/matrix.h>
@@ -18,10 +19,26 @@
 #endif
 
 #include <stdexcept>
+#include <string>
 
 namespace beam {
 
 namespace {
+
+#if BEAM_HAS_CUTLASS
+// Gemm::run consumes the immediate CUDA launch error. Its Status remains
+// authoritative even if the next CUDA call succeeds. Deferred failures still
+// surface at the caller's checked stream/event completion boundary.
+[[noreturn]] void fail_stream1_gemm(cutlass::Status status, const char* operation,
+                                    std::uint32_t rows, std::uint32_t inputs, std::uint32_t outputs) {
+    std::string message = std::string("Stream1 CUTLASS ") + operation + " failed: " +
+        cutlass::cutlassGetStatusString(status) + " M=" + std::to_string(rows) +
+        " N=" + std::to_string(outputs) + " K=" + std::to_string(inputs);
+    // The probe pool can fall back on a genuine capacity rejection only.
+    if (status == cutlass::Status::kErrorMemoryAllocation) message += " (CUDA out of memory)";
+    throw std::runtime_error(message);
+}
+#endif
 
 constexpr std::uint32_t frontier_block_threads = 128U;
 
@@ -701,9 +718,9 @@ void stream1_inference_cutlass_cuda(
             : 1U);
     if (network.dims.dtype == STREAM1_DTYPE_BF16) {
         int device = 0;
-        cudaGetDevice(&device);
+        BEAM_CUDA_CHECK(cudaGetDevice(&device));
         cudaDeviceProp prop{};
-        cudaGetDeviceProperties(&prop, device);
+        BEAM_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
         if (prop.major < 8) {
             throw std::invalid_argument("Stream1 bf16 CUTLASS path requires SM80+ GPU");
         }
@@ -858,7 +875,7 @@ void stream1_inference_cutlass_cuda(
     (void)score_ring;
     (void)b_micro;
     (void)stream;
-    cudaGetLastError();
+    throw std::invalid_argument("Stream1 MLP inference requires CUTLASS-enabled build");
 #endif
 }
 
@@ -878,8 +895,8 @@ void stream1_cutlass_linear_cuda(
     if (dtype == STREAM1_DTYPE_BF16) {
         int device = 0;
         cudaDeviceProp prop{};
-        cudaGetDevice(&device);
-        cudaGetDeviceProperties(&prop, device);
+        BEAM_CUDA_CHECK(cudaGetDevice(&device));
+        BEAM_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
         if (prop.major < 8) {
             throw std::invalid_argument("Stream1 bf16 weights require SM80+ GPU; use fp16 weights on T4/SM75");
         }
@@ -930,7 +947,8 @@ void stream1_cutlass_linear_cuda(
         status = gemm(args, nullptr, stream);
     }
     if (status != cutlass::Status::kSuccess) {
-        cudaGetLastError();
+        fail_stream1_gemm(status, dtype == STREAM1_DTYPE_BF16 ? "bf16 linear" : "fp16 linear",
+                          rows, input_cols, output_cols);
     }
 #else
     (void)input;
@@ -941,6 +959,7 @@ void stream1_cutlass_linear_cuda(
     (void)output_cols;
     (void)dtype;
     (void)stream;
+    throw std::invalid_argument("Stream1 linear requires CUTLASS-enabled build");
 #endif
 }
 
@@ -984,7 +1003,7 @@ void stream1_cutlass_linear_relu_cuda(
         {1.0f, 0.0f}};
     const auto status = gemm(args, nullptr, stream);
     if (status != cutlass::Status::kSuccess) {
-        cudaGetLastError();
+        fail_stream1_gemm(status, "fp16 linear ReLU", rows, input_cols, output_cols);
     }
 #else
     (void)input;
@@ -994,6 +1013,7 @@ void stream1_cutlass_linear_relu_cuda(
     (void)input_cols;
     (void)output_cols;
     (void)stream;
+    throw std::invalid_argument("Stream1 linear ReLU requires CUTLASS-enabled build");
 #endif
 }
 

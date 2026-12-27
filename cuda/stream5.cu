@@ -1,4 +1,5 @@
 #include "stream5.hpp"
+#include "history_routes.hpp"
 
 #include "nvtx_ranges.hpp"
 
@@ -58,6 +59,67 @@ __global__ void stream5_self_copy_words_kernel(
 }
 
 } // namespace
+
+HistoryTraffic stream5_place_history_nccl_cuda(
+    const history_routes::Plan& routes, const void* staged, void* history,
+    std::uint32_t send_count, std::uint32_t target_count, std::size_t word_bytes,
+    std::uint32_t local_rank, std::uint32_t world_size, ncclComm_t comm, cudaStream_t stream) {
+    NvtxRange range("Stream5_place_history");
+    if (world_size == 0 || world_size > distributed::max_world_size || local_rank >= world_size ||
+        (word_bytes != sizeof(std::uint32_t) && word_bytes != sizeof(std::uint64_t)))
+        throw std::invalid_argument("invalid direct history transfer format");
+    const auto* src = static_cast<const char*>(staged);
+    auto* dst = static_cast<char*>(history);
+    const auto type = word_bytes == sizeof(std::uint32_t) ? ncclUint32 : ncclUint64;
+    std::uint64_t outgoing = 0, incoming = 0, local = 0;
+    // Both sides derive the same intervals from the already gathered rows.
+    // The two phases may reach disjoint ranges on one rank.
+    for (unsigned part = 0; part < 2; ++part) {
+        for (std::uint32_t peer = 0; peer < world_size; ++peer) {
+            const auto s = routes.send[part][peer];
+            const auto r = routes.recv[part][peer];
+            if ((s.count && static_cast<std::uint64_t>(s.offset) + s.count > send_count) ||
+                (r.count && static_cast<std::uint64_t>(r.offset) + r.count > target_count) ||
+                (peer == local_rank && r.count != s.count))
+                throw std::runtime_error("history interval exceeds its staging slot or destination");
+            outgoing += s.count;
+            incoming += r.count;
+            if (peer == local_rank) local += s.count;
+        }
+    }
+    if (outgoing != send_count || incoming > target_count)
+        throw std::runtime_error("incomplete direct history stripe");
+    if (outgoing != local || incoming != local) {
+        check_nccl(ncclGroupStart(), "ncclGroupStart direct history");
+        ncclResult_t status = ncclSuccess;
+        for (std::uint32_t peer = 0; peer < world_size && status == ncclSuccess; ++peer) {
+            if (peer == local_rank) continue;
+            for (unsigned part = 0; part < 2 && status == ncclSuccess; ++part) {
+                const auto s = routes.send[part][peer];
+                const auto r = routes.recv[part][peer];
+                if (s.count)
+                    status = ncclSend(src + word_bytes * s.offset, s.count, type,
+                                      static_cast<int>(peer), comm, stream);
+                if (r.count && status == ncclSuccess)
+                    status = ncclRecv(dst + word_bytes * r.offset, r.count, type,
+                                      static_cast<int>(peer), comm, stream);
+            }
+        }
+        const auto end = ncclGroupEnd();
+        check_nccl(status, "direct history peer transfer");
+        check_nccl(end, "ncclGroupEnd direct history");
+    }
+    for (unsigned part = 0; part < 2; ++part) {
+        const auto s = routes.send[part][local_rank];
+        const auto r = routes.recv[part][local_rank];
+        if (!s.count) continue;
+        const auto status = cudaMemcpyAsync(dst + word_bytes * r.offset, src + word_bytes * s.offset,
+                                            word_bytes * s.count, cudaMemcpyDeviceToDevice, stream);
+        if (status != cudaSuccess)
+            throw std::runtime_error(std::string("local history copy: ") + cudaGetErrorString(status));
+    }
+    return {static_cast<std::uint32_t>(incoming), (outgoing - local) * word_bytes};
+}
 
 void stream5_exchange_counts_nccl_cuda(
     const std::uint32_t* device_send_count,

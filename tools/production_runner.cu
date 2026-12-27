@@ -4575,8 +4575,21 @@ int run_production_runner(int argc, char** argv) {
         compact_history ? HistoryBackpointerLayout::select(plan.frontier_states, world_size, MOVE_COUNT)
                         : HistoryBackpointerLayout{},
         profile_history);
+    bool direct_history = false;
     if (world_size > 1U) {
         history.prune_enabled = false;
+        // The actual host owner may require full metadata, even if the
+        // requested layout was compact. Agree once, before any depth uses
+        // peer-specific ranges. A mixed cohort always uses the old scatter.
+        const auto layout = history.gpu_layout;
+        const auto width = layout.is_compact() && env_bool("BEAM_DIRECT_HISTORY", true)
+            ? layout.entry_bytes() : 0U;
+        const std::array<std::uint64_t, 3> format{width, layout.rank_bits, layout.move_bits};
+        const auto formats = gather_cluster_fields(format, world_size, nccl_runtime.comm);
+        direct_history = width != 0U && std::all_of(formats.begin(), formats.end(),
+            [&](const auto& peer) { return peer == format; });
+        std::cout << "FINAL_HISTORY_RECORD_BYTES="
+                  << (direct_history ? width : sizeof(FinalHistoryRecord)) << '\n';
     }
 #if BEAM_ENABLE_DEBUG_LOGS
     std::cout << "candidate_history_dir=" << history.dir.string() << "\n";
@@ -5165,7 +5178,8 @@ int run_production_runner(int argc, char** argv) {
         const bool packed_history = history.gpu_layout.is_compact();
         auto* wide_history = packed_history ? nullptr : static_cast<CandidateMeta*>(history_slot.host);
         const FinalHistoryCopyOptions history_options{
-            packed_history ? history_slot.host : nullptr, history_slot.copy_start, history.gpu_layout};
+            packed_history ? history_slot.host : nullptr, history_slot.copy_start, history.gpu_layout,
+            direct_history};
         const auto final_start = profile_history ? std::chrono::steady_clock::now() :
                                                    std::chrono::steady_clock::time_point{};
         const FinalizeDepthState final_state = finalize_depth_single_gpu(

@@ -1,11 +1,13 @@
 #include "history_backpointer.hpp"
 #include "dispatcher.hpp"
+#include "stream1_capture.hpp"
 #include "stream1_transformer_chunk_launch.hpp"
 
 #include "config.hpp"
 #include "distributed_rank.hpp"
 #include "final_materialize.hpp"
 #include "final_placement.hpp"
+#include "history_routes.hpp"
 #include "frontier_reuse_plan.cuh"
 #include "hash.hpp"
 #include "nvtx_ranges.hpp"
@@ -1426,9 +1428,8 @@ void instantiate_cuda_graph_job_templates(
             const std::uint64_t candidate_offset = static_cast<std::uint64_t>(graph_job) * candidates_per_slot;
             const std::uint32_t* graph_job_index =
                 graphs.ring_slot_windowed ? graphs.ring_slot_job_index + graph_job : nullptr;
-            check_cuda(cudaStreamBeginCapture(stream1_lane, cudaStreamCaptureModeGlobal), "cudaStreamBeginCapture ring_slot_graph");
+            Stream1Capture capture(stream1_lane, cudaStreamCaptureModeGlobal);
             check_cuda(cudaEventRecord(stream1_done, stream1_lane), "cudaEventRecord ring_slot_fork");
-            check_cuda(cudaStreamWaitEvent(stream2_lane, stream1_done, 0), "cudaStreamWaitEvent stream2_fork");
             if (network.uniform_score) {
                 check_cuda(cudaMemsetAsync(
                     memory.streams.score_ring + candidate_offset,
@@ -1461,6 +1462,9 @@ void instantiate_cuda_graph_job_templates(
             } else {
                 throw std::invalid_argument("unknown Stream1 dispatcher backend");
             }
+            // Fork from the original event only after Stream1 has been captured.
+            // A failed GEMM can then end capture without an unjoined branch.
+            check_cuda(cudaStreamWaitEvent(stream2_lane, stream1_done, 0), "cudaStreamWaitEvent stream2_fork");
             if (graphs.ring_slot_windowed) {
                 stream2_hash_goal_graph_job_cuda(
                     memory.current_frontier_states,
@@ -1495,7 +1499,7 @@ void instantiate_cuda_graph_job_templates(
             }
             check_cuda(cudaEventRecord(stream2_done, stream2_lane), "cudaEventRecord ring_slot_join");
             check_cuda(cudaStreamWaitEvent(stream1_lane, stream2_done, 0), "cudaStreamWaitEvent stream1_join");
-            instantiate_captured_graph(stream1_lane, graphs.ring_slot_graphs[graph_job], graphs.ring_slot_execs[graph_job]);
+            capture.instantiate(graphs.ring_slot_graphs[graph_job], graphs.ring_slot_execs[graph_job]);
         }
     }
     graphs.stream3_ring_graphs.resize(plan.config.ring_count, nullptr);
@@ -4495,6 +4499,8 @@ FinalizeDepthState finalize_depth_single_gpu(
     NvtxRange range("Dispatcher_finalize_depth_single_gpu");
     const auto history_layout = history_options.layout;
     const bool compact_history = history_layout.is_compact();
+    const bool direct_history = compact_history && history_options.direct_history;
+    const auto direct_layout = direct_history ? history_layout : HistoryBackpointerLayout{};
     if (compact_history != (history_options.compact_host != nullptr) ||
         (compact_history && history_host_buffer != nullptr) ||
         !history_layout.supports(plan.frontier_states, plan.config.world_size, MOVE_COUNT)) {
@@ -4984,7 +4990,7 @@ FinalizeDepthState finalize_depth_single_gpu(
         const std::uint32_t global_chunk_rounds =
             static_cast<std::uint32_t>((static_cast<std::uint64_t>(max_selected_count) + chunk_capacity - 1ULL) /
                                        chunk_capacity);
-        std::uint32_t history_recv_total_all = 0;
+        std::uint64_t history_recv_total_all = 0;
         std::uint32_t request_work_total_all = 0;
         std::uint32_t response_recv_total_all = 0;
 
@@ -5081,6 +5087,22 @@ FinalizeDepthState finalize_depth_single_gpu(
             response_recv_total_all += slot_response_recv_total[slot];
             slot_response_recv_total[slot] = 0U;
             slot_response_pending[slot] = false;
+        };
+
+        // After exact selection, destination intervals are fixed. Publish
+        // final words in place on stream5. The same per-slot completion
+        // event orders stream3 before reuse or any read of those words.
+        const auto place_history = [&](std::uint32_t slot, const history_routes::Plan& routes,
+                                       FinalHistoryRecord* staged, std::uint32_t count) {
+            if (count > chunk_capacity)
+                throw std::runtime_error("direct history exceeds send slot");
+            const auto traffic = stream5_place_history_nccl_cuda(routes, staged,
+                memory.final.final_candidate_buffer, count, local_target_count,
+                direct_layout.entry_bytes(), local_rank, world_size, collective->comm, streams.stream5);
+            check_cuda(cudaEventRecord(streams.final_history_done[slot], streams.stream5),
+                "cudaEventRecord direct history");
+            history_recv_total_all += traffic.received;
+            result.final_peer_payload_bytes += traffic.peer_bytes;
         };
 
         const auto exchange_history_chunk = [&](
@@ -5340,6 +5362,10 @@ FinalizeDepthState finalize_depth_single_gpu(
             spans.reserve(matrix);
             std::vector<std::uint32_t> chunk_rows(2U * matrix);
             std::vector<std::uint32_t> target_bases(world_size);
+            std::array<std::uint32_t, kFinalExchangeMaxWorldSize> receive_bases{}, receive_limits{};
+            // In one arena requests are regenerated only after all history
+            // is visible. A direct send needs no target-index array here.
+            const bool history_only = direct_history && plan.config.single_frontier;
             std::vector<std::size_t> route_cursor(world_size);
             std::vector<std::uint32_t> local_row(2U * world_size);
             final_placement::RoundSchedule schedule(world_size);
@@ -5351,6 +5377,14 @@ FinalizeDepthState finalize_depth_single_gpu(
                 const auto local_count = phase == 0U ? less_counts[local_rank] : selected_equal_counts[local_rank];
                 const auto row_offset = phase * matrix + local_rank * world_size;
                 std::copy_n(placement.target_bases.data() + row_offset, world_size, target_bases.begin());
+                if (direct_history) {
+                    for (std::size_t donor = 0; donor < world_size; ++donor) {
+                        const auto i = phase * matrix + donor * world_size + local_rank;
+                        receive_bases[donor] = placement.target_bases[i];
+                        receive_limits[donor] = i + world_size < placement.target_bases.size()
+                            ? placement.target_bases[i + world_size] : local_target_count;
+                    }
+                }
                 std::fill(route_cursor.begin(), route_cursor.end(), 0U);
                 for (std::uint64_t begin = 0; begin < phase_max[phase]; begin += stripe_capacity) {
                     const auto count = begin < local_count
@@ -5384,19 +5418,22 @@ FinalizeDepthState finalize_depth_single_gpu(
                         check_cuda(cudaMemcpyAsync(placement_spans, spans.data(),
                             spans.size() * sizeof(final_placement::Span), cudaMemcpyHostToDevice,
                             streams.stream3), "cudaMemcpyAsync final placement spans");
-                        check_cuda(cudaMemcpyAsync(device_bases, target_bases.data(),
-                            world_size * sizeof(*control), cudaMemcpyHostToDevice,
-                            streams.stream3), "cudaMemcpyAsync final placement target bases");
+                        if (!history_only)
+                            check_cuda(cudaMemcpyAsync(device_bases, target_bases.data(),
+                                world_size * sizeof(*control), cudaMemcpyHostToDevice,
+                                streams.stream3), "cudaMemcpyAsync final placement target bases");
                         final_index_targets_cuda(birth_order, count, placement_spans,
                             static_cast<std::uint32_t>(spans.size()), keys_in, target_order_in, streams.stream3);
                         final_sort_requests_by_key_cuda(
                             keys_in, keys_out, target_order_in, target_order, count,
                             memory.final.final_mat_cub_temp, memory.final.final_mat_cub_temp_bytes, streams.stream3);
-                        final_count_sorted_rank_keys_cuda(keys_out, count, memory.final.final_send_count,
-                            memory.final.final_send_offset, world_size, streams.stream3);
+                        if (!history_only)
+                            final_count_sorted_rank_keys_cuda(keys_out, count, memory.final.final_send_count,
+                                memory.final.final_send_offset, world_size, streams.stream3);
                         final_build_placed_chunk_cuda(input, birth_order, keys_out, target_order,
-                            memory.final.final_send_offset, device_bases, staged_requests, staged_history,
-                            count, streams.stream3);
+                            memory.final.final_send_offset, device_bases,
+                            history_only ? nullptr : staged_requests, staged_history,
+                            count, streams.stream3, direct_layout);
                         check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final placement stage");
                         for (std::uint32_t target = 0U; target < world_size; ++target) {
                             target_bases[target] += history.count[target];
@@ -5404,21 +5441,34 @@ FinalizeDepthState finalize_depth_single_gpu(
                     }
                     upload_control(local_row.data(), 2U * world_size);
                     gather_control(2U * world_size, chunk_rows.data());
-                    schedule.prepare(chunk_rows, exchange_caps);
-                    for (std::size_t round = 0; round < schedule.size(); ++round) {
+                    if (!history_only) schedule.prepare(chunk_rows, exchange_caps);
+                    const auto rounds = history_only ? 1U : schedule.size();
+                    for (std::size_t round = 0; round < rounds; ++round) {
                         drain_response_slot(work_slot);
-                        const bool send = schedule.sends(round, local_rank);
-                        const auto received = exchange_history_chunk(
-                            work_slot, send ? history : no_send, staged_history);
+                        const bool send = history_only || schedule.sends(round, local_rank);
+                        std::uint32_t received = 0;
+                        if (direct_history) {
+                            const auto routes = history_routes::placed(world_size, local_rank,
+                                chunk_rows.data(), history_only ? nullptr : &schedule, round,
+                                receive_bases.data(), receive_limits.data());
+                            place_history(work_slot, routes, staged_history, send ? count : 0U);
+                        } else {
+                            received = exchange_history_chunk(work_slot, send ? history : no_send, staged_history);
+                        }
                         if (plan.config.single_frontier) {
+                            // Zero means direct placement or an empty receiver.
+                            // Wait on the event even when there is no scatter.
                             scatter_history_chunk(work_slot, received);
-                            check_cuda(cudaStreamSynchronize(streams.stream3), "consume final history stripe");
+                            if (!direct_history)
+                                check_cuda(cudaStreamSynchronize(streams.stream3), "consume final history stripe");
                         } else {
                             run_materialize_round(
                                 work_slot, received, send ? requests : no_send, staged_requests);
                         }
                     }
                 }
+                if (direct_history && receive_bases != receive_limits)
+                    throw std::runtime_error("final history left a donor interval incomplete");
                 for (std::uint32_t birth = 0U; birth < world_size; ++birth) {
                     if (route_cursor[birth] != placement.cells[row_offset + birth].size()) {
                         throw std::runtime_error("final placement left unconsumed birth routes");
@@ -5562,7 +5612,7 @@ FinalizeDepthState finalize_depth_single_gpu(
                         key_a,
                         request_a,
                         history_send_slot,
-                        streams.stream3);
+                        streams.stream3, direct_layout);
                 }
                 check_cuda(
                     cudaEventRecord(streams.final_build_done[slot], streams.stream3),
@@ -5570,8 +5620,16 @@ FinalizeDepthState finalize_depth_single_gpu(
                 check_cuda(
                     cudaStreamWaitEvent(streams.stream5, streams.final_build_done[slot], 0),
                     "cudaStreamWaitEvent final chunk build done");
-                const FinalExchangePlan history_plan = fill_target_plan_for_chunk(chunk_begin, chunk_count);
-                const auto received = exchange_history_chunk(slot, history_plan, history_send_slot);
+                std::uint32_t received = 0;
+                if (direct_history) {
+                    const auto routes = history_routes::ordinal(world_size, local_rank,
+                        less_counts.data(), selected_equal_counts.data(), global_keep_count,
+                        chunk_begin, chunk_capacity);
+                    place_history(slot, routes, history_send_slot, chunk_count);
+                } else {
+                    const auto history_plan = fill_target_plan_for_chunk(chunk_begin, chunk_count);
+                    received = exchange_history_chunk(slot, history_plan, history_send_slot);
+                }
                 if (chunk_count != 0U) {
                     final_sort_requests_by_key_cuda(
                         key_a,
