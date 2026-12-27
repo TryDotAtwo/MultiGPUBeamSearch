@@ -117,7 +117,8 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
                             calibration_max_batch=48, **request)
     assert options.maximum_objective == objective
     model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
-        manifest=dict(output_dim=1, dtype="fp16", ensemble=dict(models=[dict(weights_dir="member")])))
+        manifest=dict(output_dim=1, dtype="fp16", ensemble_output_dims=[1],
+                      ensemble=dict(models=[dict(weights_dir="member")])))
     monkeypatch.setattr(backend, "prepare_runtime", lambda *a, **kw: SimpleNamespace(
         profile={}, build_metadata=dict(shape=build.shape_contract(contract), backend="ensemble",
             component_calibration_protocol="exact-capacity-v1", frontier_calibration_protocol="natural-growth-v1")))
@@ -125,7 +126,8 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     monkeypatch.setattr(backend, "snapshot_runtime_runner", lambda *a: tmp_path / "runner")
     monkeypatch.setattr(backend, "verify_prepared_model", lambda *a: None)
     bootstrap = []
-    def inference(*args):
+    def inference(*args, domain):
+        assert domain["probe_cap"] == options.calibration_max_batch
         bootstrap.append(args[5])
         return dict(parent_batch=4, reserve_bytes=10, phase="inference_verified",
                     signature=dict(world_size=len(args[4]), requested_beam_width=args[5]),
@@ -214,11 +216,14 @@ def test_symbolic_frontier_transmits_the_objective_even_to_a_different_rust_defa
         options=rust_control.options_descriptor(a[3])))
     monkeypatch.setattr(models, "verify_prepared_model", lambda *a: None)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(
-        total_memory=1, multi_processor_count=1, L2_cache_size=1))
-    runtime = SimpleNamespace(build_metadata=dict(binary_sha256="fixture", shape=dict(storage_len=1)))
+        total_memory=1 << 30, multi_processor_count=1, max_threads_per_multi_processor=1024, L2_cache_size=1))
+    runtime = SimpleNamespace(build_metadata=dict(binary_sha256="fixture", shape=dict(storage_len=16)))
+    graph = SimpleNamespace(start=(0, 1, 2), move_count=2, generators=((1, 0, 2), (0, 2, 1)))
+    model = SimpleNamespace(backend="ensemble", manifest=dict(
+        ensemble_output_dims=[2], ensemble=dict(models=[dict(weights_dir="member")])))
     for options, width in ((NativeOptions(), "max"), (NativeOptions(maximum_objective="working"), "max"),
                            (NativeOptions(), 16)):
-        rust_control.calibrate_frontier(None, SimpleNamespace(backend="ensemble"), runtime,
+        rust_control.calibrate_frontier(graph, model, runtime,
             options, [0], width, tmp_path, {}, tmp_path / "runner")
     assert [call["inference"]["options"].get("maximum_objective") for call in calls] == [
         "width", "working", None]

@@ -42,7 +42,8 @@ def test_initial_batch_capacity_failure_falls_back_even_after_coarse_budget(tmp_
     runtime=SimpleNamespace(runner=tmp_path/'runner',build_metadata={
         'calibration_binary_name':helper.name,'calibration_binary_sha256':hashlib.sha256(helper.read_bytes()).hexdigest(),
         'calibration_protocol':'json-session-v1'})
-    model=SimpleNamespace(backend='ensemble',weights_dir=tmp_path,manifest={'ensemble':{'models':[]}})
+    model=SimpleNamespace(backend='ensemble',weights_dir=tmp_path,manifest={
+        'ensemble_output_dims':[2], 'ensemble':{'models':[{'weights_dir':'member'}]}})
     contract=SimpleNamespace(start=(1,0),generators=((0,1),(1,0)),move_count=2)
     options=NativeOptions(cache_dir=tmp_path/'cache',calibration_seconds=90,calibration_max_batch=65536)
     environment={'BEAM_ENSEMBLE_INFERENCE_MICRO':'64'}
@@ -106,7 +107,8 @@ def test_maximum_bootstrap_measures_one_stable_small_cohort(tmp_path,monkeypatch
     runtime=SimpleNamespace(runner=tmp_path/'runner',build_metadata={
         'calibration_binary_name':helper.name,'calibration_binary_sha256':hashlib.sha256(helper.read_bytes()).hexdigest(),
         'calibration_protocol':'json-session-v1'})
-    model=SimpleNamespace(backend='ensemble',weights_dir=tmp_path,manifest={'ensemble':{'models':[]}})
+    model=SimpleNamespace(backend='ensemble',weights_dir=tmp_path,manifest={
+        'ensemble_output_dims':[2], 'ensemble':{'models':[{'weights_dir':'member'}]}})
     contract=SimpleNamespace(start=(1,0),generators=((0,1),(1,0)),move_count=2)
     result=autotune.tune_inference(contract,model,runtime,NativeOptions(cache_dir=tmp_path/'cache'),
         (0,1),131072,tmp_path,{},capacity_bootstrap=True)
