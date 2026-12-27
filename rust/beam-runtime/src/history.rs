@@ -5,6 +5,7 @@ use beam_core::{
     history::{self, Entry, Location, Plan, Stats},
     require_capacity, CandidateMeta, ContractError,
 };
+use beam_native_sys::history::CompactBatch;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::{
@@ -26,16 +27,37 @@ impl HistoryService {
             .ok_or_else(|| "history not initialized".to_string())?;
         operation(store).map_err(|e| e.to_string())
     }
-}
-impl beam_native_sys::history::HistorySink for HistoryService {
-    fn initialize(&self, json: &[u8]) -> std::result::Result<(), String> {
-        let config: HistoryConfig = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    fn open(&self, config: HistoryConfig, input: Input) -> std::result::Result<u32, String> {
         let mut owner = self.0.lock().map_err(|e| e.to_string())?;
         if owner.is_some() {
             return Err("history already initialized".into());
         }
-        *owner = Some(HistoryStore::new(config).map_err(|e| e.to_string())?);
-        Ok(())
+        let capacity = config.capacity;
+        *owner = Some(HistoryStore::with_input(config, input).map_err(|e| e.to_string())?);
+        Ok(capacity)
+    }
+}
+impl beam_native_sys::history::HistorySink for HistoryService {
+    fn accepts_compact(&self) -> bool {
+        true
+    }
+    fn initialize(&self, json: &[u8]) -> std::result::Result<(), String> {
+        let config = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+        self.open(config, Input::Candidate).map(|_| ())
+    }
+    fn initialize_compact(
+        &self,
+        json: &[u8],
+        record_bytes: u32,
+        rank_bits: u32,
+        move_bits: u32,
+    ) -> std::result::Result<u32, String> {
+        let config = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+        let input = Input::compact(&config, record_bytes, rank_bits, move_bits)?;
+        self.open(config, input)
+    }
+    fn write_compact(&self, depth: u32, batch: CompactBatch<'_>) -> std::result::Result<(), String> {
+        self.with(|store| store.write_compact(depth, batch))
     }
     fn write(&self, depth: u32, batch: &[CandidateMeta]) -> std::result::Result<(), String> {
         self.with(|store| store.write(depth, batch))
@@ -74,6 +96,46 @@ pub struct HistoryConfig {
     pub disk_path: Option<PathBuf>,
     pub prune: bool,
 }
+#[derive(Clone, Copy)]
+enum Input {
+    Candidate,
+    Word32 { rank_bits: u32, move_bits: u32 },
+    Word64,
+}
+impl Input {
+    fn compact(
+        config: &HistoryConfig,
+        width: u32,
+        rank_bits: u32,
+        move_bits: u32,
+    ) -> std::result::Result<Self, String> {
+        // The native route reserves one byte each for the owner and move.
+        if !(1..=1 << u8::BITS).contains(&config.moves) {
+            return Err("invalid compact history move count".into());
+        }
+        match width {
+            4 if rank_bits <= u8::BITS
+                && move_bits == u32::BITS - (config.moves - 1).leading_zeros()
+                && u64::from(config.capacity) <= (1u64 << (u32::BITS - 2 * rank_bits - move_bits))
+                && !(config.prune && rank_bits != 0) =>
+            {
+                Ok(Self::Word32 {
+                    rank_bits,
+                    move_bits,
+                })
+            }
+            8 if rank_bits == 0 && move_bits == 0 => Ok(Self::Word64),
+            _ => Err("invalid compact history layout".into()),
+        }
+    }
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Candidate => std::mem::size_of::<CandidateMeta>() as u64,
+            Self::Word32 { .. } => 4,
+            Self::Word64 => 8,
+        }
+    }
+}
 enum Storage {
     Ram(Vec<Entry>),
     Disk(PathBuf),
@@ -85,6 +147,7 @@ struct Depth {
     storage: Storage,
 }
 pub struct HistoryStore {
+    input: Input,
     config: HistoryConfig,
     stats: Stats,
     plan: Option<Plan>,
@@ -128,13 +191,19 @@ fn decode(bytes: [u8; 16]) -> Entry {
 }
 impl HistoryStore {
     pub fn new(config: HistoryConfig) -> Result<Self> {
+        Self::with_input(config, Input::Candidate)
+    }
+    fn with_input(config: HistoryConfig, input: Input) -> Result<Self> {
         if config.capacity == 0 || config.slots == 0 || config.workers == 0 || config.moves == 0 {
             return Err(Error::Message(
                 "history capacity/slots/workers/moves must be nonzero".into(),
             ));
         }
         fs::create_dir_all(&config.directory)?;
-        let pinned = mul(mul(config.capacity as u64, config.slots as u64)?, 32)?;
+        let pinned = mul(
+            mul(config.capacity as u64, config.slots as u64)?,
+            input.bytes(),
+        )?;
         let chunk = config.capacity.min(1 << 20) as u64;
         let staging = mul(mul(chunk, config.slots as u64)?, 16)?;
         let mut stats = Stats {
@@ -208,6 +277,7 @@ impl HistoryStore {
         // serialized file writer uses its first chunk; no CandidateMeta copy.
         let staging = allocate(staging)?;
         Ok(Self {
+            input,
             config,
             stats,
             plan,
@@ -232,32 +302,77 @@ impl HistoryStore {
         staging: &mut [u8],
         file: &mut File,
         offset: u64,
-        batch: &[CandidateMeta],
+        mut batch: impl ExactSizeIterator<Item = Entry>,
     ) -> Result<()> {
         file.seek(SeekFrom::Start(mul(offset, 16)?))?;
-        for part in batch.chunks(staging.len() / 16) {
-            for (candidate, out) in part.iter().zip(staging.chunks_exact_mut(16)) {
-                encode(entry(candidate), out);
+        while batch.len() != 0 {
+            let count = batch.len().min(staging.len() / 16);
+            for (item, out) in batch.by_ref().take(count).zip(staging.chunks_exact_mut(16)) {
+                encode(item, out);
             }
-            file.write_all(&staging[..part.len() * 16])?;
+            file.write_all(&staging[..count * 16])?;
         }
         file.flush()?;
         Ok(())
     }
-    fn write_ram(&mut self, offset: u64, batch: &[CandidateMeta]) -> Result<()> {
+    fn write_ram(&mut self, offset: u64, batch: impl ExactSizeIterator<Item = Entry>) -> Result<()> {
         let end = offset
             .checked_add(batch.len() as u64)
             .ok_or(ContractError::Overflow("history RAM end"))?;
         require_capacity("history RAM entries", end, self.ram.len() as u64)?;
-        for (out, candidate) in self.ram[offset as usize..end as usize]
-            .iter_mut()
-            .zip(batch)
-        {
-            *out = entry(candidate);
+        for (out, item) in self.ram[offset as usize..end as usize].iter_mut().zip(batch) {
+            *out = item;
         }
         Ok(())
     }
     pub fn write(&mut self, depth: u32, batch: &[CandidateMeta]) -> Result<()> {
+        if !matches!(self.input, Input::Candidate) {
+            return Err(Error::Message("expected compact history".into()));
+        }
+        self.write_entries(depth, batch.iter().map(entry))
+    }
+    fn write_compact(&mut self, depth: u32, batch: CompactBatch<'_>) -> Result<()> {
+        match (self.input, batch) {
+            (
+                Input::Word32 {
+                    rank_bits,
+                    move_bits,
+                },
+                CompactBatch::Word32(words),
+            ) => {
+                let rank_mask = (1u32 << rank_bits) - 1;
+                let move_mask = (1u32 << move_bits) - 1;
+                self.write_entries(
+                    depth,
+                    words.iter().map(|&word| {
+                        let source = (word >> (rank_bits + move_bits)) & rank_mask;
+                        let owner = (word >> move_bits) & rank_mask;
+                        Entry {
+                            parent_idx: u64::from(word >> (2 * rank_bits + move_bits)),
+                            route: (source << 16) | (owner << 8) | (word & move_mask),
+                            pad: 0,
+                        }
+                    }),
+                )
+            }
+            (Input::Word64, CompactBatch::Word64(words)) => self.write_entries(
+                depth,
+                words.iter().map(|&word| Entry {
+                    parent_idx: u64::from(word as u32),
+                    route: (word >> 32) as u32,
+                    pad: 0,
+                }),
+            ),
+            _ => Err(Error::Message("unexpected history record width".into())),
+        }
+    }
+    // Decode directly into the final RAM entries or the existing disk staging
+    // buffer. Cloning the iterator for a possible retry copies only its cursor.
+    fn write_entries(
+        &mut self,
+        depth: u32,
+        batch: impl ExactSizeIterator<Item = Entry> + Clone,
+    ) -> Result<()> {
         let slot = self
             .depths
             .get(depth as usize)
@@ -268,7 +383,7 @@ impl HistoryStore {
         let count = batch.len() as u64;
         require_capacity("history batch", count, self.config.capacity as u64)?;
         let storage = match self.config.mode {
-            HistoryMode::Ram => Storage::Ram(batch.iter().map(entry).collect()),
+            HistoryMode::Ram => Storage::Ram(batch.collect()),
             HistoryMode::Disk => {
                 let path = self
                     .config
@@ -289,7 +404,7 @@ impl HistoryStore {
                             .as_mut()
                             .ok_or_else(|| Error::Message("history disk arena missing".into()))?,
                         offset,
-                        batch,
+                        batch.clone(),
                     )
                 } else {
                     Err(Error::Message("history disk disabled".into()))
@@ -312,7 +427,7 @@ impl HistoryStore {
         self.stats.bytes_received = self
             .stats
             .bytes_received
-            .checked_add(mul(count, 32)?)
+            .checked_add(mul(count, self.input.bytes())?)
             .ok_or(ContractError::Overflow("history received bytes"))?;
         self.stats.bytes_stored = self
             .stats
@@ -404,6 +519,33 @@ impl HistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_geometry_checks_capacity_and_zero_bit_axes() {
+        let mut config = HistoryConfig {
+            mode: HistoryMode::Ram,
+            capacity: u32::MAX,
+            slots: 1,
+            workers: 1,
+            max_depth: 1,
+            moves: 1,
+            ram_budget_bytes: 0,
+            disk_budget_bytes: 0,
+            directory: PathBuf::new(),
+            disk_path: None,
+            prune: false,
+        };
+        assert!(Input::compact(&config, 4, 0, 0).is_ok());
+        assert!(Input::compact(&config, 4, 1, 0).is_err());
+        assert!(Input::compact(&config, 8, 0, 0).is_ok());
+        assert!(Input::compact(&config, 8, 1, 0).is_err());
+        config.capacity = 1 << 28;
+        config.moves = 3;
+        assert!(Input::compact(&config, 4, 1, 2).is_ok());
+        assert!(Input::compact(&config, 4, 1, 1).is_err());
+        assert!(Input::compact(&config, 4, u32::MAX, 2).is_err());
+        config.prune = true;
+        assert!(Input::compact(&config, 4, 1, 2).is_err());
+    }
     #[test]
     fn disk_error_fallback_cannot_overwrite_future_ram_layer() {
         let directory =

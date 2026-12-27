@@ -1,13 +1,27 @@
 #![forbid(unsafe_code)]
 use std::{env, path::PathBuf};
+fn history_info(supported: bool) -> &'static str {
+    if env::var("BEAM_QUERY_COMPACT_HISTORY").as_deref() != Ok("1") {
+        ""
+    } else if supported {
+        ",\"history_callback_abi\":2"
+    } else {
+        ",\"history_callback_abi\":1"
+    }
+}
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(String::as_str) == Some("--resident-protocol-info") {
-        if env::var("BEAM_REQUIRE_LOADED_GRAPH_BINDING").as_deref() == Ok("1") {
-            println!("{{\"protocol\":\"resident-search-v1\",\"loaded_graph_binding\":1}}");
+        // This query reports the worker alone, without loading CUDA or a library.
+        let binding = if env::var("BEAM_REQUIRE_LOADED_GRAPH_BINDING").as_deref() == Ok("1") {
+            ",\"loaded_graph_binding\":1"
         } else {
-            println!("{{\"protocol\":\"resident-search-v1\"}}");
-        }
+            ""
+        };
+        println!(
+            "{{\"protocol\":\"resident-search-v1\"{binding}{}}}",
+            history_info(true)
+        );
         return Ok(0);
     }
     let library = env::var_os("BEAM_NATIVE_LIBRARY")
@@ -24,7 +38,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         }
         let layout = native.layout()?;
         println!(
-            "{{\"abi_version\":{},\"state_len\":{},\"storage_len\":{},\"state_alignment\":{},\"move_count\":{},\"candidate_bytes\":{},\"candidate_alignment\":{},\"hash_bytes\":{},\"hash_alignment\":{}}}",
+            "{{\"abi_version\":{},\"state_len\":{},\"storage_len\":{},\"state_alignment\":{},\"move_count\":{},\"candidate_bytes\":{},\"candidate_alignment\":{},\"hash_bytes\":{},\"hash_alignment\":{}{}}}",
             beam_native_sys::ABI_VERSION,
             layout.state_len,
             layout.storage_len,
@@ -33,7 +47,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             layout.candidate_bytes,
             layout.candidate_alignment,
             layout.hash_bytes,
-            layout.hash_alignment
+            layout.hash_alignment,
+            history_info(native.supports_history_v2())
         );
         return Ok(0);
     }

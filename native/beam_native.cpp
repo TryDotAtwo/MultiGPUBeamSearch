@@ -13,6 +13,7 @@ namespace {
 std::atomic<bool> occupied{false};
 thread_local beam::native::Control* active_control = nullptr;
 thread_local const beam_history_api_v1* coarse_history = nullptr;
+thread_local const beam_history_api_v2* coarse_history_v2 = nullptr;
 thread_local const beam_depth_control_api_v1* active_depth_control_v1 = nullptr;
 thread_local const beam_depth_control_api_v1* coarse_depth_control_v1 = nullptr;
 thread_local const beam_depth_control_api_v2* active_depth_control_v2 = nullptr;
@@ -21,6 +22,10 @@ bool valid_history(const beam_history_api_v1* api) {
     return api && api->abi_version == BEAM_NATIVE_ABI_VERSION &&
         api->struct_size >= sizeof(*api) && api->user_data && api->initialize &&
         api->write && api->read && api->stats && api->close && api->error;
+}
+bool valid_history_v2(const beam_history_api_v2* api) {
+    return api && api->abi_version == 2U && api->struct_size >= sizeof(*api) &&
+        valid_history(&api->base) && api->initialize_compact && api->write_compact;
 }
 bool valid_depth_control(const beam_depth_control_api_v1* api) {
     return api && api->abi_version == BEAM_NATIVE_ABI_VERSION &&
@@ -54,7 +59,12 @@ struct beam_context {
 };
 beam::native::Control* beam::native::current_control() noexcept { return active_control; }
 const beam_history_api_v1* beam::native::current_history() noexcept {
-    return active_control ? &active_control->history : coarse_history;
+    return active_control ? &active_control->history.base : coarse_history;
+}
+const beam_history_api_v2* beam::native::current_history_v2() noexcept {
+    if (!active_control) return coarse_history_v2;
+    const auto& api = active_control->history;
+    return api.abi_version == 2U ? &api : nullptr;
 }
 const beam_depth_control_api_v1* beam::native::current_depth_control_v1() noexcept {
     if (active_depth_control_v1) return active_depth_control_v1;
@@ -133,14 +143,23 @@ beam_result beam_context_prepare(beam_context* ctx, int argc, const char* const*
     } catch(const std::invalid_argument&) { return BEAM_INVALID; }
       catch(...) { ctx->control.finish(BEAM_FAILED, "cannot start native worker"); return BEAM_FAILED; }
 }
-beam_result beam_context_set_history(beam_context* ctx, const beam_history_api_v1* api) {
-    if(!ctx || !valid_history(api)) return BEAM_INVALID;
+static beam_result set_history(beam_context* ctx, const beam_history_api_v2& api) {
+    if(!ctx) return BEAM_INVALID;
     try {
         std::lock_guard lock(ctx->control.mutex);
         if(ctx->control.phase != BEAM_CREATED) return BEAM_BUSY;
-        ctx->control.history = *api;
+        ctx->control.history = api;
         return BEAM_OK;
     } catch(...) { return BEAM_FAILED; }
+}
+beam_result beam_context_set_history(beam_context* ctx, const beam_history_api_v1* api) {
+    if (!valid_history(api)) return BEAM_INVALID;
+    beam_history_api_v2 wide{};
+    wide.base = *api; // also clear a previous v2 registration
+    return set_history(ctx, wide);
+}
+beam_result beam_context_set_history_v2(beam_context* ctx, const beam_history_api_v2* api) {
+    return valid_history_v2(api) ? set_history(ctx, *api) : BEAM_INVALID;
 }
 beam_result beam_context_set_depth_control(
     beam_context* ctx,
@@ -267,15 +286,17 @@ int beam_native_main_with_history_and_depth_control(
     occupied = false;
     return result;
 }
-int beam_native_main_with_history_and_depth_control_v2(
+static int run_with_depth_control_v2(
     int argc,
     const char* const* argv,
     const beam_history_api_v1* history,
+    const beam_history_api_v2* compact,
     const beam_depth_control_api_v2* depth_control) {
     if(history && !valid_history(history)) return 1;
     if(depth_control && !valid_depth_control_v2(depth_control)) return 1;
     if(occupied.exchange(true)) return 1;
     coarse_history=history;
+    coarse_history_v2=compact;
     coarse_depth_control_v1=nullptr;
     coarse_depth_control_v2=depth_control;
     int result = 1;
@@ -287,10 +308,22 @@ int beam_native_main_with_history_and_depth_control_v2(
         std::cerr << "production_runner_error=" << error.what() << '\n';
     } catch(...) { std::cerr << "production_runner_error=unknown exception\n"; }
     coarse_history=nullptr;
+    coarse_history_v2=nullptr;
     coarse_depth_control_v1=nullptr;
     coarse_depth_control_v2=nullptr;
     occupied = false;
     return result;
+}
+int beam_native_main_with_history_and_depth_control_v2(
+    int argc, const char* const* argv, const beam_history_api_v1* history,
+    const beam_depth_control_api_v2* depth_control) {
+    return run_with_depth_control_v2(argc, argv, history, nullptr, depth_control);
+}
+int beam_native_main_with_history_v2_and_depth_control_v2(
+    int argc, const char* const* argv, const beam_history_api_v2* history,
+    const beam_depth_control_api_v2* depth_control) {
+    if (!valid_history_v2(history)) return 1;
+    return run_with_depth_control_v2(argc, argv, &history->base, history, depth_control);
 }
 int beam_native_main_with_history(int argc, const char* const* argv, const beam_history_api_v1* history) {
     return beam_native_main_with_history_and_depth_control(argc, argv, history, nullptr);

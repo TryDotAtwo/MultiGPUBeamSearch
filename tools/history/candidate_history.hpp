@@ -171,7 +171,8 @@ struct CpuCandidateHistory {
         std::uint64_t history_disk_budget_bytes = 0,
         const std::filesystem::path& history_disk_path = {},
         HistoryBackpointerLayout requested_layout = {},
-        bool profile_copy = false) {
+        bool profile_copy = false,
+        std::uint32_t world_size = env_u32("WORLD_SIZE", 0)) {
         if (copy_stream != nullptr) {
             throw std::runtime_error("candidate history already initialized");
         }
@@ -179,8 +180,8 @@ struct CpuCandidateHistory {
             throw std::runtime_error("candidate history capacity, slot count, and worker count must be nonzero");
         }
         mode = selected_mode;
-        // The v1 Rust callback consumes CandidateMeta arrays.
-        gpu_layout = rust_history ? HistoryBackpointerLayout{} : requested_layout;
+        // A v1 owner borrows CandidateMeta. A v2 owner borrows the actual GPU layout.
+        gpu_layout = rust_history.accepts_compact() ? requested_layout : HistoryBackpointerLayout{};
         worker_count = selected_worker_count;
         std::filesystem::create_directories(dir);
 
@@ -200,7 +201,12 @@ struct CpuCandidateHistory {
         bytes_slot_staging = slot_entries * staging_entries_per_slot * sizeof(HistoryEntry);
 
         if(rust_history) {
-            prune_enabled=selected_mode==CandidateHistoryMode::Ram && env_u32("WORLD_SIZE",1)==1;
+            if (world_size && !gpu_layout.supports(capacity, world_size, MOVE_COUNT))
+                throw std::invalid_argument("history layout does not match the frontier");
+            // A remote parent index cannot be remapped against a local layer.
+            const bool single_rank = world_size ? world_size == 1U :
+                gpu_layout.format == HistoryBackpointerLayout::Format::Word32 && gpu_layout.rank_bits == 0;
+            prune_enabled = selected_mode == CandidateHistoryMode::Ram && single_rank;
             nlohmann::json config={{"mode",history_mode_name(selected_mode)},
                 {"capacity",capacity},{"slots",slot_count},{"workers",selected_worker_count},
                 {"max_depth",depth_limit},{"moves",MOVE_COUNT},
@@ -208,7 +214,12 @@ struct CpuCandidateHistory {
                 {"directory",std::filesystem::absolute(dir).string()},{"prune",prune_enabled}};
             config["disk_path"]=history_disk_path.empty() ? nlohmann::json(nullptr) :
                 nlohmann::json(std::filesystem::absolute(history_disk_path).string());
-            rust_history.initialize(config.dump());
+            if (gpu_layout.is_compact()) {
+                rust_history.initialize_compact(config.dump(), gpu_entry_bytes(),
+                                                gpu_layout.rank_bits, gpu_layout.move_bits);
+            } else {
+                rust_history.initialize(config.dump());
+            }
             rust_history_open=true;
             sync_rust_stats();
             if(selected_mode==CandidateHistoryMode::StaticHybrid && bytes_static_disk_arena)
@@ -454,7 +465,11 @@ struct CpuCandidateHistory {
         std::uint32_t staging_capacity) {
         MaterializeResult result{depth_index, location, offset_entries, {}};
         if(rust_history) {
-            rust_history.write(depth_index,static_cast<const CandidateMeta*>(host.records),count);
+            if (host.layout.is_compact()) {
+                rust_history.write_compact(depth_index, host.records, count, host.layout.entry_bytes());
+            } else {
+                rust_history.write(depth_index, host.records, count);
+            }
             return result;
         }
         if (selected_mode == CandidateHistoryMode::Ram) {
