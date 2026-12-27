@@ -3,7 +3,7 @@ use crate::{
     artifacts::{self, Artifact},
     calibration::Environment,
     inference::{InferencePool, PoolConfig, Protocol},
-    inference_tuning::TuneConfig,
+    inference_tuning::{ProbeScope, TuneConfig},
     profile_cache, telemetry, Error, Result,
 };
 use beam_core::{config::NativeOptions, search::PermutationGraph};
@@ -282,15 +282,49 @@ pub(crate) fn run_with_probe(
     cancel: Arc<AtomicBool>,
     live: Option<&Value>,
 ) -> Result<Value> {
+    run_prepared(request, cancel, live, None)
+}
+
+pub(crate) struct Recovery<'a> {
+    pub batch: u64,
+    pub original_signature: &'a Value,
+    pub deadline: Instant,
+}
+
+pub(crate) fn run_prepared(
+    request: &Request,
+    cancel: Arc<AtomicBool>,
+    live: Option<&Value>,
+    recovery: Option<Recovery<'_>>,
+) -> Result<Value> {
     let check_cancel = || {
         if cancel.load(Ordering::Acquire) {
             Err(Error::Message("inference calibration cancelled".into()))
+        } else if recovery.as_ref().is_some_and(|r| Instant::now() >= r.deadline) {
+            Err(Error::Message(
+                "sparse recovery timed out, frontier feasibility undetermined".into(),
+            ))
         } else {
             Ok(())
         }
     };
     check_cancel()?;
-    let prepared = prepare(request)?;
+    let mut prepared = prepare(request)?;
+    if let Some(r) = &recovery {
+        if r.original_signature != &prepared.signature
+            || !(1..=prepared.cap).contains(&r.batch)
+            || live.is_some()
+            || request.capacity_bootstrap
+        {
+            return Err(Error::Message("invalid inference recovery binding".into()));
+        }
+        // Only the actual workspace changes. Preserve P, the input states,
+        // artifact identities, rank cohort and requested logical width.
+        prepared.cap = r.batch;
+        prepared.capacity = r.batch;
+        prepared.signature["probe_capacity"] = json!(r.batch);
+        prepared.shared_batch = None;
+    }
     request.helper.verify()?;
     artifacts::verify_all(&request.artifacts)?;
     check_cancel()?;
@@ -299,16 +333,23 @@ pub(crate) fn run_with_probe(
         .cache_dir
         .join("profiles")
         .join(format!("{}.json", prepared.key));
-    let free = telemetry::free_memory(&prepared.uuids);
-    if let Some(hit) = profile_cache::read_inference(
-        &cache,
-        &prepared.signature,
-        request.options.calibration_max_batch,
-        free.as_ref(),
-    )? {
-        check_cancel()?;
-        return Ok(hit);
-    }
+    // A recovery point is evidence for this admission only. It cannot
+    // consume or replace the original sweep's profile.
+    let free = if recovery.is_some() {
+        None
+    } else {
+        let free = telemetry::free_memory(&prepared.uuids);
+        if let Some(hit) = profile_cache::read_inference(
+            &cache,
+            &prepared.signature,
+            request.options.calibration_max_batch,
+            free.as_ref(),
+        )? {
+            check_cancel()?;
+            return Ok(hit);
+        }
+        free
+    };
     let directory = request.run_dir.join("calibration");
     fs::create_dir(&directory)?;
     if let Some(data) = live
@@ -347,6 +388,12 @@ pub(crate) fn run_with_probe(
         request.options.calibration_seconds
     })
     .map_err(|_| Error::Message("invalid calibration budget".into()))?;
+    let (budget, scope) = if let Some(r) = &recovery {
+        check_cancel()?;
+        (budget.min(r.deadline.saturating_duration_since(started)), ProbeScope::Recovery)
+    } else {
+        (budget, ProbeScope::Sweep)
+    };
     let mut pool = InferencePool::new(
         PoolConfig {
             command: vec![request.helper.path.to_string_lossy().into_owned()],
@@ -362,7 +409,7 @@ pub(crate) fn run_with_probe(
         budget,
     )?;
     pool.bind_cancellation(cancel.clone())?;
-    let result = pool.tune(
+    let result = pool.tune_scope(
         &TuneConfig {
             cap: prepared.cap,
             parents: prepared.parents,
@@ -373,12 +420,13 @@ pub(crate) fn run_with_probe(
             gpu_uuids: prepared.uuids,
         },
         budget,
-    )?;
+        scope,
+    );
     check_cancel()?;
     request.helper.verify()?;
     artifacts::verify_all(&request.artifacts)?;
     check_cancel()?;
-    let mut data = serde_json::to_value(result)?;
+    let mut data = serde_json::to_value(result?)?;
     data["signature"] = prepared.signature.clone();
     data["initial_free_memory_mib"] = json!(free);
     data["probe_protocol"] = json!(request.protocol);
@@ -389,12 +437,14 @@ pub(crate) fn run_with_probe(
     } else {
         Value::Null
     };
-    profile_cache::write_inference(
-        &cache,
-        &data,
-        &prepared.signature,
-        request.options.calibration_max_batch,
-    )?;
+    if recovery.is_none() {
+        profile_cache::write_inference(
+            &cache,
+            &data,
+            &prepared.signature,
+            request.options.calibration_max_batch,
+        )?;
+    }
     artifacts::atomic_json(&directory.join("inference-selection.json"), &data)?;
     Ok(data)
 }

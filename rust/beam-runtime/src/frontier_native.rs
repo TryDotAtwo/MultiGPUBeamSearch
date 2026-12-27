@@ -5,7 +5,7 @@ use crate::{
     downstream_job,
     frontier_job::Request,
     inference_admission::{self, Candidate},
-    inference_job, maximum_beam,
+    inference_job, inference_recovery, maximum_beam,
     pipeline::{Config, PipelineProbe},
     planning::PlanningSession,
     Error, Result,
@@ -156,23 +156,25 @@ impl<'a> Owner<'a> {
             &json!({"pids":planner.pids(),"exit_codes":planner.exit_codes()?}),
         )
     }
-    pub fn admit_fixed(&self, beam: u64, inference: &Value) -> Result<Value> {
+    pub fn admit_fixed(&self, beam: u64, inference: &Value, capacity: &Value) -> Result<Value> {
         let directory = self.directory("inference-admission")?;
-        let deadline = self.deadline;
-        let (selected, _) = inference_admission::select_admitted(
+        let resident = inference_recovery::resident_parents(
+            capacity,
+            self.world,
+            self.request.inference.graph.generators.len() as u64,
+        );
+        let selected = inference_recovery::select(
             inference,
             self.request.inference.options.calibration_max_batch,
             beam,
-            |candidate: &Candidate| {
-                self.remaining()?;
-                let budget = deadline
-                    .checked_duration_since(Instant::now())
-                    .ok_or_else(|| Error::Message("inference admission timed out".into()))?;
+            resident,
+            self.request.beam_width == beam_core::capacity::BeamWidth::Maximum,
+            |evidence, candidate: &Candidate| {
                 let env =
-                    self.environment(&inference_admission::with_candidate(inference, candidate))?;
+                    self.environment(&inference_admission::with_candidate(evidence, candidate))?;
                 let path = directory.join(candidate.parent_batch.to_string());
                 fs::create_dir(&path)?;
-                let mut planner = self.planner(&env, &path, budget)?;
+                let mut planner = self.planner(&env, &path, self.remaining()?)?;
                 let overrides = Environment::from([
                     ("BEAM_B_MICRO".into(), env["BEAM_B_MICRO"].clone()),
                     (
@@ -187,11 +189,38 @@ impl<'a> Owner<'a> {
                     &json!({"candidate":candidate,"beam":beam,
                     "plans":result.as_ref().ok(),"error":result.as_ref().err().map(ToString::to_string)}),
                 )?;
-                let plans = result?;
                 cleanup?;
-                Ok(plans)
+                self.remaining()?;
+                result
             },
-        )?;
+            |batch| {
+                self.remaining()?;
+                let mut request = self.request.inference.clone();
+                request.run_dir = directory.join(format!("probe-{batch}"));
+                fs::create_dir(&request.run_dir)?;
+                request.beam_width = beam;
+                request.capacity_bootstrap = false;
+                request.shared_profile = None;
+                inference_job::run_prepared(
+                    &request,
+                    self.cancel.clone(),
+                    None,
+                    Some(inference_job::Recovery {
+                        batch,
+                        original_signature: &inference["signature"],
+                        deadline: self.deadline,
+                    }),
+                )
+            },
+        );
+        if Instant::now() >= self.deadline && !self.cancel.load(Ordering::Acquire) {
+            let detail = selected.err().map(|e| e.to_string()).unwrap_or_default();
+            return Err(Error::Message(format!(
+                "fixed-K admission timed out for K={beam}, feasibility undetermined. {detail}"
+            )));
+        }
+        self.remaining()?;
+        let selected = selected?;
         artifacts::atomic_json(&directory.join("selection.json"), &selected)?;
         Ok(selected)
     }

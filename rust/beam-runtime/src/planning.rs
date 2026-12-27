@@ -109,7 +109,9 @@ impl PlanningSession {
                             .collect::<Vec<_>>()
                     })
                     .collect();
-                if !failures.is_empty()
+                if Instant::now() < deadline
+                    && !group.cancellation().load(Ordering::Acquire)
+                    && !failures.is_empty()
                     && failures
                         .iter()
                         .all(|s| s == "insufficient blend GPU reserve")
@@ -204,6 +206,29 @@ impl PlanningSession {
             .map(|r| r["reason"].as_str().unwrap_or("native capacity rejected"))
             .collect();
         if !reasons.is_empty() {
+            // A capacity rejection on one GPU must not hide a protocol
+            // failure on another and turn it into another calibration.
+            for (rank, row) in rows.iter().enumerate() {
+                if row["capacity_rejected"] == true {
+                    if row.get("admitted").is_some_and(|v| v != false) {
+                        return Err(Error::Message("contradictory admission receipt".into()));
+                    }
+                    continue;
+                }
+                let plan: RankPlan = serde_json::from_value(row["plan"].clone())?;
+                if row["admitted"] != true
+                    || plan.rank != Some(rank as u32)
+                    || plan.world as usize != self.world
+                    || plan.global_beam_width != beam
+                    || plan.required_bytes > plan.budget_bytes
+                    || plan.beam_alignment == 0
+                    || plan.batch_alignment == 0
+                    || plan.shards == 0
+                    || plan.outer_batch == 0
+                {
+                    return Err(Error::Message("invalid partial admission receipt".into()));
+                }
+            }
             return Err(Error::CapacityRejected(reasons.join("; ")));
         }
         if rows.iter().any(|r| r["admitted"] != true) {

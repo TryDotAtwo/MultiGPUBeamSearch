@@ -216,7 +216,7 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
             (initial_width, initial, capacity)
         };
         // No geometry from sizing may override an ordinary integer request.
-        let inference = owner.admit_fixed(beam, &inference)?;
+        let inference = owner.admit_fixed(beam, &inference, &capacity)?;
         let options = &request.inference.options;
         let paired = maximum && options.maximum_objective == MaximumObjective::Working;
         if maximum {

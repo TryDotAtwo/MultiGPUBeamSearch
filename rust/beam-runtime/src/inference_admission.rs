@@ -98,6 +98,17 @@ pub fn select_admitted(
     data: &Value,
     max_batch: u64,
     beam: u64,
+    admit: impl FnMut(&Candidate) -> Result<Vec<Value>>,
+) -> Result<(Value, Vec<Value>)> {
+    select_measured(data, max_batch, beam, &mut vec![], None, admit)
+}
+
+pub(crate) fn select_measured(
+    data: &Value,
+    max_batch: u64,
+    beam: u64,
+    attempts: &mut Vec<Value>,
+    recovery: Option<(u64, bool)>,
     mut admit: impl FnMut(&Candidate) -> Result<Vec<Value>>,
 ) -> Result<(Value, Vec<Value>)> {
     if data["signature"]["requested_beam_width"].as_u64() != Some(beam) || beam == 0 {
@@ -105,8 +116,16 @@ pub fn select_admitted(
             "inference admission requires exact requested frontier".into(),
         ));
     }
-    let mut attempts = vec![];
-    for candidate in measured_candidates(data, max_batch)? {
+    let candidates = measured_candidates(data, max_batch)?;
+    if let Some((batch, _)) = recovery {
+        if candidates.len() != 1
+            || candidates[0].parent_batch != batch
+            || data["reserve_bytes"].as_u64() != Some(candidates[0].reserve_bytes)
+        {
+            return Err(Error::Message("invalid recovery batch evidence".into()));
+        }
+    }
+    for candidate in candidates {
         let plans = match admit(&candidate) {
             Ok(plans) => plans,
             Err(Error::CapacityRejected(reason)) => {
@@ -126,6 +145,16 @@ pub fn select_admitted(
             return Err(Error::Message(
                 "inference admission does not contain the requested ordered rank cohort".into(),
             ));
+        }
+        if let Some((batch, preserve_parallel)) = recovery {
+            if typed[0].outer_batch != batch {
+                return Err(Error::Message("recovery plan changed the parent batch".into()));
+            }
+            if preserve_parallel && !crate::maximum_beam::parallel_plan(&plans)? {
+                attempts.push(json!({"candidate":candidate,"admitted":false,
+                    "reason":"reduced_parallelism"}));
+                continue;
+            }
         }
         attempts.push(json!({"candidate":candidate,"admitted":true}));
         let mut result = with_candidate(data, &candidate);

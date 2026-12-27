@@ -26,7 +26,7 @@ pub struct Discovery {
     pub capacity_scope: String,
     pub flush_policy: String,
 }
-fn parallel_plan(plans: &[Value]) -> Result<bool> {
+pub(crate) fn parallel_plan(plans: &[Value]) -> Result<bool> {
     let mut matches = true;
     for row in plans {
         let field = |key: &str| {
