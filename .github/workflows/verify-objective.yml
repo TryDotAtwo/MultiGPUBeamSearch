@@ -1,0 +1,53 @@
+name: Inspect sensitivity to timing rejection on the saved GPU observations
+on:
+  push:
+    branches: [codex/owner-timing-history-20261227]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 52121731191
+          artifact-ids: 17980779400
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/measurements
+      - name: Read scalar timings and identify selection boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, tarfile, statistics
+          from pathlib import Path
+          archives=list((Path(os.environ['RUNNER_TEMP'])/'measurements').rglob("remote-evidence.tar.gz"))
+          print('REPORT_ARCHIVES',len(archives))
+          seen=set()
+          for archive in archives:
+              with tarfile.open(archive,mode="r:gz") as src:
+                  for m in src:
+                      if not m.isfile() or not m.name.endswith("/inference-selection.json"):
+                          continue
+                      row=json.load(src.extractfile(m))
+                      sig=row['signature']
+                      for b in sorted(set(r['batch'] for r in row['records'])):
+                          group=[r for r in row['records'] if r['batch']==b]
+                          if len(group)!=sig['world_size'] or any(not r['correctness_passed'] or r['numeric_error'] for r in group):
+                              continue
+                          slow=tuple(max(x) for x in zip(*(r['seconds'] for r in group)))
+                          if (b,slow) in seen: continue
+                          seen.add((b,slow))
+                          center=statistics.median(slow)
+                          mad=statistics.median(abs(t-center) for t in slow)/center
+                          print('TIMING',json.dumps(dict(batch=int(b),parents=int(group[0]['parents']),slow=slow,
+                              chosen=b==row['parent_batch'],relative_mad=mad,
+                              telemetry=row['gpu_telemetry'][str(b)]['throttled'] is False)))
+          PY
+          git grep -nE 'max_relative_mad|relative_mad *(>|<=|<)|unstable timing samples|bootstrap_repeats|0\.10\b|\b2000\b|insufficient measured repeats|95%.*(interval|bootstrap)' -- 'integrations/cayleypy_native/multigpubeamsearch/*.py' 'integrations/cayleypy_native/tests/test_*.py' 'rust/beam-core/src/*.rs' 'rust/beam-runtime/src/*.rs' 'rust/beam-core/tests/*.rs' 'rust/beam-runtime/tests/*.rs' 'ARCHITECTURE_NEED.md' | cut -c1-210
+          git grep -nE '(select_inference|calibration_stats|\.estimate\()' -- 'integrations/cayleypy_native/multigpubeamsearch/*.py' 'integrations/cayleypy_native/tests/test_*.py' 'rust/beam-runtime/src/*.rs' | cut -c1-170
