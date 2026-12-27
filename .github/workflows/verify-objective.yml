@@ -1,4 +1,4 @@
-name: Verify the workload of every memory fallback
+name: Trace historical bounds to their source commits
 on:
   push:
     branches: [codex/owner-logical-schedule-20261227]
@@ -8,12 +8,90 @@ permissions:
 jobs:
   geometry:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CHECK_SHA: '5fe9325ca306c49d3e51fa739f833713c9646339'
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check resolved K and alternate inference admission
-        working-directory: integrations/cayleypy_native/tests
+      - name: Trace introduction and coverage of policy constants
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_inference_admission.py test_maximum_inference_seed.py
+          set -eu
+          git clone -q --no-tags --no-checkout --filter=blob:none --single-branch --branch codex/stable-owner-bounded-exchange https://github.com/TryDotAtwo/MultiGPUBeamSearch.git history
+          cd history
+          python -u - <<'PY'
+          from pathlib import Path
+          import re, subprocess as sp, sys, os, hashlib
+          def git(*args):
+              return sp.check_output(["git",*args]).decode("utf-8","replace")
+          def describe(rev):
+              return git("show","-s","--format=%H %as %s",rev).strip()[:192]
+          def preload(oids):
+              listed=sorted(set(oids))
+              if listed:
+                  sp.run(["git","fetch","-q","--no-tags","--no-write-fetch-head","origin","--stdin"],
+                         input="".join(s+"\n" for s in listed),text=True,check=True)
+          target=os.environ["CHECK_SHA"]
+          assert git("rev-parse","HEAD").strip()==target
+          paths=["cuda/runtime_config.cpp","tools/production_runner.cu","src/config.hpp"]
+          for name in ("multigpubeamsearch","cayleypy_native"):
+              for file in ("options.py","autotune.py","inference_admission.py","calibration_stats.py","beam_geometry.py","working_capacity.py","maximum_beam.py"):
+                  paths.append(f"integrations/cayleypy_native/{name}/{file}")
+          objects=git("rev-list","--objects","--filter=blob:none","--filter-print-omitted","HEAD","--",*paths)
+          oids=[l[1:] for l in objects.splitlines() if l.startswith('~')]
+          print("CODE_BLOBS",len(oids),flush=True)
+          preload(oids)
+          tests={
+          "lanes":r'BEAM_STREAM4_ACTIVE_SORT_SLOTS.{0,12}4\b',
+          "pool":r'BEAM_RING_COUNT_LIMIT.{0,12}16\b',
+          "shard":r"BEAM_SHARD_CAPACITY_SCALE_PPM.*1.250.000",
+          "receive":r'BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM',
+          "cadence":r'BEAM_GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS.{0,12}64\b',
+          "headroom":r'BEAM_GPU_HEADROOM_BYTES.*768',
+          "inference":r'512\s*(?:[UL]*\s*<<\s*20|[UL]*\s*\*\s*1024)',
+          "spread":r'max_relative_mad\s*=\s*0\.10?',
+          "bootstrap":r'bootstrap_repeats\s*=\s*2000',
+          "batch":r'calibration_max_batch\s*:\s*int\s*=\s*8192',
+          "maximum":r'calibration_max_batch\s*<=\s*65536',
+          "order":r'random\.Random\(20261009\)',
+          "throughput":r'retain at least 80%|_WORKING_NUMERATOR',
+          }
+          matches={n:[] for n in tests}
+          rev=path=""
+          for row in git("log","--full-history","--reverse","--format=COMMIT %H","--no-renames","-p","-U0","HEAD","--",*paths).splitlines():
+              if row.startswith("COMMIT "):
+                  rev=row.split()[1]
+              elif row.startswith("+++ b/"):
+                  path=row[6:]
+              elif row.startswith("+"):
+                  for n,pat in tests.items():
+                      if re.search(pat,row) and (not matches[n] or matches[n][-1][0]!=rev):
+                          matches[n].append((rev,path,row[1:].strip()[:150]))
+          for n,records in matches.items():
+              for rev,path,row in dict.fromkeys(records[:1]+records[-1:]):
+                  print("ORIGIN",n,len(records),describe(rev),"|",path,"|",row,flush=True)
+          for path in ("ARCHITECTURE_NEED.md","memory/CHANGELOG.md"):
+              revs=git("log","--format=%H","--first-parent","HEAD","--",path).splitlines()
+              def read(rev):
+                  return git("show",f"{rev}:{path}")
+              end=read("HEAD")
+              found=re.search(r"…\d+ tokens truncated…",end)
+              if not found: continue
+              stamp=found.group()
+              lo,hi=0,len(revs)
+              while hi-lo>1:
+                  mid=(lo+hi)//2
+                  if stamp in read(revs[mid]):
+                      lo=mid
+                  else:
+                      hi=mid
+              rev=revs[lo]
+              prev=rev+"^"
+              if not git("ls-tree",prev,"--",path): continue
+              before,after=read(prev),read(rev)
+              mark=after.find(stamp)
+              left,right=after[mark-84:mark],after[mark+len(stamp):mark+len(stamp)+84]
+              print("GAP",path,describe(rev),len(before),len(after),"previous",git("rev-parse",prev).strip(),flush=True)
+              print("ANCHOR",path,before.count(left),before.count(right),before.find(left),before.find(right),end.count(left+stamp+right),flush=True)
+              if before.count(left)==before.count(right)==1 and before.find(right)>before.find(left):
+                  gap=before[before.index(left)+len(left):before.index(right)]
+                  print("RESTORABLE",path,len(gap),hashlib.sha256(gap.encode()).hexdigest(),"already_present",gap in end,flush=True)
+          PY
