@@ -94,12 +94,14 @@ def select_admitted(calibration, admit, *, challenger=None):
     """A rejection changes the measured batch, never the requested beam."""
     attempts=[]
     proposals=[]
-    preferred = calibration
-    if challenger is not None:
-        preferred = challenger
-        proposals.extend((challenger, dict(c, extended_trial=True))
-                         for c in measured_candidates(challenger)
-                         if c['parent_batch'] == challenger['parent_batch'])
+    trials = (challenger,) if isinstance(challenger, dict) else (challenger or ())
+    preferred = trials[-1] if trials else calibration
+    # Every earlier winner remains a measured fallback for precisely this K.
+    # A rejected C in A -> B -> C must not silently skip an admissible B.
+    for evidence in reversed(trials):
+        proposals.extend((evidence, dict(c, extended_trial=True))
+                         for c in measured_candidates(evidence)
+                         if c['parent_batch'] == evidence['parent_batch'])
     proposals.extend((calibration,c) for c in measured_candidates(calibration))
     for evidence,candidate in proposals:
         try:

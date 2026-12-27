@@ -791,16 +791,27 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 return workload(contract, model, runtime, options, devices, beam_width,
                                 forward_depth_limit, applied, signature=record['signature'])
 
+            from .autotune import cached_comparison
+
+            def cached(pair, scope):
+                return cached_comparison(calibration['signature'], contract, options,
+                                         beam_width, devices, pair, scope)
+
             def compare(pair, scope, seconds):
+                end = min(pipeline_deadline, time.monotonic() + seconds)
                 directory = run_dir / f'inference-comparison-{pair[1]}'
                 directory.mkdir()
                 bounded = replace(options, calibration_seconds=min(options.calibration_seconds, seconds))
                 return tune_inference(contract, model, runtime, bounded, devices, beam_width,
-                                      directory, probe_environment, domain=scope, pair=pair)
+                                      directory, probe_environment, domain=scope, pair=pair,
+                                      pair_base=calibration['signature'], trial_deadline=end)
 
-            challenger, trace = explore(calibration, width=beam_width, moves=contract.move_count,
+            accepted = []
+            _, trace = explore(calibration, width=beam_width, moves=contract.move_count,
                 depth=forward_depth_limit, work_for=work_for, probe=compare,
-                deadline=pipeline_deadline, trial_limit=options.calibration_seconds)
+                deadline=pipeline_deadline, trial_limit=options.calibration_seconds,
+                cached=cached, accepted=accepted)
+            challenger = tuple(accepted) or None
         admission_started = time.monotonic()
         calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
             beam_width,run_dir,env,runner,calibration,retain_session=True,

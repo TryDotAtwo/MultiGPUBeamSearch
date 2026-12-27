@@ -130,7 +130,8 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             'hardware_sha256':hashlib.sha256(hardware.encode()).hexdigest(),
             'gpu_uuids':[str(getattr(torch.cuda.get_device_properties(d),'uuid','unavailable')) for d in devices],
             'host':{'machine':platform.machine(),'processor':platform.processor()},
-            'requested_beam_width':beam_width,'precision':'fp16/fp32'}
+            'requested_beam_width':beam_width,
+            'precision':(getattr(model, 'manifest', {}).get('dtype', 'fp16') + '/fp32')}
 
 
 def free_memory_snapshot(signature):
@@ -209,8 +210,67 @@ def _bind_same_probe(prior, signature, candidates, parents):
         calibration_wall_seconds=0., probe_process_starts=0)
 
 
+def _probe_inputs(base, contract, domain, beam_width, world, capacity_bootstrap, pair):
+    """Reuse the hardware identity only inside the same prepared search."""
+    signature = dict(base)
+    if signature.get('world_size') != world or signature.get(
+            'requested_beam_width', beam_width) != beam_width:
+        raise ValueError('incompatible inference request')
+    for key in ('paired_batches', 'paired_counts'):
+        signature.pop(key, None)
+    signature['inference_domain']=domain
+    max_batch=domain['probe_cap']
+    signature['max_batch']=max_batch
+    signature['capacity_bootstrap_only']=capacity_bootstrap
+    workspace_capacity=min(max_batch,max(1,(beam_width+world-1)//world))
+    signature['probe_capacity']=workspace_capacity
+    states=graph_samples(contract)
+    if pair is not None:
+        from .inference_extension import comparison_counts
+        if not (len(pair) == 2 and 0 < pair[0] < pair[1] == workspace_capacity
+                and not capacity_bootstrap):
+            raise ValueError('invalid common inference comparison')
+        # The one-parent replay must score the real root, not a random walk.
+        states = [list(map(int, contract.start)), *states][:pair[0]]
+        counts = comparison_counts(beam_width, world, pair)
+        signature['paired_batches'] = list(pair)
+        signature['paired_counts'] = counts
+    signature['states_sha256']=hashlib.sha256(json.dumps(states,separators=(',',':')).encode()).hexdigest()
+    parents=workspace_capacity
+    signature['probe_parents']=parents
+    return signature, states
+
+
+def _profile_file(options, signature):
+    key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    return options.cache_dir/'profiles'/f'{key}.json'
+
+
+def _cached(cache, signature, pair):
+    try:
+        data = json.loads(cache.read_text())
+        if (isinstance(data, dict) and valid_cached_profile(data, signature, signature['max_batch'])
+                and (pair is None or valid_comparison(data, pair))):
+            # A paired decision must be complete at both sizes. A partial
+            # pressure-limited sweep cannot provide that evidence offline.
+            if pair is not None and data.get('capacity_limited_search'):
+                return None
+            if capacity_cache_reusable(data, signature):
+                return dict(data, cache_hit=True)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def cached_comparison(base, contract, options, beam_width, devices, pair, domain):
+    """Replay exact evidence without GPU setup or a new timing allowance."""
+    signature, _ = _probe_inputs(base, contract, domain, beam_width, len(devices), False, pair)
+    return _cached(_profile_file(options, signature), signature, pair)
+
+
 def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,
-                   capacity_bootstrap=False, live_probe=None, domain=None, pair=None):
+                   capacity_bootstrap=False, live_probe=None, domain=None, pair=None,
+                   pair_base=None, trial_deadline=None):
     """Use the actual ensemble executable, all selected GPUs, and graph states.
 
     Cache hits retain complete source-bound measurement evidence. The native
@@ -218,43 +278,34 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     memory; a calibration record never bypasses that admission.
     """
     from .backend import _stop_process_tree
+    started = time.monotonic()
+    if (pair is not None and live_probe is not None) or (pair is None and pair_base is not None):
+        raise ValueError('invalid comparison source')
+    deadline = started + (min(30., options.calibration_seconds) if capacity_bootstrap
+                          else options.calibration_seconds)
+    if trial_deadline is not None:
+        deadline = min(deadline, trial_deadline)
     helper=runtime.runner.parent/runtime.build_metadata.get('calibration_binary_name','stream1_ensemble_benchmark')
     if not helper.is_file() or file_sha256(helper)!=runtime.build_metadata.get('calibration_binary_sha256'):
         raise NativeBackendError('verified Stream1 calibration executable is required for autotuning')
     verify_prepared_model(model,contract)
-    signature=calibration_signature(contract,model,runtime,devices,beam_width)
+    base = (pair_base if pair_base is not None else
+            calibration_signature(contract, model, runtime, devices, beam_width))
     if domain is None:
         domain=probe_domain(contract,model,runtime,options,devices,bootstrap=capacity_bootstrap)
-    signature['inference_domain']=domain
-    max_batch=domain['probe_cap']
-    signature['max_batch']=max_batch
-    signature['capacity_bootstrap_only']=capacity_bootstrap
-    workspace_capacity=min(max_batch,max(1,(beam_width+len(devices)-1)//len(devices)))
-    signature['probe_capacity']=workspace_capacity
-    states=graph_samples(contract)
+    signature, states = _probe_inputs(base, contract, domain, beam_width, len(devices), capacity_bootstrap, pair)
+    max_batch = signature['max_batch']
+    parents = workspace_capacity = signature['probe_parents']
+    cache = _profile_file(options, signature)
+    hit = _cached(cache, signature, pair)
+    if hit is not None:
+        return hit
     if pair is not None:
-        from .inference_extension import comparison_counts, keys_agree
-        if not (len(pair) == 2 and 0 < pair[0] < pair[1] == workspace_capacity
-                and not capacity_bootstrap and live_probe is None):
-            raise ValueError('invalid common inference comparison')
-        # The one-parent replay must score the real root, not a random walk.
-        states = [list(map(int, contract.start)), *states][:pair[0]]
-        counts = comparison_counts(beam_width, len(devices), pair)
-        signature['paired_batches'] = list(pair)
-        signature['paired_counts'] = counts
-    signature['states_sha256']=hashlib.sha256(json.dumps(states,separators=(',',':')).encode()).hexdigest()
-    parents=workspace_capacity
-    signature['probe_parents']=parents
-    key=hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()
-    cache=options.cache_dir/'profiles'/f'{key}.json'
-    if cache.is_file():
-        try:
-            data=json.loads(cache.read_text())
-            if (valid_cached_profile(data,signature,max_batch) and capacity_cache_reusable(data,signature)
-                    and (pair is None or valid_comparison(data,pair))):
-                return dict(data,cache_hit=True)
-        except (OSError,ValueError):pass
-    initial_free_memory=free_memory_snapshot(signature)
+        from .inference_extension import keys_agree
+        counts = signature['paired_counts']
+        if time.monotonic() >= deadline:
+            raise TimeoutError('comparison preparation exhausted its allowance')
+    initial_free_memory = free_memory_snapshot(signature) if pair is None else None
     capacity_limited=False
     directory=Path(run_dir)/'calibration';directory.mkdir(exist_ok=False)
     probe_dir=directory/'inputs';probe_dir.mkdir()
@@ -303,8 +354,6 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         same=_bind_same_probe(live_probe,signature,coarse_candidates,parents)
         if same is not None:
             return publish(same)
-    started=time.monotonic()
-    deadline=started+(min(30.,options.calibration_seconds) if capacity_bootstrap else options.calibration_seconds)
     marginal=None
     followups=0
     admission=None
@@ -463,8 +512,10 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
           'pipeline_verified':False,'cache_hit':False,'measured_candidates':sorted({int(s.profile) for s in samples})}
     if pair is not None:
         data['comparison_status'] = ('keys_equal' if keys_agree(
-            probe_dir, devices, pair, contract.move_count, len(states), counts) else 'different_or_missing_keys')
+            probe_dir, devices, pair, contract.move_count, len(states), counts, deadline=deadline) else 'different_or_missing_keys')
         data['calibration_wall_seconds'] = time.monotonic() - started
+        if time.monotonic() >= deadline:
+            raise TimeoutError('comparison exceeded its allowance')
         if not valid_comparison(data, pair):
             return data
     return publish(data)

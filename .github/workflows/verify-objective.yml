@@ -18,4 +18,4 @@ jobs:
       - working-directory: integrations/cayleypy_native/tests
         run: |
           python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_runtime_report.py test_bayesian_selector.py::test_public_search_prices_probes_and_applies_measured_environment
+          PYTHONPATH=.. python -m pytest -q test_inference_extension.py test_maximum_inference_seed.py test_inference_domain.py test_inference_refinement.py test_capacity_fallback.py
