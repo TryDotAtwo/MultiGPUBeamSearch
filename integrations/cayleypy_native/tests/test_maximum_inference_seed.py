@@ -80,3 +80,42 @@ def test_bind_only_live_identical_helper_work_and_keep_original_evidence():
     assert _bind_same_probe(prior,target,[8192],8191) is None
     for key in ('cache_hit','shared_proposal','capacity_limited_search'):
         assert _bind_same_probe(dict(prior,**{key:True}),target,[8192],8192) is None
+
+
+def test_resolved_width_is_an_exact_cache_key_for_the_next_integer_call(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from multigpubeamsearch import autotune, shared_profiles
+
+    signature=dict(world_size=2, hardware_sha256='cohort')
+    runtime=SimpleNamespace(runner=tmp_path/'runner',
+        build_metadata={'calibration_binary_name':'helper','calibration_binary_sha256':'test'})
+    (tmp_path/'helper').touch()
+    opts=SimpleNamespace(cache_dir=tmp_path/'cache', calibration_max_batch=8192)
+    monkeypatch.setattr(autotune,'file_sha256',lambda _: 'test')
+    monkeypatch.setattr(autotune,'verify_prepared_model',lambda *a: None)
+    monkeypatch.setattr(autotune,'calibration_signature',
+        lambda *args: dict(signature, requested_beam_width=args[-1]))
+    monkeypatch.setattr(autotune,'graph_samples',lambda c: [[0,1]])
+    monkeypatch.setattr(autotune,'free_memory_snapshot',lambda s: None)
+    monkeypatch.setattr(autotune,'coarse_batches',lambda cap:[cap])
+    monkeypatch.setattr(shared_profiles,'lookup',lambda *a: None)
+    source=dict(signature,requested_beam_width=16384,max_batch=8192,probe_capacity=8192,
+        probe_parents=8192,capacity_bootstrap_only=False,
+        states_sha256=autotune.hashlib.sha256(b'[[0,1]]').hexdigest())
+    live=dict(signature=source,records=cohort(8192,0,.6),parent_batch=8192,
+        reserve_bytes=512<<20,phase='inference_verified',coarse_candidates=[8192],
+        measured_candidates=[8192],capacity_limited_search=False,rejected={},
+        shared_proposal=False,cache_hit=False,calibration_wall_seconds=2.,probe_process_starts=2)
+    args=(SimpleNamespace(generators=[[1,0]]),SimpleNamespace(backend='mlp',weights_dir=tmp_path),
+          runtime,opts,[0,1],240001)
+    first=autotune.tune_inference(*args,tmp_path,{},live_probe=live)
+    # No live source is available on the second call. A miss would start a
+    # helper process and incorrectly charge the second user for the sweep.
+    hit=autotune.tune_inference(*args,tmp_path/'next',{})
+    assert not first['cache_hit'] and hit['cache_hit']
+    assert hit['signature']['requested_beam_width']==240001
+    assert hit['probe_reuse']['source_requested_beam']==16384
+    assert hit['records']==live['records'] and hit['probe_process_starts']==0
+    hit['records'][0]['parents']=4096
+    hit['records'][1]['parents']=4096
+    assert not autotune.valid_cached_profile(hit,hit['signature'],8192)

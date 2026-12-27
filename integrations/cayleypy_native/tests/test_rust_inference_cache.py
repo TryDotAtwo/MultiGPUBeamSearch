@@ -16,17 +16,19 @@ def _native_extension():
 @pytest.mark.parametrize(
     "previous,current,expected",
     [
-        ({"gpu-a": 1024}, {"gpu-a": 1056}, True),
+        ({"gpu-a": 1024}, {"gpu-a": 1024}, True),
+        ({"gpu-a": 1024}, {"gpu-a": 1025}, False),
+        ({"gpu-a": 1024}, {"gpu-a": 1056}, False),
         ({"gpu-a": 1024}, {"gpu-a": 1057}, False),
         ({"gpu-a": 2048}, {"gpu-a": 1000}, True),
-        ({"gpu-a": 1024, "gpu-b": 2048}, {"gpu-a": 1056, "gpu-b": 2080}, True),
+        ({"gpu-a": 1024, "gpu-b": 2048}, {"gpu-a": 1023, "gpu-b": 2049}, False),
         ({"gpu-a": 1024}, {"gpu-b": 1024}, False),
         ({}, {"gpu-a": 1024}, False),
         ({"gpu-a": 1024}, None, False),
         (None, {"gpu-a": 1024}, False),
     ],
 )
-def test_rust_capacity_cache_boundary_matches_existing_policy(previous, current, expected):
+def test_rust_capacity_cache_invalidates_on_any_device_gain(previous, current, expected):
     native = _native_extension()
     builder = getattr(native, "inference_capacity_cache_reusable", None)
     assert callable(builder), "Rust capacity-cache reuse decision is missing"
@@ -35,7 +37,7 @@ def test_rust_capacity_cache_boundary_matches_existing_policy(previous, current,
 
 def test_public_capacity_cache_policy_uses_rust_after_memory_snapshot(monkeypatch):
     previous = {"gpu-a": 1024}
-    current = {"gpu-a": 1056}
+    current = {"gpu-a": 1024}
     observed = []
 
     monkeypatch.setattr(autotune, "free_memory_snapshot", lambda signature: current)
@@ -69,11 +71,14 @@ def test_python_capacity_cache_policy_remains_fallback(monkeypatch):
         raising=False,
     )
     previous = {"gpu-a": 1024, "gpu-b": 2048}
-    current = {"gpu-a": 1056, "gpu-b": 2049}
+    current = {"gpu-a": 1024, "gpu-b": 2047}
     monkeypatch.setattr(autotune, "free_memory_snapshot", lambda signature: current)
     data = {"capacity_limited_search": True, "initial_free_memory_mib": previous}
     assert autotune.capacity_cache_reusable(data, {}) is True
 
-    changed_keys = {"gpu-a": 1056, "gpu-c": 2049}
+    current["gpu-b"] = 2049
+    assert autotune.capacity_cache_reusable(data, {}) is False
+
+    changed_keys = {"gpu-a": 1024, "gpu-c": 2048}
     monkeypatch.setattr(autotune, "free_memory_snapshot", lambda signature: changed_keys)
     assert autotune.capacity_cache_reusable(data, {}) is False

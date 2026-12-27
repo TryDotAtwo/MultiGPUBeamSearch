@@ -1,0 +1,30 @@
+name: Check inference sessions under memory pressure
+on:
+  push:
+    branches: [codex/owner-pressure-20261227]
+permissions:
+  contents: read
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python -m pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q cayleypy==0.2.0 pytest
+      - name: Exercise rank readiness, cache pressure and recovery below the coarse domain
+        working-directory: integrations/cayleypy_native/tests
+        run: |
+          PYTHONPATH=.. python -m pytest -q test_calibration_session.py test_shared_profiles.py::test_shared_inference_is_measured_once_then_local_cache_wins
+  runtime:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Follow a rejected workspace through Rust rank sessions and cache admission
+        run: cargo test --locked -p beam-runtime --test inference --test inference_tuning --test profile_cache
+      - if: always()
+        run: rustfmt --edition 2021 --check rust/beam-runtime/{src/{inference,inference_tuning,profile_cache},tests/{inference,inference_tuning,profile_cache}}.rs rust/beam-core/src/inference.rs

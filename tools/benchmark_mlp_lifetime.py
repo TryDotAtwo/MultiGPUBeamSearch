@@ -1,0 +1,79 @@
+"""Check both MLP calibration protocols without changing production dispatch."""
+from dataclasses import replace
+import json
+from pathlib import Path
+import subprocess
+import time
+
+
+def compare_process_lifetime(exp, prepared, args, report):
+    from multigpubeamsearch.autotune import tune_inference
+    from multigpubeamsearch.backend import PreparedRuntime, child_environment
+    from multigpubeamsearch.calibration_session import EnsembleProbePool
+
+    root = exp.root / "lifetime"
+    root.mkdir()
+    build = prepared.options.runner_path.parent
+    meta = json.loads((build / "native-build.json").read_text())
+    if meta["calibration_protocol"] != "json-session-v1":
+        raise RuntimeError("New build did not expose persistent inference")
+    live = []
+    for path in prepared.options.cache_dir.rglob("inference-selection.json"):
+        obs = json.loads(path.read_text())
+        if not obs.get("probe_reuse") and obs.get("probe_process_starts"):
+            live.append((path, obs))
+    if not live:
+        raise RuntimeError("No live sweep to compare")
+    path, primary = min(live, key=lambda pair: pair[1]["signature"]["requested_beam_width"])
+    device_ids = tuple(primary["signature"]["device_indices"])
+    env = child_environment(device_ids, root)
+    # The same immutable helper has a one-shot CLI. Change only the caller's
+    # choice of transport, with a fresh cache, outside the primary clock.
+    control = PreparedRuntime(prepared.options.runner_path,
+        dict(meta,calibration_protocol="oneshot"), tuple(meta["cuda_architectures"]))
+    opts = replace(prepared.options,cache_dir=root/"control-cache")
+    one = tune_inference(exp.contract, prepared.model, control, opts, device_ids,
+        primary["signature"]["requested_beam_width"], root, env)
+    def summary(data):
+        rows=data["records"]
+        return dict(probes=data["probe_process_starts"], seconds=data["calibration_wall_seconds"],
+            batches=[r["batch"] for r in rows if r["device"]==0], winner=data["parent_batch"],
+            max_error=max(r["backbone_oracle_max_key_error"] for r in rows),
+            complete=not data["rejected"] and all(r["correctness_passed"] and not r["numeric_error"] for r in rows))
+    def normalized(signature):
+        return {k:v for k,v in signature.items() if k!="probe_protocol"}
+    original, session = summary(one), summary(primary)
+    matched=(original["batches"]==session["batches"] and
+             normalized(one["signature"])==normalized(primary["signature"]))
+    result=dict(oneshot=original, session=session, matched=matched,
+                same_winner=original["winner"]==session["winner"])
+    report["process_comparison"]=result
+    print("PROCESS_TIME",json.dumps(result),flush=True)
+    if not session["complete"] or session["probes"]!=len(device_ids):
+        raise RuntimeError("Missing complete persistent cohort")
+
+    # The independent eager implementation shares the session protocol.
+    # Reuse the same CMake configuration. Exercise growth then shrinkage
+    # to expose stale state and high-water measurements between requests.
+    helper = build / "stream1_libtorch_mlp_benchmark"
+    t=time.monotonic()
+    subprocess.run(["cmake","--build",str(build),"--target",helper.name,
+                    "--parallel",str(args.build_jobs)],check=True,timeout=opts.build_timeout_seconds)
+    result["eager_build_seconds"]=time.monotonic()-t
+    lo,hi=min(session["batches"]),max(session["batches"])
+    counts=[lo,hi,lo]
+    samples=[]
+    parents=primary["signature"]["probe_parents"]
+    deadline=time.monotonic()+opts.calibration_seconds
+    pool=EnsembleProbePool(helper,path.parent/"inputs",hi,parents,len(device_ids),env,root,deadline)
+    try:
+        for batch in counts:
+            rows,err=pool.measure(batch,parents,deadline)
+            if err or len(rows)!=len(device_ids):
+                raise RuntimeError("Incomplete eager observation")
+            samples.append(dict(batch=batch,peak=[r["torch_reserved_peak_bytes"] for r in rows],
+                max_error=max(r["batch_invariance_max_key_error"] for r in rows)))
+    finally:
+        pool.close()
+    result.update(eager=samples,eager_starts=pool.starts)
+    print("EAGER_SESSION",json.dumps(samples),flush=True)

@@ -9,7 +9,7 @@ use std::time::Duration;
 struct Engine {
     calls: Vec<u64>,
     closed: bool,
-    oom: bool,
+    max_rows: Option<u64>,
     throttled: bool,
 }
 impl InferenceEvaluator for Engine {
@@ -32,7 +32,7 @@ impl InferenceEvaluator for Engine {
             interval_seconds: 5.,
         };
         telemetry.samples[1][0].throttled = self.throttled;
-        let failures = if self.oom && batch >= 256 {
+        let failures = if self.max_rows.is_some_and(|limit| batch > limit) {
             vec![RankFailure {
                 rank: 1,
                 error: "CUDA capacity rejected".into(),
@@ -63,7 +63,7 @@ fn engine() -> Engine {
     Engine {
         calls: vec![],
         closed: false,
-        oom: false,
+        max_rows: None,
         throttled: false,
     }
 }
@@ -103,17 +103,31 @@ fn inference_control_owns_coarse_refinement_reserve_and_complete_rank_statistics
 #[test]
 fn explicit_capacity_rejection_uses_smaller_rows_and_throttling_rejects_entire_selection() {
     let mut smaller = engine();
-    smaller.oom = true;
+    smaller.max_rows = Some(255);
     let result = tune_inference(&mut smaller, &config(), Duration::from_secs(60)).unwrap();
     assert!(result.capacity_limited_search);
     assert!(result.parent_batch < 256);
     assert!(smaller.closed);
-    assert!(smaller.calls.iter().skip(1).all(|batch| *batch < 256));
+    assert!(smaller.calls[1] < 256);
+    assert!(smaller.calls.contains(&512));
     let mut bad = engine();
     bad.throttled = true;
     assert!(tune_inference(&mut bad, &config(), Duration::from_secs(60)).is_err());
     assert!(bad.closed);
 }
+#[test]
+fn a_small_frontier_can_recover_below_the_coarse_domain() {
+    let mut small = engine();
+    small.max_rows = Some(1);
+    let mut options = config();
+    options.cap = 17;
+    // Even a short caller budget has room for the complete mock transactions.
+    let result = tune_inference(&mut small, &options, Duration::from_secs(5)).unwrap();
+    assert_eq!(result.parent_batch, 1);
+    assert_eq!(&small.calls[..5], &[17, 8, 4, 2, 1]);
+    assert!(result.capacity_limited_search);
+}
+
 #[test]
 fn shared_proposal_and_capacity_seed_require_fresh_verified_cohorts() {
     let mut shared = engine();

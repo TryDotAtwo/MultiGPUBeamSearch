@@ -257,8 +257,8 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
     if options.experimental_index_sort:
         # Omission for the default preserves the identity of legacy OFF builds.
         specification['experimental_index_sort'] = True
-    if calibration_target == 'stream1_ensemble_benchmark':
-        helper_source = (source / 'tools' / 'stream1_ensemble_benchmark.cpp').read_text(encoding='utf-8')
+    if calibration_target:
+        helper_source = (source / 'tools' / (calibration_target + '.cpp')).read_text(encoding='utf-8')
         specification['calibration_protocol'] = 'json-session-v1' if '--session' in helper_source else 'oneshot'
     specification['plan_calibration_protocol'] = ('json-session-v1' if
         'BEAM_CALIBRATION_PLAN_SESSION' in (source / 'tools' / 'production_runner.cu').read_text(encoding='utf-8') else 'oneshot')

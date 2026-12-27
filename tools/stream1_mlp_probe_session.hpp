@@ -1,0 +1,36 @@
+#pragma once
+
+#include "../third_party/nlohmann/json.hpp"
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace beam::calibration {
+
+// The process owns the CUDA context and immutable model. The callback owns
+// everything whose allocation, capture or precision depends on the batch.
+// Reply only after it has released those objects, including on the last row.
+template<class Measure>
+void measure_mlp(bool session, unsigned capacity, unsigned parents, int device, Measure measure) {
+    using json = nlohmann::json;
+    if (!session) {
+        std::cout << measure(capacity).dump() << std::endl;
+        return;
+    }
+    std::cout << json({{"ready", true}, {"device", device}, {"capacity", capacity}}).dump()
+              << std::endl;
+    std::string command;
+    while (std::getline(std::cin, command)) {
+        const auto request = json::parse(command);
+        if (request.value("stop", false)) return;
+        const auto& rows = request.at("batch");
+        const auto& count = request.at("parents");
+        if (!rows.is_number_unsigned() || !count.is_number_unsigned() ||
+            rows == 0 || rows > capacity || count != parents) {
+            throw std::runtime_error("invalid session batch or changed MLP parent workload");
+        }
+        std::cout << measure(rows.get<unsigned>()).dump() << std::endl;
+    }
+}
+
+}  // namespace beam::calibration
