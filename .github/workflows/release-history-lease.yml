@@ -1,0 +1,47 @@
+name: Release only the paused history comparison
+on:
+  push:
+    branches: [codex/owner-stop-52409136692]
+    paths: [.github/workflows/release-history-lease.yml]
+permissions:
+  contents: read
+  actions: write
+jobs:
+  release:
+    if: github.run_attempt == '1' && github.event.before == '34c0e31fcdcd714cf70a1310a40acb629d7cc98b' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free the original campaign lease and verify absence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          python3 -u - <<'PY'
+          from tools import owner_vast as client
+          client.LABEL = 'mgb-owner-52409136692'
+          client.OUT.mkdir(exist_ok=True)
+          rows = client.owned()
+          print('OWNED_BEFORE', len(rows))
+          receipt = dict(label=client.LABEL)
+          client.cleanup(receipt)
+          print('LEASE_STATUS', receipt['cleanup'])
+          assert receipt['cleanup'] == 'verified_absent'
+          if not rows:
+              import subprocess, time
+              endpoint = 'repos/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52409136692'
+              def active():
+                  return subprocess.check_output(['gh','api',endpoint,'--jq','.status'],text=True).strip() != 'completed'
+              if active():
+                  subprocess.run(['gh','api','-X','POST',endpoint+'/cancel'], check=False)
+                  for _ in range(45):
+                      if not active():
+                          break
+                      time.sleep(2)
+                  client.cleanup(receipt)
+                  print('FINAL_LEASE_STATUS',receipt['cleanup'])
+                  assert receipt['cleanup'] == 'verified_absent'
+          PY
