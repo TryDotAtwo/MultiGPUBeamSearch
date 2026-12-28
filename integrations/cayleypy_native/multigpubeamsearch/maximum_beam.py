@@ -127,7 +127,7 @@ def parallel_plan(plans):
     return True
 
 
-def size_regular(upper, *, admit, deadline, try_ceiling=False):
+def size_regular(upper, *, admit, deadline, try_ceiling=False, confirm=None):
     """Find a tested lower estimate near the fixed-width admission boundary.
 
     Automatic geometry can switch with K. Bisection is a proposal strategy,
@@ -140,23 +140,48 @@ def size_regular(upper, *, admit, deadline, try_ceiling=False):
     low,high=0,upper+1
     winner=None
     checks=[]
-    while high-low>1 and time.monotonic()<deadline:
-        # A finite graph or depth can cap K far below memory capacity.
-        # One ordinary admission of that value then proves maximality.
-        k=upper if try_ceiling and not checks else (low+high)//2
+    def status(k, plans):
+        validate_rank_plans(plans)
+        if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != k:
+            raise ValueError('regular planner changed K')
+        return 'admitted' if parallel_plan(plans) else 'reduced_parallelism'
+
+    # Ordinary bisection is arithmetic. Only a failed terminal allocation
+    # warrants a physical search: the arithmetic boundary is then insufficient.
+    physical_search = False
+    while True:
+        while high-low>1 and time.monotonic()<deadline:
+            k=upper if try_ceiling and not checks else (low+high)//2
+            try:
+                plans=admit(k,{})
+                reason=status(k, plans)
+                if physical_search and reason=='admitted':
+                    plans=confirm(k, {}, plans)
+                    reason=status(k, plans)
+            except CapacityRejected:
+                reason='capacity'
+            receipt=dict(beam=k,status=reason)
+            if physical_search:
+                receipt['recovery']=True
+            checks.append(receipt)
+            if reason=='admitted':
+                low,winner=k,plans
+            else:
+                high=k
+        if winner is None or confirm is None:
+            break
         try:
-            plans=admit(k,{})
-            validate_rank_plans(plans)
-            if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']!=k:
-                raise ValueError('regular planner changed K')
-            reason='admitted' if parallel_plan(plans) else 'reduced_parallelism'
+            winner=confirm(low, {}, winner)
+            result=status(low, winner)
         except CapacityRejected:
-            reason='capacity'
-        checks.append(dict(beam=k,status=reason))
-        if reason=='admitted':
-            low,winner=k,plans
-        else:
-            high=k
+            result='capacity'
+        if result=='admitted':
+            break
+        # An observed charge can invalidate the entire arithmetic interval.
+        # Do not publish any arithmetic-only lower bound after a rejection.
+        checks.append(dict(beam=low, status=result, terminal_rejection=True))
+        high,low,winner=low,0,None
+        physical_search=True
     if winner is None:
         if high-low>1:
             raise TimeoutError('capacity planning deadline expired before admission')
@@ -198,7 +223,8 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
         arm = getattr(session, "arm_startup_measurement", None)
         if arm is not None:
             arm()
-        data=size_regular(upper,admit=session.admit,deadline=deadline,try_ceiling=upper<physical)
+        data=size_regular(upper,admit=session.admit,deadline=deadline,try_ceiling=upper<physical,
+                          confirm=getattr(session, 'confirm_startup', None))
         if getattr(session, 'startup', None) is not None:
             data['startup'] = dict(session.startup, profile={
                 k: environment.get(k) for k in (

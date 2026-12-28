@@ -154,8 +154,9 @@ def run_boundary(exp, prepared, contract, invocation, report, path):
                                invocation["runner"], directory, seconds=exp.args.search_timeout)
     setup = result["startup"]
     headroom = setup["headroom_bytes"]
-    if headroom != max(setup["measured_by_rank"]) or any(
-            p["gpu_headroom_bytes"] != headroom for p in result["plans"]):
+    if (setup["beam"] != result["effective_beam"]
+            or headroom != max(setup["measured_by_rank"])
+            or any(p["gpu_headroom_bytes"] != headroom for p in result["plans"])):
         raise ValueError("Startup charge was not propagated to every sizing worker")
     env["BEAM_GPU_HEADROOM_BYTES"] = str(headroom)
     data = report["boundary"] = {k: result[k] for k in (

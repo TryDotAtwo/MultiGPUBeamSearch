@@ -7,12 +7,19 @@ from .beam_capacity import CapacityRejected
 from .pipeline_profiles import validate_rank_plans
 
 
+def _layout(plans):
+    """The worker fixes the model and devices. Retain all layout fields, including K."""
+    accounting = {'startup_overhead_bytes', 'gpu_headroom_bytes', 'gpu_budget_bytes'}
+    return [{k: v for k, v in row.items() if k not in accounting} for row in plans]
+
+
 class NativePlanSession:
     def __init__(self, runner, environment, world, directory, *, deadline, puzzle_id=0):
         started=time.monotonic()
         self.sessions=[]
         self.supports_components=False
         self.startup = None
+        self._observed_layout = None
         self._observe = False
         startup_modes = []
         self.inference_micro=environment.get('BEAM_ENSEMBLE_INFERENCE_MICRO')
@@ -54,7 +61,20 @@ class NativePlanSession:
 
     def arm_startup_measurement(self):
         """Measure the first usable layout on this target before sizing further."""
-        self._observe = self._can_observe
+        self._observe = self._can_observe and self.startup is None
+
+    def reuse_startup(self, capacity, beam):
+        """Transfer only a matching measured deployment from the same invocation."""
+        setup = capacity['startup']
+        plans = capacity.get('plans')
+        if (not self._can_observe or setup.get('beam') != beam or not plans
+                or len(plans) != len(self.sessions)
+                or any(p.get('GLOBAL_BEAM_WIDTH_EFFECTIVE') != beam or
+                       p.get('gpu_headroom_bytes') != setup['headroom_bytes'] for p in plans)):
+            return
+        self.startup = {k: v for k, v in setup.items() if k != 'profile'}
+        self._observed_layout = _layout(plans)
+        self._observe = False
 
     def _query(self, beam, environment, measure):
         request = {'beam': beam, 'environment': environment}
@@ -124,12 +144,43 @@ class NativePlanSession:
         plans = self._query(beam, environment, measure)
         if not measure:
             return plans
-        observed = [plan['startup_overhead_bytes'] for plan in plans]
-        self.startup = dict(beam=beam, measured_by_rank=observed, headroom_bytes=max(observed))
+        self._record_startup(beam, plans)
+        return self._query(beam, self._environment(environment), False)
+
+    def _record_startup(self, beam, plans):
+        observed = [p['startup_overhead_bytes'] for p in plans]
+        # Keep per-rank high water across observed layouts in this session.
+        # A cheaper upload must not reopen an already rejected geometry.
+        previous = self.startup
+        peaks = observed if previous is None else [
+            max(a, b) for a, b in zip(previous['measured_by_rank'], observed, strict=True)]
+        self.startup = dict(beam=beam, measured_by_rank=peaks, headroom_bytes=max(peaks))
+        if previous is not None:
+            self.startup.update(final_by_rank=observed,
+                                observations=previous.get('observations', 1) + 1)
+        self._observed_layout = _layout(plans)
         self._observe = False
-        # The highest cost and the lowest free memory can be on different ranks.
-        environment = dict(environment, BEAM_GPU_HEADROOM_BYTES=str(max(observed)))
-        return self._query(beam, environment, False)
+
+    def confirm_startup(self, beam, environment, plans):
+        """Upload only the terminal allocation, unless it was already observed."""
+        if self.startup is None:
+            return plans  # legacy worker or explicit reserve
+        if any(p['gpu_headroom_bytes'] != self.startup['headroom_bytes'] for p in plans):
+            # A later rejected proposal also contributes its observed peak.
+            plans = self.admit(beam, environment)
+        while self._observed_layout != _layout(plans):
+            env = self._environment(environment)
+            measured = self._query(beam, env, True)
+            if _layout(measured) != _layout(plans):
+                raise ValueError('native setup changed layout for an identical request')
+            charged = self.startup['headroom_bytes']
+            self._record_startup(beam, measured)
+            if self.startup['headroom_bytes'] == charged:
+                break
+            # A larger charge can select different graphs at the very same K.
+            # Each further upload requires a strict increase within finite VRAM.
+            plans = self.admit(beam, environment)
+        return plans
 
     def set_deadline(self, deadline):
         """Rebind the retained owner to the downstream phase's bounded budget."""

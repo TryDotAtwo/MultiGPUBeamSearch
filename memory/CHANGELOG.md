@@ -1,3 +1,8 @@
+## 2026-12-28 - Verify the deployed CUDA graph allocation
+
+- Bind measured admission to the actual beam and the rank layouts. Price the per-rank high water, replan on a larger charge and upload a changed terminal layout. Keep arithmetic probes in the interior. Only a terminal capacity refusal justifies physical recovery below that width. A fixed request retains K. Reuse measurement on an identical in-process handoff. [Hosted admission and recovery](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52408942938) exercised 29 tests, including one-rank OOM and changed graphs.
+- Check the reported peak in both two-buffer and one-buffer geometry. A smaller component need not move the maximum across phases. [Both peak cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52406994767).
+
 ## 2026-12-28 - Use the deployed rank profile and wave credit throughout admission
 
 - Invalidate measured startup on a changed input kernel on any rank. Validate allocator and history replies even next to an OOM. Carry the highest observed cost into component planning. [Python](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52146447064) and [Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52146093116).
