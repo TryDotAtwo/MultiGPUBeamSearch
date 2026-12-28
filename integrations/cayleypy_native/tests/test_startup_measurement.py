@@ -36,6 +36,8 @@ def launch(monkeypatch, tmp_path, env=None):
                        final_history_entry_bytes=4, gpu_headroom_bytes=charge)
             if req.get("measure_startup"):
                 row["startup_overhead_bytes"] = (40, 13)[self.rank]
+            if callable(self.override):
+                return self.override(req, row)
             row.update(self.override)
             return dict(admitted=True, plan=row)
 
@@ -91,3 +93,68 @@ def test_explicit_reserve_is_never_retuned(monkeypatch, tmp_path):
         b.override["gpu_headroom_bytes"] = 0
         with pytest.raises(ValueError, match="charge"):
             session.admit(63, {})
+
+
+def test_changed_graphs_are_uploaded_at_same_width_and_only_once(monkeypatch, tmp_path):
+    def layout(req, row):
+        charge = row['gpu_headroom_bytes']
+        row['estimated_required_device_bytes'] = 50
+        row['SHARD_COUNT'] = 2 if charge == 40 else 1
+        if req.get('measure_startup') and charge:
+            row['startup_overhead_bytes'] = (34, 43)[row['LOCAL_RANK']]
+        return dict(admitted=True, plan=row)
+
+    with launch(monkeypatch, tmp_path) as session:
+        for rank in session.sessions:
+            rank.override = layout
+        first = session.admit(63, {})
+        assert first[0]['SHARD_COUNT'] == 2
+        final = session.confirm_startup(63, {}, first)
+        assert [p['SHARD_COUNT'] for p in final] == [1, 1]
+        assert [p['gpu_headroom_bytes'] for p in final] == [43, 43]
+        assert session.startup['measured_by_rank'] == [40, 43]
+        assert session.confirm_startup(63, {}, final) == final
+        for rank in session.sessions:
+            assert [r['environment'].get('BEAM_GPU_HEADROOM_BYTES') for r in rank.requests
+                    if r.get('measure_startup')] == [None, '40', '43']
+
+
+@pytest.mark.parametrize('reject_terminal', [False, True])
+def test_final_width_must_fit_real_setup_on_both_ranks(monkeypatch, tmp_path, reject_terminal):
+    from multigpubeamsearch.maximum_beam import size_regular
+
+    def layout(req, row):
+        if (reject_terminal and req.get('measure_startup') and req['beam'] > 13
+                and row['LOCAL_RANK'] == 1):
+            return dict(capacity_rejected=True, admitted=False, reason='CUDA setup allocation')
+        row.update(preferred_sort_slots=1, preferred_ring_count=1, resident_staging_slots=1,
+                   STREAM4_ACTIVE_SORT_SLOTS=1, RING_COUNT=1, STREAM3_RING_SLOTS=1,
+                   STREAM1_CONCURRENCY=1)
+        return dict(admitted=True, plan=row)
+
+    with launch(monkeypatch, tmp_path) as session:
+        for rank in session.sessions:
+            rank.override = layout
+        result = size_regular(16, admit=session.admit, deadline=float('inf'),
+                              confirm=session.confirm_startup)
+        expected = 13 if reject_terminal else 16
+        assert result['effective_beam'] == session.startup['beam'] == expected
+        assert result['global_optimum_proven'] == (not reject_terminal)
+        for rank in session.sessions:
+            probes = [q['beam'] for q in rank.requests if q.get('measure_startup')]
+            assert expected in probes
+            if not reject_terminal:
+                assert probes == [8, 16]  # arithmetic interior, one terminal upload
+        if reject_terminal:
+            with pytest.raises(CapacityRejected):
+                session.confirm_startup(16, {}, session.admit(16, {}))
+
+    directory = tmp_path / 'fresh'
+    directory.mkdir()
+    with launch(monkeypatch, directory) as fresh:
+        for rank in fresh.sessions:
+            rank.override = layout
+        fresh.reuse_startup(dict(startup=session.startup, plans=result['plans']), expected)
+        fresh.arm_startup_measurement()
+        fresh.confirm_startup(expected, {}, fresh.admit(expected, {}))
+        assert not any(r.get('measure_startup') for r in fresh.sessions[0].requests)

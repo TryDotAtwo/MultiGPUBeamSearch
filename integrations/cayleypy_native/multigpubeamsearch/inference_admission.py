@@ -200,26 +200,29 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         if shared:
             env["BEAM_STREAM5_SHARED_SLOT"]="1"
         setup = (capacity or {}).get("startup")
-        if setup and setup.get("profile") and all(
-                env.get(k) == v for k, v in setup["profile"].items()):
-            env.setdefault("BEAM_GPU_HEADROOM_BYTES", str(setup["headroom_bytes"]))
+        reuse = (setup and setup.get("profile") and setup.get("beam") == beam and
+                 all(env.get(k) == v for k, v in setup["profile"].items()))
         trial=str(candidate["parent_batch"])+("-shared" if shared else "")
         session=NativePlanSession(runner,env,len(devices),root/trial,
                                   deadline=deadline)
         try:
+            if reuse and hasattr(session, "reuse_startup"):
+                session.reuse_startup(capacity, beam)
             arm = getattr(session, "arm_startup_measurement", None)
             if arm is not None:
                 arm()
-            plans=session.admit(beam,{"BEAM_B_MICRO":env["BEAM_B_MICRO"],
-                "BEAM_ENSEMBLE_INFERENCE_MICRO":env["BEAM_ENSEMBLE_INFERENCE_MICRO"]})
+            request = {k: env[k] for k in ("BEAM_B_MICRO", "BEAM_ENSEMBLE_INFERENCE_MICRO")}
+            plans=session.admit(beam, request)
+            if hasattr(session, "confirm_startup"):
+                plans=session.confirm_startup(beam, request, plans)
             if candidate.get("recovered"):
                 check_recovery_plans(plans, beam, candidate["parent_batch"],
                                      len(devices), preserve_parallel)
             check_deadline(deadline)
-            if candidate.get('extended_trial'):
+            if preserve_parallel or candidate.get('extended_trial'):
                 from .maximum_beam import parallel_plan
                 if not parallel_plan(plans):
-                    raise CapacityRejected('extended inference reduces ordinary parallelism')
+                    raise CapacityRejected('inference layout reduces ordinary parallelism')
         except BaseException:
             session.close()
             raise
