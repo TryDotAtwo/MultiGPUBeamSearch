@@ -3,21 +3,22 @@ from multigpubeamsearch.beam_geometry import Shape,geometry,memory_shortlist,rin
 
 
 def test_large_frontier_pool_bound_keeps_logical_capacity():
-    shape=Shape(55_050_240,2,64,24,112)
+    shape=Shape(55_050_240,2,64,24,112,single_frontier=True)
     legacy=geometry(shape,3,2,1)
     bounded=geometry(shape,3,2,1,physical_ring_limit=16)
     assert legacy['ring_count']>5000 and bounded['ring_count']==16
     for field in ('effective_beam','local_parents','logical_shard','physical_shard_capacity',
                   'transaction_candidates','survivor_bytes','histogram_bytes'):
         assert bounded[field]==legacy[field]
+    assert bounded['ring_network_bytes']<legacy['ring_network_bytes']
     assert bounded['named_memory_lower_bound_bytes']<legacy['named_memory_lower_bound_bytes']
     budget=bounded['named_memory_lower_bound_bytes']
     rows=memory_shortlist(shape,staging_slots=2,sort_slots=1,
         effective_beam=bounded['effective_beam'],budget_bytes=budget,physical_ring_limit=16)
-    # Retiring A/B can change the three lowest-cost shard counts. Check the
-    # exact minimum and the physical ring limit without fixing that ordering.
+    # Check all counts affordable even if only the histograms were live.
+    per_shard = bounded['histogram_bytes'] // bounded['shards']
     expected=min(geometry(shape,s,2,1,physical_ring_limit=16)['named_memory_lower_bound_bytes']
-                 for s in range(1,129))
+                 for s in range(1,budget//per_shard + 1))
     assert rows and rows[0]['named_memory_lower_bound_bytes']==expected
     assert all(row['ring_count']==16 and row['named_memory_lower_bound_bytes']<=budget
                and row['effective_beam']==shape.requested_beam for row in rows)
@@ -26,6 +27,20 @@ def test_large_frontier_pool_bound_keeps_logical_capacity():
     assert legacy['named_memory_lower_bound_bytes']>budget
     assert not any(row['shards']==3 for row in memory_shortlist(shape,staging_slots=2,
         sort_slots=1,effective_beam=bounded['effective_beam'],budget_bytes=budget))
+
+
+def test_ring_savings_can_be_hidden_by_publication():
+    # With two frontiers the publication peak includes the second state slab.
+    # Smaller receive credits let even the unbounded pipeline fit below it.
+    shape=Shape(55_050_240,2,64,24,112)
+    unbounded=geometry(shape,3,2,1)
+    bounded=geometry(shape,3,2,1,physical_ring_limit=16)
+    assert unbounded['ring_network_bytes']>bounded['ring_network_bytes']
+    for row in (unbounded, bounded):
+        publication = (row['current_frontier_bytes'] + row['histogram_bytes'] +
+                       row['publication_prefix_bytes'] + row['materialization_state_or_map_bytes'])
+        assert row['named_memory_lower_bound_bytes']==publication
+    assert unbounded['named_memory_lower_bound_bytes']==bounded['named_memory_lower_bound_bytes']
 
 
 def test_pool_policy_and_explicit_override():
