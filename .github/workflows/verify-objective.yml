@@ -1,0 +1,21 @@
+name: Check receiver sizing and the ordinary calibration consumer
+on:
+  push:
+    branches: [codex/owner-deployed-sizing-20261228]
+permissions:
+  contents: read
+jobs:
+  installed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - working-directory: integrations/cayleypy_native/tests
+        run: |
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          PYTHONPATH=.. python -m pytest -q test_ring_pool_geometry.py test_adaptive_profiles.py test_bayesian_selector.py::test_public_search_prices_probes_and_applies_measured_environment
