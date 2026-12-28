@@ -1,3 +1,9 @@
+## 2026-12-28 - Use the deployed rank profile and wave credit throughout admission
+
+- Invalidate measured startup on a changed input kernel on any rank. Validate allocator and history replies even next to an OOM. Carry the highest observed cost into component planning. [Python](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52146447064) and [Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52146093116).
+- Remove the duplicate 1.25 shard estimate for uncalibrated runs. Fit cold microbatches to real parents, scorer rows and native integer limits. Preserve independently calibrated batches. [Cold dispatch tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52146337582).
+- Derive the Python proposal bounds from the same receive credit as S3. Account separately for allocated receiver storage and the maximum write in one wave. The [interrupted trial](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52146195457) supplied no timing and its [lease was released](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52146767182).
+
 ## 2026-12-27 - Reserve real exchange waves and check the measured boundary
 
 - The first wave can carry at most the minimum of the posted receiver, partition scratch and aggregate peer limit. The ordinary two-bank route needs one incoming batch. Admit partial rings by their actual parent count and permit separate banks for local and received writes. Acquire S4 completion before inspecting counts. [Hosted first-fit oracle and CUDA sources](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52145887058).

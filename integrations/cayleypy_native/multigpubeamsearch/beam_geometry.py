@@ -54,6 +54,13 @@ class Shape:
             stream5_shared_slot=environment.get('BEAM_STREAM5_SHARED_SLOT')=='1',
             single_frontier=environment.get('BEAM_SINGLE_FRONTIER')=='1')
 
+def owner_receive(shape, candidates):
+    """Return physical storage and the one-wave credit used by the dispatcher."""
+    storage = max(candidates, ceil_div(candidates * (shape.receive_ppm or 1_000_000), 1_000_000))
+    credit = min(storage, max(candidates, shape.spill_capacity), (shape.gpus - 1) * candidates)
+    return storage, credit
+
+
 def ring_pool_limit(environment):
     """Match the native pool for all inference backends when pruning geometries."""
     value=environment.get('BEAM_RING_COUNT_LIMIT','16')
@@ -83,10 +90,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         rings=min(rings,physical_ring_limit)
     shared=shape.gpus>1 and shape.stream5_shared_slot
     tiled=shape.gpus>1 and shape.stream3_owner_tiled
-    receive_ppm=shape.receive_ppm or 1_000_000
-    recv=max(q,ceil_div(q*receive_ppm,1_000_000))
-    # Both contributions can reach the same shard before the next flush.
-    credit=min(recv,max(q,shape.spill_capacity),(shape.gpus-1)*q)
+    recv,credit=owner_receive(shape,q)
     reserve=q+credit
     capacity=round_up(max(logical+reserve,flush_floor,shape.trigger_candidates or 0,
         ceil_div(logical*shape.capacity_ppm,1_000_000)),shape.alignment)
@@ -145,6 +149,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         ring_network_bytes=prefix_ring_network,sort_named_bytes=prefix_sort,
         union_named_bytes=prefix_union,survivor_bytes=survivors,
         selection_prefix_bytes=select_prefix,publication_prefix_bytes=publish_prefix,
+        history_min_entry_bytes=history_stride,
         histogram_bytes=histograms,named_memory_lower_bound_bytes=lower,
         native_admission_verified=False,performance_verified=False)
 

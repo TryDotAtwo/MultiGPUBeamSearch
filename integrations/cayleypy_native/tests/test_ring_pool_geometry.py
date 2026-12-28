@@ -49,14 +49,17 @@ def test_owner_reserve_and_physical_receive_storage():
     legacy=plan(NativeOptions())
     shared=plan(selected)
     # B=1024, 8192 logical rows per shard. Local and remote rows can coincide.
-    assert legacy['physical_shard_capacity']==8192+1024+2048
+    assert legacy['physical_shard_capacity']==8192+1024+1024
     assert shared['physical_shard_capacity']==8192+1024+1024
     assert legacy['stream5_slot_count']==legacy['ring_count']==16
     assert shared['stream5_slot_count']==1 and shared['receive_aliases_local_pending']
     assert shared['ring_network_bytes']==20*16*1024+32*1024
     assert shared['owner_tiled_scan_items']==4
     larger=plan(selected,BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM='1500000')
-    assert larger['owner_batch_reserve']==1024+1536
+    # A larger allocation cannot make the only peer send more.
+    assert larger['receive_candidates_per_slot']==1536
+    assert larger['owner_batch_reserve']==1024+1024
+    assert larger['receive_wave_credit']==1024
     assert not larger['receive_aliases_local_pending']
     assert larger['ring_network_bytes']==shared['ring_network_bytes']+32*1536
     assert owner_environment(selected,1)=={}
@@ -101,7 +104,9 @@ def test_single_frontier_placement_and_rust_options_boundary():
     assert info['effective_beam'] == 3_000_000_000
     selected_records = min(info['survivor_bytes'] // 32, info['effective_beam'])
     assert info['selection_prefix_bytes'] >= selected_records * 32 + info['survivor_bytes'] // 8
-    assert info['publication_prefix_bytes'] == 32 * (selected_records + info['local_parents'])
+    # Parent index, two 7-bit ranks and 5 move bits need a 64-bit record.
+    assert info['history_min_entry_bytes'] == 8
+    assert info['publication_prefix_bytes'] == 32 * selected_records + 8 * info['local_parents']
     assert info['named_memory_lower_bound_bytes'] >= (
         info['current_frontier_bytes'] + info['frontier_map_bytes'] + info['histogram_bytes']
         + info['survivor_bytes'] + max(info['selection_prefix_bytes'], info['publication_prefix_bytes']))

@@ -209,24 +209,55 @@ def test_child_environment_isolated_and_maps_visible_indices(tmp_path):
     assert original["WORLD_SIZE"] == "8"
 
 
-@pytest.mark.parametrize("moves,outputs,world,beam", [
-    (3, 1, 2, 7), (24, 24, 2, 7), (24, 1, 2, 7), (256, 256, 8, 1), (3, 1, 1, 32768),
+@pytest.mark.parametrize("moves,outputs,world,beam,parents,rows", [
+    (3, 1, 2, 7, 4, 12), (24, 24, 2, 7, 4, 4), (24, 1, 2, 7, 4, 96),
+    (255, 255, 8, 1, 1, 1), (24, 24, 3, 30000, 8192, 8192),
 ])
-def test_small_beam_microbatch_fits_native_auto_storage(moves, outputs, world, beam):
+def test_microbatch_uses_largest_real_rank(moves, outputs, world, beam, parents, rows):
     from cayleypy_native.backend import microbatch_environment
     env, metadata = microbatch_environment(SimpleNamespace(move_count=moves),
         SimpleNamespace(manifest={"output_dim": outputs}), beam, world)
-    # Baseline native's independent rejection condition (runtime_config.cpp:420)
-    # is Stream3's one-slot child count > physical shard capacity.
-    rows_per_parent = moves if outputs == 1 else 1
-    configured_rows = int(env.get("BEAM_B_MICRO", "8192"))
-    assert 1 <= configured_rows <= 8192
-    assert configured_rows // rows_per_parent * moves <= metadata["reference_shard_storage"]
-    assert set(env) <= {"BEAM_B_MICRO"}  # no semantic beam/shard controls
-    if (moves, outputs, world, beam) == (3, 1, 2, 7):
-        assert 8192 // 3 * 3 == 8190 > metadata["reference_shard_storage"] == 2048
-        assert metadata["derived_parent_batch"] == 682
-        assert env == {"BEAM_B_MICRO": "2046"}
+    assert int(env.get("BEAM_B_MICRO", "8192")) == rows
+    assert metadata["derived_parent_batch"] == parents
+    assert metadata["derived_candidates_per_slot"] == parents * moves
+    assert set(env) <= {"BEAM_B_MICRO"}
+
+
+@pytest.mark.parametrize("heads,inner", [([1, 8], 2), ([8, 1], 2), ([8, 8], 11)])
+def test_microbatch_blend_slot_counts_parents_and_chunks_scalar_work(heads, inner):
+    from cayleypy_native.backend import microbatch_environment
+    model = SimpleNamespace(backend="ensemble", manifest={
+        "output_dim": heads[0], "ensemble_output_dims": heads, "ensemble": {"models": [{}, {}]}})
+    env, metadata = microbatch_environment(SimpleNamespace(move_count=8), model, 21, 2, row_limit=17)
+    assert env["BEAM_B_MICRO"] == "11"
+    assert int(env.get("BEAM_ENSEMBLE_INFERENCE_MICRO", "11")) == inner
+    assert metadata["inference_parent_batch"] == inner
+    assert metadata["derived_candidates_per_slot"] == 88
+
+
+def test_microbatch_rejects_partial_scalar_expansion_and_bounds_signed_union():
+    from cayleypy_native.backend import microbatch_environment
+    contract = SimpleNamespace(move_count=3)
+    with pytest.raises(NativeUnavailable, match="one parent"):
+        microbatch_environment(contract, SimpleNamespace(manifest={"output_dim": 1}), 7, 2, row_limit=2)
+    env, metadata = microbatch_environment(contract, SimpleNamespace(manifest={"output_dim": 3}),
+        2**31, 1, row_limit=2**32 - 1)
+    parents = int(env["BEAM_B_MICRO"])
+    assert 2 * parents * 3 < 2**31 <= 2 * (parents + 1) * 3
+    assert not metadata["adjusted_for_small_beam"]
+
+
+def test_microbatch_cutlass_flat_epilogue_accounts_for_unsigned_launch_rounding():
+    from cayleypy_native.backend import microbatch_environment
+    # (2**16 - 8) * (2**16 + 8) fits uint32 until launch adds 255.
+    rows = 2**16 - 8
+    model = SimpleNamespace(backend="mlp", manifest={"output_dim": 8, "hd2": 2**16 + 8})
+    args = (SimpleNamespace(move_count=8), model, rows, 1)
+    env, _ = microbatch_environment(*args, row_limit=rows, inference_backend="cutlass")
+    assert int(env["BEAM_B_MICRO"]) == rows - 1
+    model.manifest["normalization"] = "layernorm"
+    env, _ = microbatch_environment(*args, row_limit=rows, inference_backend="cutlass")
+    assert int(env["BEAM_B_MICRO"]) == rows
 
 
 @pytest.mark.parametrize("moves,outputs,beam", [(3, 1, 65536), (24, 1, 65536), (24, 24, 2**24)])
@@ -613,8 +644,17 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
             multi_processor_count=10, max_threads_per_multi_processor=1536, total_memory=1 << 30))
         from multigpubeamsearch import autotune,maximum_beam,inference_admission,pipeline_autotune
         measured=[]
+        prepare = backend.prepare_runtime
+        def restricted_profile(*args, **kwargs):
+            runtime = prepare(*args, **kwargs)
+            # A cold profile too small for a scalar expansion cannot cap a
+            # measured blend. The admitted parent below evaluates two children.
+            runtime.profile["inference_row_limit"] = 1
+            return runtime
+        monkeypatch.setattr(backend, "prepare_runtime", restricted_profile)
         def inference(contract,model,runtime,options,devices,width,*args,domain):
             assert width == 1000 and domain['probe_cap'] == 1
+            assert not {"BEAM_B_MICRO", "BEAM_ENSEMBLE_INFERENCE_MICRO"}.intersection(args[-1])
             return dict(parent_batch=1,reserve_bytes=100,phase='inference_verified',
                 estimate={'median':.0001},signature={'requested_beam_width':width})
         monkeypatch.setattr(autotune,'tune_inference',inference)
@@ -669,9 +709,10 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
         "touch_bfs_max_entries": 12345,
         "touch_bfs_worst_case_entries": 15,
     }
-    # Native auto uses 1024 logical slots and 2048 physical slots at this beam.
-    # Its unbounded default of 8192 child rows rejects every candidate.
-    assert int(observed["env"]["BEAM_B_MICRO"]) <= 2048
+    expected_parents = 1 if discover else 1000
+    rows_per_parent = 2 if model_backend == "mlp" else 1
+    assert int(observed["env"]["BEAM_B_MICRO"]) == expected_parents * rows_per_parent
+    assert outcome.metadata["microbatch"]["derived_parent_batch"] == expected_parents
     assert observed["env"]["BEAM_HISTORY_MODE"] == "disk"
     assert observed["env"]["LD_LIBRARY_PATH"] == str(tmp_path / "run/runtime-libs") + os.pathsep + "/unrelated/library/path"
     monkeypatch.setattr(backend, "run_process", lambda *args, **kwargs: pytest.fail("changed NCCL must prevent launch"))

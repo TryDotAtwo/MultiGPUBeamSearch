@@ -4,7 +4,7 @@ Bounds are a finite experimental domain, not a global optimum certificate.
 Inference microbatch is immutable; outer transactions may contain several forwards.
 """
 from dataclasses import replace
-from .beam_geometry import geometry, round_up, ceil_div
+from .beam_geometry import geometry, round_up, ceil_div, owner_receive
 from .profile_heuristics import POLICY
 from .pipeline_profiles import preserves_forward_batches
 
@@ -47,9 +47,8 @@ def resource_domain(shape, context, frozen):
     lo_s, lo_t = limits.get("min_shards",1), limits.get("min_slots",1)
     free = max(0,context['budget_bytes']-ceil_div(shape.requested_beam,shape.gpus)*shape.state_bytes)
     q = frozen*shape.moves
-    recv = shape.receive_ppm or (1_000_000 if shape.stream5_shared_slot else 2_000_000)
-    def reserve(q):
-        return q + (max(q,ceil_div(q*recv,1_000_000)) if shape.gpus>1 else 0)
+    def reserve(rows):
+        return rows + owner_receive(shape, rows)[1]
     bins = 300*1024+1  # SCORE_MAX_KEY+1 in src/config.hpp
     hist = 2*2*4*bins
     banks = 2*32
@@ -57,7 +56,9 @@ def resource_domain(shape, context, frozen):
     max_s = min((2**32-1)//2, free//per_shard)
     # One resident score/hash ring and a pending 32-byte record per
     # candidate, plus both bank reserves. Rounding can only add storage.
-    reserve_per_slot = q + (max(q,q*recv//1_000_000) if shape.gpus>1 else 0)
+    # A fixed partition workspace does not scale with the staging slots.
+    # Only one local batch and one peer batch are guaranteed for all sizes.
+    reserve_per_slot = q + (q if shape.gpus>1 else 0)
     per_slot = (4+16+32)*q + banks*lo_s*reserve_per_slot
     cub = (2**31-1)//2
     max_t = min((2**31-1)//q, max(0,cub-shape.alignment)//reserve_per_slot, free//per_slot)

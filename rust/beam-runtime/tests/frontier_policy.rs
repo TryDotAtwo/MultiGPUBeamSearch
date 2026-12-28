@@ -186,6 +186,36 @@ fn maximum_preserves_the_calibrated_control_across_overlapping_medians() {
 }
 
 #[test]
+fn startup_contract_refines_only_when_the_rank_kernel_choice_changes() {
+    let mut initial = calibration();
+    let reference = json!({"packed":false,"packed_ms":2.0,"reference_ms":1.0});
+    initial["records"][2]["folded_input"] = reference.clone();
+    initial["records"][3]["folded_input"] = reference;
+    let (capacity, _) = beam_runtime::frontier_job::refine_maximum(
+        json!({"effective_beam":4097}),
+        initial.clone(),
+        32,
+        |width, round| {
+            let mut measured = initial.clone();
+            measured["signature"]["requested_beam_width"] = json!(width);
+            // Same batch and reserve. Only rank 1 switches its kernel.
+            measured["records"][3]["folded_input"] = json!({
+                "packed":true,"packed_ms":if round == 0 {0.5} else {0.4},"reference_ms":1.0
+            });
+            Ok(measured)
+        },
+        |_, round| {
+            assert_eq!(round, 0, "timing noise must not repeat discovery");
+            Ok(json!({"effective_beam":4096}))
+        },
+    )
+    .unwrap();
+    assert_eq!(capacity["effective_beam"], 4096);
+    assert_eq!(capacity["inference_refinement"][0]["readmitted"], true);
+    assert_eq!(capacity["inference_refinement"][1]["readmitted"], false);
+}
+
+#[test]
 fn maximum_rebinds_exact_width_after_inference_reserve_changes() {
     use beam_runtime::frontier_job::refine_maximum;
     use std::cell::Cell;

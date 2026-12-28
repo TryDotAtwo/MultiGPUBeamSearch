@@ -273,28 +273,62 @@ def child_environment(devices: tuple[int, ...], run_dir: Path, environ=None) -> 
     return env
 
 
-def microbatch_environment(contract, model, beam_width: int, world_size: int, *, row_limit=8192) -> tuple[dict[str, str], dict]:
-    """Fit one inference slot into a native auto candidate without changing beam.
+# cuda/runtime_config.cpp reads this many Stream1 rows when BEAM_B_MICRO is absent.
+_NATIVE_DEFAULT_ROWS = 8192
 
-    Native runtime_config.cpp uses 8192 inference rows, four initial sort slots,
-    alignment 1024 and capacity scale 1.25. At tiny beams it otherwise rejects
-    every candidate when Stream3's one-slot batch exceeds physical shard storage.
-    Only lower the row budget; leave shards, ring count and VRAM planning to native.
-    """
-    default_rows, alignment, initial_sort_slots = row_limit, 1024, 4
-    divisor = world_size * initial_sort_slots * alignment
-    logical_shard = ((beam_width + divisor - 1) // divisor) * alignment
-    scaled_capacity = (logical_shard * 5 + 3) // 4
-    shard_storage = ((scaled_capacity + alignment - 1) // alignment) * alignment
-    rows_per_parent = contract.move_count if model.manifest["output_dim"] == 1 and getattr(model,"backend","mlp") != "ensemble" else 1
-    default_parents = default_rows // rows_per_parent
-    parents = min(default_parents, shard_storage // contract.move_count)
-    row_budget = default_rows if parents == default_parents else parents * rows_per_parent
-    env = {} if row_budget == 8192 else {"BEAM_B_MICRO": str(row_budget)}
-    return env, {"native_default_row_budget": default_rows, "configured_row_budget": row_budget,
-                 "derived_parent_batch": parents, "derived_candidates_per_slot": parents * contract.move_count,
-                 "reference_logical_shard": logical_shard, "reference_shard_storage": shard_storage,
-                 "adjusted_for_small_beam": bool(env)}
+
+def _stream1_rows_per_parent(contract, model):
+    # src/config.cpp counts child rows only for a standalone scalar MLP.
+    # production_runner.cu exposes MOVE_COUNT outputs for the whole blend.
+    scalar = (getattr(model, "backend", "mlp") == "mlp"
+              and getattr(model, "manifest", {}).get("output_dim") == 1)
+    return contract.move_count if scalar else 1
+
+
+def microbatch_environment(contract, model, beam_width: int, world_size: int, *,
+                           row_limit=_NATIVE_DEFAULT_ROWS, inference_backend=None) -> tuple[dict[str, str], dict]:
+    """Size an uncalibrated slot. Native admission owns ring and shard storage."""
+    from .beam_geometry import ceil_div
+    from .inference_domain import MAX_PROBE_BATCH, UINT32_MAX, model_rows
+
+    moves = contract.move_count
+    if any(type(n) is not int or n <= 0 for n in (moves, beam_width, world_size, row_limit)):
+        raise NativeUnavailable("microbatch requires positive move, beam, rank and row counts")
+    local = ceil_div(beam_width, world_size)
+    rows_per_parent = _stream1_rows_per_parent(contract, model)
+    route_parents = row_limit // rows_per_parent
+    # Even one slot of B * moves candidates must fit one bank of a signed CUB union.
+    abi_parents = MAX_PROBE_BATCH // moves
+    backend = getattr(model, "backend", "mlp")
+    manifest = getattr(model, "manifest", {})
+    if (backend == "mlp" and inference_backend == "cutlass"
+            and manifest.get("normalization") != "layernorm"):
+        # stream1.cu rounds rows * hidden2 to 256 lanes in uint32.
+        hidden = manifest.get("hidden2", manifest.get("hd2"))
+        if hidden is not None:
+            if type(hidden) is not int or hidden <= 0:
+                raise NativeUnavailable("invalid native MLP hidden width")
+            abi_parents = min(abi_parents, (UINT32_MAX - 255) // (rows_per_parent * hidden))
+    parents = min(local, route_parents, abi_parents)
+    if not parents:
+        raise NativeUnavailable("Stream1 row budget or ABI cannot fit one parent expansion")
+    # Keep the native default when its integer division already yields this batch.
+    row_budget = row_limit if parents == route_parents else parents * rows_per_parent
+    env = {} if row_budget == _NATIVE_DEFAULT_ROWS else {"BEAM_B_MICRO": str(row_budget)}
+    metadata = {"native_default_row_budget": row_limit, "configured_row_budget": row_budget,
+                "derived_parent_batch": parents, "derived_candidates_per_slot": parents * moves,
+                "largest_rank_parents": local, "abi_parent_limit": abi_parents,
+                "adjusted_for_small_beam": local < min(route_parents, abi_parents)}
+    if backend == "ensemble" and "ensemble_output_dims" in manifest:
+        # The ensemble chunks its slot in parents. A scalar member evaluates
+        # all children inside each chunk regardless of its position in the blend.
+        inner = min(parents, row_limit // model_rows(contract, model))
+        if not inner:
+            raise NativeUnavailable("ensemble row budget cannot fit one parent expansion")
+        if inner < parents:
+            env["BEAM_ENSEMBLE_INFERENCE_MICRO"] = str(inner)
+        metadata["inference_parent_batch"] = inner
+    return env, metadata
 
 
 def _stop_process_tree(process: subprocess.Popen) -> None:
@@ -636,16 +670,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         from .permutation_frontier import layer_domain
         domain=layer_domain(contract,ceiling=((1<<32)-1)*len(devices),depth=forward_depth_limit)
         domain['wall_seconds']=time.monotonic()-domain_started
+    row_limit = runtime.profile.get("inference_row_limit", _NATIVE_DEFAULT_ROWS)
     if calibrate:
         from .inference_domain import expansion_domain, probe_domain
         envelope = expansion_domain(probe_domain(contract, model, runtime, options, devices),
                                     contract, len(devices), forward_depth_limit, published=domain)
         if maximum_requested:
             beam_width=min(envelope['probe_cap'] * len(devices), domain['upper_bound'])
-    microbatch_env, microbatch_metadata = microbatch_environment(contract, model, beam_width, len(devices),
-        row_limit=runtime.profile.get("inference_row_limit", 8192))
-    env.update(microbatch_env)
-    if calibrate:
         from .autotune import tune_inference
         calibration_started=domain_started
         # Both calls use this identical helper environment. Later mutations
@@ -655,15 +686,21 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                                    probe_environment,domain=envelope)
         # Native admission may reject this microbatch under the current beam
         # footprint. Never silently shrink the winner or the requested beam.
-        rows_per_parent=contract.move_count if model.backend=='mlp' and model.manifest['output_dim']==1 else 1
+        rows_per_parent = _stream1_rows_per_parent(contract, model)
         env["BEAM_B_MICRO"]=str(calibration["parent_batch"]*rows_per_parent)
         env["BEAM_ENSEMBLE_INFERENCE_MICRO"]=str(calibration["parent_batch"])
         env["BEAM_ENSEMBLE_RESERVE_BYTES"]=str(calibration["reserve_bytes"])
         runtime.profile.update({"autotuned":False,"inference_autotuned":True,"inference_calibration":calibration,
                                 "pipeline_autotuned":False})
-        microbatch_metadata.update({"configured_row_budget":int(env['BEAM_B_MICRO']),
-                                    "derived_parent_batch":calibration["parent_batch"],
-                                    'derived_candidates_per_slot':calibration['parent_batch']*contract.move_count})
+        microbatch_metadata = {"native_default_row_budget": row_limit, "adjusted_for_small_beam": False,
+                               "configured_row_budget": int(env["BEAM_B_MICRO"]),
+                               "derived_parent_batch": calibration["parent_batch"],
+                               "derived_candidates_per_slot": calibration["parent_batch"] * contract.move_count}
+    else:
+        microbatch_env, microbatch_metadata = microbatch_environment(
+            contract, model, beam_width, len(devices), row_limit=row_limit,
+            inference_backend=build_metadata.get("inference_backend", runtime.profile.get("inference_backend")))
+        env.update(microbatch_env)
     search_budget = {"requested_max_steps": max_steps, "native_forward_depth_limit": forward_depth_limit,
                      "configured_touch_bfs_radius": options.touch_bfs_radius,
                      "effective_touch_bfs_radius": effective_touch_bfs_radius,
