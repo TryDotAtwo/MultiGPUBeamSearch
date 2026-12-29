@@ -1,3 +1,9 @@
+## 2026-12-29 - Condition the running worker on silence and retain exact comparison counterexamples
+
+- Model the original predictive distribution once and price the actual decision after a missed return. Separate connection and transfer time, work, tariff, exit and price contingency. Keep the original budget and controller lifetime across jobs. Integrates 93293d3ac5021e92d56f3a27d74ce465aa3fae78 with the forecast and import adjustment.
+- Use the complete per-rank differing key witness from c360074933f24300ee159173d2b27632124bd9ed in the ordinary installed path before reclaiming a live planner. [Hosted checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52460564203) passed 12 controller and 14 installed tests. No additional rental.
+- Public anonymous byte comparison for the seven tables and report succeeded in [52459856870](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52459856870) at Hugging Face ca818dcf5119ec89d5195be8e7986ac0c70c68fc.
+
 ## 2026-12-29 - Report the dual-GPU storage pair, maximum and narrow replay
 
 - [Five jobs on one host](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453841653) consumed a single dependency transfer. Three jobs used the same binary. At identical geometry, the two storage runs agreed on all 215,000,638 ordered links and reduced sampled device usage by 638 MiB per rank. Include traffic differences, full costs, historical retention forecasts and the auxiliary build failure. No attribution of speedup from one pair.

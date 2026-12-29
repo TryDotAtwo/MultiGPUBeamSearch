@@ -885,3 +885,21 @@ On two ranks with a single local 128-byte state, the next-frontier
 view previously offered 128 bytes. A one-record gather alone needs
 192 bytes, and tracing the path needs 240. At 128 ranks the latter
 needs 8,304 bytes. These are message sizes calculated from the protocol.
+
+## A failed key comparison is evidence only at a specific input
+
+A paid comparison can displace a live planner. [The installed search
+checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52460564203)
+exercise the same ordered control and target on a repeated invocation.
+Only after reading every required rank and tail, retain a counterexample
+with the two different signed 32-bit keys, rank, batch, count, parent row
+and move. Bind this observation to the current executors, reference
+projection, workload and sampled rows. It is stored separately from a
+verified timing. A verified matching profile takes precedence.
+
+Use the counterexample to avoid reissuing that comparison before closing
+the admitted planner. When the target may select a new folded projection
+on its own, a difference in the target is insufficient for suppression.
+A changed input, unreadable or incomplete output, or an expired deadline
+does not create an exclusion. Other candidates and later controls remain
+available.

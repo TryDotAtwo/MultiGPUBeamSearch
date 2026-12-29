@@ -1,7 +1,9 @@
 """Decide whether an inference measurement pays for this exact search."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
+from struct import unpack_from
 import time
 
 from .inference_purchase import alternatives, price
@@ -46,7 +48,33 @@ def comparison_counts(width, world, batches):
     return {str(b): sorted({1, b, *(n % b for n in quotas if n % b)}) for b in batches}
 
 
-def keys_agree(directory, devices, batches, moves, period, counts, *, deadline=None):
+@dataclass(frozen=True)
+class KeyMismatch:
+    """One int32 comparison against row (row % period) in the full control."""
+    rank: int
+    batch: int
+    count: int
+    row: int
+    move: int
+    expected: int
+    actual: int
+
+    def valid_for(self, signature, moves):
+        control, target = signature['paired_batches']
+        period = signature['sample_rows']
+        return (all(type(x) is int for x in vars(self).values())
+                and 0 < period <= min(control, target)
+                and 0 <= self.rank < signature['world_size']
+                and self.batch in (control, target)
+                and self.count in signature['paired_counts'][str(self.batch)]
+                and 0 <= self.row < self.count and 0 <= self.move < moves
+                and (self.batch != control or self.count != control or self.row >= period)
+                and -(1 << 31) <= self.expected < (1 << 31)
+                and -(1 << 31) <= self.actual < (1 << 31)
+                and self.expected != self.actual)
+
+
+def keys_agree(directory, devices, batches, moves, period, counts, *, deadline=None, witness=None):
     """Compare every represented integer key, including repeated sample rows.
 
     The helper fills state i with calibration_states[i % period] and emits
@@ -58,6 +86,7 @@ def keys_agree(directory, devices, batches, moves, period, counts, *, deadline=N
     if control < period or not 0 < period <= candidate:
         return False
     stride = moves * 4
+    difference = None
     try:
         for rank in range(len(devices)):
             reference = None
@@ -74,13 +103,25 @@ def keys_agree(directory, devices, batches, moves, period, counts, *, deadline=N
                             chunk = stream.read(size)
                             if reference is None:
                                 reference = chunk
-                            if len(chunk) != size or chunk != reference[:size]:
+                            if len(chunk) != size:
                                 return False
+                            if difference is None and chunk != reference[:size]:
+                                # Keep reading. A missing tail on any rank invalidates
+                                # the entire comparison, even after a real difference.
+                                byte = next(i for i, v in enumerate(chunk) if v != reference[i])
+                                word = byte // 4
+                                row, move = divmod(word, moves)
+                                difference = KeyMismatch(
+                                    rank, batch, n, offset + row, move,
+                                    unpack_from('=i', reference, word * 4)[0],
+                                    unpack_from('=i', chunk, word * 4)[0])
     except TimeoutError:
         raise
     except OSError:
         return False
-    return True
+    if difference is not None and witness is not None:
+        witness.update(vars(difference))
+    return difference is None
 
 
 def reference_profile(data, batch):
@@ -173,11 +214,15 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
                                      admission_due=incremental_admission())
 
         hits = []
+        incompatible = {}
         if cached is not None:
             for target in lookup:
                 if time.monotonic() >= deadline:
                     break
                 row = cached((b, target), domain(target))
+                if isinstance(row, KeyMismatch):
+                    incompatible[target] = row
+                    continue
                 if (row is not None and row.get('signature', {}).get('requested_beam_width') == width
                         and valid_comparison(row, (b, target), reference=reference)):
                     hits.append((row, target, forecast(row, target)))
@@ -185,8 +230,15 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             # A partially read cache must not award the first hit.
             trace.append(dict(reason='deadline'))
             break
+        if incompatible:
+            # This evidence is specific to b -> t. A later control may
+            # still compare against t, so leave the visited set unchanged.
+            pending = [t for t in pending if t not in incompatible]
+            trace.extend(dict(reason='cached_key_mismatch', incumbent=b, proposal=t,
+                              witness=vars(diff)) for t, diff in incompatible.items())
         if not hits and not pending:
-            trace.append(dict(reason='no_remaining_work_change'))
+            if not incompatible:
+                trace.append(dict(reason='no_remaining_work_change'))
             break
         if hits:
             def retained_gain(hit):
@@ -232,6 +284,8 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
                 or not valid_comparison(measured, (b, target))):
             state = measured.get('comparison_status')
             decision['result'] = state if state and state != 'keys_equal' else 'unverified'
+            if measured.get('key_mismatch'):
+                decision['witness'] = measured['key_mismatch']
             break
         if not matches_reference(measured, b, reference):
             # A live owner could not reproduce this control. Stop buying

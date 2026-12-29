@@ -898,7 +898,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
 
                 def cached(pair, scope):
                     return cached_comparison(calibration['signature'], contract, options,
-                                             beam_width, devices, pair, scope)
+                                             beam_width, devices, pair, scope, include_mismatch=True)
 
                 def compare(pair, scope, seconds):
                     nonlocal planning_session

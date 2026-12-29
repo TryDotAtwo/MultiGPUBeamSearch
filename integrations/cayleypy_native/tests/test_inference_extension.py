@@ -65,7 +65,7 @@ def test_late_search_termination_is_not_credit_for_another_sweep(tmp_path):
                  10_000.)['reason'] == 'cost_exceeds_expected_saving'
 
 
-@pytest.mark.parametrize('bad_tail', [False, True])
+@pytest.mark.parametrize('bad_tail', [False, True, 'incomplete'])
 def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     width, moves = 1_000_003, 3
     graph = NS(start=(0, 1, 2), generators=((1, 2, 0), (2, 0, 1), (2, 1, 0)), move_count=moves)
@@ -77,6 +77,10 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
         calibration_binary_sha256=hashlib.sha256(helper.read_bytes()).hexdigest()))
     options = NativeOptions(cache_dir=tmp_path/'cache')
     old = control()
+    # Only one larger eager group is legal. A skipped pair must not
+    # conceal a measurement of a different candidate in this regression.
+    if bad_tail:
+        old['signature']['inference_domain']['legal'] = 1024
     calls = []
     class Pool:
         starts = 2
@@ -95,6 +99,10 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
                     payload = bytearray([r] * (4 * n * moves))
                     if bad_tail and batch == 1024 and r == 1 and n == (width//2) % batch:
                         payload[-1] += 1
+                    # The reader visits the larger (mismatching) count
+                    # first. A missing final file still invalidates it.
+                    if bad_tail == 'incomplete' and batch == 1024 and r == 1 and n == 1:
+                        continue
                     (self.directory/f'compare-{r}-{batch}-{n}.bin').write_bytes(payload)
             return [dict(batch=batch, device=r, parents=parents, seconds=[.02*parents/batch]*7,
                          torch_reserved_peak_bytes=batch, numeric_error=0, correctness_passed=True)
@@ -111,17 +119,58 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     monkeypatch.setattr(autotune, 'CalibrationTelemetry', Telemetry)
     monkeypatch.setattr(calibration_session, 'EnsembleProbePool', Pool)
     def work_for(record):
-        return Workload(tmp_path/'work.sqlite', str(record['parent_batch']))
+        return Workload(tmp_path/'work.sqlite', str((graph.start, record['parent_batch'])))
     work_for(old).record(20, 67, layer_seconds=[6.]*20, admission_seconds=.7)
+    base = dict(world_size=2, requested_beam_width=width)
     def probe(pair, domain, seconds):
+        directory = tmp_path / f'probe-{len(calls)}'
+        directory.mkdir()
         return autotune.tune_inference(graph, model, runtime, options, (0, 1), width,
-                                       tmp_path, {}, pair=pair, domain=domain)
-    trial, trace = explore(old, width=width, moves=moves, depth=80, work_for=work_for,
-                           probe=probe, deadline=time.monotonic()+120)
+                                       directory, {}, pair=pair, domain=domain, pair_base=base,
+                                       trial_deadline=time.monotonic()+seconds)
+    lookup = {}
+    def cached(pair, domain):
+        lookup[pair] = domain
+        return autotune.cached_comparison(base, graph, options, width, (0, 1), pair, domain,
+                                          include_mismatch=True)
+    def search():
+        return explore(old, width=width, moves=moves, depth=80, work_for=work_for,
+                       probe=probe, deadline=time.monotonic()+120, cached=cached,
+                       known_targets=lambda b: autotune.cached_targets(options, b))
+    trial, trace = search()
     assert calls == [512, 1024]
     if bad_tail:
         assert trial is None and trace[0]['result'] == 'different_or_missing_keys'
         assert not list(options.cache_dir.glob('profiles/*.json'))
+        original = trace[0].get('witness')
+        trial, trace = search()
+        if bad_tail is True:
+            assert trial is None and calls == [512, 1024]
+            assert trace[0]['reason'] == 'cached_key_mismatch'
+            diff = trace[0]['witness']
+            count = (width // 2) % 1024
+            assert (diff['rank'], diff['batch'], diff['count']) == (1, 1024, count)
+            assert (diff['row'], diff['move']) == (count - 1, moves - 1)
+            assert diff == original and diff['actual'] != diff['expected']
+            # The file name or a stale verdict alone cannot suppress a probe.
+            pair = (512, 1024)
+            path, = (options.cache_dir/'inference-key-mismatches').glob('*.json')
+            saved = json.loads(path.read_text())
+            path.write_text(json.dumps(dict(saved, witness=dict(diff, actual=diff['expected']))))
+            assert cached(pair, lookup[pair]) is None
+            # A helper-selected target projection might change on retry.
+            dynamic = dict(saved['target'], folded='1024:11')
+            path.write_text(json.dumps(dict(saved, target=dynamic)))
+            assert cached(pair, lookup[pair]) is None
+            path.write_text(json.dumps(saved))
+            graph.start = (2, 0, 1)
+            work_for(old).record(20, 67, layer_seconds=[6.]*20, admission_seconds=.7)
+            trial, trace = search()
+        else:
+            assert original is None
+        # Both a new root and an incomplete previous capture need a new probe.
+        assert trial is None and trace[0]['reason'] == 'offer'
+        assert calls == [512, 1024, 512, 1024]
         return
     assert trial['parent_batch'] == 1024
     assert trace[-1]['reason'] == 'no_completed_exposure_or_cost'
@@ -130,13 +179,10 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     assert again['cache_hit'] and calls == [512, 1024]
     # Lookup is separate from permission to pay for a fresh measurement.
     # An already-verified response survives an exhausted trial budget.
-    base = dict(world_size=2, requested_beam_width=width)
     def forbid(*args):
         pytest.fail('must not launch or re-query hardware for an exact pair hit')
     monkeypatch.setattr(autotune, "calibration_signature", forbid)
     monkeypatch.setattr(autotune, "free_memory_snapshot", forbid)
-    def cached(pair, domain):
-        return autotune.cached_comparison(base, graph, options, width, (0, 1), pair, domain)
     chain = []
     reused, replay = explore(old, width=width, moves=moves, depth=80, work_for=work_for,
                              probe=forbid, deadline=time.monotonic()+120, trial_limit=0.,
