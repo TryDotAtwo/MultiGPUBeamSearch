@@ -1,3 +1,8 @@
+## 2026-12-29 - Price complete natural full steps in the public and Rust selectors
+
+- Use the observed range after a warmup and two saturated layers on compatible natural-growth runners. Preserve explicit longer trials and legacy five-reading requirements. Keep rank-verified early losses separate from eligible cohorts and bind control, routing and pipeline caches to the trial protocol.
+- [Installed CPU checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52501891325) passed 44 tests including reference, early loss and accepted gain at 3/2/3 depths. [Rust and PyO3](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52502403294) passed 39 tests with one ignored and verified the direct probe protocol boundary. No GPU speedup is inferred.
+
 ## 2026-12-29 - Prepare a measured scheduler deployment with the tested wheel
 
 - Delegate the NCCL ID timeout to the remaining group deadline. Use a unique Slurm step identity if the elastic run ID is a placeholder. When a prebuilt runner still needs a model exporter, discover its checked sources independently of CUDA installation.

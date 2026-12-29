@@ -6,11 +6,14 @@ change capacity margins, requested beam, algorithm, or communicator membership.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import math
 import random
 import statistics
 from typing import Sequence
+
+from .component_observations import LEGACY_MINIMUM, RANGE_MINIMUM, RANGE_PROTOCOL
 
 
 @dataclass(frozen=True)
@@ -34,6 +37,25 @@ class Measurement:
         return max(self.seconds_by_rank) / self.parents
 
 
+class FullStepRange(Measurement):
+    """One live or revalidated observation from a versioned full-step trial."""
+
+
+def full_step_samples(records, growth=None):
+    """Only a matching expected growth receipt can opt into the range protocol."""
+    growth = growth or {}
+    if not any(key in growth for key in ('full_step_sample_protocol', 'full_step_repeats')):
+        return [Measurement(**row) for row in records]
+    repeats = growth.get('full_step_repeats')
+    if (growth.get('full_step_sample_protocol') != RANGE_PROTOCOL
+            or type(repeats) is not int or repeats < 1 + RANGE_MINIMUM):
+        raise ValueError('invalid full-step timing protocol')
+    rows = [FullStepRange(**row) for row in records]
+    if not rows or set(Counter(row.profile for row in rows).values()) != {repeats - 1}:
+        raise ValueError('incomplete full-step timing cohort')
+    return rows
+
+
 @dataclass(frozen=True)
 class Estimate:
     profile: str
@@ -44,19 +66,22 @@ class Estimate:
     repeats: int
 
 
-def estimate(profile: str, samples: Sequence[Measurement], *, min_repeats=5,
+def estimate(profile: str, samples: Sequence[Measurement], *, min_repeats=None,
              bootstrap_repeats=None, seed=0, max_relative_mad=None) -> Estimate:
     """Summarize complete repeats without turning timing noise into a failed search.
 
-    Legacy receipts and full-step measurements require five observations.
-    A validated component range can request the paired minimum.
+    Legacy receipts require five observations. Versioned natural full steps
+    and explicitly validated components can use the paired minimum.
     With no requested tolerance, report the observed support.
     These are the extreme medians obtainable by reweighting this cohort.
     Additional caller restrictions affect only that explicit analysis.
     """
+    selected = [x for x in samples if x.profile == profile]
+    if min_repeats is None:
+        min_repeats = (RANGE_MINIMUM if selected and all(
+            isinstance(x, FullStepRange) for x in selected) else LEGACY_MINIMUM)
     if type(min_repeats) is not int or min_repeats < 1:
         raise ValueError("insufficient statistical repeats")
-    selected = [x for x in samples if x.profile == profile]
     if len(selected) < min_repeats:
         raise ValueError("insufficient measured repeats")
     if any(not x.correctness_passed or not x.memory_admitted or x.throttled for x in selected):
@@ -93,6 +118,8 @@ def select(samples: Sequence[Measurement], *, baseline: str,
     """
     if not 0 <= min_improvement < 1:
         raise ValueError("invalid improvement threshold")
+    if len({isinstance(x, FullStepRange) for x in samples}) > 1:
+        raise ValueError("mixed full-step timing protocols")
     cohorts = {(x.parents, len(x.seconds_by_rank)) for x in samples}
     if len(cohorts) != 1:
         raise ValueError("all candidates must share workload and rank cohort")

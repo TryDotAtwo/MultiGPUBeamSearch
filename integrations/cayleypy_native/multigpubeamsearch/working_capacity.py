@@ -145,7 +145,7 @@ def measure_reference(contract,model,runtime,options,devices,runner,environment,
         verify_prepared_model(model,contract)
         for text,count in zip(texts,rank_frontier_counts(plans)):
             fields=dict(line.split('=',1) for line in text.splitlines() if '=' in line and ' ' not in line)
-            if fields.get('calibration_saturated_steps' if grow else 'completed_depths')!=str(FULL_STEP_REPEATS) or int(fields.get('last_final_frontier_size','-1'))!=count:return False
+            if fields.get('calibration_saturated_steps' if grow else 'completed_depths')!=str(probe.repeats) or int(fields.get('last_final_frontier_size','-1'))!=count:return False
             if 'production_runner_error=' in text:return False
         return True
     probe=NativePipelineProbe(runner,env,beam,world,directory/'probe',fixtures,

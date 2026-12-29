@@ -6,7 +6,7 @@ import time
 
 from .calibration_frontier import write_frontiers
 from .models import verify_prepared_model
-from .pipeline_probe import (FULL_STEP_REPEATS, NativePipelineProbe, RangeExcluded, measure_challenger,
+from .pipeline_probe import (full_step_repeats, NativePipelineProbe, RangeExcluded, measure_challenger,
                              natural_growth, trial_window)
 from .pipeline_profiles import rank_frontier_counts, single_frontier, supports_ring_depth
 from .full_step_only import tune_pipeline
@@ -66,12 +66,13 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     if native_single:
         baseline['BEAM_B_MICRO']=str(micro*(contract.move_count if model.manifest['output_dim']==1 else 1))
     grow=natural_growth(runtime.build_metadata, forward_depth_limit)
+    repeats=full_step_repeats(grow)
     fixtures=[directory/'frontiers'/f'frontier-rank-{i}.bin' for i in range(world)]
     # The calibration fixture has no solved-neighborhood shortcut. Ordinary
     # execution retains its original touch-BFS settings and requested beam.
     probe_env=dict(environment,BEAM_SOLVED_NEIGHBORHOOD_RADIUS='0',
                    BEAM_STREAM2_SUFFIX_RADIUS='0',BEAM_SOLVE_BUCKET_MODE='0')
-    def verify(texts,plans,completed=FULL_STEP_REPEATS):
+    def verify(texts,plans,completed=repeats):
         verify_prepared_model(model,contract)
         for text,count in zip(texts,rank_frontier_counts(plans)):
             fields={}
@@ -167,7 +168,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             from hashlib import sha256
             root = json.dumps(list(map(int, contract.start)), separators=(",", ":")).encode()
             adaptive_context['natural_start'] = sha256(root).hexdigest()
-            adaptive_context['natural_growth'] = grow.receipt(beam_width, FULL_STEP_REPEATS)
+            adaptive_context['natural_growth'] = grow.receipt(beam_width, repeats)
         def choose_route(data,cached=False):
             # The baseline and its profile identity remain separate from the
             # exact full-step routing comparison. Never accept flags from disk.
@@ -258,7 +259,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             remaining=deadline-time.monotonic()
             if remaining <= 0:
                 raise NativeBackendError('pipeline calibration budget exhausted before full verification')
-            cost=verification_cost(beam_width,inference,remaining,include_reference=False)
+            cost=verification_cost(beam_width,inference,remaining,repeats=repeats,include_reference=False)
             (directory/'verification-budget.json').write_text(json.dumps(cost,indent=2))
             if not cost['fits']:
                 raise NativeBackendError(
@@ -391,7 +392,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             base=next(r for r in eligible if r['name']=='baseline')
             final_plans=base['plans']
             actual.deadline=deadline
-            receipt=grow.receipt(beam_width, FULL_STEP_REPEATS) if grow else write_frontiers(contract,rank_frontier_counts(final_plans),
+            receipt=grow.receipt(beam_width, repeats) if grow else write_frontiers(contract,rank_frontier_counts(final_plans),
                 storage,directory/'frontiers',deadline=deadline,
                 max_states=options.calibration_frontier_max_states or final_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'])
             samples=[];completed=[]
@@ -576,7 +577,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         actual.planning_session=None
     plans=initial_plans
     try:
-        receipt=grow.receipt(beam_width, FULL_STEP_REPEATS) if grow else write_frontiers(contract,rank_frontier_counts(plans),
+        receipt=grow.receipt(beam_width, repeats) if grow else write_frontiers(contract,rank_frontier_counts(plans),
             storage,directory/'frontiers',deadline=deadline,
             max_states=options.calibration_frontier_max_states or plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'])
     except ValueError as error:

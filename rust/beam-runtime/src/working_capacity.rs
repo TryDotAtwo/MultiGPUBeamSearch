@@ -1,6 +1,6 @@
 //! Bounded fresh full-step comparisons; numeric widths never enter this policy.
-use crate::{Error, Result};
-use beam_core::calibration::{estimate, Estimate, Measurement};
+use crate::{full_steps::FullSteps, Error, Result};
+use beam_core::calibration::{Estimate, Measurement};
 use beam_core::config::MaximumObjective;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +26,11 @@ pub fn require_full_step(beam: u64, world: u32, pipeline: &Value) -> Result<Esti
             "full-step cohort/width/profile mismatch".into(),
         ));
     }
-    let result = estimate(profile, &samples)?;
+    let steps = FullSteps::from_receipt(pipeline)?;
+    if !steps.complete(samples.len()) {
+        return Err(Error::Message("incomplete full-step measurement".into()));
+    }
+    let result = steps.protocol.estimate(profile, &samples)?;
     if json!(result) != pipeline["estimate"] {
         return Err(Error::Message(
             "full-step estimate differs from raw measurements".into(),
@@ -102,6 +106,9 @@ pub fn select(
                 "working comparison requires a fresh half-width cohort".into(),
             ));
         }
+        if FullSteps::from_receipt(&reference)? != FullSteps::from_receipt(&pipeline)? {
+            return Err(Error::Message("working reference changed the full-step protocol".into()));
+        }
         if reference["environment"] != pipeline["environment"] {
             return Err(Error::Message(
                 "working reference changed the frozen execution profile".into(),
@@ -144,7 +151,7 @@ pub fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use beam_core::config::NativeOptions;
+    use beam_core::{calibration::estimate, config::NativeOptions};
 
     #[test]
     fn width_objective_requires_verified_boundary_without_a_half_trial() {

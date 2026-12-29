@@ -334,7 +334,9 @@ fn run_impl(
         data["optional_probe_stop"] = json!("unknown_remaining_work");
     }
     data["requested_beam_width"] = json!(request.beam_width);
-    data["cache_identity"] = prepared.identity;
+    if !request.options.calibration_full_frontier {
+        data["cache_identity"] = prepared.identity;
+    }
     data["calibration_wall_seconds"] = json!(started.elapsed().as_secs_f64());
     if let Some(plans) = current {
         data["current_component_rank_plans"] = json!(plans);

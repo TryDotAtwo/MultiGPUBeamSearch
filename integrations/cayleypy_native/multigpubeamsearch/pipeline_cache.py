@@ -121,9 +121,12 @@ def _valid_receipt_python(data,identity):
         from .component_observations import cohort_size
         cohort_size(rows)
         if full:
-            from .calibration_stats import Measurement,select
+            from .calibration_stats import full_step_samples,select
             if data.get('measurement_scope')!='full_requested_frontier' or data.get('full_grid_complete') is not True:return False
-            samples=[Measurement(**r) for r in data['full_comparison_measurements']]
+            growth = identity.get('adaptive_context', {}).get('natural_growth')
+            if growth and 'full_step_sample_protocol' in growth and data.get('fixture') != growth:
+                return False
+            samples=full_step_samples(data['full_comparison_measurements'], growth)
             names={r['name'] for r in data['tested'] if 'plans' in r and 'environment' in r}
             # The trace is part of the receipt for every adaptive policy.
             # Version changes must never turn a partial comparison into a hit.
