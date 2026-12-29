@@ -1,3 +1,8 @@
+## 2026-12-29 - Intersect native schedules on a heterogeneous cohort
+
+- Resolve a conflict between independently feasible local geometries with a bounded-memory ordered intersection. Preserve the fast vote, current arena, already agreed logical shard partition, model grouping and measured concurrency floors.
+- [The real two-process planner and release CUDA compile](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52485765757) exercised unequal scratch limits, no shared solution, reduced physical lane counts and a peer error. The memory demands and vote transport were simulated. [Ordering and proof](../docs/validation/selection-domain-audit.md#disagreement-between-native-rank-plans).
+
 ## 2026-12-29 - Deploy native growth and the measured setup correction
 
 - [Public archive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484687295) loaded through setup_sources. Full native inputs and CMake-only digests match the release tree. The adapter now resolves ce721e71 including ordinal packet reuse, dependent orbit bounds, request overflow protection, horizon-aware probes and setup recovery.
