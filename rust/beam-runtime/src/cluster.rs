@@ -243,6 +243,12 @@ pub fn run(mut request: Request, cancel: &AtomicBool) -> Result<PathBuf> {
         ] {
             request.environment.insert(name.into(), value);
         }
+        if matches!(request.command.len(), 4 | 6) && request.command[3] == "max" {
+            // Load kernels before the shared free-memory snapshot.
+            for key in ["CUDA_MODULE_LOADING", "CUDA_MODULE_DATA_LOADING"] {
+                request.environment.insert(key.into(), "EAGER".into());
+            }
+        }
         request
             .environment
             .entry("BEAM_HISTORY_MODE".into())

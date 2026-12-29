@@ -163,6 +163,9 @@ def run_cluster_rank(command, *, shared_dir, run_id=None, timeout=3600, environ=
         env.setdefault("BEAM_HISTORY_MODE", "disk")
         env.setdefault("BEAM_HISTORY_DIR", str(directory / "history"))
         argv = list(map(os.fspath, command))
+        if len(argv) in (4, 6) and os.fsdecode(argv[3]) == "max":
+            from .maximum_beam import capacity_environment
+            env.update(capacity_environment())
         executable = shutil.which(argv[0], path=env.get("PATH"))
         if not executable:
             raise FileNotFoundError(f"cannot find native executable: {argv[0]}")

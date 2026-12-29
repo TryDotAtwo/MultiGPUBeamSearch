@@ -8,6 +8,16 @@ from .beam_capacity import CapacityRejected
 from .plan_session import NativePlanSession
 
 
+def capacity_environment():
+    """Load code and module data before asking CUDA how many bytes are free.
+
+    A selected frontier may spend nearly every free page. Late loading of
+    a finalization kernel can otherwise invalidate an admitted layout.
+    Apply the same policy to both the sizing and the execution subprocess.
+    """
+    return {"CUDA_MODULE_LOADING": "EAGER", "CUDA_MODULE_DATA_LOADING": "EAGER"}
+
+
 def _capacity_control(calibration, previous=None):
     """Use the calibrated choice at every sizing boundary.
 

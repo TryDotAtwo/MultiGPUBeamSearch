@@ -1,0 +1,66 @@
+#include "../src/native_capacity.hpp"
+
+#include <cassert>
+#include <tuple>
+#include <vector>
+
+using namespace beam::native_capacity;
+using Count = std::uint64_t;
+
+int main() {
+    // Same logical states, different padding. A changed target is observable.
+    std::uint8_t a[]{0, 1, 2}, b[]{0, 1, 3}, c[]{1, 0, 2};
+    const std::string digest(64, '0');
+    assert(problem<2>(digest, a, b) == problem<2>(digest, b, a));
+    assert(problem<2>(digest, a, b) != problem<2>(digest, a, c));
+    assert(cold_batch(19, 3, 3, 8, 0) == 7);
+    assert(cold_batch(19, 1, 3, 8, 0) == 19);
+    struct Build {
+        struct Config { unsigned stream4_active_sort_slots, ring_count, inference_parallelism; } config;
+        unsigned preferred_sort_slots, preferred_ring_count, stream3_ring_slots, resident_staging_slots;
+    };
+    Build plan{{2, 3, 1}, 2, 3, 4, 4};
+    assert(parallel(plan));
+    plan.config.ring_count--;
+    assert(!parallel(plan));
+    plan.config.ring_count++;
+    plan.stream3_ring_slots--;
+    assert(!parallel(plan));
+
+    // A single constrained rank can veto setup. Neither that failure nor
+    // a smaller, feasible packet changes a numerically requested width.
+    const auto fixed = choose(91, 3, 11, false, true, false, 0,
+        [](Count k, unsigned batch, Count, bool physical) {
+            assert(k == 91 && physical);
+            return Admission{batch <= 6, 4};
+        });
+    assert(fixed.width == 91 && fixed.batch == 6 && fixed.headroom == 4);
+    bool rejected = false;
+    try {
+        choose(91, 3, 11, false, false, false, 0,
+            [](Count, unsigned, Count, bool) { return Admission{false, 0}; });
+    } catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected);
+
+    // The arithmetic boundary (16) fails physically. 8 fits at zero.
+    // At 12 a new setup charge invalidates 12 AND the old lower bound 8.
+    // The only publishable answer is a fresh physical admission at 7.
+    std::vector<std::tuple<Count, Count>> observed;
+    const auto recovered = choose(16, 1, 5, true, true, true, 0,
+        [&](Count k, unsigned, Count reserve, bool physical) {
+            if (!physical) return Admission{true, 0};
+            observed.emplace_back(k, reserve);
+            return Admission{k != 16 && k + reserve <= 16, k >= 12 ? 9U : 0U};
+        });
+    assert(recovered.width == 7 && recovered.headroom == 9);
+    assert(recovered.rejected_above == 8);
+    assert(observed.back() == std::make_tuple(Count{7}, Count{9}));
+
+    // A mathematical ceiling can settle both choices in one setup.
+    const auto tiny = choose(23, 5, 200, true, true, true, 0,
+        [](Count k, unsigned batch, Count, bool) {
+            assert(k == 23 && batch == 5);
+            return Admission{true, 0};
+        });
+    assert(tiny.width == 23 && tiny.starts == 1 && !tiny.rejected_above);
+}

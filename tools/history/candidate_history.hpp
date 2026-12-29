@@ -305,11 +305,21 @@ struct CpuCandidateHistory {
             prune_enabled = false;
         }
 
+        initialize_copy_slots(capacity, slot_count, profile_copy,
+                              rust_history ? 0 : staging_entries_per_slot);
+    }
+
+    // The planner needs the same pinned mappings, stream and events as
+    // execution. It never opens a history file, a writer or a RAM arena.
+    void initialize_copy_slots(std::uint32_t capacity, std::uint32_t slot_count,
+                               bool profile_copy, std::uint64_t staging_entries_per_slot = 0) {
+        if (!capacity || !slot_count || copy_stream)
+            throw std::invalid_argument("invalid history copy slot initialization");
         BEAM_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
         slots.resize(slot_count);
         for (Slot& slot : slots) {
             slot.capacity = capacity;
-            if(!rust_history) slot.staging.resize(static_cast<std::size_t>(staging_entries_per_slot));
+            if(staging_entries_per_slot) slot.staging.resize(static_cast<std::size_t>(staging_entries_per_slot));
             const std::size_t host_bytes = static_cast<std::size_t>(capacity) * gpu_entry_bytes();
             if (env_u32("BEAM_HISTORY_CHUNKED_PIN", 0) != 0) {
 #if defined(__linux__)

@@ -1,3 +1,14 @@
+## 2026-12-29 - Admit a common native width and account for the first finalization
+
+- The arithmetic frontier of 79,405,056 left 768 modeled bytes, and [rank 1 failed](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52434099478) during its first target grouping. Use eager module loading for capacity discovery and its worker, open the reduction channels and include pinned history mappings, a short target index and both final sort sizes in startup measurement. Treat only allocation errors as resource failures.
+- Add the direct single-root max command. Agree on the logical problem and capacity inputs before a distributed decision. Start inference from the cohort's resident thread count, intersect the physical frontier bound with permutation structure and retain numeric K on feasibility recovery. Ranks share vetoes and the largest observed overhead. A higher charge invalidates old approvals.
+- The admission reflects this setup, not proof of monotone geometry, an optimal speed or completion of a physical layer. The cluster transport remains externally scheduled.
+
+## 2026-12-29 - Measure ordinary inference reuse separately from end-to-end cost
+
+- [Two ordinary calls](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327) reused B = 1434 on the second call with no further inference worker start or warm-up. Preserve the additional component calibration and both wall times.
+- [Retained rank stderr](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52434099478) identifies a CUDA out-of-memory error at the first final request radix sort of the separate width diagnostic. Keep that width unverified and record the failed admission alongside the prior outcomes.
+
 ## 2026-12-29 - Count sub-capacity work and preserve scheduler ownership
 
 - [Installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52432551978) accepted both quota inversions, the unchanged shard partition, 34 adapter and 18 Rust regressions.
