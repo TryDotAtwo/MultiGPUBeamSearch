@@ -6,6 +6,7 @@
 #include "../third_party/nlohmann/json.hpp"
 #include <map>
 #include <sstream>
+#include <set>
 
 namespace beam::stream1_libtorch {
 // Immutable FP32/int32 source tensors; checked FP16 conversion on load by
@@ -17,8 +18,9 @@ struct Cube444Blend {
     torch::ScalarType dtype;
     torch::Tensor readout_bias;
     std::vector<torch::Tensor> folded_slots;
+    std::string loaded_scorer;
     explicit Cube444Blend(const fs::path& dir,const torch::Device& target,
-                          torch::ScalarType precision=torch::kFloat16) : device(target),dtype(precision) {
+                          torch::ScalarType precision=torch::kFloat16,bool identify=false) : device(target),dtype(precision) {
         if(dtype!=torch::kFloat16 && dtype!=torch::kFloat32)
             throw std::runtime_error("blend execution precision must be fp16 or fp32");
         at::globalContext().setAllowTF32CuBLAS(false);
@@ -27,15 +29,22 @@ struct Cube444Blend {
         if(identity.at("backend")!="cube444_q_blend" || identity.at("dtype")!="fp32" ||
            identity.at("transformer_weight")!=0.6 || identity.at("mlp_weight")!=0.4)
             throw std::runtime_error("invalid blend identity or coefficients");
-        for(auto it=identity.at("files").begin();it!=identity.at("files").end();++it) {
-            const auto name=it.key();
-            if(fs::path(name).filename()!=fs::path(name)) throw std::runtime_error("unsafe blend binding");
-            auto bytes=read_text_exact(dir/name);
-            if(picosha2::hash256_hex_string(bytes)!=it.value().get<std::string>())
+        const auto& files=identity.at("files");
+        std::set<std::string> checked;
+        scorer::Fields fields(identify);
+        fields.shape("cube444",dtype);
+        auto verify=[&](const std::string& name,const std::string& bytes) {
+            if(name=="." || name==".." || fs::path(name).filename()!=fs::path(name))
+                throw std::runtime_error("unsafe blend binding");
+            const auto hash=scorer::digest(bytes);
+            if(hash!=files.at(name).get<std::string>())
                 throw std::runtime_error("blend tensor checksum mismatch: "+name);
-        }
-        std::ifstream table(dir / "tensors.tsv");
-        if (!table) throw std::runtime_error("blend tensors.tsv missing");
+            checked.insert(name);
+            return hash;
+        };
+        auto tsv=read_text_exact(dir / "tensors.tsv");
+        if(files.contains("tensors.tsv")) verify("tensors.tsv",tsv);
+        std::istringstream table(std::move(tsv));
         std::string line;
         while (std::getline(table,line)) {
             std::istringstream row(line);
@@ -55,7 +64,10 @@ struct Cube444Blend {
                     throw std::runtime_error("invalid blend tensor shape");
                 size*=d;
             }
-            auto tensor=load_tensor(dir/file,dims,format=="float32"?torch::kFloat32:torch::kInt32,device);
+            auto bytes=read_text_exact(dir/file);
+            fields.put("tensor/"+key, verify(file,bytes));
+            fields.put("layout/"+key, format+"/"+shape);
+            auto tensor=tensor_from_bytes(bytes,dims,format=="float32"?torch::kFloat32:torch::kInt32,device);
             if (!torch::isfinite(tensor).all().item<bool>()) throw std::runtime_error("nonfinite blend weights");
             if(format=="float32") {
                 tensor=tensor.to(dtype);
@@ -63,6 +75,16 @@ struct Cube444Blend {
             }
             if (!tensors.emplace(key,tensor).second) throw std::runtime_error("duplicate blend tensor");
         }
+        // Preserve validation of declared auxiliary files. No tensor or
+        // table is re-opened after verification to create the model.
+        for(auto it=files.begin();it!=files.end();++it) {
+            const auto& name=it.key();
+            if(checked.count(name)) continue;
+            if(name=="." || name==".." || fs::path(name).filename()!=fs::path(name))
+                throw std::runtime_error("unsafe blend binding");
+            verify(name,read_text_exact(dir/name));
+        }
+        loaded_scorer=fields.finish();
         require("s3/output_layer_w",{256,24}); require("s3/output_layer_b",{24});
         require("s3/piece_positions",{168}); require("s3/piece_mask",{1,56,3,1});
         require("mlp/input_w",{576,1536}); require("mlp/hidden_w",{1536,2304});

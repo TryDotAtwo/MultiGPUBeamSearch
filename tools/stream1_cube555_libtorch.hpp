@@ -11,9 +11,10 @@ struct Cube555Native {
     torch::jit::script::Module backbone;
     torch::Tensor weight, bias;
     std::int64_t hidden = 0;
+    std::string loaded_scorer;
 
     Cube555Native(const fs::path& directory, const torch::Device& device,
-                  const std::string& family) {
+                  const std::string& family, bool identify = false) {
         const auto manifest = nlohmann::json::parse(read_text_exact(directory / "manifest.json"));
         if (STATE_LEN != 150 || MOVE_COUNT != 30 || manifest.at("schema_version") != 1 ||
             manifest.at("family") != family || manifest.at("state_len") != STATE_LEN ||
@@ -27,19 +28,31 @@ struct Cube555Native {
         hidden = manifest.at("feature_dim").get<std::int64_t>();
         if (hidden < 8 || hidden > 65536 || hidden % 8)
             throw std::runtime_error("invalid Cube555 feature width");
-        for (const char* name : {"features.ts", "output_weight.fp16", "output_bias.fp32",
-                                 "layout.json", "puzzle_info.json"}) {
-            const auto bytes = read_text_exact(directory / name);
-            if (picosha2::hash256_hex_string(bytes) != manifest.at("files").at(name).get<std::string>())
-                throw std::runtime_error(std::string("Cube555 artifact checksum mismatch: ") + name);
+        scorer::Fields fields(identify);
+        fields.shape("features", STATE_LEN, MOVE_COUNT, hidden);
+        fields.put("family", family);
+        auto checked = [&](const std::string& name) {
+            auto bytes = read_text_exact(directory / name);
+            const auto hash = scorer::digest(bytes);
+            if (hash != manifest.at("files").at(name).get<std::string>())
+                throw std::runtime_error("Cube555 artifact checksum mismatch: " + name);
+            fields.put("file/" + name, hash);
+            return bytes;
+        };
+        checked("layout.json");
+        checked("puzzle_info.json");
+        {
+            std::istringstream archive(checked("features.ts"), std::ios::in | std::ios::binary);
+            backbone = torch::jit::load(archive, device);
         }
-        backbone = torch::jit::load((directory / "features.ts").string(), device);
         backbone.eval();
         for (const auto& parameter : backbone.parameters())
             if (parameter.is_floating_point() && parameter.scalar_type() != torch::kFloat16)
                 throw std::runtime_error("Cube555 feature parameters must be FP16");
-        weight = load_tensor(directory / "output_weight.fp16", {hidden, MOVE_COUNT}, torch::kFloat16, device);
-        bias = load_tensor(directory / "output_bias.fp32", {MOVE_COUNT}, torch::kFloat32, device);
+        auto w = checked("output_weight.fp16"), b = checked("output_bias.fp32");
+        weight = tensor_from_bytes(w, {hidden, MOVE_COUNT}, torch::kFloat16, device);
+        bias = tensor_from_bytes(b, {MOVE_COUNT}, torch::kFloat32, device);
+        loaded_scorer = fields.finish();
         if (!torch::isfinite(weight).all().item<bool>() || !torch::isfinite(bias).all().item<bool>())
             throw std::runtime_error("nonfinite Cube555 readout");
     }

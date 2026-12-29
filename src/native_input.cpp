@@ -225,8 +225,8 @@ TensorBinding::TensorBinding(const std::string& manifest, bool required) {
     }
     active_ = true;
 }
-void TensorBinding::verify(const std::string& name, const std::vector<std::byte>& bytes) {
-    if (!active_) return;
+std::string TensorBinding::verify(const std::string& name, const std::vector<std::byte>& bytes) {
+    if (!active_) return {};
     const auto it = expected_.find(name);
     if (it == expected_.end()) fail("unlisted tensor: " + name);
     if (it->second.first != bytes.size()) fail("tensor binding size mismatch: " + name);
@@ -235,6 +235,7 @@ void TensorBinding::verify(const std::string& name, const std::vector<std::byte>
     if (picosha2::hash256_hex_string(begin, begin + bytes.size()) != it->second.second)
         fail("tensor SHA-256 mismatch: " + name);
     seen_.insert(name);
+    return it->second.second;
 }
 void TensorBinding::finish() const {
     if (active_ && seen_.size() != expected_.size()) fail("manifest contains unloaded tensors");
