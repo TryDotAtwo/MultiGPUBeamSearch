@@ -1,4 +1,5 @@
 #include "../src/final_placement.hpp"
+#include "../src/cuda_locality.hpp"
 
 #include <algorithm>
 #include <array>
@@ -106,7 +107,29 @@ void mixed_placement() {
     const auto unknown = plan(winners, quotas, {});
     verify_routes(unknown, winners, quotas, {});
     require(unknown.moved == 7, "unknown topology did not minimize GPU transfers");
-    const std::vector<std::uint32_t> interleaved_nodes{7, 9, 7, 9, 4};
+    // Same local indices in distinct cohorts, reversed CUDA orders, and
+    // collisions on one half of the device ID must not alias.
+    using namespace beam::distributed::locality;
+    std::vector<Peer> peers{{{1, 7}, 2, 0}, {{1, 9}, 2, 1}, {{2, 7}, 2, 1},
+                            {{2, 9}, 2, 0}, {{4, 9}, 1, 0}};
+    std::vector<Visibility> masks;
+    for (std::size_t i = 0; i < world; ++i) {
+        std::vector<Device> visible{peers[i].device};
+        if (i < 4) visible.push_back(peers[(i + 2) % 4].device);
+        masks.push_back(visible_peers(peers, visible));
+    }
+    const auto interleaved_nodes = groups(peers, masks);
+    require(interleaved_nodes == std::vector<std::uint32_t>{0, 1, 0, 1, 4}, "wrong CUDA groups");
+    auto hidden = masks;
+    hidden[2] = visible_peers(peers, {peers[2].device});
+    require(groups(peers, hidden).empty(), "asymmetric visibility accepted");
+    hidden[0] = visible_peers(peers, {peers[0].device});
+    require(groups(peers, hidden).empty(), "incomplete local cohort accepted");
+    peers[1].local_rank = 0;
+    require(groups(peers, masks).empty(), "duplicate local rank accepted");
+    peers[1].local_rank = 1;
+    peers[1].device = peers[2].device;
+    require(groups(peers, masks).empty(), "duplicate active UUID accepted");
     const auto interleaved = plan(winners, quotas, interleaved_nodes);
     verify_routes(interleaved, winners, quotas, interleaved_nodes);
     require(interleaved.moved == 7 && interleaved.inter_node == 4, "assumed contiguous ranks per node");
@@ -315,6 +338,17 @@ void large_frontier() {
 int main() {
     try {
         mixed_placement();
+        {
+            using namespace beam::distributed::locality;
+            std::vector<Peer> peers;
+            std::vector<Device> all;
+            for (std::uint32_t i = 0; i < beam::distributed::max_world_size; ++i) {
+                all.push_back({i + 1, 0});
+                peers.push_back({all.back(), beam::distributed::max_world_size, i});
+            }
+            const auto found = groups(peers, std::vector<Visibility>(peers.size(), visible_peers(peers, all)));
+            require(found == std::vector<std::uint32_t>(peers.size(), 0), "visibility mask lost high ranks");
+        }
         bounded_rounds();
         stripe_birth_counts();
         staged_stripes();
