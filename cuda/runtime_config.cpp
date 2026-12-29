@@ -752,13 +752,18 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint32_t selected_rows,
     std::uint64_t observed_charge,
     bool cohort_shared,
-    std::uint32_t cohort_shards) {
+    std::uint32_t cohort_shards,
+    bool direct_history) {
     RuntimeConfigBuild build;
     RuntimeConfig& config = build.config;
     config.user_global_beam_width = beam;
     config.world_size = world_size;
     config.local_rank = local_rank;
-    config.compact_history_storage = compact_history_storage && world_size > 1U;
+    config.compact_history_storage = compact_history_storage;
+    // The donor layout is private to each rank. A wide reference can
+    // still send the same direct wire across all ranks.
+    config.compact_final_selection = world_size > 1U && direct_history && compact_history_storage &&
+        env_u32("BEAM_COMPACT_FINAL_SELECTION", 1U) != 0U;
     const auto stream1_row_budget = selected_rows ? selected_rows : env_u32("BEAM_B_MICRO", 8192);
     config.b_micro = stream1_parent_batch_from_row_budget(stream1_row_budget, stream1_model);
     config.stream4_batch_alignment =

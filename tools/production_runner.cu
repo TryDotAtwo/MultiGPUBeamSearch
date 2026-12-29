@@ -2091,7 +2091,7 @@ struct TrackedSolutionPrefix {
         const std::uint64_t required_words =
             static_cast<std::uint64_t>(packet_words) * (static_cast<std::uint64_t>(world_size) + 1ULL);
         const std::uint64_t scratch_words =
-            (plan.frontier_states * sizeof(CandidateMeta)) / sizeof(std::uint64_t);
+            plan.final_history_buffer_bytes() / sizeof(std::uint64_t);
         if (memory.final.final_candidate_buffer == nullptr || scratch_words < required_words) {
             throw std::runtime_error("tracked solution distributed sync scratch buffer is too small");
         }
@@ -3771,7 +3771,7 @@ int run_production_runner(int argc, char** argv) {
         && !env_present("BEAM_TRACK_SOLUTION_PATH")
 #endif
         ;
-    bool compact_storage = false;
+    bool compact_storage = request_compact;
     bool direct_history = false;
     if (world_size > 1U) {
         const bool enabled = env_bool("BEAM_FINAL_BIRTH_PLACEMENT", false);
@@ -4038,7 +4038,7 @@ int run_production_runner(int argc, char** argv) {
         const auto make = [&](bool shared, std::uint32_t shards) {
             return build_runtime_config_from_budget(k, world_size, rank, stream1_model,
                 planning_free, mark_candidates, compact_storage, sort_residency,
-                rows, charge, shared, shards);
+                rows, charge, shared, shards, direct_history);
         };
         if (!cluster_search || manual_layout || env_present("BEAM_STREAM5_SHARED_SLOT"))
             return make(false, 0);
@@ -4102,6 +4102,7 @@ int run_production_runner(int argc, char** argv) {
     std::cout << "WORLD_SIZE=" << config.world_size << "\n";
     std::cout << "LOCAL_RANK=" << config.local_rank << "\n";
     std::cout << "STREAM5_SHARED_SLOT=" << static_cast<unsigned>(config.stream5_shared_slot) << "\n";
+    std::cout << "FINAL_DONOR_ENTRY_BYTES=" << (world_size > 1U ? plan.final_selected_entry_bytes : 0U) << "\n";
     std::cout << "FINAL_HISTORY_STORAGE_BYTES=" << plan.final_history_entry_bytes << "\n";
     std::cout << "STREAM5_COMPACT_WIRE=" << static_cast<unsigned>(config.stream5_compact_wire)
               << "\nSTREAM5_RECORD_BYTES=" << owner_record_bytes << "\n";
@@ -5965,6 +5966,12 @@ int run_production_runner(int argc, char** argv) {
                     {"frontier_state_capacity",p.frontier_states},
                     {"estimated_required_device_bytes",build.estimated_required_device_bytes},
                     {"final_history_entry_bytes",p.final_history_entry_bytes},
+                    {"final_donor_entry_bytes",c.world_size > 1U ? p.final_selected_entry_bytes : 0U},
+                    {"final_donor_capacity",c.world_size > 1U ? p.final_selected_candidate_capacity : 0U},
+                    {"selection_bytes",p.layout_phase2_select_bytes},
+                    {"materialization_bytes",p.layout_phase3_materialize_bytes},
+                    {"union_bytes",p.layout_union_bytes},
+                    {"survivor_offset_bytes",p.survivor_offset_bytes},
                     {"GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS",c.global_threshold_update_period_shards},
                     {"gpu_headroom_bytes",build.gpu_headroom_bytes},
                     {"gpu_budget_bytes",build.gpu_budget_bytes}}}};

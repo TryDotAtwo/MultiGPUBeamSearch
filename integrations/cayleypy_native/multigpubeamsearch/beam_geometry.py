@@ -147,13 +147,16 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     # Survivors outlive union and the exact selection. The phase-3 state or
     # index suffix can share retired records, but never the histogram tail.
     records=survivors//32
-    selected=32*(min(effective,records) if shape.gpus>1 else local)
-    select_prefix=selected+4*records+8*ceil_div(records,256)
     # The caller may allow packed history. Use its smallest legal stride
     # for this K even if a legacy consumer will need the full CandidateMeta.
     # HistoryBackpointerLayout packs a parent index, two ranks and one move.
     history_bits=(local-1).bit_length()+2*(shape.gpus-1).bit_length()+(shape.moves-1).bit_length()
     history_stride=4 if history_bits<=32 else 8
+    # The packed donor and the compact receiver overlap in time. On one
+    # rank selection instead writes a history link and a FinalRequest per slot.
+    selected=(history_stride*min(effective,records) if shape.gpus>1
+              else (history_stride+16)*local)
+    select_prefix=selected+4*records+8*ceil_div(records,256)
     # Omit the per-rank exchange slots, solve gather, alignment and CUB.
     publish_prefix=selected+(history_stride*local if shape.gpus>1 else 0)
     active=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union,

@@ -1,3 +1,8 @@
+## 2026-12-29 - Use the negotiated backpointer stride after exact selection
+
+- Write compact donor links only after the global prefix and tie decision. Preserve the rank, owner, move and local parent through both ordinal and locality placements. Wide history exports and diagnostic modes keep the complete record. BEAM_COMPACT_FINAL_SELECTION=0 selects wide donor storage with the same direct wire.
+- Size the single-rank history arena by the same link layout. Accept it in both admission decoders. Use a lower bound that permits compact storage when pruning layouts in Python. The native peak still includes live exchange and sort workspaces.
+
 ## 2026-12-29 - Use history to price changes of batch and machine
 
 - Separate the signed full-K timing comparison from the actual plan. Price fixed-graph replay counts against the observed prefixes, full layers and current plan availability. [Signed pairs and automatic decisions](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450034998). [Reopening the actual planner](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450419084).

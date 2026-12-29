@@ -109,7 +109,7 @@ void final_filter_load_balance_exact_cuda(
     std::uint32_t* keep_flags,
     std::uint32_t* block_counts,
     std::uint32_t* block_offsets,
-    CandidateMeta* final_candidate_buffer,
+    void* final_candidate_buffer,
     std::uint32_t* final_candidate_count,
     std::uint32_t* phase_base_count,
     std::uint32_t final_threshold,
@@ -120,6 +120,7 @@ void final_filter_load_balance_exact_cuda(
     std::uint32_t shard_count,
     std::uint32_t shard_capacity_candidates,
     std::uint32_t stream4_batch_candidates,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    HistoryBackpointerLayout donor_layout = {});
 
 } // namespace beam

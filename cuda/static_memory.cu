@@ -643,6 +643,8 @@ struct FinalLayoutShape {
     std::uint64_t final_slots = 0;
     std::uint64_t survivors = 0;
     std::uint64_t selected_capacity = 0;
+    std::size_t history_stride = sizeof(CandidateMeta);
+    std::size_t donor_stride = sizeof(CandidateMeta);
     std::uint64_t survivor_blocks = 0;
     std::uint32_t parent_chunk = 0;
     std::uint32_t parent_groups = 0;
@@ -657,6 +659,14 @@ FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const Deri
     shape.frontier = logical_rank_frontier(derived.global_beam_width_effective, config.world_size, 0);
     if (shape.frontier > std::numeric_limits<std::uint32_t>::max()) {
         throw std::invalid_argument("local frontier capacity exceeds uint32 final target index range");
+    }
+    if (config.compact_history_storage)
+        shape.history_stride = HistoryBackpointerLayout::select(
+            shape.frontier, config.world_size, MOVE_COUNT).entry_bytes();
+    if (config.compact_final_selection) {
+        if (!config.compact_history_storage || config.world_size == 1U)
+            throw std::invalid_argument("compact selection requires direct multi-rank history");
+        shape.donor_stride = shape.history_stride;
     }
     shape.requests = shape.frontier;
     const std::uint64_t requested_final_chunk =
@@ -691,9 +701,9 @@ FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const Deri
 template <typename CursorT>
 void take_final_common(CursorT& cursor, const RuntimeConfig& config, const FinalLayoutShape& shape) {
     if (config.world_size > 1U) {
-        cursor.template take<CandidateMeta>(shape.selected_capacity, alignof(CandidateMeta));
+        cursor.template take<std::byte>(shape.selected_capacity * shape.donor_stride, alignof(CandidateMeta));
     } else {
-        cursor.template take<CandidateMeta>(shape.frontier);
+        cursor.template take<std::byte>(shape.frontier * shape.history_stride, alignof(CandidateMeta));
         cursor.template take<FinalRequest>(shape.requests);
     }
     cursor.template take<std::uint32_t>(1);
@@ -776,10 +786,8 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     plan.derived = derived;
     const auto final_shape = make_final_layout_shape(config, derived);
     plan.frontier_states = final_shape.frontier;
-    if (config.compact_history_storage && config.world_size > 1U) {
-        plan.final_history_entry_bytes = HistoryBackpointerLayout::select(
-            plan.frontier_states, config.world_size, MOVE_COUNT).entry_bytes();
-    }
+    plan.final_history_entry_bytes = final_shape.history_stride;
+    plan.final_selected_entry_bytes = final_shape.donor_stride;
     plan.score_ring_count =
         static_cast<std::uint64_t>(config.ring_count) * derived.ring_slot_count * config.b_micro * MOVE_COUNT;
     plan.hash_ring_count = plan.score_ring_count;
@@ -1047,11 +1055,11 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
 
     Cursor final_common{reinterpret_cast<std::byte*>(memory.scratch_pool), 0};
     if (plan.config.world_size > 1U) {
-        memory.final.final_selected_buffer = final_common.take<CandidateMeta>(
-            plan.final_selected_candidate_capacity,
-            alignof(CandidateMeta));
+        memory.final.final_selected_buffer = final_common.take<std::byte>(
+            plan.final_selected_candidate_capacity * plan.final_selected_entry_bytes, alignof(CandidateMeta));
     } else {
-        memory.final.final_candidate_buffer = final_common.take<CandidateMeta>(plan.frontier_states);
+        memory.final.final_candidate_buffer = reinterpret_cast<CandidateMeta*>(
+            final_common.take<std::byte>(plan.final_history_buffer_bytes(), alignof(CandidateMeta)));
         memory.final.final_request_buffer = final_common.take<FinalRequest>(plan.frontier_states);
     }
     memory.final.final_candidate_count = final_common.take<std::uint32_t>(1);

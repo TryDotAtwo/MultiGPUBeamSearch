@@ -142,7 +142,7 @@ class NativePlanSession:
                 raise ValueError('native plan has the wrong communicator rank')
             if has_setup or 'final_history_entry_bytes' in plan:
                 width = plan.get('final_history_entry_bytes')
-                if (type(width) is not int or width not in ((32,) if len(rows) == 1 else (4, 8, 32))
+                if (type(width) is not int or width not in (4, 8, 32)
                         or (plans and plans[0].get('final_history_entry_bytes') != width)):
                     raise ValueError('invalid native history storage layout')
             if has_setup or 'gpu_headroom_bytes' in plan:
