@@ -1,4 +1,4 @@
-name: Complete installed scheduler admission within the original deployment window
+name: Direct SSH and verified incremental delivery within the original lease window
 on:
   push:
     branches: [codex/owner-terminal-history-20261228]
@@ -8,8 +8,9 @@ permissions:
   contents: read
 env:
   PROJECT_BUDGET_USD: '30'
-  PROJECT_COMMITTED_USD: '2.767'
-  BUDGET_USD: '1.998'
+  PROJECT_COMMITTED_USD: '2.787'
+  BUDGET_USD: '1.978'
+  PREVIOUS_DROPPED_RELAY: '18138495536'
   PREVIOUS_STUCK_PROVISION: '18136801381'
   ABSOLUTE_EXIT_UNIX: '1798545508'
   SESSION_REGIME: 'compatible-dual-release-revisions'
@@ -44,7 +45,7 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 jobs:
   acceptance:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'f955c2744a3fb00f4abd17295cbb2bbfb1dfca10'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '8973be0b6d6a855f47f9e131b67fa9b2613a4ba1'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -132,7 +133,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   watchdog:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'f955c2744a3fb00f4abd17295cbb2bbfb1dfca10'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '8973be0b6d6a855f47f9e131b67fa9b2613a4ba1'
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:

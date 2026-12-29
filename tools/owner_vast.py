@@ -77,7 +77,10 @@ def ssh_command(row, *, relay=False):
         return None
     if not str(port).isdigit() or not 0 < int(port) < 65536:
         return None
+    lifetime = max(1, int(os.environ["ABSOLUTE_EXIT_UNIX"]) - math.ceil(time.time()))
     return ["ssh", "-i", str(KEY), "-p", str(port), "-o", "BatchMode=yes",
+            "-o", "ControlMaster=auto", "-o", f"ControlPersist={lifetime}",
+            "-o", f"ControlPath={TEMP / 'beam-%C'}",
             "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
             "-o", f"UserKnownHostsFile={TEMP / 'vast-placement-known-hosts'}",
             "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10",
@@ -134,6 +137,8 @@ def market():
         reserve = 12 * download + upload + DISK_GB * storage * seconds / (30 * 86400)
         estimated = rate * (seconds + 120) / 3600 + reserve
         if rate <= ceiling and estimated <= budget:
+            if number(row.get("direct_port_count"), 1) < 1:
+                continue
             candidates.append({"offer_id": int(row["id"]), "machine": row["machine_id"], "gpu": name, "hourly_usd": rate,
                                "quoted_bound_usd": estimated, "noncompute_allowance_usd": reserve,
                                "transfer_down_per_gb": download, "transfer_up_per_gb": upload})
@@ -232,7 +237,7 @@ if not receipt["samples"]:
 """
 
 
-def stage_inputs(ssh, directory, deadline):
+def stage_inputs(ssh, directory, deadline, cuda_bytes):
     from concurrent.futures import ThreadPoolExecutor
     from tempfile import TemporaryFile
 
@@ -260,6 +265,12 @@ def stage_inputs(ssh, directory, deadline):
         if transfer.returncode != 255 or remaining() <= time.monotonic() - start_copy:
             raise RuntimeError(f"Source staging failed with status {transfer.returncode}")
         print("OWNER_RECONNECT before workload", flush=True)
+        # Resolve the actual route again on this same contract before retrying.
+        owner = owned()
+        if len(owner) != 1:
+            raise RuntimeError("no longer the sole worker of this job")
+        path, _ = connect(int(owner[0]["id"]), deadline, 0, attached=True)
+        ssh[:] = path
         ready = subprocess.run(ssh+[shlex.join(["test","-d",directory+"/source"])],timeout=remaining())
         if ready.returncode == 0:
             break
@@ -268,24 +279,16 @@ def stage_inputs(ssh, directory, deadline):
     ready = subprocess.run(ssh+[check], timeout=remaining())
     if ready.returncode:
         raise RuntimeError("Host cannot supply calibration telemetry")
-    size, lanes = CUDA_ZIP.stat().st_size, 24
+    size, lanes = cuda_bytes, 24
     # The original job allowed 660s CDN + 1200s single-stream relay. Last
     # failed CDN lanes delivered 48-106 MB in 240s. Keep the total allowance
     # and move the former 1200s window to the more productive parallel leg.
-    try:
-        signed = cuda_bundle_url()
-    except HTTPError as exc:
-        # GitHub can expire an artifact between the preflight and host
-        # readiness. Its verified bytes are already on this hosted runner.
-        if exc.code not in (404,410): raise
-        print("OWNER_RELAY verified archive after expiry", flush=True)
-        sizes = [(0,"expired")] * lanes
-    else:
-        first = min(1200, remaining())
-        remote = shlex.join(["python3", "-c", FETCH_CUDA, directory, str(size), str(lanes), str(first)])
-        got = subprocess.run(ssh + [remote], input=signed+"\n", text=True, capture_output=True,
-                             timeout=remaining(), check=True)
-        sizes = json.loads(got.stdout)
+    signed = cuda_bundle_url()
+    first = min(1200, remaining())
+    remote = shlex.join(["python3", "-c", FETCH_CUDA, directory, str(size), str(lanes), str(first)])
+    got = subprocess.run(ssh + [remote], input=signed+"\n", text=True, capture_output=True,
+                         timeout=remaining(), check=True)
+    sizes = json.loads(got.stdout)
     if len(sizes) != lanes:
         raise RuntimeError("Missing transfer lanes")
     pending = []
@@ -312,6 +315,9 @@ def stage_inputs(ssh, directory, deadline):
             subprocess.run(ssh+[cmd], stdin=tail, timeout=remaining(), check=True)
     # Limit concurrent relay jobs to the controller CPU allocation.
     if pending:
+        # GitHub-hosted relay is a fallback. Most guests can assemble
+        # the verified release directly without another full download.
+        fetch_artifact(cuda_bundle_url(), CUDA_ZIP, CUDA_HASH)
         with ThreadPoolExecutor(max_workers=min(len(pending), os.cpu_count() or 1)) as pool:
             list(pool.map(resume, pending))
     assemble = 'set -e; cd "$1"; for ((i=0;i<$2;i++)); do cat "part-$i"; done > cuda.zip; printf "%s  cuda.zip\\n" "$3" | sha256sum -c; rm -- part-*'
@@ -462,6 +468,7 @@ def connect(contract, deadline, reserve, attached=False):
                     raise RuntimeError("Instance-specific key registration not accepted")
                 attached = True
             direct = ssh_command(row)
+            print('OWNER_PATH', 'direct' if direct != ssh_command(row, relay=True) else 'relay', flush=True)
             for relay in (False, True):
                 ssh = ssh_command(row, relay=True) if relay else direct
                 if not ssh or (relay and ssh == direct):
@@ -547,8 +554,22 @@ def attributed(record):
         record.update(actual_cost_status="observed", observed_billed_usd=math.fsum(totals))
 
 
+def release_size():
+    artifact = int(os.environ["FRONTIER_CUDA_ARTIFACT_ID"])
+    req = Request(f"https://api.github.com/repos/{REPOSITORY}/actions/artifacts/{artifact}",
+                  headers={"Authorization":"Bearer " + os.environ["GH_TOKEN"]})
+    with urlopen(req, timeout=API_SECONDS) as response:
+        row = json.load(response)
+    if row.get("expired") or row.get("id") != artifact or row["size_in_bytes"] <= 0:
+        raise ValueError("missing CUDA release")
+    if row.get("digest") and row["digest"] != "sha256:" + CUDA_HASH:
+        raise ValueError("wrong CUDA release")
+    return int(row["size_in_bytes"])
+
+
 def run():
     budget, _, seconds = limits()
+    cuda_bytes = release_size()
     fetch_artifact(cuda_bundle_url("OWNER_SOURCE_ID"), SOURCE_ZIP, os.environ["OWNER_SOURCE_HASH"])
     print("OWNER_SOURCE_READY", flush=True)
     if os.environ.get("GITHUB_RUN_ATTEMPT") != "1" or owned():
@@ -606,7 +627,7 @@ def run():
             try:
                 reply = api("PUT", f"/asks/{offer['offer_id']}", {
                     "image": "vastai/base-image:stock-ubuntu24.04-py312", "disk": DISK_GB,
-                    "label": LABEL, "runtype": "ssh_proxy", "target_state": "running", "cancel_unavail": True})
+                    "label": LABEL, "runtype": "ssh_direct", "target_state": "running", "cancel_unavail": True})
             except HTTPError as error:
                 detail = error.read().decode("utf-8", "replace").lower()
                 marks = [s for s in ("offer", "reserved", "rented", "balance", "insufficient", "credit",
@@ -633,17 +654,14 @@ def run():
         record.update(actual_hourly_usd=rate, status="running")
         save(record)
         end = record["create_unix"] + seconds
-        # A guest stuck in loading has no consumer for this dependency.
-        fetch_artifact(cuda_bundle_url(), CUDA_ZIP, CUDA_HASH)
-        print("OWNER_ARTIFACTS_READY", flush=True)
-        copy = stage_inputs(ssh, directory, min(time.monotonic()+660+1200, started+seconds-160))
+        copy = stage_inputs(ssh, directory, min(time.monotonic()+660+1200, started+seconds-160), cuda_bytes)
         with (OUT / "remote.log").open("a", encoding="utf-8") as log:
             subprocess.run(ssh + [shlex.join(["bash", "-s", "--", directory, source])],
                            input=REMOTE, text=True, stdout=log, stderr=subprocess.STDOUT,
                            timeout=end-time.time()-EXIT_SECONDS, check=True)
         setup_seconds = time.monotonic()-started
         record.update(environment=CUDA_HASH, regime=os.environ["SESSION_REGIME"],
-            dependency_transfer_usd=CUDA_ZIP.stat().st_size / 1e9 * record["transfer_down_per_gb"],
+            dependency_transfer_usd=cuda_bytes / 1e9 * record["transfer_down_per_gb"],
             source_transfer_usd=SOURCE_ZIP.stat().st_size / 1e9 * record["transfer_down_per_gb"],
             session_deadline_unix=end, session_seconds=seconds, workspace_setup_seconds=setup_seconds,
             continuation=os.environ["SESSION_CONTINUE"]=="1")
