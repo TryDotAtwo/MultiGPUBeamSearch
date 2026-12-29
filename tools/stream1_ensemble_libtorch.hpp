@@ -38,22 +38,18 @@ struct NativeEnsemble {
     std::uint32_t state_len,output_dim,padded_output;
     std::string loaded_scorer;
     NativeEnsemble(const fs::path& directory,const torch::Device& target,
-                   std::uint32_t max_batch=256,std::uint32_t lanes=1,bool identify=false)
+                   std::uint32_t max_batch=256,std::uint32_t lanes=1,bool identify=false,
+                   std::optional<bool> common_cutlass=std::nullopt,const std::string* supplied=nullptr)
         :device(target),state_len(STATE_LEN),output_dim(MOVE_COUNT),padded_output(MOVE_COUNT) {
-        auto manifest=nlohmann::json::parse(read_text_exact(directory/"ensemble.json"));
+        auto manifest=nlohmann::json::parse(supplied ? *supplied : read_text_exact(directory/"ensemble.json"));
         scorer::Fields fields(identify);
         cudaDeviceProp properties{};
         if(cudaGetDeviceProperties(&properties,target.index())!=cudaSuccess)
             throw std::runtime_error("cannot inspect ensemble GPU");
-        use_cutlass=properties.major>=8;
-        if(const char* backend=std::getenv("BEAM_ENSEMBLE_BACKEND")) {
-            const std::string selected(backend);
-            if(selected=="libtorch") use_cutlass=false;
-            else if(selected=="cutlass") {
-                if(properties.major<8) throw std::runtime_error("ensemble CUTLASS requires SM80 or newer");
-                use_cutlass=true;
-            } else throw std::runtime_error("invalid ensemble inference backend");
-        }
+        const auto allowed=scorer::readouts(properties.major,std::getenv("BEAM_ENSEMBLE_BACKEND"));
+        const auto selected=common_cutlass ? (*common_cutlass ? scorer::cutlass_only : scorer::torch_only)
+                                           : scorer::either;
+        use_cutlass=scorer::use_cutlass(allowed & selected);
         if(manifest.at("schema_version")!=1||manifest.at("state_len")!=state_len||
            manifest.at("output_dim")!=output_dim||manifest.at("score_semantics")!="distance_q"||
            !manifest.at("models").is_array()||manifest.at("models").empty())

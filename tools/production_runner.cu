@@ -3720,9 +3720,11 @@ int run_production_runner(int argc, char** argv) {
     stream1_weights::HostWeightBytes host_weights;
     Stream1ModelConfig stream1_manifest_only{};
     bool ensemble_cube=false;
+    std::string ensemble_manifest, model_manifest;
+    std::optional<bool> common_cutlass;
     if(is_ensemble) {
-        std::ifstream in(blend_dir/"ensemble.json");
-        auto identity=nlohmann::json::parse(in);
+        ensemble_manifest=stream1_weights::read_text_exact(blend_dir/"ensemble.json");
+        auto identity=nlohmann::json::parse(ensemble_manifest);
         const auto family=identity.at("models").at(0).at("family").get<std::string>();
         ensemble_cube=family=="cube444_mlp"||family=="cube444_transformer";
         std::cout<<"stream1_scorer=native_ensemble_fp16\n"
@@ -3747,7 +3749,8 @@ int run_production_runner(int argc, char** argv) {
         stream1_manifest_only.head_dim=32; stream1_manifest_only.transformer_layers=4;
         stream1_manifest_only.ff_dim=1024; stream1_manifest_only.activation=STREAM1_ACTIVATION_RELU;
     } else if (use_libtorch_stream1_executor) {
-        stream1_manifest_only = stream1_weights::load_stream1_manifest(weight_dir);
+        model_manifest = stream1_weights::read_text_exact(weight_dir / "manifest.json");
+        stream1_manifest_only = stream1_weights::parse_stream1_manifest(model_manifest, weight_dir / "manifest.json");
     } else {
         host_weights = stream1_weights::load_stream1_weights(
             weight_dir, identify_scorer ? loaded_graph_hash : std::string{});
@@ -3904,7 +3907,7 @@ int run_production_runner(int argc, char** argv) {
             stream1_model.backend, stream1_model.output_dim, stream1_model.num_classes,
             stream1_model.hidden1, stream1_model.hidden2, stream1_model.normalization,
             stream1_model.dtype, resolved_stream1_executor, STATE_LEN, STATE_STORAGE_LEN, MOVE_COUNT,
-            score_mode, plan_only, component_only);
+            score_mode, plan_only, component_only, is_ensemble, !blend_dir.empty());
         for (const auto& row : votes.gather(request))
             if (row != request) throw std::runtime_error("cluster ranks disagree on the search request");
         const auto identity = native_capacity::problem<STATE_LEN>(
@@ -4056,9 +4059,11 @@ int run_production_runner(int argc, char** argv) {
         !env_present("BEAM_STREAM1_PACK_FOLDED_ROWS") &&
         env_path("BEAM_STREAM1_MODE", "model") != "uniform";
     FoldedResidency projection_caps{};
-    if (automatic_batch || cold_projection) {
+    std::uint64_t readouts = scorer::either;
+    if (automatic_batch || cold_projection || is_ensemble) {
         cudaDeviceProp info{};
         BEAM_CUDA_CHECK(cudaGetDeviceProperties(&info, device_local_rank));
+        if (is_ensemble) readouts = scorer::readouts(info.major, std::getenv("BEAM_ENSEMBLE_BACKEND"));
         cohort_thread_rows = static_cast<std::uint64_t>(info.multiProcessorCount) *
                              info.maxThreadsPerMultiProcessor;
         if (cold_projection)
@@ -4087,14 +4092,16 @@ int run_production_runner(int argc, char** argv) {
     if (cluster_search) {
         for (const auto& row : votes.gather(native_capacity::fields(
                  free_before, rank_mark_candidates, rank_sort.blocks_per_wave,
-                 rank_sort.concurrent_blocks, cohort_thread_rows))) {
+                 rank_sort.concurrent_blocks, cohort_thread_rows, readouts))) {
             planning_free = std::min(planning_free, static_cast<std::size_t>(row[0]));
             mark_candidates = std::max(mark_candidates, row[1]);
             sort_residency.blocks_per_wave = std::min(sort_residency.blocks_per_wave, row[2]);
             sort_residency.concurrent_blocks = std::max(sort_residency.concurrent_blocks, row[3]);
             cohort_thread_rows = std::max(cohort_thread_rows, row[4]);
+            readouts &= row[5];
         }
     }
+    if (is_ensemble) common_cutlass = scorer::use_cutlass(readouts);
     // This is the common entry to arithmetic planning, not a collective
     // inside run_plan. A failed startup allocation may leave only a subset
     // of workers in run_plan. Every proposal is made by the full cohort.
@@ -4567,6 +4574,9 @@ int run_production_runner(int argc, char** argv) {
         stream1_libtorch::RingSlotLauncherConfig launcher_config{};
         launcher_config.weight_dir = weight_dir;
         launcher_config.identify_scorer = identify_scorer && !startup_overhead;
+        launcher_config.common_cutlass = common_cutlass;
+        launcher_config.ensemble_manifest = ensemble_manifest;
+        if (blend_dir.empty()) launcher_config.model_manifest = model_manifest;
         launcher_config.blend_dir = blend_dir;
         launcher_config.numeric_error = stream1_scratch.transformer_numeric_error;
         launcher_config.device_index = static_cast<int>(device_local_rank);

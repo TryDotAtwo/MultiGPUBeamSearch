@@ -18,6 +18,23 @@ inline Mode mode(const char* value) {
     return std::strcmp(value, "uniform") == 0 ? Mode::uniform : Mode::invalid;
 }
 
+// Intersect only implementations that are supported and allowed by the
+// explicit request. Follow the existing ensemble ABI (all heads must
+// work, including aligned GemmAligned built for SM80). The unaligned
+// head alone is not a capability test for the complete model.
+enum Readout : std::uint64_t { torch_only = 1, cutlass_only = 2, either = torch_only | cutlass_only };
+inline std::uint64_t readouts(int major, const char* pin) {
+    const auto supported = major >= 8 ? either : torch_only;
+    if (!pin) return supported;
+    if (std::strcmp(pin, "libtorch") == 0) return torch_only;
+    if (std::strcmp(pin, "cutlass") == 0) return supported & cutlass_only;
+    return 0;
+}
+inline bool use_cutlass(std::uint64_t common) {
+    if (!common) throw std::runtime_error("no common allowed ensemble readout among ranks");
+    return (common & cutlass_only) != 0;
+}
+
 template<class Bytes>
 std::string digest(const Bytes& bytes) {
     picosha2::hash256_one_by_one hash;

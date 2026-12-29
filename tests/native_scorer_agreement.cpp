@@ -27,6 +27,15 @@ static bool agrees(const std::string& a, const std::string& b,
 
 int main(int argc, char** argv) {
     assert(argc == 3);
+    const auto modern = sc::readouts(8,nullptr);
+    const auto legacy = sc::readouts(7,nullptr);
+    assert(sc::use_cutlass(modern & sc::readouts(9,nullptr)));
+    assert(!sc::use_cutlass(modern & legacy));
+    assert(!sc::use_cutlass(modern & sc::readouts(8,"libtorch")));
+    bool no_common = false;
+    try { sc::use_cutlass(legacy & sc::readouts(8,"cutlass")); }
+    catch (const std::runtime_error&) { no_common = true; }
+    assert(no_common);
     const std::string graph(64, 'a');
     const std::filesystem::path a(argv[1]), b(argv[2]);
     const torch::Device cpu(torch::kCPU);

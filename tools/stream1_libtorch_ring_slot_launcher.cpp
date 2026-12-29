@@ -60,12 +60,15 @@ struct RingSlotLauncher::Impl {
     explicit Impl(RingSlotLauncherConfig cfg)
         : config(std::move(cfg)) {
         const auto device = torch::Device(torch::kCUDA, config.device_index);
-        const auto manifest = config.blend_dir.empty() ? read_text_exact(config.weight_dir / "manifest.json") : std::string{};
-        if (!config.blend_dir.empty() && fs::exists(config.blend_dir/"ensemble.json")) {
+        const auto manifest = config.model_manifest ? *config.model_manifest :
+            config.blend_dir.empty() ? read_text_exact(config.weight_dir / "manifest.json") : std::string{};
+        const auto* ensemble_text = config.ensemble_manifest ? &*config.ensemble_manifest : nullptr;
+        if (!config.blend_dir.empty() && (ensemble_text ? !ensemble_text->empty() : fs::exists(config.blend_dir/"ensemble.json"))) {
             if(!config.numeric_error) throw std::runtime_error("ensemble requires sticky numeric error flag");
             cudaDeviceProp properties{};
             BEAM_CUDA_CHECK(cudaGetDeviceProperties(&properties,config.device_index));
-            ensemble=std::make_unique<NativeEnsemble>(config.blend_dir,device,config.b_micro,config.inference_parallelism,config.identify_scorer);
+            ensemble=std::make_unique<NativeEnsemble>(config.blend_dir,device,config.b_micro,config.inference_parallelism,config.identify_scorer,
+                config.common_cutlass,ensemble_text);
             std::cout<<"ensemble_model_count="<<ensemble->heads.size()
                      <<" ensemble_schedule=serial execution_precision=fp16 accumulation_precision=fp32"<<std::endl;
         } else if (!config.blend_dir.empty()) {
