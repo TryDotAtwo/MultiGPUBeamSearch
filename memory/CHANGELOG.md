@@ -1,3 +1,7 @@
+## 2026-12-29 - Record the physical ordinal comparison and public sizing trace
+
+- [Six tasks on one reused pair](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52476472953) passed. Confirmed teardown and a single attributed bill of $0.084. [Measurements](../test_results/owner-ordinal-20261229/README.md) distinguish fixed width, max, recovery cost and independent solution replay. Conserved decoded ancestry and reported the unfavorable small-width memory delta.
+
 ## 2026-12-29 - Recognize dependent orbits and protect wide exchange admission
 
 - Carry an elementary projection of invariant position orbits with compatible recolorings through native auto-sizing and CayleyPy. No state, move identity or physical order changes. [Both consumers](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52480376570) retained independent colorings when the map failed.

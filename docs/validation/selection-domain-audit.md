@@ -1,5 +1,12 @@
 # Automatic beam width and the cost of choosing a schedule
 
+[The matched single-arena series](../../test_results/owner-ordinal-20261229/README.md)
+retained 215,000,638 ordered links in all three storage runs. Both
+ordinary max calls expanded 111,466,308 parents using one arena and
+the admitted concurrency. Allocation recovery took 24 startup observations.
+At the smaller paired K the pre-existing bank overlay made two arenas
+cheaper by 144 MiB per device.
+
 [Fixed-width storage and a subsequent public max](../../test_results/owner-frontier-20261229/README.md)
 reported a 638 MiB lower sampled peak per GPU at K = 37,481,794 with
 matching ordered history. A separate public call expanded 90,594,610

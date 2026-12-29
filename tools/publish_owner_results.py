@@ -85,6 +85,11 @@ def main():
     elif collection == "owner-solutions-20261229":
         required = {"worker_reuse", "rotation_replay", "solution_capture", "arena_checks", "solution_paths", "public_collection"}
         tables = {name: name for name in sorted(required)}
+    elif collection == "owner-ordinal-20261229":
+        required = {"worker_reuse", "worker_retention", "ordinal_decisions", "arena_checks",
+                    "rotation_replay", "ordinal_cycle", "auto_full_layers", "ordinal_sizing",
+                    "frontier_ancestry", "ordinal_storage", "ordinal_full_layers"}
+        tables = {name: name for name in sorted(required)}
     elif collection != FOLDER:
         raise ValueError("unknown public collection")
     for table in tables.values():
