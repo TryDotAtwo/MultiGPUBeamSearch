@@ -3,7 +3,6 @@
 Bounds are a finite experimental domain, not a global optimum certificate.
 Inference microbatch is immutable; outer transactions may contain several forwards.
 """
-from dataclasses import replace
 from .beam_geometry import geometry, round_up, ceil_div, owner_receive
 from .profile_heuristics import POLICY
 from .pipeline_profiles import preserves_forward_batches
@@ -135,7 +134,9 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
     # A compatible remote record can add a missing coupled geometry, never
     # change inference or bypass the same feasibility checks and pricing.
     if shared and not fine:
-        candidate=dict(baseline,**shared)
+        # A depth transfer needs a live queue forecast and a complete step.
+        # The other fields remain useful evidence even from a newer runner.
+        candidate=dict(baseline,**{k:v for k,v in shared.items() if k!='BEAM_RING_COUNT'})
         if candidate['BEAM_ENSEMBLE_INFERENCE_MICRO']==str(frozen):
             pool.append(('registry',candidate))
     if fine:
@@ -159,7 +160,7 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
         if service:
             joint_stages.add(int(service['BEAM_STREAM3_RING_SLOTS']))
         joint_stages=sorted(t for t in joint_stages if min_slots<=t<=max_slots)
-        pool.extend(coupled_profiles(replace(shape,native_b_micro=outer//row_factor),
+        pool.extend(coupled_profiles(shape.for_profile(outer//row_factor,baseline),
                                      baseline,context,shard_values,joint_stages,ring_limit))
         # Cover the scale of legal flushes in aligned powers of two plus
         # the last partial wave, one batch per SM and the L2 metadata fit.
@@ -199,7 +200,7 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
             if remainder or not preserves_forward_batches(parents, frozen, local,
                     may_group=context.get("outer_may_group_forwards", True)):
                 raise ValueError("outer slot changes the frozen inference partition")
-            g=geometry(replace(shape,native_b_micro=parents),
+            g=geometry(shape.for_profile(parents,env),
                 int(env['BEAM_SHARD_COUNT']),int(env['BEAM_STREAM3_RING_SLOTS']),
                 int(env['BEAM_STREAM4_ACTIVE_SORT_SLOTS']),physical_ring_limit=ring_limit,
                 flush_floor=int(env['BEAM_STREAM4_BATCH_CANDIDATES']))

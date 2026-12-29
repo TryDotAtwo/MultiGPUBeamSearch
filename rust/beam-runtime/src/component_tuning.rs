@@ -111,7 +111,7 @@ pub fn checked_plans(config: &TuneConfig, raw: &[Value]) -> Result<Vec<Component
 pub fn normalized_environment(config: &TuneConfig, plans: &[Value]) -> Result<Environment> {
     let typed = checked_plans(config, plans)?;
     let p = &typed[0];
-    let environment = [
+    let mut environment: Environment = [
         ("BEAM_ENSEMBLE_INFERENCE_MICRO", config.micro),
         (
             "BEAM_B_MICRO",
@@ -127,6 +127,9 @@ pub fn normalized_environment(config: &TuneConfig, plans: &[Value]) -> Result<En
     ]
     .map(|(k, v)| (k.into(), v.to_string()))
     .into();
+    if let Some(depth) = crate::planning::ring_depth(plans)? {
+        environment.insert(beam_core::planning::RING_COUNT.into(), depth.to_string());
+    }
     profile_policy::validate_environment(&environment, config.micro)?;
     Ok(environment)
 }

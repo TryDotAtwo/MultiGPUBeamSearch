@@ -8,7 +8,8 @@ from pathlib import Path
 
 from .inference_domain import MAX_PROBE_BATCH
 from .autotune import valid_cached_profile
-from .pipeline_profiles import TUNABLE_KEYS, preserves_forward_batches, validate_rank_plans
+from .pipeline_profiles import (TUNABLE_KEYS, preserves_forward_batches, validate_rank_plans,
+                                validate_ring_depth)
 
 KEYS=TUNABLE_KEYS|{'BEAM_ENSEMBLE_INFERENCE_MICRO'}
 
@@ -93,6 +94,7 @@ def _valid_receipt_python(data,identity):
         chosen=[r for r in data['tested'] if r['name']==data['selection']]
         if len(chosen)!=1 or chosen[0]['environment']!=env:return False
         plans=chosen[0]['plans'];validate_rank_plans(plans)
+        validate_ring_depth(plans, env)
         if len(plans)!=world or not _matches_forward_batches(data, identity):return False
         if data['requested_beam_width']!=identity['signature']['requested_beam_width']:return False
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']!=data['requested_beam_effective']:return False
@@ -138,6 +140,7 @@ def read_profile(path,identity,admit):
         if not valid_receipt(data,identity):return None
         plans=admit(data['environment'])  # Fresh all-rank VRAM admission is mandatory.
         validate_rank_plans(plans)
+        validate_ring_depth(plans, data['environment'])
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']!=data['requested_beam_effective']:return None
         row_factor=identity.get('adaptive_context',{}).get('outer_rows_per_parent',1)
         if plans[0]['B_MICRO']*row_factor!=int(data['environment']['BEAM_B_MICRO']):return None

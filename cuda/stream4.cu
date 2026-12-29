@@ -150,7 +150,7 @@ __global__ void stream4_mark_threshold_counts_kernel(
     const std::uint32_t* threshold_active_index,
     std::uint32_t threshold_value,
     std::uint32_t capacity) {
-    __shared__ std::uint32_t flags[256];
+    __shared__ std::uint32_t flags[stream4_mark_threads];
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t i = blockIdx.x * blockDim.x + tid;
     const std::uint32_t input_count = *clean_count + *dirty_count;
@@ -643,7 +643,7 @@ void stream4_write_shard_histogram(
     void* cub_temp_storage,
     std::size_t cub_temp_storage_bytes,
     cudaStream_t stream) {
-    const std::uint32_t block_size = 256;
+    const std::uint32_t block_size = stream4_mark_threads;
     const std::uint32_t block_count = capacity / block_size + (capacity % block_size != 0U);
     const dim3 block(block_size);
     const dim3 grid(block_count);
@@ -704,6 +704,21 @@ void stream4_write_shard_histogram(
 }
 
 } // namespace
+
+Stream4Residency stream4_mark_residency() {
+    int device = 0, sms = 0, concurrent = 0, blocks = 0;
+    check_cub(cudaGetDevice(&device), "get Stream4 device");
+    check_cub(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device),
+              "get Stream4 SM count");
+    check_cub(cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentKernels, device),
+              "get concurrent kernel support");
+    check_cub(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                  &blocks, stream4_mark_threshold_counts_kernel, stream4_mark_threads, 0),
+              "get occupancy of compiled Stream4 threshold kernel");
+    if (blocks <= 0 || sms <= 0) throw std::runtime_error("no resident Stream4 mark blocks");
+    const auto wave = static_cast<std::uint64_t>(sms) * blocks;
+    return {wave, concurrent ? wave : 0ULL};
+}
 
 void stream4_pressure_counts_cuda(std::uint64_t* local, const std::uint64_t* global,
     std::uint32_t threshold, cudaStream_t stream) {
@@ -829,7 +844,7 @@ void stream4_shard_job_cuda(
     if (cub_temp_storage == nullptr || cub_temp_storage_bytes == 0) {
         throw std::invalid_argument("stream4 CUB fixed temp storage is required");
     }
-    const std::uint32_t block_size = 256;
+    const std::uint32_t block_size = stream4_mark_threads;
     const std::uint32_t block_count = capacity / block_size + (capacity % block_size != 0U);
     const dim3 block(block_size);
     const dim3 grid(block_count);
@@ -957,7 +972,7 @@ void stream4_shard_job_device_threshold_cuda(
     if (cub_temp_storage == nullptr || cub_temp_storage_bytes == 0) {
         throw std::invalid_argument("stream4 CUB fixed temp storage is required");
     }
-    const std::uint32_t block_size = 256;
+    const std::uint32_t block_size = stream4_mark_threads;
     const std::uint32_t block_count = capacity / block_size + (capacity % block_size != 0U);
     const dim3 block(block_size);
     const dim3 grid(block_count);

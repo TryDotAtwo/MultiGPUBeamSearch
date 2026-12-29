@@ -2,6 +2,9 @@
 use crate::{require_capacity, ContractError};
 use serde::{Deserialize, Serialize};
 
+/// Fixed geometry keys required by every worker. Ring depth is optional
+/// because older runners always derive it from the other dimensions.
+pub const RING_COUNT: &str = "BEAM_RING_COUNT";
 pub const TUNABLE_KEYS: [&str; 5] = [
     "BEAM_B_MICRO",
     "BEAM_STREAM3_RING_SLOTS",
@@ -9,6 +12,10 @@ pub const TUNABLE_KEYS: [&str; 5] = [
     "BEAM_STREAM4_BATCH_CANDIDATES",
     "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
 ];
+
+pub fn scheduling_key(key: &str) -> bool {
+    TUNABLE_KEYS.contains(&key) || key == RING_COUNT
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RankPlan {

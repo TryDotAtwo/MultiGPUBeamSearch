@@ -7,7 +7,7 @@ use crate::{
     inference_admission::{self, Candidate},
     inference_job, inference_recovery, maximum_beam,
     pipeline::{Config, PipelineProbe},
-    planning::{PlanningSession, HEADROOM},
+    planning::{PlanningSession, StartupMeasurement, HEADROOM},
     Error, Result,
 };
 use serde_json::{json, Value};
@@ -66,7 +66,7 @@ pub(crate) struct Owner<'a> {
     pub world: u32,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
-    startup: RefCell<BTreeMap<StartupProfile, u64>>,
+    startup: RefCell<BTreeMap<StartupProfile, StartupMeasurement>>,
 }
 impl<'a> Owner<'a> {
     pub fn new(request: &'a Request, cancel: Arc<AtomicBool>) -> Result<Self> {
@@ -133,8 +133,8 @@ impl<'a> Owner<'a> {
             .ok_or_else(|| Error::Message("input row count overflow".into()))?;
         env.insert("BEAM_B_MICRO".into(), outer.to_string());
         // This same environment reaches re-admission, downstream and the worker.
-        if let Some(bytes) = self.startup.borrow().get(&startup_profile(&env)) {
-            env.entry(HEADROOM.into()).or_insert_with(|| bytes.to_string());
+        if let Some(prior) = self.startup.borrow().get(&startup_profile(&env)) {
+            env.insert(HEADROOM.into(), prior.headroom_bytes.to_string());
         }
         Ok(env)
     }
@@ -168,7 +168,7 @@ impl<'a> Owner<'a> {
             "1".into(),
             "1024".into(),
         ];
-        let planner = PlanningSession::launch_cancellable(
+        let mut planner = PlanningSession::launch_cancellable(
             &command,
             env,
             self.world,
@@ -177,6 +177,9 @@ impl<'a> Owner<'a> {
             timeout,
             self.cancel.clone(),
         )?;
+        if let Some(prior) = self.startup.borrow().get(&startup_profile(env)) {
+            planner.resume_startup(prior)?;
+        }
         artifacts::atomic_json(
             &directory.join("workers.json"),
             &json!({"pids":planner.pids()}),
@@ -194,7 +197,7 @@ impl<'a> Owner<'a> {
         if let Some(measurement) = &planner.startup {
             self.startup
                 .borrow_mut()
-                .insert(startup_profile(environment), measurement.headroom_bytes);
+                .insert(startup_profile(environment), measurement.clone());
             data["startup"] = json!(measurement);
         }
         artifacts::atomic_json(&directory.join("closed.json"), &data)
@@ -225,9 +228,20 @@ impl<'a> Owner<'a> {
                         candidate.parent_batch.to_string(),
                     ),
                 ]);
-                // First physical setup is shared by fixed and automatic
-                // widths. A compatible discovery reserve suppresses a repeat.
-                let result = planner.admit_for_search(beam, &overrides);
+                // A previous discovery pays for exactly the layout it loaded.
+                // Another K or new arithmetic choice must stand on its own.
+                let result = planner
+                    .admit_selected(beam, &overrides)
+                    .and_then(|plans| {
+                        if planner.startup.is_some()
+                            && self.request.beam_width == beam_core::capacity::BeamWidth::Maximum
+                            && !maximum_beam::parallel_plan(&plans)?
+                        {
+                            Err(Error::CapacityRejected("reduced parallelism at setup".into()))
+                        } else {
+                            Ok(plans)
+                        }
+                    });
                 let cleanup = self.close(&mut planner, &path, &env);
                 artifacts::atomic_json(
                     &path.join("admission.json"),
@@ -294,13 +308,9 @@ impl<'a> Owner<'a> {
         let budget = self.remaining()?;
         let deadline = self.deadline;
         let mut planner = self.planner(&env, &directory, budget)?;
-        let result = maximum_beam::discover(&config, working, deadline, |width, profile| {
-            self.remaining()?;
-            planner.admit_for_search(width, profile)
-        });
-        let cleanup = self.close(&mut planner, &directory, &env);
+        let result = maximum_beam::discover_confirmed(&config, working, deadline, &mut planner);
+        self.close(&mut planner, &directory, &env)?;
         let mut data = json!(result?);
-        cleanup?;
         data["ceiling"] = json!(ceiling);
         artifacts::atomic_json(&directory.join("maximum-beam.json"), &data)?;
         Ok(data)
@@ -318,6 +328,7 @@ impl<'a> Owner<'a> {
             .calibration_pipeline_seconds
             .min(self.remaining()?.as_secs_f64());
         let execution = &self.request.execution;
+        let mut observations = self.startup.borrow_mut();
         downstream_job::after_admission(
             &downstream_job::Request {
                 options,
@@ -337,6 +348,10 @@ impl<'a> Owner<'a> {
                 fixtures: execution.fixtures.clone(),
             },
             self.cancel.clone(),
+            downstream_job::Admission {
+                startup: observations.get_mut(&startup_profile(env)),
+                preserve_parallel: self.request.beam_width == beam_core::capacity::BeamWidth::Maximum,
+            },
         )
     }
     pub fn reference(

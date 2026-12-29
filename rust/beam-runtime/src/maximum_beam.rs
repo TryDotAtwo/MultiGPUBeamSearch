@@ -27,10 +27,22 @@ pub struct Discovery {
     pub flush_policy: String,
 }
 pub(crate) fn parallel_plan(plans: &[Value]) -> Result<bool> {
+    parallel_against(plans, plans)
+}
+
+pub(crate) fn parallel_against(plans: &[Value], ordinary: &[Value]) -> Result<bool> {
+    if plans.len() != ordinary.len() || plans.is_empty() {
+        return Err(Error::Message("missing scheduler rank cohort".into()));
+    }
     let mut matches = true;
-    for row in plans {
+    for (row, control) in plans.iter().zip(ordinary) {
         let field = |key: &str| {
-            row[key]
+            let source = if key.starts_with("preferred_") || key == "resident_staging_slots" {
+                control
+            } else {
+                row
+            };
+            source[key]
                 .as_u64()
                 .filter(|v| *v > 0)
                 .ok_or_else(|| Error::Message(format!("missing native scheduler field {key}")))
@@ -47,6 +59,77 @@ pub(crate) fn parallel_plan(plans: &[Value]) -> Result<bool> {
     Ok(matches)
 }
 
+fn environment(config: &Config) -> Environment {
+    let mut env = Environment::from([("BEAM_B_MICRO".into(), config.outer.to_string())]);
+    if config.minimum_flush > 0 {
+        env.insert(
+            "BEAM_STREAM4_BATCH_CANDIDATES".into(),
+            config.minimum_flush.to_string(),
+        );
+    }
+    env
+}
+
+/// Observe only the selected geometry on the ordinary path. A real OOM
+/// without a new byte estimate gives an upper bracket but no prediction of
+/// the shortfall. Bisect that bracket physically instead of retrying K-1,
+/// K-2, ... . With a higher charge, cheap arithmetic can predict a new K.
+pub(crate) fn discover_confirmed(
+    config: &Config,
+    working: bool,
+    deadline: Instant,
+    planner: &mut crate::planning::PlanningSession,
+) -> Result<Discovery> {
+    let started = Instant::now();
+    let mut limits = config.clone();
+    let env = environment(config);
+    let mut rejections = Vec::new();
+    let mut probes = 0;
+    let mut physical = false;
+    loop {
+        let mut result = discover(&limits, working, deadline, |width, profile| {
+            let plans = planner.admit_for_search(width, profile)?;
+            if physical && parallel_plan(&plans)? {
+                planner.confirm(width, profile, plans)
+            } else {
+                Ok(plans)
+            }
+        })?;
+        let capacity = &mut result.capacity;
+        let width = capacity.effective_beam;
+        probes += capacity.probes;
+        rejections.append(&mut result.rejected);
+        let previous = planner.startup.as_ref().map(|m| m.headroom_bytes);
+        let plans = std::mem::take(&mut capacity.plans);
+        let reason = match planner.confirm(width, &env, plans) {
+            Ok(plans) if parallel_plan(&plans)? => {
+                capacity.plans = plans;
+                capacity.probes = probes;
+                if capacity.upper_rejected_beam.is_none()
+                    && limits.upper_bound < config.upper_bound
+                {
+                    capacity.upper_rejected_beam = limits.upper_bound.checked_add(1);
+                }
+                result.global_optimum_proven = width == config.upper_bound;
+                result.rejected = rejections;
+                result.wall_seconds = started.elapsed().as_secs_f64();
+                return Ok(result);
+            }
+            Ok(_) => "setup_reduced_parallelism",
+            Err(Error::CapacityRejected(_)) => "setup_capacity",
+            Err(error) => return Err(error),
+        };
+        rejections.push(json!({"beam":width,"reason":reason}));
+        if width == 1 {
+            return Err(Error::CapacityRejected(
+                "no width passed setup with ordinary parallelism".into(),
+            ));
+        }
+        limits.upper_bound = width - 1;
+        physical = previous == planner.startup.as_ref().map(|m| m.headroom_bytes);
+    }
+}
+
 /// Bisection proposes widths. A different automatic layout can win at any
 /// K, so closing a local bracket is not proof of a global memory maximum.
 pub fn discover(
@@ -59,13 +142,7 @@ pub fn discover(
         return Err(Error::Message("invalid frontier search geometry".into()));
     }
     let started = Instant::now();
-    let mut env = Environment::from([("BEAM_B_MICRO".into(), config.outer.to_string())]);
-    if config.minimum_flush > 0 {
-        env.insert(
-            "BEAM_STREAM4_BATCH_CANDIDATES".into(),
-            config.minimum_flush.to_string(),
-        );
-    }
+    let env = environment(config);
     let mut low = 0u128;
     let mut high = config.upper_bound as u128 + 1;
     let mut probes = 0;

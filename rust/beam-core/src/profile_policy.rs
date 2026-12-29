@@ -1,7 +1,7 @@
 //! Bounded scheduling proposals. Only the native planner can admit memory.
 use crate::{
     components::ServiceEnvelope,
-    planning::{preserves_forward_batches, TUNABLE_KEYS},
+    planning::{preserves_forward_batches, scheduling_key, RING_COUNT, TUNABLE_KEYS},
     ContractError,
 };
 use serde::{Deserialize, Serialize};
@@ -37,14 +37,14 @@ fn invalid() -> ContractError {
     ContractError::Invalid("downstream scheduling proposal")
 }
 pub fn validate_environment(env: &Environment, micro: u64) -> Result<(), ContractError> {
-    if env.len() != 6
+    if TUNABLE_KEYS.iter().any(|key| !env.contains_key(*key))
         || !(1..=crate::inference::MAX_PROBE_BATCH).contains(&micro)
         || env.get("BEAM_ENSEMBLE_INFERENCE_MICRO") != Some(&micro.to_string())
     {
         return Err(invalid());
     }
     for (key, value) in env {
-        if (!TUNABLE_KEYS.contains(&key.as_str()) && key != "BEAM_ENSEMBLE_INFERENCE_MICRO")
+        if (!scheduling_key(key) && key != "BEAM_ENSEMBLE_INFERENCE_MICRO")
             || value.is_empty()
             || !value.bytes().all(|c| c.is_ascii_digit())
             || !value
@@ -170,6 +170,22 @@ pub fn proposals(
         outer_seeds.insert(quantum);
         if let Some(group) = outer.checked_mul(staging) {
             outer_seeds.insert(group);
+        }
+    }
+    if baseline.contains_key(RING_COUNT) {
+        // A ring holds one transaction. One is being filled while older
+        // transactions wait for Stream3 and transport to release them.
+        // Only an explicitly priced study measures these proposals.
+        let rings = value(RING_COUNT)?;
+        let mut depths = BTreeSet::from([rings.saturating_sub(1), rings + 1]);
+        if !fine {
+            let release = service.stream3_seconds + service.transport_seconds;
+            let pending = (release / service.inference_seconds).ceil() as u64;
+            depths.extend([1, pending.saturating_add(1)]);
+        }
+        let useful = jobs.div_ceil(staging).min(u32::MAX as u64 / staging);
+        for depth in depths.into_iter().filter(|r| *r > 0 && *r <= useful) {
+            add(format!("rings-{depth}"), vec![(RING_COUNT, depth)]);
         }
     }
     for s in shard_seeds.into_iter().filter(|s| *s <= max_shards) {

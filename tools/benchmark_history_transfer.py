@@ -159,8 +159,14 @@ def run_boundary(exp, prepared, contract, invocation, report, path):
             or any(p["gpu_headroom_bytes"] != headroom for p in result["plans"])):
         raise ValueError("Startup charge was not propagated to every sizing worker")
     env["BEAM_GPU_HEADROOM_BYTES"] = str(headroom)
+    # Publish exactly the selected geometry as in admitted_control. The
+    # worker receives the original row budget even for scalar scorers.
+    plan = result["plans"][0]
+    result["profile"] = {"BEAM_" + k: str(plan[k]) for k in (
+        "SHARD_COUNT", "STREAM3_RING_SLOTS", "STREAM4_ACTIVE_SORT_SLOTS",
+        "STREAM4_BATCH_CANDIDATES", "RING_COUNT")}
     data = report["boundary"] = {k: result[k] for k in (
-        "effective_beam", "probes", "search_complete", "wall_seconds", "plans",
+        "effective_beam", "probes", "search_complete", "wall_seconds", "plans", "profile",
         "startup", "upper_rejected_beam", "global_optimum_proven")}
     write_json(path, report)
     print("HISTORY_BOUNDARY", result["effective_beam"], setup["measured_by_rank"], flush=True)

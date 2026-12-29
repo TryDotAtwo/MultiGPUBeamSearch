@@ -1,4 +1,4 @@
-name: Reconcile the released 52409136692 contract without renting
+name: Compare wire history and exercise the selected full-width layout
 on:
   push:
     branches: [codex/owner-terminal-history-20261228]
@@ -6,27 +6,89 @@ on:
 permissions:
   actions: read
   contents: read
+env:
+  BUDGET_USD: '2'
+  MAX_HOURLY_USD: '0.30'
+  LEASE_MINUTES: '95'
+  BENCH: cube
+  WIDTH_GRAPH: cube
+  DEPTH: '9'
+  SEARCH_TIMEOUT_SECONDS: '2200'
+  FRONTIER_CUDA_ARTIFACT_ID: '18096308917'
+  PREVIOUS_ACCESS: '17929663911'
+  PREVIOUS_UNAVAILABLE: '17930967327'
+  PREVIOUS_DIRECT: '17930389871'
+  PREVIOUS_CALIBRATION: '17930125049'
+  PREVIOUS_DROP: '17934248292'
+  PREVIOUS_HEAT: '17931979110'
+  PREVIOUS_REFUSED: '17985964425'
+  READY_LARGE_ID: '17980779400'
+  READY_EAGER_ID: '17983228431'
+  READY_ENVELOPE_ID: '17988425754'
+  SOURCE_SHA: ${{ github.sha }}
 jobs:
-  reconcile:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '34c0e31fcdcd714cf70a1310a40acb629d7cc98b'
+  acceptance:
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '466408693013c103fbd4295909f585eb1e75738c'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 105
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Read the existing receipt and attributed account charges
+      - name: Check supplied benchmark and controller
+        run: python3 -m py_compile tools/benchmark_working_width.py tools/benchmark_history_transfer.py tools/benchmark_reference.py tools/owner_vast.py
+      - name: Package only tracked build sources
+        run: |
+          git archive --format=tar.gz HEAD CMakeLists.txt cmake third_party src cuda tests tools integrations native rust Cargo.toml Cargo.lock > "$RUNNER_TEMP/source.tar.gz"
+          tar tzf "$RUNNER_TEMP/source.tar.gz" third_party/nlohmann/json.hpp
+          ls -lh "$RUNNER_TEMP/source.tar.gz"
+      - uses: actions/upload-artifact@v4
+        id: src
+        with:
+          name: owner-sources
+          path: ${{ runner.temp }}/source.tar.gz
+          retention-days: 1
+          compression-level: 0
+      - name: Observe the ordinary planner through the deployed search
+        env:
+          OWNER_SOURCE_ID: ${{ steps.src.outputs.artifact-id }}
+          OWNER_SOURCE_HASH: ${{ steps.src.outputs.artifact-digest }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u tools/owner_vast.py
+      - name: Verify release
+        if: always()
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 tools/owner_vast.py --cleanup
+      - name: Trial summary
+        if: always()
+        working-directory: ${{ runner.temp }}/owner
+        run: |
+          python3 -c 'import json; d=json.load(open("lease.json")); print("LEASE_STATUS",d.get("cleanup"),d.get("actual_cost_status"),d.get("observed_billed_usd"))' || true
+          mark="$(openssl rand -hex 20)"
+          echo "::stop-commands::$mark"
+          tail -100 remote.log || true
+          if [ -s report.json ] && [ "$BENCH" != partition ]; then head -c 55000 report.json; fi
+          echo
+          echo "::$mark::"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: owner-history-transfer
+          path: ${{ runner.temp }}/owner
+          retention-days: 30
+          if-no-files-found: error
+  watchdog:
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '466408693013c103fbd4295909f585eb1e75738c'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Independently enforce the lease timeout
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
           GH_TOKEN: ${{ github.token }}
-          PRIOR_ID: '18097971278'
-        run: |
-          python3 - <<'PY'
-          from tools import owner_vast as client
-          lease = client.delivery_lease('PRIOR_ID')
-          assert lease["label"] == 'mgb-owner-52409136692'
-          assert lease["source_sha"] == '34c0e31fcdcd714cf70a1310a40acb629d7cc98b'
-          assert lease["cleanup"] == 'verified_absent'
-          client.attributed(lease)
-          print('PREVIOUS_RECEIPT', lease['cleanup'], lease.get('actual_cost_status'), lease.get('observed_billed_usd'))
-          PY
+        run: python3 -u tools/owner_vast.py --watch
