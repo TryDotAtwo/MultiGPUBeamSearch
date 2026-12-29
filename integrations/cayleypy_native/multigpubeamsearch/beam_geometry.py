@@ -6,7 +6,7 @@ alignment and driver reserves must still be supplied by the native planner.
 native_b_micro is the native outer parent count, NOT the model inference
 microbatch or scalar MLP's BEAM_B_MICRO environment child-row budget.
 """
-from dataclasses import asdict,dataclass
+from dataclasses import asdict,dataclass,replace
 import math
 
 def ceil_div(a,b):
@@ -30,22 +30,36 @@ class Shape:
     trigger_candidates:int | None=None
     single_frontier:bool=False
     spill_capacity:int=0
+    ring_depth_tuning:bool=True
+    requested_rings:int | None=None
 
     def __post_init__(self):
         for name,value in asdict(self).items():
-            if name in ('stream3_owner_tiled','stream5_shared_slot','single_frontier'):
+            if name in ('stream3_owner_tiled','stream5_shared_slot','single_frontier','ring_depth_tuning'):
                 if type(value) is not bool:raise ValueError(name+' must be boolean')
                 continue
             if name=='spill_capacity' and type(value) is int and value==0:continue
-            if name in ('receive_ppm','trigger_candidates') and value is None:continue
+            if name in ('receive_ppm','trigger_candidates','requested_rings') and value is None:continue
             if type(value) is not int or value<=0:raise ValueError(name+' must be a positive integer')
         if self.requested_beam>=2**64 or self.gpus>=2**31:raise ValueError('native integer range exceeded')
 
+    def for_profile(self, parents, env):
+        requested = self.requested_rings
+        if 'BEAM_RING_COUNT' in env:
+            value = int(env['BEAM_RING_COUNT'])
+            if not self.ring_depth_tuning or requested not in (None, value):
+                raise ValueError("physical ring depth unavailable or pinned")
+            requested = value
+        return replace(self, native_b_micro=parents, requested_rings=requested)
+
     @classmethod
-    def from_environment(cls,beam,world,parents,moves,storage,*,alignment,environment):
+    def from_environment(cls,beam,world,parents,moves,storage,*,alignment,environment,
+                         ring_depth_tuning=True):
         receive=environment.get('BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM')
         trigger=environment.get('BEAM_STREAM4_TRIGGER_CANDIDATES')
+        rings=environment.get('BEAM_RING_COUNT') if ring_depth_tuning else None
         return cls(beam,world,parents,moves,storage,alignment=alignment,
+            ring_depth_tuning=ring_depth_tuning, requested_rings=None if rings is None else int(rings),
             capacity_ppm=int(environment.get('BEAM_SHARD_CAPACITY_SCALE_PPM','1000000')),
             receive_ppm=None if receive is None else int(receive),
             spill_capacity=int(environment.get('BEAM_GLOBAL_SPILL_CAPACITY','0')),
@@ -62,8 +76,9 @@ def owner_receive(shape, candidates):
 
 
 def ring_pool_limit(environment):
-    """Match the native pool for all inference backends when pruning geometries."""
-    value=environment.get('BEAM_RING_COUNT_LIMIT','16')
+    """Only the caller can impose a pool ceiling on the adaptive planner."""
+    if 'BEAM_RING_COUNT_LIMIT' not in environment:return None
+    value=environment['BEAM_RING_COUNT_LIMIT']
     try:limit=int(value)
     except (TypeError,ValueError):raise ValueError('invalid BEAM_RING_COUNT_LIMIT') from None
     if not 1<=limit<2**32:raise ValueError('invalid BEAM_RING_COUNT_LIMIT')
@@ -83,11 +98,21 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     q=staging_slots*shape.native_b_micro*shape.moves
     # The storage slab is aligned. Only real parents can consume rings.
     rounds=ceil_div(local,shape.native_b_micro*staging_slots)
-    rings=min(ceil_div(logical*staging_slots,q),rounds)
-    if physical_ring_limit is not None:
-        if type(physical_ring_limit) is not int or not 1<=physical_ring_limit<2**32:
-            raise ValueError('physical_ring_limit must be a positive uint32')
-        rings=min(rings,physical_ring_limit)
+    if physical_ring_limit is not None and (
+            type(physical_ring_limit) is not int or not 1<=physical_ring_limit<2**32):
+        raise ValueError('physical_ring_limit must be a positive uint32')
+    if shape.ring_depth_tuning:
+        # S1 produces one group while the sole S3 consumer retains another
+        # through S5. Extra rings absorb measured jitter, not extra lanes.
+        ceiling = physical_ring_limit or (2**32-1)
+        if shape.requested_rings is not None and shape.requested_rings > ceiling:
+            raise ValueError("BEAM_RING_COUNT exceeds the configured or ABI limit")
+        rings=min(shape.requested_rings or 2, rounds, ceiling)
+    else:
+        # Mirror the historical native ABI only when it owns ring placement.
+        rings=min(ceil_div(logical*staging_slots,q),rounds,physical_ring_limit or 16)
+    if rings*staging_slots>=2**32:
+        raise ValueError("physical ring slot index exceeds uint32")
     shared=shape.gpus>1 and shape.stream5_shared_slot
     tiled=shape.gpus>1 and shape.stream3_owner_tiled
     recv,credit=owner_receive(shape,q)

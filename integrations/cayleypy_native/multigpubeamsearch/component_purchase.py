@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import replace
 import math
 import time
 
@@ -12,6 +11,7 @@ from .calibration_stats import Measurement, estimate, select
 from .component_autotune import service_envelope
 from .pipeline_profiles import rank_frontier_counts
 from .pipeline_probe import trial_window
+from . import ring_depth
 from .profile_heuristics import job_counts
 
 
@@ -20,7 +20,7 @@ def _work(shape, env, row_factor, ring_limit):
         "B_MICRO", "STREAM3_RING_SLOTS", "SHARD_COUNT", "STREAM4_ACTIVE_SORT_SLOTS",
         "STREAM4_BATCH_CANDIDATES", "ENSEMBLE_INFERENCE_MICRO"))
     outer //= row_factor
-    bound = geometry(replace(shape, native_b_micro=outer), shards, slots, lanes,
+    bound = geometry(shape.for_profile(outer, env), shards, slots, lanes,
                      physical_ring_limit=ring_limit, flush_floor=flush)
     jobs = job_counts(bound["local_parents"], shape.moves, outer, micro, slots, shards, flush)
     sort = jobs["gross_sort_jobs"]
@@ -78,6 +78,7 @@ class ComponentPurchase:
         self.factor, self.ring_limit = row_factor, ring_limit
         self.counts = [0, 0, 0]
         self.charge = wall
+        self.queue = ring_depth.QueueEvidence()
         self.trace = dict(models=["job_count", "masked", "volume"],
                           baseline_component_seconds=wall, decisions=[], observations=[])
 
@@ -124,8 +125,6 @@ class ComponentPurchase:
                     net_expected_seconds=gain-cost, conditional_net=credits)
 
     def acquire(self, proposals, center, samples, data, *, full):
-        if not proposals:
-            return
         if not self.selector.expected:
             self.trace["stop_reason"] = ("unknown_remaining_work" if self.selector.expected is None
                                         else "no_exposed_full_steps")
@@ -134,19 +133,60 @@ class ComponentPurchase:
         for name, env in proposals:
             predicted = predictions(self.shape, center, env, self.factor, self.ring_limit)
             pending[key(env)] = (name, env, predicted)
-        while pending:
+        # Only end-to-end trials can observe the effect of queued S1 groups.
+        # Compete for the same budget as component acquisitions, using evidence
+        # already paid for at this exact shape. Never replay identical timers.
+        rings = (ring_depth.proposals(self.shape, center, self.inference, self.ring_limit)
+                 if full else {})
+        if rings:
+            self.trace.setdefault("ring_candidates", []).extend(name for name, _, _ in rings.values())
+        admission = self.trace.get("admission_startup_seconds", self.charge)
+        while pending or rings:
             incumbent, _ = select(samples, baseline="baseline")
             remaining = max(0., self.deadline-time.monotonic())
             priced = [(self.price(name, predicted, incumbent, remaining, full=full), fingerprint)
                       for fingerprint, (name, _, predicted) in pending.items()]
+            priced.extend((self.queue.price(candidate, center, samples, incumbent, self.selector,
+                                            remaining, admission), fingerprint)
+                          for fingerprint, candidate in rings.items())
             bids = [(price, target) for price, target in priced if price is not None]
             # Execution settings break exact ties. A label is diagnostic only.
             best = min(bids, key=lambda item: (-item[0]["net_expected_seconds"], item[1]), default=None)
-            self.trace["decisions"].append(dict(considered=len(pending), posterior=self.weights,
+            self.trace["decisions"].append(dict(considered=len(pending)+len(rings), posterior=self.weights,
                 remaining_seconds=remaining, best=best[0] if best else None))
             if best is None or best[0]["net_expected_seconds"] <= 0:
                 self.trace["stop_reason"] = "time_budget" if not bids else "no_profitable_component"
                 return
+            if best[1] in rings:
+                if self.selector.pending_reference:
+                    if not self.selector.renew(samples, self.deadline):
+                        self.trace["stop_reason"] = "reference_refresh_failed"
+                        return
+                    continue  # Use the refreshed reference and the remaining budget.
+                candidate = rings.pop(best[1])
+                name, env, _ = candidate
+                started = time.monotonic()
+                try:
+                    with trial_window(self.probe, best[0]["trial_seconds"]+admission):
+                        plans = self.probe.admit(env)
+                        row = ring_depth.bind_trial(center, name, env, plans)
+                except (ValueError, MemoryError, TimeoutError) as error:
+                    data["tested"].append(dict(name=name, rejected=str(error)))
+                    self.trace["incomplete_full_grid"] = True
+                    continue
+                finally:
+                    admission = max(admission, time.monotonic()-started)
+                    self.trace["admission_startup_seconds"] = admission
+                price = self.queue.price(candidate, center, samples, incumbent, self.selector,
+                                         self.deadline-time.monotonic(), 0.)
+                if price is None or not self.selector.worthwhile(price):
+                    self.trace["incomplete_full_grid"] = True
+                    continue
+                data["tested"].append(row)
+                yield dict(row, trial_seconds=price["trial_seconds"])
+                if any(s.profile == name for s in samples):
+                    self.queue.observe(center, name, samples)
+                continue
             name, env, predicted = pending.pop(best[1])
             started = time.monotonic()
             try:

@@ -7,7 +7,7 @@ import time
 from .calibration_frontier import write_frontiers
 from .models import verify_prepared_model
 from .pipeline_probe import NativePipelineProbe, trial_window
-from .pipeline_profiles import rank_frontier_counts
+from .pipeline_profiles import rank_frontier_counts, supports_ring_depth
 from .full_step_only import tune_pipeline
 from .errors import NativeBackendError
 
@@ -101,6 +101,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         bindings={f'BEAM_{name}':str(plan[name]) for name in (
             'SHARD_COUNT','STREAM3_RING_SLOTS','STREAM4_ACTIVE_SORT_SLOTS',
             'STREAM4_BATCH_CANDIDATES') if name in plan}
+        if supports_ring_depth(initial_plans):
+            bindings['BEAM_RING_COUNT'] = environment.get('BEAM_RING_COUNT', str(plan['RING_COUNT']))
         data=dict(phase='admitted_control', requested_beam_width=beam_width,
             requested_beam_effective=plan['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
             environment=dict(baseline,**bindings), selection='baseline', tested=[], plans=initial_plans,
@@ -194,7 +196,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             BEAM_STREAM4_ACTIVE_SORT_SLOTS=str(initial['STREAM4_ACTIVE_SORT_SLOTS']),
             BEAM_STREAM4_BATCH_CANDIDATES=str(initial['STREAM4_BATCH_CANDIDATES']))
         shape=Shape.from_environment(beam_width,world,int(initial.get('B_MICRO',baseline['BEAM_B_MICRO'])),
-            contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment)
+            contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment,
+            ring_depth_tuning=supports_ring_depth(initial_plans))
         pending=[]
         search_trace=dict(context=adaptive_context,rounds=[],stop_reason=None)
         def candidate_factory(rows,plan,service):
@@ -299,13 +302,15 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     return cohort
                 _, cohort, wall = live_measure(row, row.get("trial_seconds"))
                 if selector:
-                    selector.observe(row, cohort, wall)
+                    selector.observe(row, cohort, wall, service_known='ring_source' not in row)
                 if row is base and control_cache:
                     control_cache.save(cohort, wall)
                 return cohort
             from itertools import chain
             acquired=purchase.acquire(pending,base,samples,data,full=True) if purchase else ()
             for row in chain([base],optional([r for r in eligible if r is not base]),acquired):
+                if 'ring_source' in row:
+                    search_trace['coarse_full_candidates'].append(row['name'])
                 if rank_frontier_counts(row['plans']) != rank_frontier_counts(final_plans):
                     raise NativeBackendError('full comparison changed exact frontier')
                 try:
