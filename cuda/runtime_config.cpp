@@ -800,7 +800,7 @@ RuntimeConfigBuild build_runtime_config_from_budget(
         world_size > UINT32_MAX / 1'000'000U ? UINT32_MAX : world_size * 1'000'000U;
     config.final_materialize_exchange_scale_ppm =
         env_u32("BEAM_FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM", default_final_exchange_scale_ppm);
-    config.solved_result_capacity = env_u32("BEAM_SOLVED_RESULT_CAPACITY", 1024);
+    config.solved_result_capacity = env_u32("BEAM_SOLVED_RESULT_CAPACITY", config.solved_result_capacity);
     config.solve_bucket_gather_scratch_bytes =
         env_u64("BEAM_SOLVE_BUCKET_GATHER_SCRATCH_BYTES", 0);
     // A cold layout is provisional until loaded. The session feeds back the

@@ -1,34 +1,48 @@
-name: Reprice actual retention and reuse only complete paired key evidence
+name: Compile exact paged solution recovery and checked memory layouts
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  session:
+  host:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Virtual clock and original worker controller
-        working-directory: tools
-        run: python -m unittest -v test_owner_session test_owner_admission
-  installed:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
+      - name: CUDA compiler and repository-pinned CUTLASS headers
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip install -q --no-deps ..
-          cp test_inference_{extension,live_purchase}.py "$RUNNER_TEMP/"
+          set -eu
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-key.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/cuda-key.deb"
+          sudo apt-get -qq update -o Acquire::Retries=3
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8
+          mkdir "$RUNNER_TEMP/cutlass"
+          curl -fsSL --retry 3 https://codeload.github.com/NVIDIA/cutlass/tar.gz/afa1772203677c5118fcd82537a9c8fefbcc7008 -o "$RUNNER_TEMP/cutlass.tar.gz"
+          echo "e62fb320c2b61e7e0c7a1163c9c5a58f6dd86025adf7df4d124933152482997f  $RUNNER_TEMP/cutlass.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/cutlass.tar.gz" -C "$RUNNER_TEMP/cutlass" --strip-components=1
+          nccl=$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]/ && !found {print $3; found=1}')
+          test -n "$nccl"
           cd "$RUNNER_TEMP"
-          python -I -c "from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)"
-          python -I -m pytest -q test_inference_{extension,live_purchase}.py
+          apt-get download "libnccl-dev=$nccl"
+          dpkg-deb -x libnccl-dev*.deb nccl
+      - name: Compile the changed CUDA translation units
+        run: |
+          set -eu
+          cuda=/usr/local/cuda-12.8
+          args=(-std=c++17 --expt-relaxed-constexpr -arch=sm_86 -Icuda -Isrc -Itools -I. -Ithird_party -Inative
+            -I"$RUNNER_TEMP/cutlass/include" -I"$RUNNER_TEMP/cutlass/tools/util/include"
+            -I"$RUNNER_TEMP/nccl/usr/include" -DBEAM_HAS_CUTLASS=1 -DBEAM_HAS_CUTLASS_FMHA=1
+            -I"$RUNNER_TEMP/cutlass/examples/41_fused_multi_head_attention"
+            -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128
+            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3 -DBEAM_BUILD_CUDA_ARCHES='"86"'
+            -DBEAM_ENABLE_DEPTH_LOGS=1 -DBEAM_ENABLE_DEBUG_LOGS=0 -DBEAM_HAS_LIBTORCH_STREAM1=1 -DBEAM_ENABLE_DEBUG=0)
+          python -m py_compile tools/benchmark_solution_pages.py tools/benchmark_deployment.py
+          git grep -nE 'solve bucket overflow|solved_result_capacity.*1024|SOLVED_RESULT_CAPACITY|SOLVE_GATHER_MAX_RECORDS|selection batch limit|solved_overflow' -- tests tools integrations rust | cut -c1-185
+          "$cuda/bin/nvcc" "${args[@]}" -c tools/production_runner.cu -o "$RUNNER_TEMP/runner.o" &
+          worker=$!
+          for file in cuda/stream2.cu cuda/runtime_config.cpp tests/static_memory_cuda_tests.cu; do
+            "$cuda/bin/nvcc" "${args[@]}" -c "$file" -o "$RUNNER_TEMP/$(basename "$file").o"
+          done
+          wait "$worker"

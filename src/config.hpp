@@ -107,7 +107,9 @@ struct RuntimeConfig {
     bool reuse_retired_survivors = true;
     std::uint64_t user_global_beam_width = 1'000'000;
     std::uint32_t global_threshold_update_period_shards = shard_count * shard_buffer_count;
-    std::uint32_t solved_result_capacity = 1024;
+    // Each invertible move has at most one preimage of the exact goal
+    // in a unique frontier. Larger goal sets use post-drain pages.
+    std::uint32_t solved_result_capacity = static_cast<std::uint32_t>(MOVE_COUNT);
     std::uint64_t solve_bucket_gather_scratch_bytes = 0;
     // Opt in only when the final consumer can take compact history.
     bool compact_history_storage = false;
