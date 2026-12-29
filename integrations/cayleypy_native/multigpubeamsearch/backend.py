@@ -918,6 +918,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     contract, model, runtime, options, devices, beam_width, recheck,
                     env, runner, calibration, retain_session=True, deadline=pipeline_deadline,
                     challenger=challenger, capacity=capacity if sized else None,
+                    previous_admission=calibration["inference_admission"],
                     preserve_parallel=maximum_requested)
                 plan_admission_seconds = time.monotonic() - readmit_started
                 admission_seconds += plan_admission_seconds

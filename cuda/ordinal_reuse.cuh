@@ -27,7 +27,8 @@ inline Traffic materialize(const StaticMemoryPlan& plan, StaticDeviceMemory& mem
     frontier_reuse_count_cuda(arena.final_candidate_buffer, history, target_count,
                                groups, header, nullptr, stream);
     // Materialization slots are contiguous and idle once history has arrived.
-    u32 limit = static_cast<u32>(std::min<std::uint64_t>(UINT32_MAX,
+    u32 limit = plan.config.direct_ordinal ? plan.ordinal_packet_capacity :
+        static_cast<u32>(std::min<std::uint64_t>(UINT32_MAX,
         plan.final_materialize_exchange_capacity * plan.final_materialize_slot_count));
     u32 snapshot = plan.frontier_parent_chunk;
     const u32 info[]{old_count, limit, snapshot};

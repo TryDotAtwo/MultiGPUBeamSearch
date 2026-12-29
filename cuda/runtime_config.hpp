@@ -64,7 +64,8 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint32_t cohort_shards = 0,
     bool direct_history = false,
     const native_capacity::PlanGather& gather = {},
-    const RuntimeConfigBuild* failed_startup = nullptr);
+    const RuntimeConfigBuild* failed_startup = nullptr,
+    bool ordinal_placement = false);
 
 RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t beam,

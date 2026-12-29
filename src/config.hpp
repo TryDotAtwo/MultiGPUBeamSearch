@@ -115,6 +115,10 @@ struct RuntimeConfig {
     bool compact_history_storage = false;
     // Multi-rank donor packing additionally requires a negotiated direct wire.
     bool compact_final_selection = false;
+    // Negotiated by the caller. All selected words already have the
+    // exact layout consumed by ordinal history on this rank.
+    bool direct_ordinal = false;
+    bool automatic_ordinal_packets = false;
 };
 
 // All ranks agree on L in the startup protocol. Every peer sends at

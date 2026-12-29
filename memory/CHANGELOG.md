@@ -1,3 +1,13 @@
+## 2026-12-29 - Reserve collective votes once and reuse response buffers for ordinal delivery
+
+- Allocate permanent rank vote storage before sizing the frontier. Use the recovered physical layout during readmission, including the warm inference path. A failed batch no longer removes untested larger batches without a monotonicity proof.
+- In single-arena direct ordinal mode, deposit the already selected links in global order, reuse the two response slabs for requests and size common packets from the live phase overlay. Keep staged, explicit-scale and birth paths available.
+- [Installed admission and Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52478222916) and [CUDA compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52478480571) passed. Runtime speed and hardware equivalence require physical evidence.
+
+## 2026-12-29 - Pin the negotiated native frontier implementation
+
+- [Archive and negotiated layout](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52476201678) verified the public release through setup_sources and built both modified CUDA translation units. Pin the installed acquisition path to 91f2bd3e so an unconfigured installation gets the same implementation.
+
 ## 2026-12-29 - Retire parents after the last read while preserving every logical ordinal
 
 - Let unpinned plans recover useful overlap or a failed allocation on one arena. Carry the resolved choice through native admission, Python, Rust, probes, cache and execution. Preserve explicit policies and the prior Python birth-placement opt-in.

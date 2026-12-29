@@ -1,4 +1,4 @@
-name: Verify the one-arena release and the negotiated snapshot layout
+name: Verify the bounded ordinal release
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -17,7 +17,7 @@ jobs:
           python-version: '3.11'
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: 91f2bd3e1e38241e3ef40702f444f3c73caf066e
+          REV: 49d5dfc2519ef5b507a0688c3f5b34af418947f5
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail
@@ -52,36 +52,3 @@ jobs:
           print("VERIFIED_PUBLIC_SOURCE",rev,src.sha256)
           PY
 
-  nvcc:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Prepare CUDA 12.8 compiler and NCCL headers
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl --retry 2 -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get -qq update
-          sudo apt-get -qq install --no-install-recommends -y cuda-nvcc-12-8 cuda-cccl-12-8 cuda-cudart-dev-12-8 cuda-nvtx-12-8
-          python -m pip install --no-deps -q nvidia-nccl-cu12==2.26.2
-      - name: Compile negotiated storage and dispatch with current release macros
-        run: |
-          set -euo pipefail
-          root=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-          export PATH="/usr/local/cuda-12.8/bin:$PATH"
-          nvcc --version
-          args=(-std=c++17 -Isrc -Icuda -Itools -Ithird_party -I. -Inative -I"$root/nvidia/nccl/include"
-                -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16
-                -DBEAM_ENABLE_DEBUG=0 -DBEAM_MOVE_COUNT=3 -DBEAM_HAS_LIBTORCH_STREAM1=0 -DBEAM_HAS_CUTLASS=0
-                --expt-relaxed-constexpr -arch=sm_86 -c)
-          for source in cuda/dispatcher.cu cuda/static_memory.cu; do
-            echo "Compile $source"
-            nvcc "${args[@]}" "$source" -o "$RUNNER_TEMP/$(basename "$source").o"
-          done

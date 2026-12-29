@@ -38,7 +38,7 @@ def read_ordinal(log, timing, single):
         raise ValueError("incomplete finalization or history timing")
     if bool(counters["prepass"]) != single:
         raise ValueError("did not exercise the expected parent retirement path")
-    return dict(single=single, **counters)
+    return dict(single=single, packet_capacity=int(fields.get("ordinal_packet_capacity", 0)), **counters)
 
 
 def check_ordinal(exp, prepared, report, path):
