@@ -1,55 +1,23 @@
-name: Locate live stage of the existing dual GPU run
+name: Check quotient at published and consumed depths
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  stage:
+  limits:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Read counters from the active worker and no job payloads
-        env:
-          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
-          BUDGET_USD: '2'
-          MAX_HOURLY_USD: '0.30'
-          LEASE_MINUTES: '95'
-          PYTHONPATH: tools
+      - run: |
+          g++ -O2 -std=c++17 -Wall -Wextra -Werror tests/native_layer_domain_test.cpp -o "$RUNNER_TEMP/layer"
+          "$RUNNER_TEMP/layer"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - working-directory: integrations/cayleypy_native/tests
         run: |
-          python - <<'PY'
-          import time,subprocess,shlex,owner_vast as v
-          v.LABEL="mgb-owner-52438556236"
-          rows=v.owned()
-          if not rows:
-              print("ACTIVE",0)
-              raise SystemExit
-          assert len(rows)==1
-          row,=rows
-          if row.get("actual_status")!="running":
-              print("STAGE loading")
-              raise SystemExit
-          subprocess.run(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(v.KEY)],check=True)
-          ssh,_=v.connect(int(row["id"]),time.monotonic()+70,0)
-          snippet="""import json,time,pathlib,subprocess
-          from pathlib import Path
-          base=Path('/root/mgb-owner-52438556236')
-          p=base/'test_results/owner/report.json'
-          d=json.loads(p.read_text()) if p.is_file() else {}
-          marks=['prepare_seconds','ordinary_calls','native_admission_calls','seed','boundary','error']
-          print('REPORT',[(k,k in d) for k in marks])
-          print('CALLS',len(d.get('ordinary_calls',[])),len(d.get('native_admission_calls',[])),d.get('status')=='passed')
-          for scope in ('native-admission','capacity-check','builds','owner'):
-              files=[p for p in base.rglob('*.log') if scope in p.parts]
-              print('SCOPE',scope,len(files),min((round(time.time()-p.stat().st_mtime) for p in files),default=-1))
-          lines=subprocess.check_output(['nvidia-smi','--query-gpu=utilization.gpu,memory.used','--format=csv,noheader,nounits'],text=True).splitlines()
-          print('UTIL',[list(map(int,row.split(','))) for row in lines])
-          """
-          p=subprocess.run(ssh+[shlex.join(["python3","-c",snippet])],timeout=40,capture_output=True,text=True)
-          for line in p.stdout.splitlines():
-              if line.startswith(("REPORT ","CALLS ","SCOPE ","UTIL ")) and len(line)<240: print(line)
-          print("STATUS",p.returncode)
-          PY
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          PYTHONPATH=.. python -m pytest -q test_permutation_frontier.py test_maximum_inference_seed.py

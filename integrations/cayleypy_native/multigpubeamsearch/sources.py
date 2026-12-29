@@ -31,8 +31,8 @@ class SourceArchive:
 # The explicit archive and the colocated build share native sources.
 # Verification of the public tarball is recorded in the selection audit.
 NATIVE_SOURCE = SourceArchive(
-    "native", "TryDotAtwo/MultiGPUBeamSearch", "f8a03ce30f18e3acb58825237ddc3dbd1cbe2415",
-    "2afbec66449496985f9efebb10f16699d88471c29856e3b7cb9a964de7c21c87", "MultiGPUBeamSearch-f8a03ce30f18e3acb58825237ddc3dbd1cbe2415",
+    "native", "TryDotAtwo/MultiGPUBeamSearch", "9bf66df39e09e590e329d60e3f24359b83935b7f",
+    "7157ea666fae93a47b99ed9db8c9ffd9fbff0a9aec6b54202e5fdfb6167ad84c", "MultiGPUBeamSearch-9bf66df39e09e590e329d60e3f24359b83935b7f",
 )
 CUTLASS_SOURCE = SourceArchive(
     "cutlass", "NVIDIA/cutlass", "afa1772203677c5118fcd82537a9c8fefbcc7008",

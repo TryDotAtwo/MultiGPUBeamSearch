@@ -1,3 +1,18 @@
+## 2026-12-29 - Complete a 79,337,512-parent layer and replay the native automatic control
+
+- [Observed one host](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52438556236) with two public calls and three scheduler launches. Thirty rotation solutions replayed for each launch. The separate large layer completed in 156.437 s with 8-byte history. Store measured rows separately from earlier refusals.
+- [Resolved public native sources](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52441094557) at 9bf66df with the real setup entry point. This newer pin includes CUDA co-visibility and RAM admission. Those changes were compiled separately from the physical run.
+
+## 2026-12-29 - Admit only applicable reference pairs and charge actual history slots
+
+- [Installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52440324636) passed 18 tests including incompatible warm pairs and a changed live reference. [Placement](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52439435505) passed interleaved group routing and CUDA compilation.
+- [Host admission](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52440614470) passed the history payload, shared and private memory limits, prefault and rank tests plus compilation of the ordinary runner. The old (local ranks + 2) GiB is replaced by the plan's actual slot demand and live limits. The prospective RAM growth estimate is separate from mandatory storage.
+
+## 2026-12-29 - Discover CUDA groups before placing selected survivors
+
+- Use mutual full UUID visibility and complete rank cohorts when all physical labels are absent. Preserve explicit physical placement, fallback on incomplete evidence and distinguish group crossings from physical movement.
+- Exercise the placement plan with interleaved uneven groups, reversed CUDA ordinals, masked peers, ambiguous identities and the full rank mask. This checks placement logic and does not establish multi-node runtime performance.
+
 ## 2026-12-29 - Distinguish arithmetic re-admission from unexplained allocation failure
 
 - [Earlier startup evidence](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327) contains 18 observations. Re-query the updated byte model after a terminal failure. When the new floor rejects the same width, use arithmetic for the remaining interior. Always confirm the deployed layout. Keep physical recovery for a byte estimate contradicted by the device.

@@ -92,6 +92,8 @@ struct DispatcherCollective {
     // rank runner and shared by the finalization control collectives.
     std::uint32_t* final_placement_control = nullptr;
     std::vector<std::uint32_t> final_node_ids{};
+    // Co-visibility suffices to guide placement, not to report physical traffic.
+    bool final_cuda_groups = false;
 };
 
 enum class DepthDispatchStopStage : std::uint8_t {

@@ -210,7 +210,11 @@ def _probe_inputs(base, contract, domain, beam_width, world, capacity_bootstrap,
         raise ValueError('incompatible inference request')
     for key in ('paired_batches', 'paired_counts'):
         signature.pop(key, None)
-    signature['inference_domain']=domain
+    signature['inference_domain']=dict(domain)
+    # The helper chooses its own projection while measuring. Check it
+    # against the caller's current control on each read, including caches
+    # written before this binding was carried through the proposal.
+    signature['inference_domain'].pop('paired_reference', None)
     max_batch=domain['probe_cap']
     signature['max_batch']=max_batch
     signature['capacity_bootstrap_only']=capacity_bootstrap
@@ -251,11 +255,11 @@ def cached_targets(options, batch):
         return set()
 
 
-def _cached(cache, signature, pair):
+def _cached(cache, signature, pair, *, reference=None):
     try:
         data = json.loads(cache.read_text())
         if (isinstance(data, dict) and valid_cached_profile(data, signature, signature['max_batch'])
-                and (pair is None or valid_comparison(data, pair))):
+                and (pair is None or valid_comparison(data, pair, reference=reference))):
             # A paired decision must be complete at both sizes. A partial
             # pressure-limited sweep cannot provide that evidence offline.
             if pair is not None and data.get('capacity_limited_search'):
@@ -270,7 +274,8 @@ def _cached(cache, signature, pair):
 def cached_comparison(base, contract, options, beam_width, devices, pair, domain):
     """Replay exact evidence without GPU setup or a new timing allowance."""
     signature, _ = _probe_inputs(base, contract, domain, beam_width, len(devices), False, pair)
-    return _cached(_profile_file(options, signature), signature, pair)
+    return _cached(_profile_file(options, signature), signature, pair,
+                   reference=domain.get('paired_reference'))
 
 
 def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,
@@ -302,6 +307,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     if domain is None:
         domain=probe_domain(contract,model,runtime,options,devices,bootstrap=capacity_bootstrap)
     signature, states = _probe_inputs(base, contract, domain, beam_width, len(devices), capacity_bootstrap, pair)
+    reference = domain.get('paired_reference') if pair is not None else None
     max_batch = signature['max_batch']
     parents = workspace_capacity = signature['probe_parents']
     if recovering:
@@ -315,11 +321,11 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         workspace_capacity = signature['probe_capacity'] = recovery_batch
     else:
         cache = _profile_file(options, signature)
-        hit = _cached(cache, signature, pair)
+        hit = _cached(cache, signature, pair, reference=reference)
         if hit is not None:
             return hit
     if pair is not None:
-        from .inference_extension import keys_agree
+        from .inference_extension import keys_agree, matches_reference
         counts = signature['paired_counts']
     capacity_limited=False
     directory=Path(run_dir)/'calibration';directory.mkdir(exist_ok=False)
@@ -555,14 +561,21 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                                  'capacity_readiness' if capacity_bootstrap else 'initial_control')
     data['probe_times'] = probe_times
     if pair is not None:
-        data['comparison_status'] = ('keys_equal' if keys_agree(
-            probe_dir, devices, pair, contract.move_count, len(states), counts, deadline=deadline) else 'different_or_missing_keys')
-        from .inference_purchase import measured_winner
-        selected, forecast = measured_winner(data, pair)
-        data['comparison_forecast'] = forecast
-        if 'by_batch' not in forecast:
-            data['comparison_status'] = forecast['kind']
-            return data
+        if not matches_reference(data, pair[0], reference):
+            # A fresh measurement with a different control has no bearing
+            # on this choice. Never publish it over a usable cache entry.
+            data['comparison_status'] = 'reference_projection_changed'
+            selected = pair[0]
+        else:
+            data['comparison_status'] = ('keys_equal' if keys_agree(
+                probe_dir, devices, pair, contract.move_count, len(states), counts, deadline=deadline)
+                else 'different_or_missing_keys')
+            from .inference_purchase import measured_winner
+            selected, forecast = measured_winner(data, pair)
+            data['comparison_forecast'] = forecast
+            if 'by_batch' not in forecast:
+                data['comparison_status'] = forecast['kind']
+                return data
         if selected != data['parent_batch']:
             data.update(parent_batch=selected, reserve_bytes=reserves[str(selected)],
                         estimate=estimate(str(selected), samples).__dict__)
@@ -575,12 +588,14 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     return publish(data)
 
 
-def valid_comparison(data, pair):
+def valid_comparison(data, pair, *, reference=None):
     if data.get('comparison_status') != 'keys_equal':
         return False
+    from .inference_extension import matches_reference
     from .inference_purchase import measured_winner
     try:
-        if data['signature']['paired_batches'] != list(pair):
+        if (len(pair) != 2 or data['signature']['paired_batches'] != list(pair)
+                or not matches_reference(data, pair[0], reference)):
             return False
         selected, forecast = measured_winner(data, pair)
         if 'by_batch' not in forecast or data['parent_batch'] != selected:

@@ -81,13 +81,29 @@ def keys_agree(directory, devices, batches, moves, period, counts, *, deadline=N
     return True
 
 
-def _same_reference(control, observation):
+def reference_profile(data, batch):
+    """The actual control projection, independent of timings and row order."""
+    from .errors import NativeBackendError
     from .inference_admission import bind_folded_input
-    world = control['signature']['world_size']
-    before, during = {}, {}
-    bind_folded_input(before, control, world)
-    bind_folded_input(during, dict(observation, parent_batch=control['parent_batch']), world)
-    return before == during
+    world = data['signature']['world_size']
+    rows = [row for row in data['records'] if row['batch'] == batch]
+    if len(rows) != world or {r['device'] for r in rows} != set(range(world)):
+        raise NativeBackendError('incomplete reference rank cohort')
+    env = {}
+    bind_folded_input(env, dict(data, parent_batch=batch), world)
+    return dict(folded=env.get('BEAM_STREAM1_FOLDED_PROFILE'),
+                executors=[r.get('executor') for r in sorted(rows, key=lambda r: r['device'])])
+
+
+def matches_reference(observation, batch, expected):
+    """A standalone diagnostic pair may have no pre-admitted reference."""
+    if expected is None:
+        return True
+    from .errors import NativeBackendError
+    try:
+        return reference_profile(observation, batch) == expected
+    except (NativeBackendError, KeyError, TypeError, ValueError):
+        return False
 
 
 def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_limit=None,
@@ -110,8 +126,11 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         if not pending:
             trace.append(dict(reason='no_remaining_work_change'))
             break
+        reference = reference_profile(current, b)
         def domain(target):
-            return dict(current['signature']['inference_domain'],
+            # Pass the active reference to both the lookup and the paid
+            # probe. A later hop in the chain may have a different mask.
+            return dict(current['signature']['inference_domain'], paired_reference=reference,
                         source='priced_launch_comparison', probe_cap=max(b, target))
         started = time.monotonic()
         if started >= deadline:
@@ -122,7 +141,7 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             known = known_targets(b) if known_targets is not None else pending
             for target in sorted(set(pending).intersection(known)):
                 row = cached((b, target), domain(target))
-                if row is not None and valid_comparison(row, (b, target)):
+                if row is not None and valid_comparison(row, (b, target), reference=reference):
                     hits.append((row, target))
         if hits:
             def retained_gain(hit):
@@ -157,7 +176,6 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
                 break
             finally:
                 decision['elapsed_seconds'] = time.monotonic()-issued
-                costs.append(decision['elapsed_seconds'])
         visited.add(target)
         decision['cache_hit'] = measured.get('cache_hit', False)
         if (measured.get('signature', {}).get('requested_beam_width') != width
@@ -165,13 +183,13 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             state = measured.get('comparison_status')
             decision['result'] = state if state and state != 'keys_equal' else 'unverified'
             break
-        try:
-            same = _same_reference(current, measured)
-        except NativeBackendError:
-            same = False
-        if not same:
+        if not matches_reference(measured, b, reference):
+            # A live owner could not reproduce this control. Stop buying
+            # against it without counting a loss for the proposed shape.
             decision['result'] = 'reference_projection_changed'
             break
+        if not hits and not decision['cache_hit']:
+            costs.append(decision['elapsed_seconds'])
         if measured['parent_batch'] == b:
             ref = comparison_forecast(measured, (b, target))['by_batch']
             outcomes.append(-int(ref[str(b)]['high_seconds'] < ref[str(target)]['low_seconds']))
