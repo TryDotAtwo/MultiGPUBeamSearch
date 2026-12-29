@@ -12,13 +12,17 @@ def cohort_size(rows):
     if not rows:
         raise ValueError("missing component timing cohort")
     mode = rows[0].get("component_sample_protocol")
-    if mode not in (None, RANGE_PROTOCOL):
+    if mode != RANGE_PROTOCOL and "component_sample_protocol" in rows[0]:
         raise ValueError("unknown component timing protocol")
     count = len(rows[0]["stream3_seconds"])
     if count < (RANGE_MINIMUM if mode else LEGACY_MINIMUM):
         raise ValueError("incomplete component timing cohort")
+    volumes = [x["items"] for x in rows[0]["transport"]]
     for row in rows:
-        if row.get("component_sample_protocol") != mode:
+        if [x["items"] for x in row["transport"]] != volumes:
+            raise ValueError("mixed component transport volumes")
+        if (row.get("component_sample_protocol") != mode
+                or ("component_sample_protocol" in row) != (mode is not None)):
             raise ValueError("mixed component timing protocol")
         readings = [row[k] for k in ("stream3_seconds", "stream4_group_seconds", "union_seconds")]
         for transfer in row["transport"]:

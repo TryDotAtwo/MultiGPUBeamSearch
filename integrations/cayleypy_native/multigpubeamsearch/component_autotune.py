@@ -9,7 +9,7 @@ def service_envelope(rows, plan, *, moves, inference_seconds, parent_batch):
     """Conservative scheduling proxy, NOT a measured complete depth.
 
     Sort cost is measured at actual C with actual concurrent lanes. Transport
-    interpolation is restricted to its two measured volumes. Gross candidates
+    uses the largest complete gross transaction in the receipt. Gross candidates
     assume no rejection; graph-specific acceptance and interference are unknown.
     """
     n=plan['frontier_state_capacity'];gross=n*moves

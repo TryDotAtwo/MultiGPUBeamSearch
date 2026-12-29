@@ -1,9 +1,11 @@
 //! Typed exact-capacity component receipts and a scheduling proxy, not wall time.
 use crate::{
+    calibration::{self, Estimate, Measurement},
     planning::{validate_rank_plans, RankPlan},
     ContractError,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 type Result<T> = std::result::Result<T, ContractError>;
 fn invalid() -> ContractError {
     ContractError::Invalid("component calibration contract")
@@ -31,6 +33,12 @@ pub struct TransportReceipt {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ComponentReceipt {
     pub component_calibration: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_protocol"
+    )]
+    pub component_sample_protocol: Option<String>,
     pub correctness_passed: bool,
     pub full_step_verified: bool,
     pub rank: u32,
@@ -42,8 +50,44 @@ pub struct ComponentReceipt {
     pub union_seconds: Vec<f64>,
     pub transport: Vec<TransportReceipt>,
 }
-fn times(values: &[f64]) -> Result<()> {
-    if values.len() < 5 || values.iter().any(|v| !v.is_finite() || *v <= 0.) {
+
+// Only an absent field denotes the previous protocol. An explicit null is invalid.
+fn read_protocol<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+// Two observations after warmup are the minimum for an observed spread.
+// Keep every further measurement, including equal values.
+const RANGE_REPEATS: usize = 2;
+
+pub fn validate_sample_count(protocol: Option<&str>, repeats: usize) -> Result<()> {
+    let minimum = match protocol {
+        None => calibration::STANDARD_REPEATS,
+        Some("observed-range-v1") => RANGE_REPEATS,
+        _ => return Err(invalid()),
+    };
+    if repeats < minimum {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Only for component service measurements from a validated cohort.
+pub fn estimate_component(profile: &str, samples: &[Measurement]) -> Result<Estimate> {
+    calibration::estimate_with_minimum(profile, samples, RANGE_REPEATS)
+}
+
+pub fn select_components(
+    samples: &[Measurement],
+    baseline: &str,
+) -> Result<(Estimate, BTreeMap<String, String>)> {
+    calibration::select_with_minimum(samples, baseline, 0.0, RANGE_REPEATS)
+}
+
+fn times(values: &[f64], repeats: usize) -> Result<()> {
+    if values.len() != repeats || values.iter().any(|v| !v.is_finite() || *v <= 0.) {
         Err(invalid())
     } else {
         Ok(())
@@ -51,10 +95,13 @@ fn times(values: &[f64]) -> Result<()> {
 }
 fn validate_row(
     row: &ComponentReceipt,
+    first: &ComponentReceipt,
     plan: &ComponentPlan,
     moves: u32,
     rank: usize,
 ) -> Result<()> {
+    let repeats = first.stream3_seconds.len();
+    validate_sample_count(first.component_sample_protocol.as_deref(), repeats)?;
     let outer = plan
         .base
         .outer_batch
@@ -69,6 +116,8 @@ fn validate_row(
         || plan.base.shards == 0
         || plan.frontier_state_capacity == 0
         || !row.component_calibration
+        || row.component_sample_protocol != first.component_sample_protocol
+        || row.transport.len() != first.transport.len()
         || !row.correctness_passed
         || row.full_step_verified
         || row.rank != rank as u32
@@ -90,15 +139,15 @@ fn validate_row(
         &row.stream4_group_seconds,
         &row.union_seconds,
     ] {
-        times(values)?;
+        times(values, repeats)?;
     }
     let mut previous = 0;
-    for volume in &row.transport {
-        if volume.items <= previous || volume.items > outer {
+    for (volume, reference) in row.transport.iter().zip(&first.transport) {
+        if volume.items != reference.items || volume.items <= previous || volume.items > outer {
             return Err(invalid());
         }
         previous = volume.items;
-        times(&volume.seconds)?;
+        times(&volume.seconds, repeats)?;
     }
     if (plan.base.world > 1 && previous != outer)
         || (plan.base.world == 1 && !row.transport.is_empty())
@@ -121,7 +170,7 @@ pub fn validate_components(
         return Err(invalid());
     }
     for (rank, (row, plan)) in rows.iter().zip(plans).enumerate() {
-        validate_row(row, plan, moves, rank)?;
+        validate_row(row, &rows[0], plan, moves, rank)?;
     }
     Ok(())
 }
@@ -165,7 +214,7 @@ pub fn service_envelope(
         return Err(invalid());
     }
     for (rank, row) in rows.iter().enumerate() {
-        validate_row(row, plan, moves, rank)?;
+        validate_row(row, &rows[0], plan, moves, rank)?;
     }
     let gross = plan.frontier_state_capacity as u128 * moves as u128;
     let slow = |get: fn(&ComponentReceipt) -> &[f64]| -> Result<f64> {

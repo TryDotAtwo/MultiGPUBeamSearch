@@ -78,8 +78,10 @@ fn promotion_interval(values: &[f64]) -> (f64, f64) {
     bootstrap.sort_by(f64::total_cmp);
     (bootstrap[50], bootstrap[1950])
 }
-fn summarize(profile: &str, values: &mut [f64]) -> Result<Estimate> {
-    if values.len() < 5 {
+pub(crate) const STANDARD_REPEATS: usize = 5;
+
+fn summarize(profile: &str, values: &mut [f64], minimum: usize) -> Result<Estimate> {
+    if values.len() < minimum {
         return Err(ContractError::Invalid("insufficient measured repeats"));
     }
     let center = median(values);
@@ -101,6 +103,14 @@ fn summarize(profile: &str, values: &mut [f64]) -> Result<Estimate> {
     })
 }
 pub fn estimate(profile: &str, samples: &[Measurement]) -> Result<Estimate> {
+    estimate_with_minimum(profile, samples, STANDARD_REPEATS)
+}
+
+pub(crate) fn estimate_with_minimum(
+    profile: &str,
+    samples: &[Measurement],
+    minimum: usize,
+) -> Result<Estimate> {
     let selected: Vec<_> = samples.iter().filter(|s| s.profile == profile).collect();
     let first = selected
         .first()
@@ -114,7 +124,7 @@ pub fn estimate(profile: &str, samples: &[Measurement]) -> Result<Estimate> {
         }
         values.push(row.seconds_per_parent()?);
     }
-    summarize(profile, &mut values)
+    summarize(profile, &mut values, minimum)
 }
 /// Automatic tuning has no caller-specified minimum gain. Both the live
 /// decision and cache replay must still clear the measured timing intervals.
@@ -130,6 +140,15 @@ pub fn select(
     baseline: &str,
     min_improvement: f64,
 ) -> Result<(Estimate, BTreeMap<String, String>)> {
+    select_with_minimum(samples, baseline, min_improvement, STANDARD_REPEATS)
+}
+
+pub(crate) fn select_with_minimum(
+    samples: &[Measurement],
+    baseline: &str,
+    min_improvement: f64,
+    minimum: usize,
+) -> Result<(Estimate, BTreeMap<String, String>)> {
     if !min_improvement.is_finite() || !(0.0..1.0).contains(&min_improvement) {
         return Err(ContractError::Invalid("improvement threshold"));
     }
@@ -142,7 +161,7 @@ pub fn select(
             "all candidates must share workload and rank cohort",
         ));
     }
-    let mut chosen = estimate(baseline, samples)?;
+    let mut chosen = estimate_with_minimum(baseline, samples, minimum)?;
     let mut rejected = BTreeMap::new();
     let mut valid = Vec::new();
     for name in samples
@@ -153,7 +172,7 @@ pub fn select(
         if name == baseline {
             continue;
         }
-        match estimate(name, samples) {
+        match estimate_with_minimum(name, samples, minimum) {
             Ok(value) => valid.push(value),
             Err(error) => {
                 rejected.insert(name.into(), error.to_string());
@@ -213,7 +232,7 @@ pub fn paired_promotion(rows: &[PairedMeasurement]) -> Result<Promotion> {
         pairs: rows.len(),
         time_ratio: None,
     };
-    if rows.len() < 5 {
+    if rows.len() < STANDARD_REPEATS {
         return Ok(decision);
     }
     let workload = &rows[0].baseline_workload;
@@ -251,7 +270,7 @@ pub fn paired_promotion(rows: &[PairedMeasurement]) -> Result<Promotion> {
         }
         ratios.push(ratio);
     }
-    match summarize("candidate/baseline", &mut ratios) {
+    match summarize("candidate/baseline", &mut ratios, STANDARD_REPEATS) {
         Ok(mut estimate) => {
             if estimate.relative_mad > 0.10 {
                 decision.reason = ContractError::Invalid("unstable timing samples").to_string();

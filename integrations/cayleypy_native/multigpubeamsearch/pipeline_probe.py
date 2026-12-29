@@ -218,6 +218,18 @@ class NativePipelineProbe:
             rows.append(row)
         from .component_observations import cohort_size
         cohort_size(rows)
+        from .component_observations import RANGE_PROTOCOL
+        for rank, row in enumerate(rows):
+            if row.get("component_sample_protocol") != RANGE_PROTOCOL:
+                continue
+            q = row["outer_candidates"]
+            transfers = row["transport"]
+            expected = 1 if self.world > 1 else 0
+            wire_bytes = 24 if plans[rank].get("STREAM5_COMPACT_WIRE") else 32
+            if len(transfers) != expected or any(
+                    t.get("items") != q or t.get("remote_items") != q - q // self.world or
+                    t.get("wire_record_bytes") != wire_bytes for t in transfers):
+                raise ValueError("component transfer disagrees with the admitted wire layout")
         if (self.planning_session is not None and self.planning_session.supports_components
                 and getattr(self.planning_session, "component_sample_protocol", None)
                     != rows[0].get("component_sample_protocol")):

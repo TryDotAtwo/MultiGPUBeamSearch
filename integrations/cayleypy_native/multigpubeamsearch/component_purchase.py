@@ -35,8 +35,9 @@ def _work(shape, env, row_factor, ring_limit):
 def _sample_cost(seconds, transport, paired):
     """One stage's cost at the expected duration of a single unit of work."""
     if paired:
-        # The transport calibration sends half and full slots in sequence.
-        return (2 if transport else 1) * (1 + RANGE_MINIMUM) * seconds
+        # The paired protocol measures one exact gross transaction,
+        # including its count exchange and admitted wire representation.
+        return (1 + RANGE_MINIMUM) * seconds
     # The old wire format came from a different executable. Its actual
     # warm-up loop ran five collectives or at least three dispatches and
     # 80 ms per non-collective, followed by five measured observations.
