@@ -126,7 +126,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation", "collect", "ordinal", "ordinal-pair"], required=True)
+    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation", "collect", "ordinal", "ordinal-pair", "ordinal-fast"], required=True)
     parser.add_argument("--width", type=int)
     parser.add_argument("--shards", type=int)
     parser.add_argument("--sort-slots", type=int)
@@ -151,6 +151,11 @@ def main():
         elif args.session_case == "ordinal":
             from benchmark_ordinal import check_ordinal
             check_ordinal(exp, prepared, report, path)
+        elif args.session_case == "ordinal-fast":
+            from benchmark_final_storage import run_storage
+            run_storage(exp, prepared, report, path, single=True)
+            if not all(rank["ordinal"]["packet_capacity"] > 0 for rank in report["ranks"]):
+                raise ValueError("direct compact packets were not deployed")
         elif args.session_case == "ordinal-pair":
             from benchmark_ordinal import paired
             paired(exp, prepared, report, path)

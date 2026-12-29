@@ -66,6 +66,22 @@
 
 namespace beam {
 
+void prepare_ordinal_kernels() {
+    // Query the actual entry points from this translation unit. Static
+    // CUDA functions compiled into a different TU have different handles.
+    cudaFuncAttributes attributes{};
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, ordinal::pack));
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, ordinal::count_uses));
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, ordinal::build));
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, ordinal::retire));
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, ordinal::put));
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, ordinal::commit));
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, frontier_reuse_detail::count_buckets));
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, frontier_reuse_detail::bucket_targets));
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, frontier_reuse_detail::snapshot_parents));
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, frontier_reuse_detail::scatter_responses));
+}
+
 namespace {
 
 bool predict_stats_enabled_from_env() {
@@ -4541,6 +4557,10 @@ FinalizeDepthState finalize_depth_single_gpu(
     if (multi_rank && (collective == nullptr || collective->comm == nullptr)) {
         throw std::invalid_argument("multi rank finalization requires NCCL collective");
     }
+    if (plan.config.direct_ordinal &&
+        (!multi_rank || !direct_history || !plan.config.single_frontier ||
+         !plan.config.compact_final_selection || collective->final_placement_control))
+        throw std::invalid_argument("ordinal exchange needs direct compact ordinal history");
     if (current_frontier_size > plan.frontier_states) {
         throw std::invalid_argument("current frontier exceeds its local capacity");
     }
@@ -4992,7 +5012,8 @@ FinalizeDepthState finalize_depth_single_gpu(
         // common ordinal intervals. In the staged path even a many-to-one
         // burst of all admitted donors must fit the smallest receiver.
         std::uint32_t stripe = chunk_capacity, donors = world_size;
-        if (collective->final_placement_control == nullptr && global_keep_count) {
+        if (collective->final_placement_control == nullptr && global_keep_count &&
+            !plan.config.direct_ordinal) {
             std::uint32_t limits[]{chunk_capacity, exchange_capacity};
             auto* scratch = memory.final.final_send_count; // world_size >= 2
             check_cuda(cudaMemcpyAsync(scratch, limits, sizeof(limits), cudaMemcpyHostToDevice,
@@ -5621,7 +5642,21 @@ FinalizeDepthState finalize_depth_single_gpu(
                 }
             }
         } else {
-            for (std::uint64_t round = 0; round < global_chunk_rounds; ++round) {
+            // With compact ordinal donors the two exact phases already
+            // have the receiver's word layout. Each interval has a final,
+            // disjoint destination. No intermediate request sort or
+            // re-encoding is needed, even with skewed donor sizes.
+            if (plan.config.direct_ordinal && global_keep_count) {
+                const auto routes = history_routes::ordinal(world_size, local_rank,
+                    less_counts.data(), selected_equal_counts.data(), global_keep_count,
+                    0U, max_selected_count);
+                const auto traffic = stream5_place_history_nccl_cuda(routes, selected_device.data,
+                    memory.final.final_candidate_buffer, selected_count, local_target_count,
+                    direct_layout.entry_bytes(), local_rank, world_size, collective->comm, streams.stream3);
+                history_recv_total_all = traffic.received;
+                result.final_peer_payload_bytes += traffic.peer_bytes;
+            }
+            for (std::uint64_t round = 0; !plan.config.direct_ordinal && round < global_chunk_rounds; ++round) {
                 const auto slot = static_cast<std::uint32_t>(round % slot_count);
                 drain_response_slot(slot);
                 const auto chunk_begin = static_cast<std::uint32_t>((round / waves) * stripe);

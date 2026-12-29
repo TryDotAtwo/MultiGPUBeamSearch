@@ -17,6 +17,7 @@
 #endif
 
 namespace beam {
+void prepare_ordinal_kernels();
 class Stream1PolicySnapshot;
 class Stream1ExecutionContract;
 

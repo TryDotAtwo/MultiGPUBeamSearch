@@ -119,6 +119,9 @@ impl InferencePool {
                 "tuning workload does not match its inference pool".into(),
             ));
         }
+        if let Some(batch) = config.shared_control(scope) {
+            self.prefer_initial_workspace(batch);
+        }
         let mut evaluator = PoolEvaluator { pool: self, capture: None };
         let mut selection = tune_owned(&mut evaluator, config, timeout, scope)?;
         selection.capacity_limited_search |= self.workspace_limited;
@@ -167,6 +170,17 @@ pub(crate) enum ProbeScope {
     // A single fresh workspace and measurement. Only capacity errors can
     // advance the outer fixed-width recovery iterator.
     Recovery,
+}
+
+impl TuneConfig {
+    fn shared_control(&self, scope: ProbeScope) -> Option<u64> {
+        self.shared_batch.filter(|b| {
+            scope == ProbeScope::Sweep
+                && self.probe_pair.is_none()
+                && !self.capacity_bootstrap
+                && (1..=self.cap).contains(b)
+        })
+    }
 }
 
 pub fn tune_inference(
@@ -231,10 +245,7 @@ fn tune(
         .ok_or_else(|| Error::Message("inference deadline overflow".into()))?;
     let mut costs = ProbeCosts::default();
     let mut usable = false;
-    let shared = config.shared_batch.filter(|b| {
-        pair.is_none() && !recovery && !config.capacity_bootstrap && *b > 0 && *b <= config.cap
-    });
-    let baseline = pair.map_or(config.cap, |p| p[0]).to_string();
+    let shared = config.shared_control(scope);
     let mut proposals = if let Some(batches) = pair {
         evaluator.prepare_comparison(config)?;
         batches.to_vec()
@@ -245,9 +256,16 @@ fn tune(
         coarse_batches(config.cap)?
     };
     if let Some(batch) = shared {
+        // Only a capacity rejection reaches the next proposal. Visit the
+        // smaller part of the descending ladder first. Keep larger shapes
+        // as fallbacks because a change of kernel can lower workspace use.
         proposals.retain(|v| *v != batch);
+        let larger = proposals.partition_point(|&v| v > batch);
+        proposals.rotate_left(larger);
         proposals.insert(0, batch);
     }
+    // A successful shared control must not mark an untried cap as rejected.
+    let baseline = proposals[0].to_string();
     let mut coarse = Vec::new();
     let mut samples = Vec::new();
     let mut records = Vec::new();
