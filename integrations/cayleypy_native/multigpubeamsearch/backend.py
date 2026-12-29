@@ -877,6 +877,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             deadline=pipeline_deadline, recovery_probe=recovery_probe,
             capacity=capacity if sized else None, preserve_parallel=maximum_requested)
         admission_seconds = time.monotonic() - admission_started
+        plan_admission_seconds = admission_seconds
         try:
             challenger = None
             trace = []
@@ -917,7 +918,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     depth=forward_depth_limit, work_for=work_for, probe=compare,
                     deadline=pipeline_deadline, trial_limit=options.calibration_seconds,
                     cached=cached, accepted=accepted,
-                    known_targets=lambda batch: cached_targets(options, batch))
+                    known_targets=lambda batch: cached_targets(options, batch),
+                    control_available=lambda: planning_session is not None)
                 challenger = tuple(accepted) or None
             if challenger is not None or planning_session is None:
                 # An optional comparison owns the GPUs exclusively. Admission
@@ -933,9 +935,10 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     env, runner, calibration, retain_session=True, deadline=pipeline_deadline,
                     challenger=challenger, capacity=capacity if sized else None,
                     preserve_parallel=maximum_requested)
-                admission_seconds += time.monotonic() - readmit_started
+                plan_admission_seconds = time.monotonic() - readmit_started
+                admission_seconds += plan_admission_seconds
             runtime.profile['inference_exploration'] = dict(decisions=trace, control=control_receipt,
-                elapsed_admission_seconds=admission_seconds,
+                elapsed_admission_seconds=admission_seconds, plan_admission_seconds=plan_admission_seconds,
                 deployed_batch=calibration['parent_batch'])
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
                     run_dir,env,runner,calibration,planning_session=planning_session,
@@ -1108,8 +1111,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             full_step_limit(effective, contract.move_count, forward_depth_limit),
             calibration['estimate']['median'], exposure.get('partial', ()))
         if resident_session is None:
-            tracker.commit(contract.start, reports, exposure.get("complete"), admission_seconds)
+            tracker.commit(contract.start, reports, exposure.get("complete"), plan_admission_seconds)
         else:
-            resident_session.stage_exposure(tracker, reports, exposure.get("complete"), admission_seconds)
+            resident_session.stage_exposure(tracker, reports, exposure.get("complete"), plan_admission_seconds)
     return outcome
 

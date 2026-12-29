@@ -217,7 +217,7 @@ def _comparison_cost(control, target):
 
 
 def price(control, width, moves, depth, history, previous, remaining, target, *,
-          trial_limit=None, outcomes=(), observed_prices=(), evidence=None):
+          trial_limit=None, outcomes=(), observed_prices=(), evidence=None, admission_due=True):
     b = control['parent_batch']
     p = control['signature']['probe_parents']
     world = control['signature']['world_size']
@@ -302,14 +302,18 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
                expected_prefix_saving_seconds=selector.weights[2] * partial)
     # No recompile in this path. All devices remain rented at the same
     # rate for both actions. Seconds therefore price the entire cohort.
-    cost = comparison + admission
+    # A pending mandatory readmission occupies time even if this new
+    # alternative is skipped. Only the increment lowers economic value.
+    incremental = admission if admission_due else 0.
+    cost = comparison + incremental
     out.update(estimated_trial_seconds=cost, estimated_comparison_seconds=comparison,
-               admission_seconds=admission, expected_saving_per_step=saved,
+               admission_seconds=admission, incremental_admission_seconds=incremental,
+               expected_saving_per_step=saved,
                expected_net_seconds=gross-cost, direction_weights=selector.weights,
                effect_source=mechanism, avoided_dispatches=avoided, prior_step_seconds=step)
     if gross <= cost:
         return dict(out, reason='cost_exceeds_expected_saving')
-    allowance = min(remaining - admission, gross - admission)
+    allowance = min(remaining - admission, gross - incremental)
     if trial_limit is not None:
         allowance = min(allowance, trial_limit)
     if allowance < comparison:

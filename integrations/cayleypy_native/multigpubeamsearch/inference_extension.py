@@ -107,7 +107,7 @@ def matches_reference(observation, batch, expected):
 
 
 def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_limit=None,
-            cached=None, accepted=None, known_targets=None):
+            cached=None, accepted=None, known_targets=None, control_available=None):
     """Use exact hits first. Re-price from execution history after each response.
 
     A measurement does not supply a completed search on its winner. Keep
@@ -121,6 +121,13 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
     current = control
     visited = {current['parent_batch']}
     outcomes, costs = [], []
+
+    def incremental_admission():
+        # Opening an exclusive comparison can evict the original rank
+        # processes. Once that happens even doing nothing needs a new
+        # admission. Ask their owner, including on failures or cache hits.
+        return current is control and (control_available is None or control_available())
+
     while True:
         b = current['parent_batch']
         work = work_for(current)
@@ -144,7 +151,7 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             break
         def forecast(row, target):
             return workload_forecast(row, (b, target), moves, depth, history, previous,
-                                     admission_due=current is control)
+                                     admission_due=incremental_admission())
 
         hits = []
         if cached is not None:
@@ -167,7 +174,8 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             remaining = deadline - time.monotonic()
             decision = _best_experiment(
                 current, width, moves, depth, history, previous, remaining, pending,
-                trial_limit=trial_limit, outcomes=outcomes, observed_prices=costs)
+                trial_limit=trial_limit, outcomes=outcomes, observed_prices=costs,
+                admission_due=incremental_admission())
             trace.append(decision)
             if decision['reason'] != 'offer':
                 break
