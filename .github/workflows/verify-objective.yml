@@ -1,4 +1,4 @@
-name: Check installed component acquisition and full-step quotes against rank timings
+name: Check effective max and parent geometry across roots in the installed session
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
@@ -19,7 +19,7 @@ jobs:
         run: |
           python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
           python -m pip install -q --no-deps ..
-          cp test_{working_capacity,pipeline_autotune}.py "$RUNNER_TEMP/"
+          cp test_{resident_geometry,permutation_frontier}.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
           python -I -c "from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)"
-          python -I -m pytest -q test_working_capacity.py::test_rank_replay_price_reaches_component_and_full_step_planning test_pipeline_autotune.py::test_ordinary_search_prices_the_first_component_and_its_followup
+          python -I -m pytest -q test_resident_geometry.py test_permutation_frontier.py::test_projected_parent_words_when_reusing_the_publication_bound

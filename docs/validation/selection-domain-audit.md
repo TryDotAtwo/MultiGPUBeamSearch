@@ -3,8 +3,9 @@
 [Fixed-width storage and a subsequent public max](../../test_results/owner-frontier-20261229/README.md)
 reported a 638 MiB lower sampled peak per GPU at K = 37,481,794 with
 matching ordered history. A separate public call expanded 90,594,610
-parents. A failed build of two independent CUDA tests is recorded
-separately from those runs and the path checks.
+parents. Both independent CUDA tests subsequently ran in the
+[paged solution series](../../test_results/owner-solutions-20261229/README.md).
+The earlier activation preserves its own auxiliary build failure.
 
 [One physical series across three revisions](../../test_results/owner-reuse-20261229/README.md)
 reports the ordinary maximum, a pressure comparison, direct input
@@ -741,13 +742,39 @@ caller must decide whether a change will repay its cost over this start
 and depth. An unchanged graph and K do not establish the latter.
 
 For a fixed CUDA graph let p be the measured parent count per rank and b a
-batch. Divide the measured service interval by ceil(p/b). Apply it once for
-every projected replay, with ceil(peak/b) replays for each observed partial
-layer and ceil(ceil(K/world)/b) for a full layer. Average the partial costs
-per completed search. Forecast full layers separately from completed calls.
-Limit positive credit to the historically exposed time and keep the downside
-of a regression. For eager execution only matching measured groups with
-common, cancellable tails can transfer. Missing exposure keeps the control.
+batch. An expansion with N parents on W ranks gives rank r exactly
+
+    q[r] = ceil((r+1)N/W) − ceil(rN/W).
+
+For each complete repeat i of a measurement, forecast the wall time as
+
+    max over r of (time[i,r] × ceil(q[r]/b) / ceil(p/b)).
+
+Take the range and median after this maximum. A rank with no work
+contributes zero. For N = 2 and W = 4, ranks 0 and 2 receive one parent
+each. Match the helper's device field to communicator rank. Physical CUDA
+ordinals and arrival order do not identify the larger quota.
+
+For example, at N = 33 and W = 2 the two quotas are 17 and 16. At b = 8
+a 1 ms and a 2 ms device require three and two replays. At b = 6 devices
+taking 0.9 ms and 1.8 ms need three each. The old model gave 6 and 5.4 ms.
+The corrected comparison gives 4 and 5.4 ms. These are constructed times
+that reverse the decision. [Installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52463838621)
+and [Rust checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52464077092)
+cover this case and discontiguous ranks. The Python reader re-evaluates
+a complete prior timing pair in memory and keeps the original receipt.
+
+For each measured partial layer use N equal to the observed parent count.
+Validate the actual rank distribution when recording the exposure. Include
+launch-count transitions for both quota sizes among proposed captures.
+Before a trial, apply the aligned response to each rank's measured dispatch
+time. The dispatch model keeps time per replay fixed. The smaller-capture
+model scales it by the ratio of batch sizes. After a trial, use its recorded
+per-rank times and key checks. Average partial costs per completed search.
+Forecast full layers separately from completed calls. Limit positive credit
+to historically exposed time and keep the downside of a regression. For
+eager execution only matching measured groups with common, cancellable
+tails can transfer. Missing exposure keeps the control.
 
 A [scripted comparison](../../integrations/cayleypy_native/tests/test_inference_extension.py)
 on K = 17 has eight parents costing 12 ms in one replay, or 21 ms in two
