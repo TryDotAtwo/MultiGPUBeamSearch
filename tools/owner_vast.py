@@ -7,6 +7,7 @@ outside this repository/run's exact label. No monetary default is supplied.
 from __future__ import annotations
 
 import contextlib
+import owner_session_transport as transport
 import json
 import math
 import os
@@ -29,6 +30,9 @@ LABEL = "mgb-owner-" + RUN
 OUT = Path(os.environ["RUNNER_TEMP"]) / "owner"
 RECEIPT = OUT / "lease.json"
 DISK_GB = 45
+API_SECONDS = 18
+POLL_SECONDS = 55  # original price guard cadence
+EXIT_SECONDS = 150  # collect(15 + 90s) and the original teardown window
 KEY = Path(os.environ["RUNNER_TEMP"]) / "owner-key"
 
 
@@ -37,7 +41,7 @@ def api(method, path, body=None):
                   data=json.dumps(body).encode() if body is not None else None,
                   headers={"Authorization": "Bearer " + os.environ["VAST_API_KEY"],
                            "Accept": "application/json", "Content-Type": "application/json"})
-    with urlopen(req, timeout=18) as response:
+    with urlopen(req, timeout=API_SECONDS) as response:
         return json.load(response)
 
 
@@ -95,8 +99,10 @@ def limits():
     budget, rate, minutes = values
     if not all(math.isfinite(value) and value > 0 for value in values):
         raise ValueError("Budget, hourly ceiling and lease duration must be explicit positive numbers")
-    if budget > 2 or not 10 <= minutes <= 240:
-        raise ValueError("This campaign supports up to the authorized USD 2 per job and 10–240 minutes")
+    prior = number(os.environ["PROJECT_COMMITTED_USD"])
+    total = number(os.environ["PROJECT_BUDGET_USD"], 0)
+    if not math.isfinite(prior) or budget + prior > total or minutes * 60 <= EXIT_SECONDS:
+        raise ValueError("No project or teardown budget for this reservation")
     return budget, rate, int(minutes * 60)
 
 
@@ -129,7 +135,8 @@ def market():
         estimated = rate * (seconds + 120) / 3600 + reserve
         if rate <= ceiling and estimated <= budget:
             candidates.append({"offer_id": int(row["id"]), "machine": row["machine_id"], "gpu": name, "hourly_usd": rate,
-                               "quoted_bound_usd": estimated, "noncompute_allowance_usd": reserve})
+                               "quoted_bound_usd": estimated, "noncompute_allowance_usd": reserve,
+                               "transfer_down_per_gb": download, "transfer_up_per_gb": upload})
     return sorted(candidates, key=lambda row: (row["quoted_bound_usd"], row["offer_id"]))
 
 
@@ -256,6 +263,7 @@ def stage_inputs(ssh, directory, deadline):
         ready = subprocess.run(ssh+[shlex.join(["test","-d",directory+"/source"])],timeout=remaining())
         if ready.returncode == 0:
             break
+    source_seconds = time.monotonic() - start_copy
     check = shlex.join(["python3", "-c", CHECK_INPUT, directory])
     ready = subprocess.run(ssh+[check], timeout=remaining())
     if ready.returncode:
@@ -310,6 +318,7 @@ def stage_inputs(ssh, directory, deadline):
     subprocess.run(ssh + [shlex.join(["bash", "-c", assemble, "--", directory, str(lanes), CUDA_HASH])],
                    timeout=remaining(), check=True)
     print("OWNER_STAGED", flush=True)
+    return source_seconds
 
 
 def delivery_lease(artifact_key):
@@ -411,7 +420,7 @@ else
 fi
 apt_sources=(-o "Dir::Etc::sourcelist=$PWD/apt-sources.list" -o "Dir::Etc::sourceparts=$PWD/apt-sources")
 apt-get "${apt_sources[@]}" -qq update -o Acquire::Retries=3
-apt-get "${apt_sources[@]}" -qy -o Acquire::Retries=3 install --no-install-recommends build-essential cmake ninja-build nlohmann-json3-dev \
+apt-get "${apt_sources[@]}" -qy -o Acquire::Retries=3 install --no-install-recommends build-essential cmake ninja-build git ccache nlohmann-json3-dev \
   python3-venv "$PWD"/cuda-debs/*.deb
 mkdir cutlass
 tar -xzf cutlass.tgz --strip-components=1 -C cutlass
@@ -426,16 +435,12 @@ export NCCL_SOCKET_IFNAME=lo NCCL_DEBUG=WARN
 python -m pip install --disable-pip-version-check --no-index --find-links "$PWD/wheelhouse" \
   torch==2.7.1+cu128 cayleypy==0.2.0 nvidia-ml-py==12.575.51
 rm -rf wheelhouse cuda-debs
-run_trial() {
-  python -u source/tools/benchmark_history_transfer.py "$PWD" --boundary-only --observe-auto --observe-native --beam-width 2097152 --graph "$3" --depth "$4" --search-timeout "$5"
-}
-run_trial "$@"
+touch .session-ready
 """
 
 
-def connect(contract, deadline, reserve):
+def connect(contract, deadline, reserve, attached=False):
     key = KEY.with_suffix(".pub").read_text(encoding="ascii").strip()
-    attached = False
     last = None
     routes = set()
     while time.monotonic() < deadline:
@@ -497,16 +502,16 @@ def cleanup(record):
     raise RuntimeError("Could not verify deletion of this run's lease")
 
 
-def collect(ssh, directory):
+def collect(ssh, directory, output=OUT):
     summary = shlex.join(["cat", directory + "/test_results/owner/report.json"])
     result = subprocess.run(ssh + [summary], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
     if result.returncode == 0:
-        (OUT / "report.json").write_bytes(result.stdout)
+        (output / "report.json").write_bytes(result.stdout)
 
     # The report already includes the ordered-byte comparison and per-rank digests.
     # Transfer all test logs without the large, reproducible per-layer state dumps.
     command = shlex.join(["tar", "--exclude=*/frontier/*.bin", "-czf", "-", "-C", directory, "test_results"])
-    target = OUT / "remote-evidence.tar.gz"
+    target = output / "remote-evidence.tar.gz"
     partial = target.with_suffix(".partial")
     try:
         with partial.open("wb") as output:
@@ -552,7 +557,7 @@ def run():
         raise ValueError("A full immutable source commit is required")
     graph, depth = os.environ["WIDTH_GRAPH"], int(os.environ["DEPTH"])
     kind = os.environ["BENCH"]
-    if kind not in ("partition", "cube", "hamming"):
+    if kind not in ("cube", "hamming"):
         raise ValueError("Unknown benchmark")
     search_timeout = int(os.environ["SEARCH_TIMEOUT_SECONDS"])
     if not 60 <= search_timeout <= 7200:
@@ -579,6 +584,11 @@ def run():
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(KEY)], check=True)
     record = {"source_sha": source, "run_id": RUN, "label": LABEL, "budget_usd": budget,
               "status": "not_started", "cleanup": "not_needed"}
+    restore_quote = json.loads(os.environ.get("SESSION_RESTORE_EVIDENCE", "null"))
+    # Resolve prior data before opening a billed lease.
+    evidence = transport.evidence_from_owner(sys.modules[__name__], dict(
+        environment=CUDA_HASH, gpu=offers[0]["gpu"], regime=os.environ["SESSION_REGIME"],
+        create_unix=time.time()))
     directory = "/root/" + LABEL
     ssh = None
     started = None
@@ -617,45 +627,65 @@ def run():
         ssh, rate = connect(record["instance_id"], started + min(720, seconds - 180), record["noncompute_allowance_usd"])
         record.update(actual_hourly_usd=rate, status="running")
         save(record)
-        stage_inputs(ssh, directory, min(time.monotonic()+660+1200, started+seconds-160))
-        command = shlex.join(["bash", "-s", "--", directory, source, graph, str(depth), str(search_timeout)] + (["--hamming"] if kind=="hamming" else []))
-        remaining = started + seconds - time.monotonic() - 150
-        if remaining <= 0:
-            raise RuntimeError("Provisioning exhausted the bounded lease interval")
-        with (OUT / "remote.log").open("a", encoding="utf-8") as output:
-            result = subprocess.run(ssh + [command], input=PARTITION if kind == "partition" else REMOTE, text=True, stdout=output,
-                                    stderr=subprocess.STDOUT, timeout=remaining)
-        for line in (OUT / "remote.log").read_text(errors="replace").splitlines():
-            if line.startswith("INFERENCE_OBSERVATION "):
-                print(line, flush=True)
-        record["remote_exit_code"] = result.returncode
-        if result.returncode:
-            raise RuntimeError("Remote owner acceptance failed; see GitHub artifact logs")
-        record["status"] = "passed"
+        end = record["create_unix"] + seconds
+        copy = stage_inputs(ssh, directory, min(time.monotonic()+660+1200, started+seconds-160))
+        with (OUT / "remote.log").open("a", encoding="utf-8") as log:
+            subprocess.run(ssh + [shlex.join(["bash", "-s", "--", directory, source])],
+                           input=REMOTE, text=True, stdout=log, stderr=subprocess.STDOUT,
+                           timeout=end-time.time()-EXIT_SECONDS, check=True)
+        setup_seconds = time.monotonic()-started
+        record.update(environment=CUDA_HASH, regime=os.environ["SESSION_REGIME"],
+            dependency_transfer_usd=CUDA_ZIP.stat().st_size / 1e9 * record["transfer_down_per_gb"],
+            source_transfer_usd=SOURCE_ZIP.stat().st_size / 1e9 * record["transfer_down_per_gb"],
+            session_deadline_unix=end, session_seconds=seconds, workspace_setup_seconds=setup_seconds,
+            continuation=os.environ["SESSION_CONTINUE"]=="1")
+        record.update(transport.observe(sys.modules[__name__], ssh, directory, directory + "/source",
+            OUT, RUN, source, json.loads(os.environ["SESSION_ARGUMENTS"]), end))
+        record.update(idle_since=time.time(), next_work_seconds=record["wall_seconds"])
+        key, build = transport.observed_build(OUT / "report.json")
+        record.update(prior_exposures=evidence, build_key=key, build_seconds=build)
+        history = []
+        # A stopped tariff may differ from active disk. Never infer it
+        # from dph_total. Accept only a scoped quote and priced outcomes.
+        if restore_quote and restore_quote["environment"] == CUDA_HASH and (
+                str(restore_quote["machine"]) == str(record["machine"])):
+            disk = number(restore_quote["stopped_hourly"])
+            if 0 <= disk <= rate:
+                record.update(stopped_hourly=disk, restore=restore_quote["restore"])
+        record["plan"] = transport.plan_for(record, history, copy, setup_seconds)
+        record.update(exposures=history, session_ready=True)
+        save(record)
     except BaseException as error:
         record.update(status="failed", error=f"{type(error).__name__}: {error}")
+        save(record)
         raise
     finally:
-        if ssh is not None:
-            try:
-                collect(ssh, directory)
-                record["evidence_uploaded_to_runner"] = True
-            except Exception as error:
-                record.update(status="failed", evidence_error=str(error))
-        if started is not None:
-            cleanup(record)
-            record["elapsed_seconds_to_cleanup"] = round(time.monotonic() - started, 2)
-            record["estimated_compute_usd"] = round(
-                record["elapsed_seconds_to_cleanup"] * record.get("actual_hourly_usd", record["hourly_usd"]) / 3600, 5)
-        save(record)
+        if started is not None and not record.get("session_ready"):
+            close_session(record)
+
+
+def close_session(record):
+    if record.get("cleanup") != "verified_absent":
+        cleanup(record)
+    if record.get("create_unix") is not None:
+        record["elapsed_seconds_to_cleanup"] = round(record["cleanup_unix"]-record["create_unix"], 2)
         attributed(record)
-        save(record)
-        public = {k:v for k,v in record.items() if k.endswith("_usd") or k in (
-            "actual_cost_status", "source_sha", "run_id", "cleanup", "status",
-            "remote_exit_code", "evidence_uploaded_to_runner", "elapsed_seconds_to_cleanup")}
-        print("OWNER_LEASE", json.dumps(public), flush=True)
-    if record["status"] != "passed" or not record.get("evidence_uploaded_to_runner"):
-        raise RuntimeError("Benchmark finished without complete preserved evidence")
+    save(record)
+    print("SESSION_COST", record.get("cleanup"), record.get("actual_cost_status"),
+          record.get("observed_billed_usd"), flush=True)
+
+
+def hold():
+    if not RECEIPT.exists():
+        return
+    record = json.loads(RECEIPT.read_text())
+    try:
+        if record.get("session_ready") and record.get("cleanup") == "pending":
+            transport.run_series(sys.modules[__name__], record)
+    finally:
+        close_session(record)
+    if record.get("status") != "passed" or any(x["status"] != "passed" for x in record.get("linked", [])):
+        raise RuntimeError("one or more observations failed; see the retained evidence")
 
 
 def watch():
@@ -664,6 +694,7 @@ def watch():
     deadline = time.monotonic() + seconds + 900
     first_seen = {}
     first_rate = {}
+    original_start = {}
     while time.monotonic() < deadline:
         try:
             rows = owned()
@@ -676,7 +707,7 @@ def watch():
             expired = False
             for row in rows:
                 seen = first_seen.setdefault(int(row["id"]), time.time())
-                began = number(row.get("start_date"), seen) or seen
+                began = original_start.setdefault(int(row["id"]), min(seen, number(row.get("start_date"), seen) or seen))
                 rate = number(row.get("dph_total"))
                 original_rate = first_rate.setdefault(int(row["id"]), rate)
                 reserve = (12 * number(row.get("inet_down_cost"), 0) +
@@ -690,7 +721,7 @@ def watch():
                 break
         except (OSError, KeyError, ValueError):
             pass
-        time.sleep(55)
+        time.sleep(POLL_SECONDS)
     cleanup({"status": "watchdog", "run_id": RUN, "label": LABEL})
 
 
@@ -705,7 +736,10 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--watch"]:
         watch()
     elif sys.argv[1:] == ["--cleanup"]:
-        cleanup(json.loads(RECEIPT.read_text()) if RECEIPT.exists() else {"label": LABEL})
+        close_session(json.loads(RECEIPT.read_text()) if RECEIPT.exists() else {"label": LABEL})
+    elif sys.argv[1:] == ["--hold"]:
+        signal.signal(signal.SIGTERM, interrupted)
+        hold()
     elif sys.argv[1:] == ["--quote"]:
         print(json.dumps(market(), indent=2))
     elif not sys.argv[1:]:
