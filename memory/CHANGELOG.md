@@ -1,3 +1,7 @@
+## 2026-12-29 - Publish the natural trial range bound
+
+- [Installed source setup](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52493266054) accepted the immutable release, including the production comparison header. Both the complete and CMake input digests matched.
+
 ## 2026-12-29 - Stop a full-layer pilot when a rank already excludes a gain
 
 - Carry the first decisive loss after warmup in the existing frontier MAX. Validate the complete observed prefix on every rank. Keep reference, ring evidence, eligible challengers and ordinary searches on their full paths.
