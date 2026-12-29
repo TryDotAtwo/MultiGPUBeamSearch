@@ -1,3 +1,9 @@
+## 2026-12-29 - Join one scheduler-owned beam through CayleyPy
+
+- Add an explicit shared directory to native options. Agree on input, participant placement and common inference selection, then prepare a local binary and submit it through the existing cluster supervisor. Preserve local execution and reject independent rank fallback.
+- Reuse private executable and NCCL activation, graph preparation, solve options and terminal replay. A single controller can publish the path. Require all ranks for a miss, and check their live K and scorer agreement before returning.
+- [Installed dispatcher](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52497246168) passed the three-process scheduler contract and local admission tests. [CPU owner validation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52497246379) passed 97 cases with 4 skips. GPU properties and solver output were simulated for the scheduler test. Physical deployment on multiple nodes remains open.
+
 ## 2026-12-29 - Deliver the native scoring agreement through setup_sources
 
 - [Hosted archive validation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52495801137) matched the CMake and complete source digests of the native and LibTorch scorers.

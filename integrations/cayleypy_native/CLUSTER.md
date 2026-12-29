@@ -1,6 +1,6 @@
 # Native search across GPU nodes
 
-Run one `multigpubeamsearch.cluster_worker` per assigned GPU on Linux. The
+Run one Linux process per assigned GPU with CayleyPy or the external worker. The
 workers start a single native NCCL search with one global beam. The maximum
 world size is 128, matching the fixed arrays used by the native final exchange.
 
@@ -10,6 +10,50 @@ architectures on the participating nodes. Provide the same generators, center,
 input states, and model to every rank. A small directory on a filesystem
 mounted at the **same path on all nodes** carries the NCCL bootstrap ID and
 worker logs. The actual candidate exchange uses NCCL.
+
+## Scheduled CayleyPy
+
+Run the same script on every assigned process under torchrun or srun.
+Each process supplies the same graph, predictor and request. For example,
+given an existing graph, predictor and start state, use
+
+```python
+from multigpubeamsearch import NativeOptions, beam_search
+
+options = NativeOptions(cluster_shared_dir="/shared/search/runs")
+result = beam_search(graph, backend="auto", native_options=options,
+                     predictor=predictor, start_state=start,
+                     beam_width="max", max_steps=20, return_path=True)
+if result.native_metadata.get("cluster", {}).get("rank") == 0:
+    print(result.path, result.native_metadata["effective_beam_width"])
+```
+
+Use a numeric global width for fixed K. The scheduler supplies GPU
+assignments. With multiple visible devices each process selects its
+node-local ordinal. The native child sees just that device. Leave
+`devices` and `num_gpus` unset unless checking the local assignment and
+global world size respectively. Use a fresh `cluster_run_id` if the
+scheduler provides no unique job ID. Every rank must make the same
+sequence of calls, including calls answered by a graph invariant.
+The adapter reserves one subdirectory per call and scheduler attempt.
+An exception marks that attempt failed. Keep scheduler peer termination
+enabled for crashes before a rank has registered.
+
+The shared directory carries small request and terminal records plus
+the existing worker logs and NCCL rendezvous. Model files and compiler
+caches may be node-local. The backend is selected over all devices and
+each rank builds for its local architecture. Native startup checks the
+common layout and loaded scorer before the depth loop. Scheduled
+`auto` propagates failures to the group. Without a shared directory
+the local adapter still refuses a multi-process launch.
+
+The native planner admits fixed K or resolves `max` on the common
+memory budget. The latter requires automatic width selection. Local
+full-frontier experiments and capacity discovery are unavailable in a
+scheduled call. This path does not run independent Python timing trials
+per rank. The result includes each rank's placement and elapsed worker
+time under `native_metadata["cluster"]` when a worker was needed.
+Each rank checks a returned path by replay on its own graph.
 
 ## Two nodes with eight GPUs each
 
@@ -94,8 +138,8 @@ Python/OS representation for other values.
   static torchrun configuration that exposes the placeholder `none`. Each
   worker reserves its own rank and local slot before launch.
 
-The external worker uses native runtime planning. Notebook autosizing and model
-export run separately through the local CayleyPy adapter. The included CPU
+The external worker uses native runtime planning with prepared inputs.
+The scheduled CayleyPy API also handles model preparation on each rank. The included CPU
 process tests exercise 16 workers, shared rendezvous, and failure cleanup.
 Physical throughput and solve quality on 16 or 128 GPUs require a hardware run.
 
