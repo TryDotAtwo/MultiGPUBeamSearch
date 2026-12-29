@@ -5,7 +5,7 @@ from multigpubeamsearch.beam_capacity import CapacityRejected
 from multigpubeamsearch import plan_session as planner
 
 
-def launch(monkeypatch, tmp_path, env=None):
+def launch(monkeypatch, tmp_path, env=None, *, arena_binding=False):
     class Rank:
         def __init__(self, command, environment, *args, **kw):
             self.env = environment
@@ -19,8 +19,11 @@ def launch(monkeypatch, tmp_path, env=None):
 
         def receive(self):
             if not self.requests:
-                return dict(ready=True, rank=self.rank, startup_protocol="cuda-setup-v1",
-                            component_protocol="persistent-exact-capacity-v1")
+                ready = dict(ready=True, rank=self.rank, startup_protocol="cuda-setup-v1",
+                             component_protocol="persistent-exact-capacity-v1")
+                if arena_binding:
+                    ready["single_frontier_binding"] = 1
+                return ready
             req = self.requests[-1]
             if req.get("prepare_component"):
                 return dict(prepared=True, rank=self.rank)
@@ -237,6 +240,47 @@ def test_charge_explains_rejection_without_uploading_every_interior_width(monkey
         assert result["effective_beam"] == 50
         for rank in session.sessions:
             assert [q["beam"] for q in rank.requests if q.get("measure_startup")] == [30, 60, 50]
+
+
+def test_oom_switches_only_the_loaded_frontier_before_binding(monkeypatch, tmp_path):
+    key = "BEAM_SINGLE_FRONTIER"
+
+    def layout(req, row):
+        env = req["environment"]
+        recover = req.get("measure_startup") and req["beam"] == 60 and key not in env
+        row.update(single_frontier_binding=1, single_frontier=int(bool(recover) or env.get(key, "0")),
+                   SHARD_COUNT=5, STREAM5_SHARED_SLOT=0, STREAM1_CONCURRENCY=1,
+                   preferred_sort_slots=1, preferred_ring_count=1, resident_staging_slots=1,
+                   STREAM4_ACTIVE_SORT_SLOTS=2 if recover else int(env.get("BEAM_STREAM4_ACTIVE_SORT_SLOTS", 1)),
+                   STREAM4_BATCH_CANDIDATES=16, RING_COUNT=1, STREAM3_RING_SLOTS=1)
+        result = dict(admitted=True, plan=row)
+        if recover:
+            result["single_frontier_recovery"] = True
+        return result
+
+    with launch(monkeypatch, tmp_path, arena_binding=True) as session:
+        a, b = session.sessions
+        a.override = b.override = layout
+        small = session.admit(20, {})
+        initial = session.admit(60, {})
+        assert initial[0]["single_frontier"] == 0
+        chosen = session.confirm_startup(60, {}, initial)
+        assert chosen[0]["single_frontier"] == 1 and chosen[0]["SHARD_COUNT"] == 5
+        assert session.startup["single_frontier_recovery"]
+        assert not planner._matches_execution(small, [dict(p, single_frontier=1) for p in small])
+        assert planner._matches_execution(chosen, session.admit(60, {}))
+        assert session.admit(20, {})[0]["single_frontier"] == 0
+        session.bind_exchange(chosen)
+        session.measure_components(60, planner.recovery_schedule(chosen))
+        for rank in (a, b):
+            assert sum(q.get("measure_startup", False) for q in rank.requests if q.get("beam") == 60) == 1
+            actual = rank.requests[-2]["environment"]
+            assert (actual[key], actual["BEAM_SHARD_COUNT"], actual["BEAM_STREAM4_ACTIVE_SORT_SLOTS"]) == ("1", "5", "2")
+        with pytest.raises(ValueError, match="bound single_frontier"):
+            session.admit(60, {key: "0"})
+        b.override = dict(single_frontier_binding=1, single_frontier=0)
+        with pytest.raises(ValueError, match="single_frontier"):
+            session.admit(60, {})
 
 
 def test_slot_is_negotiated_once_then_locked_for_components(monkeypatch, tmp_path):

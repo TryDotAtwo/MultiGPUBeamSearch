@@ -1,3 +1,18 @@
+## 2026-12-29 - Retire parents after the last read while preserving every logical ordinal
+
+- Let unpinned plans recover useful overlap or a failed allocation on one arena. Carry the resolved choice through native admission, Python, Rust, probes, cache and execution. Preserve explicit policies and the prior Python birth-placement opt-in.
+- Reuse retired donor storage for per-parent reference counts. Bound source and target packets, including rank-skewed demand and cyclic dependencies. The [proof and contracts](../docs/validation/ordinal-frontier.md) distinguish physical slots from history ordinals.
+- [CPU schedule, admission and Rust binding](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52474193478) passed. [Installed policy](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52474611236) passed 53 cases and exposed missing mock concurrency. [The three corrected cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52474994040) passed. The same job compiled dispatcher, layout and config. [Runner and device fixture](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52475421307) compiled with the release debug definition. Physical execution and the revised snapshot sizing remain to be measured.
+
+## 2026-12-29 - Bound the cost of proposing inference experiments before ranking
+
+- Check indexed pairs before pricing new probes. Missing exposure cannot buy a trial or promote a measured pair. Bound fresh offers by the caller's budget and the full exposed time.
+- [Installed cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471212144) passed 13 cases including billion-width arithmetic and identified one wrong eager stop reason. Fixed the first eligible eager comparison and [checked the affected case](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471817747) with its real CayleyPy dependency. No GPU allocation.
+
+## 2026-12-29 - Ship the matching eager loader and native source identity
+
+- [Public setup](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52470534924) resolved the archive for `cbcb7cf5867c2e248e98d7bbee67e53254108493` with digest `ed9d449c15bbcd41c6a7ea251f44efba5c00b5968f2d90b3ce8029aafb81daaa`. The extracted native and CMake build inputs matched the checked-out revision. This check ran on hosted CPU without Torch installation.
+
 ## 2026-12-29 - Choose a feasible installed inference plan before building
 
 - The standalone CUTLASS MLP Q epilogue needs eight-element rows. Previously the automatic path chose this kernel and rejected the model even though the eager implementation writes exactly MOVE_COUNT keys. Keep the existing score reference wherever it works. Honor explicit executors and a supplied runner's capabilities, with the usual binary and architecture checks. Do not infer cross-backend key equivalence.

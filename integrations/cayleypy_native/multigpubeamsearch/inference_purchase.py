@@ -158,8 +158,8 @@ def _eager_opportunities(peaks, b, legal):
                  if all(_eager_groups(n, b, t) is not None for n in changed))
 
 
-def alternatives(control, width, *, prefix=(), include_full=True):
-    """Enumerate structural opportunities, never execute a queue of probes."""
+def alternatives(control, width, *, prefix=(), include_full=True, window=None):
+    """Intersect structural opportunities with an optional purchase interval."""
     signature = control['signature']
     domain = signature.get('inference_domain')
     if not domain or domain.get('source') == 'bootstrap':
@@ -167,6 +167,10 @@ def alternatives(control, width, *, prefix=(), include_full=True):
     b = control['parent_batch']
     local = _jobs(width, signature['world_size'])
     legal = min(domain.get('legal', domain['probe_cap']), local)
+    first = 1
+    if window is not None:
+        first, last = window
+        legal = min(legal, last)
     peaks = {peak for _, peak, _, _ in prefix if type(peak) is int and 0 < peak <= local}
     rows = [r for r in control['records'] if r['batch'] == b]
     if rows and all(r.get('executor') == 'native_cuda_graph' for r in rows):
@@ -182,8 +186,10 @@ def alternatives(control, width, *, prefix=(), include_full=True):
         if width >= world:
             peaks.add(width // world)
         return tuple(sorted({
-            t for n in peaks for t in _left_edges(n, b, legal)
-            if _jobs(n, t) < _jobs(n, b) or _jobs(n, t) * t < _jobs(n, b) * b
+            # Starting at the predecessor preserves the first true plateau
+            # edge. Clipping inside an interval must not invent a proposal.
+            t for n in peaks for t in _left_edges(n, b, legal, start=max(1, first - 1))
+            if t >= first and (_jobs(n, t) < _jobs(n, b) or _jobs(n, t) * t < _jobs(n, b) * b)
         }))
     # Only observed layers constrain the eager transfer. Adding an
     # unvisited full layer could forbid the actual prefix's only comparison.
@@ -191,7 +197,7 @@ def alternatives(control, width, *, prefix=(), include_full=True):
     peaks.update(n // world for n, _, _, _ in prefix if n >= world)
     if include_full:
         peaks.update((local, width // world))
-    matched = _eager_opportunities(peaks, b, legal)
+    matched = tuple(t for t in _eager_opportunities(peaks, b, legal) if t >= first)
     if not inference_eager.enabled(control):
         return matched
     # A measured residual removes the tiling restriction. Keep exact group
@@ -209,7 +215,7 @@ def alternatives(control, width, *, prefix=(), include_full=True):
             multiple = _jobs(t, b) * b
             if multiple <= upper and _jobs(n, multiple) == _jobs(n, t):
                 edges.add(multiple)
-    return tuple(sorted(edges))
+    return tuple(sorted(t for t in edges if t >= first))
 
 
 def _positive(n):
@@ -235,6 +241,19 @@ def _exposure_error(selector, previous, world):
     return None
 
 
+def exposure(width, moves, depth, history, previous, world):
+    """Evidence shared by every possible purchase and cache promotion."""
+    if type(depth) is not int or depth <= 0:
+        return None, dict(reason='unknown_forward_work')
+    selector = FullStepSelector(width, moves, depth, history=history)
+    facts = dict(upper_steps=selector.limit, expected_steps=selector.expected,
+                 previous_calls=selector.history.completed)
+    issue = _exposure_error(selector, previous, world)
+    if issue:
+        facts['reason'] = issue
+    return selector, facts
+
+
 def workload_forecast(data, pair, moves, depth, history, previous, *, admission_due):
     """Price deployment from a validated pair and this control's actual exposure.
 
@@ -247,13 +266,10 @@ def workload_forecast(data, pair, moves, depth, history, previous, *, admission_
     world = signature['world_size']
     b, t = pair
     out = dict(full_width_winner=data['parent_batch'], selected_batch=b, direction=0)
-    if type(depth) is not int or depth <= 0:
-        return dict(out, reason='unknown_forward_work')
-    selector = FullStepSelector(width, moves, depth, history=history)
-    out.update(expected_steps=selector.expected, previous_calls=selector.history.completed)
-    issue = _exposure_error(selector, previous, world)
-    if issue:
-        return dict(out, reason=issue)
+    selector, facts = exposure(width, moves, depth, history, previous, world)
+    out.update(facts)
+    if 'reason' in out:
+        return out
     prefix = previous.get('prefix', ())
     layers = [(n, peak, visits / selector.history.completed, seconds / visits)
               for n, peak, visits, seconds in prefix]
@@ -356,6 +372,75 @@ def _comparison_cost(control, target):
         return None
 
 
+def purchase_window(control, selector, previous, remaining, trial_limit, *,
+                    admission_due=True, observed_prices=()):
+    """Necessary conditions for paying for a new comparison under price().
+
+    Left of the control b the common workload stays b, and ceil(b/t)
+    decreases. To its right the workload is t and ceil(t/b) increases.
+    Thus the base quote has interval sublevel sets even across jumps.
+    Additional eager dispatches and observed costs can only raise it.
+    """
+    signature = control['signature']
+    domain = signature.get('inference_domain')
+    if not domain or domain.get('source') == 'bootstrap':
+        return None, dict(reason='no_remaining_work_change')
+    local = _jobs(selector.width, signature['world_size'])
+    legal = min(domain.get('legal', domain['probe_cap']), local)
+    b = control['parent_batch']
+    rows = [r for r in control['records'] if r['batch'] == b]
+    # A smaller fixed capture can remove padding. Eager opportunities
+    # change the dispatch count only by combining control launches.
+    graph = rows and all(r.get('executor') == 'native_cuda_graph' for r in rows)
+    begin = 1 if graph else b + 1
+    if legal < begin:
+        return None, dict(reason='no_remaining_work_change')
+    center = min(legal, max(begin, b))
+    # Even eliminating all forecast service at probability one cannot save
+    # more than the sum of exposed time. The estimator clips each positive
+    # saving to that layer's recorded duration. This is a bound on its
+    # forecast, never an assertion about unobserved physical performance.
+    prefix = math.fsum(row[3] for row in previous.get('prefix', ()))
+    full = previous['full_step_seconds'] if selector.expected else 0.
+    upper = selector.expected * full + prefix / selector.history.completed
+    admission = previous['admission_seconds']
+    incremental = admission if admission_due else 0.
+    time = remaining - admission
+    if trial_limit is not None:
+        time = min(time, trial_limit)
+    minimum = _comparison_cost(control, center)
+    if not _positive(minimum):
+        return None, dict(reason='missing_observed_cost')
+    observed = math.fsum(observed_prices) / len(observed_prices) if observed_prices else 0.
+    floor = max(minimum, observed)
+    facts = dict(minimum_comparison_seconds=floor, exposed_seconds_bound=upper)
+    if floor + incremental >= upper or floor > upper - incremental:
+        return None, dict(facts, reason='cost_exceeds_expected_saving')
+    if floor > time:
+        return None, dict(facts, reason='insufficient_time_for_trial_and_admission')
+
+    def possible(t):
+        cost = _comparison_cost(control, t)
+        return cost <= time and cost + incremental < upper and cost <= upper - incremental
+
+    lo, hi = begin, center
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if possible(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    first = lo
+    lo, hi = center, legal
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if possible(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return (first, hi), dict(facts, purchase_interval=[first, hi])
+
+
 def price(control, width, moves, depth, history, previous, remaining, target, *,
           trial_limit=None, outcomes=(), observed_prices=(), evidence=None, admission_due=True,
           replay_model=None):
@@ -364,14 +449,10 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     world = control['signature']['world_size']
     local = _jobs(width, world)
     out = dict(parents=p, proposal=target, incumbent=b)
-    if type(depth) is not int or depth <= 0:
-        return dict(out, reason='unknown_forward_work')
-    selector = FullStepSelector(width, moves, depth, history=history)
-    out.update(upper_steps=selector.limit, expected_steps=selector.expected,
-               previous_calls=selector.history.completed)
-    issue = _exposure_error(selector, previous, world)
-    if issue:
-        return dict(out, reason=issue)
+    selector, facts = exposure(width, moves, depth, history, previous, world)
+    out.update(facts)
+    if 'reason' in out:
+        return out
     prefix = previous.get('prefix', ())
     comparison = _comparison_cost(control, target)
     admission = previous['admission_seconds']
@@ -451,7 +532,7 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
             predicted = replay_model.project(n, target)
             delta = cost - visits * predicted['high'] * min(1., target / b)
             if delta > 0:
-                return delta * (service / cost)
+                return min(service, delta * (service / cost))
             # Noise alone is not a predicted slowdown. A smaller graph
             # can require extra padded work on another layer.
             return min(0., cost - visits * predicted['low'] * min(1., target / b))

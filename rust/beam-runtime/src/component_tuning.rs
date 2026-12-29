@@ -81,6 +81,7 @@ pub fn checked_plans(config: &TuneConfig, raw: &[Value]) -> Result<Vec<Component
         &plans.iter().map(|p| p.base.clone()).collect::<Vec<_>>(),
         config.beam,
     )?;
+    crate::planning::frontier::binding(raw)?;
     let first = &plans[0];
     let common = |p: &ComponentPlan| {
         (

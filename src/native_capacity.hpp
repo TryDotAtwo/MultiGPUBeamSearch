@@ -4,6 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <exception>
+#include <functional>
+#include <optional>
+#include <utility>
 #include <string>
 #include <cstdint>
 #include <limits>
@@ -19,35 +23,129 @@ auto fields(Fields... values) {
 
 // Each planner can see a different CUB scratch size even after agreeing
 // on the free-memory floor and residency. A vote precedes graph upload.
-// Fields are status, shared, logical shards, staging, rings, flush, sort.
+// Status, shared slot, S, staging, rings, flush, sort, single frontier,
+// pre-admission sort/ring/staging targets, inference lanes, parent batch.
 enum class PlanState : std::uint64_t { admitted, capacity, failure };
-using PlanVote = std::array<std::uint64_t, 7>;
+using PlanVote = std::array<std::uint64_t, 13>;
+using PlanGather = std::function<std::vector<PlanVote>(const PlanVote&)>;
 enum class LayoutAction { accept, share, reject, fail };
+struct FrontierFloor {
+    std::uint32_t shards = 0, sort = 0, rings = 0, staging = 0;
+};
 struct LayoutVote {
     LayoutAction action;
-    std::uint32_t shards;
+    FrontierFloor floor{};
+    bool shortfall = false;
 };
+
+template<class Build>
+PlanVote proposal(const Build& b) {
+    const auto& c = b.config;
+    return fields(PlanState::admitted, c.stream5_shared_slot, c.shard_count, b.stream3_ring_slots,
+                  c.ring_count, c.stream4_batch_candidates, c.stream4_active_sort_slots,
+                  c.single_frontier, b.preferred_sort_slots, b.preferred_ring_count,
+                  b.resident_staging_slots, c.inference_parallelism, c.b_micro);
+}
 
 inline LayoutVote agree_layout(const std::vector<PlanVote>& votes, bool may_share) {
     if (votes.empty()) throw std::invalid_argument("empty native layout vote");
-    bool shared = false, separate = false, same = true, rejected = false;
-    const auto& first = votes.front();
-    auto shards = static_cast<std::uint32_t>(first[2]);
+    bool shared = false, separate = false, same = true, same_frontier = true, rejected = false;
+    LayoutVote result{LayoutAction::reject};
+    auto& floor = result.floor;
+    const PlanVote* first = nullptr;
     for (const auto& row : votes) {
         if (row[0] == static_cast<std::uint64_t>(PlanState::failure))
-            return {LayoutAction::fail, 0};
-        rejected |= row[0] != static_cast<std::uint64_t>(PlanState::admitted);
+            return {LayoutAction::fail};
+        if (row[0] != static_cast<std::uint64_t>(PlanState::admitted)) {
+            rejected = true;
+            continue;
+        }
+        if (!first) {
+            first = &row;
+            floor.shards = static_cast<std::uint32_t>(row[2]);
+        }
         shared |= row[1] == 1;
         separate |= row[1] == 0;
-        same &= row == first;
-        if (row[2] != first[2]) shards = 0;
+        same &= row == *first;
+        same_frontier &= row[7] == (*first)[7];
+        if (row[2] != (*first)[2]) floor.shards = 0;
+        // A rejected rank has no geometry. Keep the reference from the
+        // ranks which did admit one, even when the first rank rejected.
+        floor.sort = std::max(floor.sort, static_cast<std::uint32_t>(std::max(row[6], row[8])));
+        floor.rings = std::max(floor.rings, static_cast<std::uint32_t>(std::max(row[4], row[9])));
+        floor.staging = std::max(floor.staging, static_cast<std::uint32_t>(row[10]));
+        result.shortfall |= row[6] < row[8] || row[4] < row[9] || row[3] < std::max(row[10], row[11]);
     }
-    if (rejected) return {LayoutAction::reject, 0};
-    if (same) return {LayoutAction::accept, shards};
-    // Before a common partition exists, replan jointly with the shared
-    // layout. Once S is common it must survive the second admission.
-    if (may_share && shared && separate) return {LayoutAction::share, shards};
-    return {LayoutAction::reject, 0};
+    if (rejected) return result;
+    if (same) result.action = LayoutAction::accept;
+    // Only retry the exchange when the ordinary ranks chose different
+    // slot layouts. Once S is common it must survive the second admission.
+    else if (may_share && shared && separate && same_frontier) result.action = LayoutAction::share;
+    return result;
+}
+
+inline bool capacity_error(const std::runtime_error& error) {
+    return std::string(error.what()).rfind("no runtime config fits GPU/final-layout budget:", 0) == 0;
+}
+
+// The same state machine runs for a standalone arithmetic query, a planner
+// session and direct execution. An unpinned slot gets its usual rescue first.
+// The second arena policy is only tried under actual pressure. No process
+// environment is changed, so the next width starts from the original policy.
+template<class Build, class Make>
+Build admit_layout(bool may_share, bool may_reuse, Make&& make, const PlanGather& gather,
+                   const Build* failed = nullptr) {
+    if (failed && (!may_reuse || failed->config.single_frontier))
+        throw std::invalid_argument("cannot retry a pinned or already single frontier");
+    bool single = failed != nullptr;
+    bool shared = failed && failed->config.stream5_shared_slot;
+    FrontierFloor floor{};
+    if (failed) floor = agree_layout({proposal(*failed)}, false).floor;
+    std::uint32_t shards = floor.shards;
+    std::optional<Build> ordinary;
+    for (;;) {
+        PlanVote local{};
+        std::optional<Build> candidate;
+        std::exception_ptr failure;
+        try {
+            candidate = make(shared, shards, single ? &floor : nullptr);
+            local = proposal(*candidate);
+        } catch (const std::runtime_error& error) {
+            if (!capacity_error(error)) failure = std::current_exception();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        if (!candidate)
+            local[0] = static_cast<std::uint64_t>(failure ? PlanState::failure : PlanState::capacity);
+        const auto vote = agree_layout(gather ? gather(local) : std::vector<PlanVote>{local},
+                                       may_share && !shared && !failed);
+        if (vote.action == LayoutAction::fail) {
+            if (failure) std::rethrow_exception(failure);
+            throw std::runtime_error("peer failed native layout planning");
+        }
+        if (vote.action == LayoutAction::share) {
+            shared = true;
+            if (!single && vote.floor.shards) floor = vote.floor;
+            if (vote.floor.shards) shards = vote.floor.shards;
+            continue;
+        }
+        if (vote.action == LayoutAction::accept) {
+            if (single || !may_reuse || !vote.shortfall) return std::move(*candidate);
+            ordinary = std::move(candidate);
+        }
+        if (single || !may_reuse) {
+            if (ordinary) return std::move(*ordinary);
+            throw std::runtime_error("no runtime config fits GPU/final-layout budget: no common rank layout");
+        }
+        single = true;
+        shared = false;
+        if (vote.floor.shards) {
+            shards = floor.shards = vote.floor.shards;
+            floor.sort = std::max(floor.sort, vote.floor.sort);
+            floor.rings = std::max(floor.rings, vote.floor.rings);
+            floor.staging = std::max(floor.staging, vote.floor.staging);
+        }
+    }
 }
 
 // A shape-compatible graph need not have the same legal moves or root.
@@ -89,6 +187,25 @@ struct Admission {
     std::uint64_t setup_bytes;
 };
 
+// One confirmed executable, not merely the parameters from which a
+// planner could derive a different executable. Repricing this very shape
+// needs only its all-rank byte bound. A changed shape still needs upload.
+template<class Build>
+struct Startup {
+    Build build;
+    std::uint64_t local_setup = 0, peak = 0, required = 0;
+    bool recovered = false;
+
+    bool reprice(std::uint64_t k, std::uint32_t batch, std::uint64_t charge,
+                 std::uint64_t available) {
+        if (build.config.user_global_beam_width != k || build.config.b_micro != batch ||
+            charge < peak || charge > available || required > available - charge) return false;
+        build.gpu_headroom_bytes = charge;
+        build.gpu_budget_bytes = available - charge;
+        return true;
+    }
+};
+
 struct Selection {
     std::uint64_t width = 0;
     std::uint32_t batch = 0;
@@ -101,11 +218,18 @@ struct Selection {
 // Match maximum_beam.parallel_plan. A physically smaller implementation
 // of a schedule cannot win width merely by serializing ready jobs.
 template<class Build>
-bool parallel(const Build& plan) {
+bool parallel(const Build& plan, const Build& control) {
     const auto& c = plan.config;
-    return c.stream4_active_sort_slots >= plan.preferred_sort_slots &&
-           c.ring_count >= plan.preferred_ring_count &&
-           plan.stream3_ring_slots >= std::max(c.inference_parallelism, plan.resident_staging_slots);
+    return control.preferred_sort_slots && control.preferred_ring_count &&
+           control.resident_staging_slots && c.inference_parallelism &&
+           c.stream4_active_sort_slots >= control.preferred_sort_slots &&
+           c.ring_count >= control.preferred_ring_count &&
+           plan.stream3_ring_slots >= std::max(c.inference_parallelism, control.resident_staging_slots);
+}
+
+template<class Build>
+bool parallel(const Build& plan) {
+    return parallel(plan, plan);
 }
 
 inline std::uint64_t local_quota(std::uint64_t width, std::uint32_t world) {

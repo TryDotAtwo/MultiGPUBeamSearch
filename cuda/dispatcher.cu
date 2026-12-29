@@ -10,6 +10,7 @@
 #include "final_placement.hpp"
 #include "history_routes.hpp"
 #include "frontier_reuse_plan.cuh"
+#include "ordinal_reuse.cuh"
 #include "hash.hpp"
 #include "nvtx_ranges.hpp"
 #include "owner_exchange.hpp"
@@ -4540,9 +4541,6 @@ FinalizeDepthState finalize_depth_single_gpu(
     if (multi_rank && (collective == nullptr || collective->comm == nullptr)) {
         throw std::invalid_argument("multi rank finalization requires NCCL collective");
     }
-    if (multi_rank && plan.config.single_frontier && collective->final_placement_control == nullptr) {
-        throw std::invalid_argument("multi rank single frontier requires BEAM_FINAL_BIRTH_PLACEMENT=1");
-    }
     if (current_frontier_size > plan.frontier_states) {
         throw std::invalid_argument("current frontier exceeds its local capacity");
     }
@@ -4990,11 +4988,32 @@ FinalizeDepthState finalize_depth_single_gpu(
             throw std::runtime_error("final materialize static slot layout is invalid");
         }
         ensure_final_slot_events(streams);
-        const std::uint32_t global_chunk_rounds =
-            static_cast<std::uint32_t>((static_cast<std::uint64_t>(max_selected_count) + chunk_capacity - 1ULL) /
-                                       chunk_capacity);
+        // Ranks can have different inference batches and final slots. Use
+        // common ordinal intervals. In the staged path even a many-to-one
+        // burst of all admitted donors must fit the smallest receiver.
+        std::uint32_t stripe = chunk_capacity, donors = world_size;
+        if (collective->final_placement_control == nullptr && global_keep_count) {
+            std::uint32_t limits[]{chunk_capacity, exchange_capacity};
+            auto* scratch = memory.final.final_send_count; // world_size >= 2
+            check_cuda(cudaMemcpyAsync(scratch, limits, sizeof(limits), cudaMemcpyHostToDevice,
+                streams.stream3), "upload ordinal slot capacities");
+            check_nccl_dispatcher(ncclAllReduce(scratch, scratch, 2, ncclUint32, ncclMin,
+                collective->comm, streams.stream3), "reduce ordinal slot capacities");
+            check_cuda(cudaMemcpyAsync(limits, scratch, sizeof(limits), cudaMemcpyDeviceToHost,
+                streams.stream3), "read ordinal slot capacities");
+            check_cuda(cudaStreamSynchronize(streams.stream3), "agree ordinal slot capacities");
+            result.final_peer_count_bytes += sizeof(limits) * (world_size - 1ULL);
+            stripe = limits[0];
+            if (!direct_history || !plan.config.single_frontier) {
+                donors = std::min(world_size, limits[1]);
+                stripe = std::min(stripe, limits[1] / donors);
+            }
+        }
+        const auto waves = (world_size + donors - 1U) / donors;
+        const auto global_chunk_rounds =
+            ((std::uint64_t{max_selected_count} + stripe - 1U) / stripe) * waves;
         std::uint64_t history_recv_total_all = 0;
-        std::uint32_t request_work_total_all = 0;
+        std::uint64_t request_work_total_all = 0;
         std::uint32_t response_recv_total_all = 0;
 
         auto fill_target_plan_for_chunk = [&](std::uint32_t chunk_begin, std::uint32_t chunk_count) {
@@ -5337,15 +5356,19 @@ FinalizeDepthState finalize_depth_single_gpu(
                 std::cout << '\n';
             }
 
-            const std::array<std::uint32_t, 2> local_caps{chunk_capacity, exchange_capacity};
-            std::vector<std::uint32_t> caps(world_size * 2U);
+            const std::array<std::uint32_t, 3> local_caps{
+                chunk_capacity, exchange_capacity, plan.frontier_parent_chunk};
+            std::vector<std::uint32_t> caps(world_size * local_caps.size());
             upload_control(local_caps.data(), local_caps.size());
             gather_control(local_caps.size(), caps.data());
             std::vector<std::uint32_t> exchange_caps(world_size);
             std::uint32_t stripe_capacity = std::numeric_limits<std::uint32_t>::max();
+            auto common_chunk = plan.frontier_parent_chunk;
             for (std::uint32_t rank = 0; rank < world_size; ++rank) {
-                exchange_caps[rank] = caps[2U * rank + 1U];
-                stripe_capacity = std::min({stripe_capacity, caps[2U * rank], exchange_caps[rank]});
+                const auto base = local_caps.size() * rank;
+                exchange_caps[rank] = caps[base + 1U];
+                stripe_capacity = std::min({stripe_capacity, caps[base], exchange_caps[rank]});
+                common_chunk = std::min(common_chunk, caps[base + 2U]);
             }
             if (stripe_capacity == 0U) throw std::runtime_error("final placement has a zero slot capacity");
 
@@ -5504,7 +5527,7 @@ FinalizeDepthState finalize_depth_single_gpu(
                     local_target_count, streams.stream3, [&](std::uint32_t* data, std::size_t size) {
                         check_nccl_dispatcher(ncclAllReduce(data, data, size, ncclUint32, ncclSum,
                             collective->comm, streams.stream3), "ncclAllReduce frontier reuse groups");
-                    });
+                    }, common_chunk);
                 reused.emplace(plan, memory, old_count, streams.stream3);
                 std::vector<std::vector<FrontierParentChunk>> orders(world_size);
                 std::vector<bool> exports(world_size);
@@ -5598,12 +5621,13 @@ FinalizeDepthState finalize_depth_single_gpu(
                 }
             }
         } else {
-            for (std::uint32_t round = 0; round < global_chunk_rounds; ++round) {
-                const std::uint32_t slot = round % slot_count;
+            for (std::uint64_t round = 0; round < global_chunk_rounds; ++round) {
+                const auto slot = static_cast<std::uint32_t>(round % slot_count);
                 drain_response_slot(slot);
-                const std::uint32_t chunk_begin = round * chunk_capacity;
-                const std::uint32_t chunk_count =
-                    chunk_begin < selected_count ? std::min(chunk_capacity, selected_count - chunk_begin) : 0U;
+                const auto chunk_begin = static_cast<std::uint32_t>((round / waves) * stripe);
+                const auto active = [&](std::uint32_t peer) { return peer / donors == round % waves; };
+                const std::uint32_t chunk_count = active(local_rank) && chunk_begin < selected_count
+                    ? std::min(stripe, selected_count - chunk_begin) : 0U;
                 const std::uint64_t slot_exchange_offset =
                     static_cast<std::uint64_t>(slot) * exchange_capacity;
                 const std::uint64_t slot_chunk_offset =
@@ -5639,13 +5663,23 @@ FinalizeDepthState finalize_depth_single_gpu(
                     "cudaStreamWaitEvent final chunk build done");
                 std::uint32_t received = 0;
                 if (direct_history) {
-                    const auto routes = history_routes::ordinal(world_size, local_rank,
+                    auto routes = history_routes::ordinal(world_size, local_rank,
                         less_counts.data(), selected_equal_counts.data(), global_keep_count,
-                        chunk_begin, chunk_capacity);
+                        chunk_begin, stripe);
+                    if (waves > 1U) {
+                        for (auto& phase : routes.send) if (!active(local_rank)) phase.fill({});
+                        for (auto& phase : routes.recv)
+                            for (std::uint32_t peer = 0; peer < world_size; ++peer)
+                                if (!active(peer)) phase[peer] = {};
+                    }
                     place_history(slot, routes, history_send_slot, chunk_count);
                 } else {
                     const auto history_plan = fill_target_plan_for_chunk(chunk_begin, chunk_count);
                     received = exchange_history_chunk(slot, history_plan, history_send_slot);
+                }
+                if (plan.config.single_frontier) {
+                    scatter_history_chunk(slot, received);
+                    continue;
                 }
                 if (chunk_count != 0U) {
                     final_sort_requests_by_key_cuda(
@@ -5680,6 +5714,22 @@ FinalizeDepthState finalize_depth_single_gpu(
 
                 FinalExchangePlan request_plan = make_device_count_plan("request_chunk_send_counts", chunk_count);
                 run_materialize_round(slot, received, request_plan, request_b);
+            }
+            if (plan.config.single_frontier && global_keep_count) {
+                if (history_recv_total_all != local_target_count)
+                    throw std::runtime_error("incomplete ordinal history before parent retirement");
+                const auto old_count = static_cast<std::uint32_t>(current_frontier_size);
+                reused.emplace(plan, memory, old_count, streams.stream3);
+                const auto traffic = ordinal::materialize(plan, memory, *reused, history_layout,
+                    tables.generators, old_count, local_target_count, collective->comm, streams.stream3);
+                request_work_total_all = traffic.requests;
+                response_recv_total_all = static_cast<std::uint32_t>(traffic.arrivals);
+                result.final_peer_payload_bytes += traffic.payload;
+                result.final_peer_count_bytes += traffic.control;
+                result.ordinal_prepass = traffic.prepass;
+                result.ordinal_credit_rounds = traffic.credits;
+                result.ordinal_tail_rounds = traffic.tail;
+                result.ordinal_staged = traffic.parked;
             }
         }
         for (std::uint32_t slot = 0; slot < slot_count; ++slot) {

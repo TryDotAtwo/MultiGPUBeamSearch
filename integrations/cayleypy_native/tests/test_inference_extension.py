@@ -401,3 +401,60 @@ def test_ranking_cannot_spend_the_remaining_admission_time(monkeypatch):
                             probe=lambda *_: pytest.fail('live admission was evicted'))
     assert winner is None and trace[0]['selection_seconds'] == 3.
     assert trace[0]['reason'] == 'insufficient_time_for_trial_and_admission'
+
+
+def test_no_exposure_or_impossible_price_never_enumerates_a_large_domain(monkeypatch):
+    from multigpubeamsearch import inference_extension as ext
+    from multigpubeamsearch.forward_work import WorkHistory
+
+    data = control()
+    data['signature']['inference_domain']['legal'] = (2**31 - 1) // 6
+    for row in data['records']:
+        row['executor'] = 'native_cuda_graph'
+
+    def forbid(*args, **kwargs):
+        pytest.fail("a new comparison cannot change this decision")
+
+    monkeypatch.setattr(ext, 'alternatives', forbid)
+    def search(work, **kwargs):
+        return explore(data, width=3_000_000_001, moves=3, depth=100, work_for=lambda _: work,
+                       deadline=time.monotonic()+60, probe=forbid, **kwargs)
+
+    winner, trace = search(NS(read=WorkHistory), cached=forbid, known_targets=forbid)
+    assert winner is None and trace[0]['reason'] == 'no_completed_exposure_or_cost'
+    work = NS(read=lambda: WorkHistory(1, 1, 1),
+              observed_cost=lambda **kw: dict(admission_seconds=.1, full_step_seconds=.05))
+    winner, trace = search(work)
+    assert winner is None and trace[0]['reason'] == 'cost_exceeds_expected_saving'
+    assert trace[0]['minimum_comparison_seconds'] > trace[0]['exposed_seconds_bound']
+
+
+def test_launch_cost_interval_keeps_discontinuous_edges_and_exact_budget():
+    from multigpubeamsearch.forward_work import WorkHistory
+    from multigpubeamsearch.inference_purchase import alternatives, _comparison_cost
+
+    data = control()
+    for row in data['records']:
+        row['executor'] = 'native_cuda_graph'
+    data['signature']['inference_domain']['legal'] = (2**31 - 1) // 6
+    data['probe_times'] = {'512': dict(wall_seconds=1., startup_seconds=.75, timed_seconds=.25)}
+    history = WorkHistory(1, 1, 70)
+    previous = dict(admission_seconds=.125, full_step_seconds=3.)
+    # An exact 1.625s comparison allowance. At 255 the control
+    # needs three dispatches. At 769 the larger arm exceeds the cap.
+    width = 3_000_000_001
+    choice = offer(data, width, 3, 100, history, previous, 1.75)
+    assert choice['purchase_interval'] == [256, 768]
+    assert _comparison_cost(data, 255) > 1.625 >= _comparison_cost(data, 256)
+    assert _comparison_cost(data, 769) > 1.625 == _comparison_cost(data, 768)
+    assert choice['reason'] == 'offer'
+    assert 256 <= choice['proposal'] <= 768
+    assert choice['alternatives_considered'] <= 768 - 256
+    # An interval boundary may be inside a plateau. Neither of the
+    # observed rank classes then acquires a new structural proposal.
+    smaller = 10_003
+    prefix = [(1_373, 687, 1, .1)]
+    edges = alternatives(data, smaller, prefix=prefix)
+    clipped = alternatives(data, smaller, prefix=prefix, window=(256, 768))
+    assert clipped == tuple(t for t in edges if 256 <= t <= 768)
+    print("PURCHASE_DOMAIN", width, choice['purchase_interval'], choice['alternatives_considered'])
