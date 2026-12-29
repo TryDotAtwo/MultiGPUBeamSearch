@@ -15,6 +15,24 @@ from multigpubeamsearch.inference_extension import comparison_counts, explore, o
 from multigpubeamsearch.options import NativeOptions
 
 
+def test_probe_inputs_cover_position_labels_and_preserve_root_on_a_periodic_walk():
+    # Every old 16-step sample on this graph returned to its starting state.
+    graph = NS(start=(2, 0, 1, 1, 2, 2, 2, 2), generators=((1, 2, 3, 4, 5, 6, 7, 0),), move_count=1)
+    base = dict(world_size=2, requested_beam_width=16)
+    domain = dict(probe_cap=8)
+    signature, rows = autotune._probe_inputs(base, graph, domain, 16, 2, False, None)
+    assert signature['sample_rows'] == len(rows)
+    assert rows[0] == list(graph.start)
+    orbit = [list(graph.start[i:] + graph.start[:i]) for i in range(len(graph.start))]
+    assert all(row in orbit for row in rows)
+    assert [set(c) for c in zip(*rows)] == [set(c) for c in zip(*orbit)]
+    # Both participants must measure exactly the same reachable prefix.
+    short, prefix = autotune._probe_inputs(base, graph, domain, 16, 2, False, (2, 8))
+    assert prefix == rows[:2]
+    assert short['states_sha256'] != signature['states_sha256']
+    assert autotune.graph_samples(NS(start=(1, 1), generators=((1, 0),)), 8) == [[1, 1]]
+
+
 def control():
     records = [dict(batch=b, device=r, parents=512, seconds=[t]*7,
                     torch_reserved_peak_bytes=100, numeric_error=0, correctness_passed=True)
@@ -233,6 +251,18 @@ def _pair_run(tmp_path, monkeypatch, *, width, batch):
         work_for=work_for, probe=probe, deadline=time.monotonic()+60,
         cached=cached, known_targets=lambda b: autotune.cached_targets(options, b))
     return run
+
+
+def test_compatible_observation_inside_plateau_survives_proposal_pruning(tmp_path, monkeypatch):
+    from multigpubeamsearch.inference_purchase import alternatives
+    run = _pair_run(tmp_path, monkeypatch, width=17, batch=8)
+    run.times[7] = .012
+    run.seed(7, True)
+    assert run.work.record(2, 2998, layer_seconds=[.1]*2, admission_seconds=.001)
+    assert 7 not in alternatives(dict(run.fresh[0], parent_batch=8), 17)
+    winner, trace = run.search()
+    assert winner['parent_batch'] == 7 and trace[0]['reason'] == 'reuse'
+    assert run.measured == [8, 7]
 
 
 def test_warm_pair_ranking_skips_incompatible_reference_before_selection(tmp_path, monkeypatch):

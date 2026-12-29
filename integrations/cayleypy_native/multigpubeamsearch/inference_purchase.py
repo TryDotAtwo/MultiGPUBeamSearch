@@ -66,7 +66,44 @@ def _left_edges(local, b, legal):
         t = stop + 1
 
 
-def alternatives(control, width, *, prefix=()):
+def _eager_groups(peak, b, t):
+    """Whole timed groups plus a common, cancelling tail, or no forecast."""
+    p = max(b, t)
+    groups, tail = divmod(peak, p)
+    if tail > min(b, t) or (peak > p and p % min(b, t)):
+        return None
+    return groups
+
+
+def _eager_opportunities(peaks, b, legal):
+    """Find every larger batch usable by the matched-group estimator.
+
+    A peak at most b has no changed dispatch. The smallest larger peak
+    m must cover the proposed batch t. If m == t, the probe itself is
+    the layer. For a larger layer the measured group t must tile both
+    executions, so t = k*b and m - floor(m/t)*t must be at most b.
+    For each constant q=floor(m/t), ceil((m-b)/(q*b)) <= k <=
+    floor(m/(q*b)). There are at most two integers in each interval.
+    Jump over the whole plateau and check all other observed peaks.
+    """
+    changed = sorted(n for n in peaks if n > b)
+    if not changed or legal <= b:
+        return ()
+    m = changed[0]
+    candidates = {m} if m <= legal else set()
+    units = m // b
+    k, limit = 2, min(legal, m) // b
+    while k <= limit:
+        q = units // k
+        last = min(limit, units // q)
+        first = max(k, _jobs(m - b, q * b))
+        candidates.update(i * b for i in range(first, last + 1))
+        k = last + 1
+    return tuple(t for t in sorted(candidates)
+                 if all(_eager_groups(n, b, t) is not None for n in changed))
+
+
+def alternatives(control, width, *, prefix=(), include_full=True):
     """Enumerate structural opportunities, never execute a queue of probes."""
     signature = control['signature']
     domain = signature.get('inference_domain')
@@ -75,19 +112,21 @@ def alternatives(control, width, *, prefix=()):
     b = control['parent_batch']
     local = _jobs(width, signature['world_size'])
     legal = min(domain.get('legal', domain['probe_cap']), local)
-    jobs = _jobs(local, b)
+    peaks = {peak for _, peak, _, _ in prefix if type(peak) is int and 0 < peak <= local}
     rows = [r for r in control['records'] if r['batch'] == b]
     if rows and all(r.get('executor') == 'native_cuda_graph' for r in rows):
         # A shape dominated at full K may remove padding on shorter levels.
-        peaks = {local, *(peak for _, peak, _, _ in prefix if type(peak) is int and 0 < peak <= local)}
+        # A fixed capture can be priced at every peak, including partials.
+        peaks.add(local)
         return tuple(sorted({
             t for n in peaks for t in _left_edges(n, b, legal)
             if _jobs(n, t) < _jobs(n, b) or _jobs(n, t) * t < _jobs(n, b) * b
         }))
-    # An eager tail uses another shape. A one-vs-two probe can measure a
-    # single dispatch difference without assuming fixed graph padding.
-    larger = min(b + b, legal)
-    return (larger,) if larger > b and _jobs(local, larger) < jobs else ()
+    # Only observed layers constrain the eager transfer. Adding an
+    # unvisited full layer could forbid the actual prefix's only comparison.
+    if include_full:
+        peaks.add(local)
+    return _eager_opportunities(peaks, b, legal)
 
 
 def _positive(n):
@@ -152,8 +191,8 @@ def workload_forecast(data, pair, moves, depth, history, previous, *, admission_
         if graph:
             launches = {x: _jobs(peak, x) for x in pair}
         else:
-            groups, tail = divmod(peak, p)
-            if tail > min(pair) or (peak > p and any(p % x for x in pair)):
+            groups = _eager_groups(peak, *pair)
+            if groups is None:
                 return dict(out, reason='unmeasured_eager_tail')
             launches = {x: groups for x in pair}
         for x in pair:
