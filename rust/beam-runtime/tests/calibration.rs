@@ -49,9 +49,15 @@ impl ProfileEvaluator for Engine {
     fn admit(&mut self, environment: &BTreeMap<String, String>) -> Result<Vec<Value>> {
         self.events
             .push(format!("admit:{}", environment["BEAM_B_MICRO"]));
+        if self.events.len() > 1 {
+            assert_eq!(environment["BEAM_SHARD_COUNT"], "1");
+        }
         let mut rows = plans(100);
         for row in &mut rows {
             row["B_MICRO"] = json!(environment["BEAM_B_MICRO"].parse::<u64>().unwrap());
+            if environment["BEAM_B_MICRO"] == "96" {
+                row["SHARD_COUNT"] = json!(2);
+            }
         }
         Ok(rows)
     }
@@ -65,6 +71,7 @@ impl ProfileEvaluator for Engine {
         _: &[Value],
     ) -> Result<Vec<Measurement>> {
         assert!(self.events.iter().any(|e| e == "release"));
+        assert_eq!(environment["BEAM_SHARD_COUNT"], "1");
         self.events
             .push(format!("measure:{}", environment["BEAM_B_MICRO"]));
         let seconds = if environment["BEAM_B_MICRO"] == "128" {
@@ -107,6 +114,18 @@ fn rust_owns_admit_release_measure_select_sequence_and_freezes_microbatch() {
             environment: environment("50"),
         },
         Profile {
+            name: "different-order".into(),
+            environment: {
+                let mut env = environment("64");
+                env.insert("BEAM_SHARD_COUNT".into(), "2".into());
+                env
+            },
+        },
+        Profile {
+            name: "native-drift".into(),
+            environment: environment("96"),
+        },
+        Profile {
             name: "large".into(),
             environment: environment("128"),
         },
@@ -121,6 +140,10 @@ fn rust_owns_admit_release_measure_select_sequence_and_freezes_microbatch() {
     )
     .unwrap();
     assert_eq!(result.estimate.profile, "large");
+    assert_eq!(result.environment["BEAM_SHARD_COUNT"], "1");
+    for name in ["different-order", "native-drift"] {
+        assert!(result.rejected[name].contains("shard count"));
+    }
     assert!(result.rejected["split"].contains("partition"));
     assert_eq!(
         engine.events,
@@ -128,6 +151,7 @@ fn rust_owns_admit_release_measure_select_sequence_and_freezes_microbatch() {
             "admit:64",
             "admit:48",
             "admit:50",
+            "admit:96",
             "admit:128",
             "release",
             "measure:64",

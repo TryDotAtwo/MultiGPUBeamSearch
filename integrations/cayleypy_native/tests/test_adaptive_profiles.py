@@ -85,3 +85,18 @@ def test_registry_geometry_is_a_proposal_with_the_same_pruning_rules():
     # because a registry proposal happens to have the same model batch.
     single,_=proposals(shape,base,dict(ctx,outer_may_group_forwards=False),shared=shared,ring_limit=16)
     assert all(env['BEAM_B_MICRO']==base['BEAM_B_MICRO'] for _,env in single)
+
+
+def test_cutoff_order_is_frozen_for_coarse_registry_and_refinement():
+    # owner=0 for both {lo=5,hi=0}, {lo=17,hi=0}. Their shard numbers
+    # are (0,1) at S=2 and (2,1) at S=4. A single tie seat flips winner.
+    shape, base, ctx = fixture()
+    base = dict(base, BEAM_SHARD_COUNT='2', BEAM_STREAM4_ACTIVE_SORT_SLOTS='1')
+    ctx['logical_shards'] = 2
+    shared = dict(base, BEAM_SHARD_COUNT='4')
+    for fine in (False, True):
+        rows, trace = proposals(shape, base, ctx, shared=shared, fine=fine)
+        assert rows and all(e['BEAM_SHARD_COUNT']=='2' for _,e in rows)
+        assert any(e['BEAM_STREAM4_ACTIVE_SORT_SLOTS']=='2' for _,e in rows)
+        if not fine:
+            assert any(r['name']=='registry' and 'tie order' in r['reason'] for r in trace['pruned'])

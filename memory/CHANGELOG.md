@@ -1,3 +1,25 @@
+## 2026-12-29 - Own the NVML observer lifetime and isolate the remaining natural layer
+
+- [History pair](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813) passed the ordered backpointer and replay comparison and measured the selected startup. Its later VRAM sampler requested NVML handles without initialization. No saturated capacity time was recorded there.
+- Acquire and release the sampler's own NVML reference, including exceptions. The standalone boundary path reuses one real seed launch and runs the selected natural layer without paying for a second A/B. Emit the plan receipt for natural calibration even with debug logs off.
+- [Nine Rust and 52 installed adapter checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52425782105) passed for cutoff-order binding.
+
+## 2026-12-29 - Keep the cutoff tie order fixed across physical tuning
+
+- Use the initial admitted logical partition throughout the measured search. At two ranks changing two shards to four reverses the boundary order for hash words (5,0) and (17,0). A correction at final output alone would miss an earlier pressure cut.
+- Carry the current logical shard count through Python candidates, cache, re-admission and Rust controls, trials, recovery and execution. Expose the rank shard count in release logs. Keep physical sorting concurrency free to change.
+- [Native CPU oracle and CUDA plus LibTorch compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52425260429) passed for the preceding constrained-flush and typed recovery changes.
+
+## 2026-12-29 - Respect explicit flush bounds and classify real startup allocation failures
+
+- For explicit flush constraints replace the historical divisor list with the aligned transitions of estimated jobs, whole-input eligibility and covering sort slots. The default constant-capacity case retains its closed-form solution. Compare transitions with an independent exhaustive small domain.
+- Route typed LibTorch construction OOMs and CUDA allocation errors from CUB through device-capacity recovery. Other exceptions remain hard errors.
+
+## 2026-12-29 - Admit the final execution layout and keep distributed progress independent
+
+- Check changes to graph count, ring depth, suffix and pipeline settings against real startup. Retain the already admitted layout for the same K after a capacity failure. Identical layouts reuse the admission. [Sixteen controller cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52424176979) passed.
+- Distributed progress counts completed owner work over both shard banks. The explicit single-rank cadence does not change distributed scheduling. Updated the architecture contract and selection audit.
+
 ## 2026-12-29 - Expose producer overlap and verify the deployed execution geometry
 
 - Keep the physical queue separate from staging and shard capacity. Start with one ring per useful stage, cap it at real rounds and preserve any caller limit. The new protocol lets timed profiles request deeper queues. Match native and Python arithmetic and hand off only supported controls. [Installed adapter tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52422630699).

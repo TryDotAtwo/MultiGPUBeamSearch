@@ -1,4 +1,5 @@
 #include "stream4.hpp"
+#include "cuda_check.hpp"
 
 #include "hash_sort.cuh"
 #include "nvtx_ranges.hpp"
@@ -120,7 +121,7 @@ __global__ void stream4_finalize_score_histogram_kernel(
 
 void check_cub(cudaError_t status, const char* op) {
     if (status != cudaSuccess) {
-        throw std::runtime_error(std::string(op) + ": " + cudaGetErrorString(status));
+        cuda_check(status, op, __FILE__, __LINE__);
     }
 }
 

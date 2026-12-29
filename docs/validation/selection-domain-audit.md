@@ -107,15 +107,14 @@ member, even when the ensemble result has one column per move.
 
 For local parent capacity P = ceil(K/W), parent batch B and T submissions per
 group, a layer can issue at most ceil(P/(B T)) groups on any rank. The
-[ring allocator](../../src/config.cpp) takes the minimum of that count, the
-existing shard scheduling target and the physical pool limit. The earlier
-aligned size could request twelve physical rings for K = 60, W = 2,
-B = 30, three moves, four shards and one submission per group. Only one
-transaction can have work. This change uses a phase lifetime proved from
-[dispatch](../../cuda/dispatcher.cu). The
-[host check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52123450161)
-covered exact and partial groups, host limits, planner syntax and an
-independent small enumeration of memory minima.
+[ring allocator](../../src/config.cpp) starts with one transaction for a
+single group and two for independent groups when the limits permit. One can
+feed inference while the other drains through the downstream streams. Further
+queueing is a question for observed service times and the cost of testing it.
+Real group count, host indexing and graph lifetime restrict any proposal.
+The [host check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423006572)
+covers the native planning rules. Residency predicts possible concurrency.
+Measured overlap requires a running layer.
 
 The [diagnostic estimator](../../integrations/cayleypy_native/multigpubeamsearch/beam_geometry.py)
 now searches intervals with the same aligned slab. At fixed slab size and
@@ -129,6 +128,22 @@ caller supplies a lower utilization target. It makes no claim about burst
 latency or a bound on a finite receive queue.
 
 ## Which choices reach the selector
+
+### Semantic limit on timing comparisons
+
+Native admission may choose any feasible initial logical shard count S. Both
+[pressure](../../cuda/stream4.cu) and [final selection](../../cuda/threshold.cu)
+consume the last equal-score seats in donor and shard order. At W = 2, hashes
+{lo = 5, hi = 0} and {lo = 17, hi = 0} both map to rank 0. Their shard
+indices are (0, 1) for S = 2 and (2, 1) for S = 4. With one tie seat the
+winner reverses. A final re-sort cannot restore an earlier discarded row.
+
+A timing comparison keeps the admitted S. The [adapter](../../integrations/cayleypy_native/multigpubeamsearch/adaptive_profiles.py)
+and Rust controller still vary the physical sort slots, staging, queue length
+and aligned flush. A cached result must match the current control. This
+preserves the existing ordering given the same ranks, placement, exact
+candidate keys and inference partition. It gives no proof that a hash
+identifies an arbitrary state injectively.
 
 The Python [candidate builder](../../integrations/cayleypy_native/multigpubeamsearch/adaptive_profiles.py)
 uses signed CUB lengths, row and index widths, live banks, histograms,
@@ -360,15 +375,23 @@ the device-wide sampler used for the large staging comparison.
 
 ### Which reserves affect admission
 
-The native planner on the measured host takes a free-memory snapshot after
-NCCL startup. The calibrated Torch path subtracts the maximum observed
-allocator peak plus 512 MiB and retains 768 MiB of headroom. The native
-CUTLASS MLP skips the Torch reserve and accounts its own weights and
-scratch. The separate 512 MiB minimum checks the total reserve and has no
-additional debit. The [runner](../../tools/production_runner.cu) can still
-create graph executables and touch tables after sizing. Historical failures
-at this stage mean that reclaiming all headroom without recovery could
-invalidate searches. The literal margins remain historical policy.
+The calibrated Torch path uses the larger of the runner's 512 MiB total
+minimum and the largest rank sum of allocator peak and measured external
+growth. The [launcher](../../tools/inference_footprint.hpp) corrects device
+deltas for allocator changes. The native CUTLASS MLP accounts for its own
+weights and scratch. An explicitly supplied reserve remains binding.
+
+The [runner](../../tools/production_runner.cu) touches NCCL, tables and
+suffix state, then attempts the production allocation and uploads graphs.
+The [startup measurement](../../src/startup_footprint.hpp) charges the
+unexplained live delta after crediting native allocations and only the
+measured overlap with launcher memory. The cohort takes the largest rank
+requirement. Actual setup of a changed layout is checked before deployment.
+On a capacity failure the caller can retain an admitted layout for the same
+K. Only automatic K permits width recovery. A successful startup cannot
+guarantee future memory availability under interference.
+[Cache and admission checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52424176979)
+cover the controller decisions.
 
 ## Build and evidence boundaries
 
@@ -406,10 +429,10 @@ isolates the setting.
 
 | Origin | Evidence and consequence for today's ordinary path |
 | --- | --- |
-| [Sort slots and cadence](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/412ba8ec27ab93a05ba3261d80c149026d8189ca) | The original single-GPU record at K = 4,194,304 changed Stream 3 staging from 16 to 32 together with a refresh period of 64 shards. Time through depth 20 went from 189.306 to 115.334 s. This comparison cannot isolate cadence. Four Stream 4 sort slots were already a default. They set the first native lane count and normally the first shard count. A reduction under pressure can reject an automatic K. The refresh period affects how early scores can suppress traffic. |
+| [Sort slots and cadence](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/412ba8ec27ab93a05ba3261d80c149026d8189ca) | The original single-GPU record at K = 4,194,304 changed Stream 3 staging from 16 to 32 together with a refresh period of 64 shards. Time through depth 20 went from 189.306 to 115.334 s. This comparison cannot isolate cadence. The old four slots and 64-shard cadence were historical settings. Current planning uses the loaded kernel and a sweep of both banks. |
 | [Memory headroom](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/9c92b782e2f27f804d8c5c808c6e5ead2647c53b) | The request was to derive buffers from K, rank count, available memory and batch. The implementation left 768 MiB outside each static budget. A rank with less free memory can lower the admitted width for every rank. The request supplied no 768 MiB bound. |
-| [Shard reserve](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/f73cee074cdc2a83a48ec2f10dc3e673741cea6a) and [segmented receive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/2ddabc452bef70c42cbe0d2a722869224ba7917d) | Local residency and simultaneous arrivals require writable space. The historical defaults were 1.25 times the logical shard and twice a send batch for receive storage. The current automatic shard size takes the larger of scaled storage and the logical share plus possible local and remote arrivals, subject also to flush and alignment. The shared slot defaults to one receive batch. A smaller multiplier cannot erase the arrival requirement. |
-| [Inference floor](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/cf07b57f4f0f6307098c0240b98a6472f67e9562) and [profile calibration](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/e9b07ab6647742f56855bbb4bf028eec503e79d8) | The runner requires at least 512 MiB of **total** reserve on the affected Torch path. The adapter adds 512 MiB **on top of** the largest measured allocator peak. The floor alone cannot justify that increment. Native headroom still applies separately. Calibration also introduced the 8,192 default cap, 65,536 API limit, 10% relative MAD gate and 2,000 bootstrap draws. The seed 20261009 shuffles proposals to reduce order effects. A time limit can still make proposal order decide coverage. |
+| [Shard reserve](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/f73cee074cdc2a83a48ec2f10dc3e673741cea6a) and [segmented receive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/2ddabc452bef70c42cbe0d2a722869224ba7917d) | Local residency and simultaneous arrivals require writable space. The historical defaults were 1.25 times the logical shard and twice a send batch for receive storage. Current admission charges logical rows, local writes and the schedulable incoming segment, with flush floors and alignment. The exact combined-bank cut and a second write check handle pressure. |
+| [Inference floor](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/cf07b57f4f0f6307098c0240b98a6472f67e9562) and [profile calibration](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/e9b07ab6647742f56855bbb4bf028eec503e79d8) | The runner requires at least 512 MiB of **total** reserve on the affected Torch path. The former adapter added 512 MiB on top of the peak and retained a separate 768 MiB. Measurements now supply both amounts above the total floor. Calibration also introduced the 8,192 default cap, 65,536 API limit, 10% relative MAD gate and 2,000 bootstrap draws. The seed 20261009 shuffles proposals to reduce order effects. A time limit can still make proposal order decide coverage. |
 | [Eager ring pool](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/d474763bcd7dd1130f3f1fc33a902f89b3aa9fff) and [extension to other backends](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/3131764cc8aaf4e63fa2ab1604e152c912122189) | Bounding simultaneous graph executables avoided the observed allocation failures with enormous pools. The newer real-round bound can make a smaller pool sufficient. The earlier success at 16 leaves open which pool best overlaps work on a different device. |
 
 Two older files contain literal truncation markers. The preceding
@@ -425,9 +448,9 @@ without treating an older snapshot as the current contract.
 | --- | --- |
 | Inference proposals | The former 8,192 default and 65,536 API cutoff no longer delimit public calibration. The adapter computes model rows per parent and an initial device-dependent observation. Doubling scales, the 256 seed, warp-scale proposals and local refinement still form a search policy. Some interior optima may be missed. Workspace pressure can admit smaller batches below that scale. |
 | Timing quality | Online selection uses every complete repeat's slowest rank. A timing improvement must survive any reweighting of the observed cohort. This can retain a slow reference after an outlier. The observed range is descriptive and cannot cover unseen operating conditions. Five repeats are the existing reader contract. The MLP helper emits seven. |
-| Default concurrency | The native scheduler starts with four Stream 4 sort slots and a physical ring ceiling of 16. Earlier [allocation evidence](../../memory/CHANGELOG.md) recorded failures at 1,406 and 1,623 rings and successful runs at 16. That justifies limiting graph owners on those workloads. It does not show that 16 or four sort lanes is optimal elsewhere. |
-| Buffer policy | 768 MiB of native headroom, the 512 MiB inference margin, 1.25× default shard scale, receive slack and the 64-shard threshold cadence are policies. Keep them distinct from exact CUB bounds, the 32-byte candidate representation and the measured rank-local reserve. Reducing a reserve needs runtime recovery or evidence for the affected allocation. |
-| Cold ranking | Serialized waves, job counts, sort work and locality break ties without the old overflowing scalar weights. This ordering is a starting hypothesis. Equal occupancy does not imply equal end-to-end service. |
+| Default concurrency | Native Stream 4 uses loaded-kernel residency, concurrency support, physical shard rows and job bounds. The initial ring count covers feeding and draining within real transactions. Extra rings require evidence and a feasible deployed shape. |
+| Buffer policy | The Torch total floor is a runner contract. Remaining admission uses measured peak, external growth and production setup. Shards charge writable credits. Pressure may cut the exact global set before the usual sweep of both banks. Multi-rank progress follows completed work. |
+| Cold ranking | Lower bounds on waves per shard and waves per device, independent jobs and sort work rank feasible candidates. The resulting schedule can differ from the fastest measured schedule. |
 | Device and topology transfer | A route, layout or geometry from a prior device is a proposal. Recheck legality and measure on the target if that can change the decision. A single physical host cannot establish InfiniBand performance, all-rank forward progress across nodes or a portable benefit from a different owner rule. |
 
 The most consequential open cost in both new observations is preparation

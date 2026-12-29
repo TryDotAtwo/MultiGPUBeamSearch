@@ -427,7 +427,7 @@ python -m pip install --disable-pip-version-check --no-index --find-links "$PWD/
   torch==2.7.1+cu128 cayleypy==0.2.0 nvidia-ml-py==12.575.51
 rm -rf wheelhouse cuda-debs
 run_trial() {
-  python -u source/tools/benchmark_history_transfer.py "$PWD" --beam-width 2097152 --graph "$3" --depth "$4" --search-timeout "$5"
+  python -u source/tools/benchmark_history_transfer.py "$PWD" --boundary-only --beam-width 2097152 --graph "$3" --depth "$4" --search-timeout "$5"
 }
 run_trial "$@"
 """
@@ -563,7 +563,7 @@ def run():
     occupied = {str(entry["machine_id"]) for entry in instances() if entry.get("machine_id") is not None}
     offers = [offer for offer in market() if str(offer["machine"]) not in failed | occupied]
     delivered = set()
-    for artifact in ("READY_LARGE_ID", "READY_EAGER_ID", "READY_ENVELOPE_ID"):
+    for artifact in ("READY_LARGE_ID", "READY_EAGER_ID", "READY_ENVELOPE_ID", "READY_HISTORY_ID"):
         # A previous host may have failed a benchmark after it successfully
         # delivered a verified working runtime. Only prefer completed transfers.
         lease = delivery_lease(artifact)

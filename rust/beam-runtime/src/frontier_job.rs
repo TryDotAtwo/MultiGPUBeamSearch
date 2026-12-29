@@ -252,9 +252,13 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
             capacity["working_capacity"] = working.clone();
             artifacts::atomic_json(&owner.root.join("capacity.json"), &capacity)?;
         }
-        environment.extend(serde_json::from_value::<crate::calibration::Environment>(
-            pipeline["environment"].clone(),
-        )?);
+        let mut selected: crate::calibration::Environment =
+            serde_json::from_value(pipeline["environment"].clone())?;
+        let shards = inference["inference_admission"]["plans"][0]["SHARD_COUNT"]
+            .as_u64()
+            .ok_or_else(|| Error::Message("missing admitted frontier shard count".into()))?;
+        crate::calibration::bind_shards(&mut selected, shards)?;
+        environment.extend(selected);
         owner.verify()?;
         let data = json!({"policy":"rust-frontier-owner-v1","requested_beam_width":request.beam_width,
             "effective_beam_width":width,"inference":inference,"pipeline":pipeline,"environment":environment,

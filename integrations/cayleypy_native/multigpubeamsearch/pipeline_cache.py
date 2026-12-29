@@ -63,6 +63,15 @@ def _matches_forward_batches(data, identity):
         if any(type(n) is not int or n < 1 for n in (width, world, factor)):
             return False
         chosen = next(row for row in data["tested"] if row["name"] == data["selection"])
+        # A cached proposal can agree with its own readmission and disagree
+        # with today's control. The latter defines the semantic tie domain.
+        fixed = context.get("logical_shards")
+        if fixed is not None:
+            if type(fixed) is not int or fixed < 1 or data["environment"].get("BEAM_SHARD_COUNT") != str(fixed):
+                return False
+            for row in data["tested"]:
+                if "plans" in row and any(p["SHARD_COUNT"] != fixed for p in row["plans"]):
+                    return False
         outer = chosen["plans"][0]["B_MICRO"]
         return (preserves_forward_batches(outer, identity["parent_batch"],
                     (width - 1) // world + 1,

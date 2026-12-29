@@ -1,4 +1,4 @@
-name: Compare wire history and exercise the selected full-width layout
+name: Run the selected natural layer after the verified history pair
 on:
   push:
     branches: [codex/owner-terminal-history-20261228]
@@ -22,13 +22,14 @@ env:
   PREVIOUS_DROP: '17934248292'
   PREVIOUS_HEAT: '17931979110'
   PREVIOUS_REFUSED: '17985964425'
+  READY_HISTORY_ID: '18105051218'
   READY_LARGE_ID: '17980779400'
   READY_EAGER_ID: '17983228431'
   READY_ENVELOPE_ID: '17988425754'
   SOURCE_SHA: ${{ github.sha }}
 jobs:
   acceptance:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '466408693013c103fbd4295909f585eb1e75738c'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '1636576a94b98b6ee6a6f0b8fa48c2cfb830c618'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -80,7 +81,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   watchdog:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '466408693013c103fbd4295909f585eb1e75738c'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '1636576a94b98b6ee6a6f0b8fa48c2cfb830c618'
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:

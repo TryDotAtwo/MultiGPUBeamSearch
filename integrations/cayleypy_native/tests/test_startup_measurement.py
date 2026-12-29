@@ -158,3 +158,58 @@ def test_final_width_must_fit_real_setup_on_both_ranks(monkeypatch, tmp_path, re
         fresh.arm_startup_measurement()
         fresh.confirm_startup(expected, {}, fresh.admit(expected, {}))
         assert not any(r.get('measure_startup') for r in fresh.sessions[0].requests)
+
+
+@pytest.mark.parametrize('closed, fail', [(False, True), (True, False)])
+def test_changed_queue_confirms_on_production_environment(monkeypatch, tmp_path, closed, fail):
+    with launch(monkeypatch, tmp_path) as session:
+        rank_type = type(session.sessions[0])
+        receive = rank_type.receive
+        observed = []
+
+        def respond(self):
+            reply = receive(self)
+            if 'plan' not in reply:
+                return reply
+            req = self.requests[-1]
+            plan = reply['plan']
+            plan['RING_COUNT'] = int(req['environment'].get('BEAM_RING_COUNT', 2))
+            plan['estimated_required_device_bytes'] = 50
+            if req.get('measure_startup'):
+                observed.append((self.rank, plan['RING_COUNT'], self.env.get('BEAM_STREAM2_SUFFIX_RADIUS')))
+                if plan['RING_COUNT'] == 3 and self.rank == 1:
+                    if fail:
+                        return dict(capacity_rejected=True, admitted=False, reason='CUDA setup allocation')
+                    plan['startup_overhead_bytes'] = 47
+            return reply
+
+        monkeypatch.setattr(rank_type, 'receive', respond)
+        control = session.admit(63, {})
+        request = {'BEAM_RING_COUNT': '3'}
+        other = session.admit(63, request)
+        if closed:
+            session.close()
+        env = {'BEAM_STREAM2_SUFFIX_RADIUS': '2', 'BEAM_GPU_HEADROOM_BYTES': '40'}
+        args = dict(runner='runner', environment=env, directory=tmp_path, deadline=None)
+        assert session.confirm_choice(63, {}, control, **args) == control
+        assert len(observed) == 2
+        if fail:
+            with pytest.raises(CapacityRejected):
+                session.confirm_choice(63, request, other, **args)
+            assert env['BEAM_GPU_HEADROOM_BYTES'] == '40'
+            assert session.confirm_choice(63, {}, control, **args) == control
+        else:
+            final = session.confirm_choice(63, request, other, **args)
+            assert [p['gpu_headroom_bytes'] for p in final] == [47, 47]
+            assert env['BEAM_GPU_HEADROOM_BYTES'] == '47'
+            assert observed[-2:] == [(0, 3, '2'), (1, 3, '2')]
+        assert len(observed) == 4
+
+
+def test_cache_cannot_define_its_own_required_parallelism():
+    from multigpubeamsearch.maximum_beam import parallel_plan
+    incumbent = dict(preferred_ring_count=2, resident_staging_slots=1, preferred_sort_slots=1)
+    pinned = dict(incumbent, preferred_ring_count=1, RING_COUNT=1, STREAM3_RING_SLOTS=1,
+                  STREAM4_ACTIVE_SORT_SLOTS=1, STREAM1_CONCURRENCY=1)
+    assert parallel_plan([pinned])
+    assert not parallel_plan([pinned], control=[incumbent])

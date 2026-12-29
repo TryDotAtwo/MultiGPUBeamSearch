@@ -3311,9 +3311,12 @@ DepthDispatchState run_depth_cuda_graphs(
         return accepted_count;
     };
 
+    // A distributed request is local progress over physical A/B banks.
+    // Only a single rank may schedule its update by the CLI period.
+    const auto request_work = multi_rank ? plan.storage_shard_count
+                                         : plan.config.global_threshold_update_period_shards;
     const auto periodic_threshold_due = [&]() -> bool {
-        const auto local_period = plan.config.global_threshold_update_period_shards;
-        return local_period != 0U && stream4_jobs_since_threshold_update >= local_period;
+        return request_work != 0U && stream4_jobs_since_threshold_update >= request_work;
     };
 
     std::uint64_t completed_exchange_rounds = 0;
@@ -3339,7 +3342,7 @@ DepthDispatchState run_depth_cuda_graphs(
                   << " local_request=" << local_request
                   << " force_local_request=" << (force_local_request ? 1 : 0)
                   << " stream4_jobs_since_update=" << stream4_jobs_since_threshold_update
-                  << " local_period=" << plan.config.global_threshold_update_period_shards
+                  << " local_period=" << request_work
                   << "\n";
 #endif
         if (multi_rank) {

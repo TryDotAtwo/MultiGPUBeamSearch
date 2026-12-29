@@ -280,6 +280,8 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
                 validate_rank_plans(plans)
                 if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != effective:
                     raise ValueError('candidate changes effective beam; timing is not comparable')
+                if plans[0]['SHARD_COUNT'] != measured_plans['baseline']['SHARD_COUNT']:
+                    raise ValueError('candidate changes the cutoff tie order')
                 validate_forward_batches(plans, inference_micro)
                 rows = list(measure(dict(environment), plans))
                 if not rows or any(row.parents != workload or len(row.seconds_by_rank) != world for row in rows):
@@ -320,6 +322,8 @@ def _tune_shortlist(micro,baseline,candidates,admit,measure,deadline,finish_plan
                 value=plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']
                 if effective is not None and value!=effective:
                     raise ValueError('candidate changes exact frontier')
+                if effective is not None and plans[0]['SHARD_COUNT'] != plans_by_profile['baseline'][0]['SHARD_COUNT']:
+                    raise ValueError('candidate changes the cutoff tie order')
                 effective=value
             except (ValueError,MemoryError) as error:
                 if name=='baseline':raise
