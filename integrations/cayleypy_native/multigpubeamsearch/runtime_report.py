@@ -3,6 +3,34 @@ import math
 import re
 
 
+def state_identity(run_dir, world):
+    """Require one proof per global rank in this request's log only."""
+    unproven = "hash128_unproven"
+    if run_dir is None or world <= 0:
+        return unproven
+    missing = {str(rank) for rank in range(world)}
+    section = None  # A direct runner has no section header.
+    try:
+        with (run_dir / "native.log").open(encoding="utf-8", errors="replace") as log:
+            for raw in log:
+                line = raw.rstrip("\r\n")
+                if line.startswith("[rank ") or line == "[launcher]":
+                    section = line
+                if "state_identity" not in line or line.startswith((
+                        "state_identity_rank=", "state_identity_images=", "state_identity_seconds=")):
+                    continue
+                proof = re.fullmatch(r"state_identity rank=([0-9]+) status=affine_injective", line)
+                if not proof or proof[1] not in missing:
+                    return unproven
+                rank = proof[1]
+                if section not in (None, f"[rank {rank}]", f"[rank {rank} stdout.log]"):
+                    return unproven
+                missing.remove(rank)
+    except OSError:
+        return unproven
+    return unproven if missing else "affine_injective"
+
+
 def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, exposure=None, solved=False, depth_limit=None):
     rank=0;starts={};done={};completed={}
     for line in text.splitlines():

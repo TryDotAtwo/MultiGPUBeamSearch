@@ -5,6 +5,7 @@
 #include "../src/startup_footprint.hpp"
 #include "../src/native_layer_domain.hpp"
 #include "../src/native_capacity.hpp"
+#include "../src/state_identity.hpp"
 #include "../src/cuda_locality.hpp"
 #include "stream1_weight_io.hpp"
 #include "production_score_mode.hpp"
@@ -4721,6 +4722,19 @@ int run_production_runner(int argc, char** argv) {
     const std::uint32_t depth_limit = repair_task.depth_limit;
     host_initial = repair_task.start_state;
     host_target = repair_task.target_state;
+    // Bind to the active root after any resident task change. An
+    // arbitrary injected frontier need not lie in its reachable set.
+    const auto identity_started = std::chrono::steady_clock::now();
+    const auto proof = benchmark_frontier.empty()
+        ? state_identity::certify(host_initial, host_generators, host_zobrist)
+        : state_identity::Certificate{false, 0, 0};
+    std::cout << "state_identity rank=" << rank << " status="
+              << (proof.injective ? "affine_injective" : "hash128_unproven") << "\n";
+    std::cout << "state_identity_rank=" << proof.rank
+              << "\nstate_identity_images=" << proof.images
+              << "\nstate_identity_seconds="
+              << std::chrono::duration<double>(std::chrono::steady_clock::now()-identity_started).count()
+              << "\n";
     if (task_index != 0U && !resident.enabled()) {
         HostSolvedNeighborhood next_solved_neighborhood =
             repair_k1_prefetch

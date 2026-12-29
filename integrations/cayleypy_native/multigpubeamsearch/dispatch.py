@@ -22,6 +22,7 @@ from .errors import NativeBackendError, NativeFallbackWarning, NativeUnavailable
 from .models import NativeModel, NativeEnsemble, prepare_model
 from .options import NativeOptions, NativeOutcome
 from .results import NativeBeamSearchResult
+from .runtime_report import state_identity
 
 _LOCK = threading.RLock()
 _ORIGINAL = None
@@ -283,6 +284,8 @@ def _search_impl(original, graph, kwargs, options, mode):
         if found and not contract.replay(outcome.path):
             raise NativeBackendError("native solution failed independent graph replay")
         metadata = dict(outcome.metadata)
+        # Resident preparation can be reused across different starting states.
+        metadata["state_identity"] = state_identity(run_dir, len(devices))
         if model_snapshot_info is not None:
             metadata["model_snapshot"] = dict(session.model_snapshot_cache.last)
         metadata.update({"backend": "native", "graph_hash": contract.graph_hash,
