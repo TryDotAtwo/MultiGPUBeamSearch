@@ -1,4 +1,4 @@
-name: Verify published source for the common scorer agreement
+name: Verify CUDA and LibTorch cold admission source
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -17,7 +17,7 @@ jobs:
           python-version: '3.11'
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: 1facdd267eb79a4592eafa5ee48eb81e69c1e29f
+          REV: e5efcbd679066f13251d2ce5f685a3606f00853c
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail

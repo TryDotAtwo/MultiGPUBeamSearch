@@ -72,9 +72,15 @@ class NativeOptions:
     final_birth_placement: bool | None = None
     # "width" resolves K only. "working" opts into the legacy paired experiment.
     maximum_objective: str = "width"
+    # Opt into one externally scheduled global beam. A path visible to
+    # every rank is needed for the native NCCL rendezvous and termination.
+    cluster_shared_dir: Path | None = None
+    cluster_run_id: str | None = None
 
     def __post_init__(self):
-        for name in ("source_dir", "cache_dir", "cutlass_dir", "runner_path"):
+        if self.cluster_run_id is not None and self.cluster_shared_dir is None:
+            raise ValueError("cluster_run_id requires cluster_shared_dir")
+        for name in ("source_dir", "cache_dir", "cutlass_dir", "runner_path", "cluster_shared_dir"):
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, Path(value).expanduser().resolve())

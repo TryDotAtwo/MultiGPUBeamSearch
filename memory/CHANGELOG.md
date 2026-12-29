@@ -1,3 +1,19 @@
+## 2026-12-29 - Price an uncalibrated eager model using the real dispatcher
+
+- Within disposable admission, execute just the score path on an actual root for every selected lane. Use the measured device delta plus allocator blocks returned since the high water. Credit the already charged reserve once. Preserve the explicit reserve ABI, measured adapter profiles and standalone benchmark.
+- Learn the first feasible full batch before sizing a wide automatic frontier and preserve fixed K through allocation retries. Route Torch allocation errors to the existing all-rank vote outside the model. Empty only the disposable allocator after teardown.
+- [Capacity and compilation check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52498466053) ran the C++ selection and peak-accounting cases with a rejected first batch and a graph-limited ceiling, then compiled the CUDA runner and LibTorch launcher. Device execution is separate.
+
+## 2026-12-29 - Join one scheduler-owned beam through CayleyPy
+
+- Add an explicit shared directory to native options. Agree on input, participant placement and common inference selection, then prepare a local binary and submit it through the existing cluster supervisor. Preserve local execution and reject independent rank fallback.
+- Reuse private executable and NCCL activation, graph preparation, solve options and terminal replay. A single controller can publish the path. Require all ranks for a miss, and check their live K and scorer agreement before returning.
+- [Installed dispatcher](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52497246168) passed the three-process scheduler contract and local admission tests. [CPU owner validation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52497246379) passed 97 cases with 4 skips. GPU properties and solver output were simulated for the scheduler test. Physical deployment on multiple nodes remains open.
+
+## 2026-12-29 - Deliver the native scoring agreement through setup_sources
+
+- [Hosted archive validation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52495801137) matched the CMake and complete source digests of the native and LibTorch scorers.
+
 ## 2026-12-29 - Check the actual scorer before distributed selection
 
 - Agree on mode and protocol, intersect the existing ensemble readout choices and compare loaded scorer digests on the live path. Keep the collective outside recoverable startup probes and charge no extra digest pass to one rank.

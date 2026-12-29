@@ -44,7 +44,21 @@ def _legacy_plan(request, native_rows):
     return dict(backend=selected, policy=policy, inference_row_limit=rows)
 
 
-def inference_plan(contract, model, options, devices, native_rows):
+def device_observations(devices):
+    import torch
+    observations = []
+    try:
+        for device in devices:
+            major, minor = torch.cuda.get_device_capability(device)
+            threads = (resident_threads(torch.cuda.get_device_properties(device))
+                       if torch.cuda.is_available() else None)
+            observations.append(dict(sm=major * 10 + minor, resident_threads=threads))
+    except (RuntimeError, AssertionError) as exc:
+        raise NativeUnavailable(f"cannot inspect requested native CUDA architecture: {exc}") from exc
+    return observations
+
+
+def inference_plan(contract, model, options, devices, native_rows, *, cohort=None):
     import torch
 
     from .build import runner_manifest
@@ -58,19 +72,14 @@ def inference_plan(contract, model, options, devices, native_rows):
         compiled = runner_manifest(options.runner_path).get("inference_backend", "cutlass")
         if compiled not in ("cutlass", "libtorch"):
             raise NativeUnavailable("existing runner has an invalid inference backend")
-    observations = []
-    try:
-        for device in devices:
-            major, minor = torch.cuda.get_device_capability(device)
-            threads = (resident_threads(torch.cuda.get_device_properties(device))
-                       if torch.cuda.is_available() else None)
-            observations.append(dict(sm=major * 10 + minor, resident_threads=threads))
-    except (RuntimeError, AssertionError) as exc:
-        raise NativeUnavailable(f"cannot inspect requested native CUDA architecture: {exc}") from exc
+    if cohort is None:
+        local = observations = device_observations(devices)
+    else:
+        local, observations = cohort
     request = dict(requested=options.inference_backend, model_backend=model.backend,
                    dtype=manifest.get("dtype"), output_dim=outputs, devices=observations,
                    rows_per_parent=contract.move_count if 1 in heads else 1, compiled=compiled)
     plan = resolve_inference_plan(request)
     if plan is None:
         plan = _legacy_plan(request, native_rows)
-    return plan, tuple(sorted({device["sm"] for device in observations}))
+    return plan, tuple(sorted({device["sm"] for device in local}))

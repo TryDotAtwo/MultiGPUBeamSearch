@@ -55,6 +55,10 @@ public:
 
     const DispatcherRingSlotLauncher& dispatcher_launcher() const;
     std::string scorer_identity() const;
+    // Called only in disposable cold admission, never inside a search.
+    static void begin_observation(int device);
+    static void release_observation();
+    std::uint64_t observe_forward(const DispatcherStreams& streams, std::uint32_t parents);
 
 private:
     struct Impl;

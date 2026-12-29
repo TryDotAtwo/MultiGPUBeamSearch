@@ -3780,11 +3780,16 @@ int run_production_runner(int argc, char** argv) {
         !env_bool("BEAM_CALIBRATION_COMPONENT_ONLY", false) &&
         !env_present("BEAM_BENCHMARK_FRONTIER_FILE") &&
         !benchmark_grow_steps;
+    // A legacy standalone blend has its own benchmark-only protocol.
+    // Installed scorers with compatible calibration already supply a peak.
+    const bool cold_torch = regular_root && use_libtorch_stream1_executor &&
+        (blend_dir.empty() || is_ensemble) && !env_present("BEAM_ENSEMBLE_RESERVE_BYTES");
     const bool automatic_batch = regular_root && !env_present("BEAM_B_MICRO") &&
-        (automatic_width || env_bool("BEAM_CLUSTER_LAUNCH", false) || !env_present("BEAM_RUNTIME_CONFIG_MODE"));
+        (automatic_width || cold_torch || env_bool("BEAM_CLUSTER_LAUNCH", false) ||
+         !env_present("BEAM_RUNTIME_CONFIG_MODE"));
     // A direct fixed-K/fixed-B call can still need physical arena recovery.
     // A controller that already bound the arena keeps its one-shot launch.
-    const bool selecting = automatic_width || automatic_batch ||
+    const bool selecting = automatic_width || automatic_batch || cold_torch ||
         (regular_root && env_present("BEAM_B_MICRO") && !env_present("BEAM_SINGLE_FRONTIER"));
     const int device_local_rank = distributed::select_cuda_device(placement.local_rank);
     std::cout << "communicator_rank=" << rank << " world_size=" << world_size
@@ -3907,7 +3912,7 @@ int run_production_runner(int argc, char** argv) {
             stream1_model.backend, stream1_model.output_dim, stream1_model.num_classes,
             stream1_model.hidden1, stream1_model.hidden2, stream1_model.normalization,
             stream1_model.dtype, resolved_stream1_executor, STATE_LEN, STATE_STORAGE_LEN, MOVE_COUNT,
-            score_mode, plan_only, component_only, is_ensemble, !blend_dir.empty());
+            score_mode, plan_only, component_only, is_ensemble, !blend_dir.empty(), cold_torch);
         for (const auto& row : votes.gather(request))
             if (row != request) throw std::runtime_error("cluster ranks disagree on the search request");
         const auto identity = native_capacity::problem<STATE_LEN>(
@@ -4076,8 +4081,11 @@ int run_production_runner(int argc, char** argv) {
     if(!blend_dir.empty() || (use_libtorch_stream1_executor && env_present("BEAM_ENSEMBLE_RESERVE_BYTES"))) {
         // Calibrated ATen/model reserve applies to ordinary LibTorch MLPs too.
         const bool calibrated_torch=is_ensemble || blend_dir.empty();
+        // Keep the runner's minimum reservation. The cold path physically
+        // prices the model and forward before accepting any larger frontier.
+        const auto initial_reserve = cold_torch ? (512ULL << 20) : (4ULL << 30);
         const std::size_t blend_reserve=calibrated_torch
-            ? env_u64("BEAM_ENSEMBLE_RESERVE_BYTES",4ULL*1024*1024*1024)
+            ? env_u64("BEAM_ENSEMBLE_RESERVE_BYTES",initial_reserve)
             : env_u64("BEAM_BENCHMARK_BLEND_RESERVE_BYTES",4ULL*1024*1024*1024);
         if(blend_reserve<(512ULL<<20) ||
            (!calibrated_torch && blend_reserve!=(4ULL<<30) && !env_present("BEAM_BENCHMARK_PLAN_ONLY") && !env_present("BEAM_BENCHMARK_FRONTIER_FILE")))
@@ -4116,6 +4124,7 @@ int run_production_runner(int argc, char** argv) {
             planning_free, mark_candidates, compact_storage, sort_residency,
             rows, charge, false, 0, direct_history, gather_plans, failed, packed_ordinal);
     };
+    std::uint64_t cold_forwards = 0, cold_reserved_growth = 0;
     // Allocation and graph capture use the production implementation. A
     // startup measurement returns before any search, history or output.
     const auto run_plan = [&](std::uint64_t beam, const RuntimeConfigBuild& config_build,
@@ -4670,10 +4679,37 @@ int run_production_runner(int argc, char** argv) {
             touch_sort(1U);
             if (count > 1U) touch_sort(count);
         }
+        std::uint64_t before_score = 0, released_peak = 0;
+#if BEAM_HAS_LIBTORCH_STREAM1
+        if (cold_torch) {
+            // Every lane reads the same legal root. Even ranks without the
+            // first live parent must exercise the selected scorer and size.
+            const auto count = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(plan.frontier_states, config.b_micro));
+            auto* base = memory.current_frontier_states;
+            BEAM_CUDA_CHECK(cudaMemcpy(base, &host_initial, sizeof(State128), cudaMemcpyHostToDevice));
+            if (memory.frontier_logical_to_physical) {
+                BEAM_CUDA_CHECK(cudaMemset(memory.frontier_logical_to_physical, 0,
+                                          sizeof(std::uint32_t) * count));
+            } else {
+                for (std::uint32_t filled = 1; filled < count;) {
+                    const auto n = std::min(filled, count - filled);
+                    BEAM_CUDA_CHECK(cudaMemcpy(base + filled, base, n * sizeof(State128),
+                                               cudaMemcpyDeviceToDevice));
+                    filled += n;
+                }
+            }
+            before_score = free_at_boundary();
+            ++cold_forwards;
+            released_peak = libtorch_stream1_launcher->observe_forward(streams, count);
+        }
+#endif
         const auto after_upload = free_at_boundary();
+        const auto forward_growth = before_score > after_upload ? before_score - after_upload : 0;
+        cold_reserved_growth = std::max<std::uint64_t>(cold_reserved_growth, forward_growth + released_peak);
         *startup_overhead = startup_footprint(rank_free_at_startup, after_upload,
             config_build.estimated_required_device_bytes, rank_free_at_startup - free_before,
-            free_before_launcher, free_after_launcher);
+            free_before_launcher, free_after_launcher, forward_growth, released_peak);
         return 0;
     }
     // Never enter this collective from a per-rank setup trial: another
@@ -5943,6 +5979,9 @@ int run_production_runner(int argc, char** argv) {
                     std::ostringstream startup_log;
                     auto* previous = std::cout.rdbuf(startup_log.rdbuf());
                     beam::native::ScopeExit restore([&] { std::cout.rdbuf(previous); });
+#if BEAM_HAS_LIBTORCH_STREAM1
+                    if (cold_torch) stream1_libtorch::RingSlotLauncher::begin_observation(device_local_rank);
+#endif
                     run_plan(k, build, &current.local_setup);
                 }
             } catch (const host_memory::HistoryCapacityError&) {
@@ -5957,6 +5996,15 @@ int run_production_runner(int argc, char** argv) {
             } catch (...) {
                 failure = std::current_exception();
             }
+#if BEAM_HAS_LIBTORCH_STREAM1
+            if (upload && cold_torch) {
+                try {
+                    stream1_libtorch::RingSlotLauncher::release_observation();
+                } catch (...) {
+                    if (!failure) failure = std::current_exception();
+                }
+            }
+#endif
             current.peak = current.local_setup;
             current.required = build.estimated_required_device_bytes;
             if (cluster_search) {
@@ -6182,10 +6230,14 @@ int run_production_runner(int argc, char** argv) {
             return native_capacity::Admission{false, 0};
         };
         const auto selected = native_capacity::choose(upper, world_size, initial_batch,
-            automatic_width, automatic_batch, upper < physical_ceiling, requested_charge, probe);
+            automatic_width, automatic_batch, upper < physical_ceiling, requested_charge, probe, cold_torch);
         if (!confirmed || !confirmed->reprice(selected.width, selected.batch, selected.headroom, planning_free))
             throw std::logic_error("native selection lost the confirmed executable");
         const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        if (cold_torch) {
+            std::cout << "native_cold_forwards=" << cold_forwards << "\n"
+                      << "native_cold_forward_growth_bytes=" << cold_reserved_growth << "\n";
+        }
         std::cout << "native_control_width=" << selected.width << "\n"
                   << "native_control_batch=" << selected.batch << "\n"
                   << "native_control_width_upper=" << upper << "\n"

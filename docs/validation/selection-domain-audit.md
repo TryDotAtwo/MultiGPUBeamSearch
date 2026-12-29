@@ -1462,3 +1462,31 @@ coefficient and swapped members. The common-readout test used simulated
 capabilities and contradictory pins. The CUDA rank and Torch launcher
 compiled. The peer gather in this test was simulated. There was no NCCL
 transport or heterogeneous physical GPU measurement.
+
+### Scheduled search from the public API
+
+An assigned scheduler process used to have two choices. The local
+adapter rejected distributed invocations to avoid independent beams.
+The external supervisor took an already constructed runner command.
+CayleyPy can now join one scheduled job with
+[`cluster_shared_dir`](../../integrations/cayleypy_native/CLUSTER.md#scheduled-cayleypy).
+The native group owns K and the admission decision, including the
+initial batch and available sort and staging lanes. No rank starts an
+independent local tuning session or falls back to an isolated search.
+Explicit full-frontier calibration remains local.
+
+The scheduler supplies each placement. The inference planner receives
+the whole cohort while the build targets the local architecture.
+A request disagreement fails before compilation. A common source and
+scorer are checked at distinct boundaries. Each worker has to show
+the correct communicator coordinates and live width. The terminal may
+come from a nonzero rank. Every rank independently checks a returned
+solution against its graph. A no-solution result requires all workers.
+
+[Installed test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52497246168)
+used three Python processes, Slurm variables for two placements (2+1),
+the PyO3 decision and Rust subprocess supervision. It exercised K=17,
+a second call with automatic width, and conflicting widths before build.
+The test supplied synthetic GPU properties and replaced compilation and
+the native worker with a controlled executable. This establishes the
+dispatcher contract, not physical NCCL, capacity, or inter-node speed.
