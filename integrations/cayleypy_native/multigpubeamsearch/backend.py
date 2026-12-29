@@ -946,13 +946,17 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             microbatch_metadata['derived_parent_batch']=int(env['BEAM_B_MICRO'])//rows_per_parent
             microbatch_metadata['derived_candidates_per_slot']=microbatch_metadata['derived_parent_batch']*contract.move_count
             microbatch_metadata['inference_parent_batch']=calibration['parent_batch']
+        elif calibration.get("inference_admission", {}).get("startup", {}).get("single_frontier_recovery"):
+            from .plan_session import recovery_schedule
+            env.update(recovery_schedule(calibration["inference_admission"]["plans"]))
         runtime.profile.update(autotuned=selected,pipeline_autotuned=selected,
             pipeline_calibration=downstream,calibration_total_wall_seconds=time.monotonic()-calibration_started)
         if maximum_requested:
             if applied:
                 capacity['execution_profile'] = dict(downstream['environment'])
-                if 'BEAM_STREAM5_SHARED_SLOT' in env:
-                    capacity['execution_profile']['BEAM_STREAM5_SHARED_SLOT'] = env['BEAM_STREAM5_SHARED_SLOT']
+                for key in ('BEAM_STREAM5_SHARED_SLOT', 'BEAM_SINGLE_FRONTIER'):
+                    if key in env:
+                        capacity['execution_profile'][key] = env[key]
             capacity.update(full_step_verified=False, full_step_source=None,
                 capacity_scope='native memory admission only', working_capacity=None)
             (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
@@ -1081,7 +1085,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     import re
     execution_parameters = {}
     for file in [log, *run_dir.glob('resident-session/bootstrap-*.log')]:
-        for name, value in re.findall(r'^([A-Z][A-Z0-9_]+)=(\d+)$', file.read_text(errors='replace'), re.M):
+        for name, value in re.findall(r'^([A-Z][A-Z0-9_]+|single_frontier|final_birth_placement)=(\d+)$',
+                                      file.read_text(errors='replace'), re.M):
+            if name in ('single_frontier', 'final_birth_placement'):
+                expected = env.get('BEAM_' + name.upper())
+                if (value not in ('0', '1') or (expected is not None and value != expected)
+                        or execution_parameters.get(name, int(value)) != int(value)):
+                    raise NativeBackendError("native execution changed " + name)
             execution_parameters[name] = int(value)
     metadata.update(execution_parameters=execution_parameters, model_manifest=model.manifest,
                     solution_mode=options.solution_mode, collect_extra_depths=options.collect_extra_depths,

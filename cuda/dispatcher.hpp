@@ -292,10 +292,15 @@ struct DepthDispatchState {
 struct FinalizeDepthState {
     std::uint64_t final_peer_payload_bytes = 0;
     std::uint64_t final_peer_count_bytes = 0;
+    std::uint64_t ordinal_credit_rounds = 0;
+    std::uint64_t ordinal_tail_rounds = 0;
+    std::uint32_t ordinal_staged = 0;
+    bool ordinal_prepass = false;
     std::uint64_t next_frontier_size = 0;
     std::uint32_t final_threshold = 0;
     std::uint32_t final_candidate_count = 0;
-    std::uint32_t final_request_count = 0;
+    // A source can serve all ranks, even when each rank has uint32 ordinals.
+    std::uint64_t final_request_count = 0;
     std::uint64_t final_global_keep_count = 0;
     bool tracked_prefinal_enabled = false;
     std::uint32_t tracked_prefinal_matches = 0;

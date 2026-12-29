@@ -217,17 +217,33 @@ def _python_validate_rank_plans(plans):
     return True
 
 
-def shared_slot(plans, requested=None):
-    """Return the selected protocol. Old cohorts may omit the entire field."""
-    key = "STREAM5_SHARED_SLOT"
+def _binary_layout(plans, key, requested):
+    """A legacy cohort may omit a field, never a subset of its ranks."""
     if not any(key in p for p in plans):
         return None
     flags = [p.get(key) for p in plans]
     if any(type(f) is not int or f not in (0, 1) or f != flags[0] for f in flags):
-        raise ValueError("rank plans disagree on STREAM5_SHARED_SLOT")
+        raise ValueError("rank plans disagree on " + key)
     value = str(flags[0])
-    if (len(plans) == 1 and value != "0") or (requested is not None and value != requested):
+    if requested is not None and value != requested:
+        raise ValueError("native admission changed " + key)
+    return value
+
+
+def shared_slot(plans, requested=None):
+    value = _binary_layout(plans, "STREAM5_SHARED_SLOT", requested)
+    if len(plans) == 1 and value == "1":
         raise ValueError("native admission changed STREAM5_SHARED_SLOT")
+    return value
+
+
+def single_frontier(plans, requested=None):
+    """Single GPU and multi-rank runs can both reuse an arena."""
+    value = _binary_layout(plans, "single_frontier", requested)
+    if any("single_frontier_binding" in p for p in plans):
+        if value is None or any(type(p.get("single_frontier_binding")) is not int
+                                or p["single_frontier_binding"] != 1 for p in plans):
+            raise ValueError("invalid single_frontier binding cohort")
     return value
 
 
@@ -236,6 +252,7 @@ def validate_rank_plans(plans):
     # Rust wheels predating negotiation validate only the original fields.
     if plans and all(isinstance(p, dict) for p in plans):
         shared_slot(plans)
+        single_frontier(plans)
     if _native_validate_rank_plans(plans) is True:
         return True
     return _python_validate_rank_plans(plans)

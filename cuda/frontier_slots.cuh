@@ -8,7 +8,8 @@
 namespace beam {
 
 // The device array stores the free physical slots in its [0, free_count)
-// prefix. Only its host owner changes free_count. Enqueue releases and all
+// prefix. A layer can transfer ownership to one device stream for a complete
+// retirement pass and read back its count. Enqueue releases and all
 // consumers of slices returned by take on the same stream, or order them
 // with events, since later releases can reuse the popped portion of the array.
 struct FrontierFreeSlots {

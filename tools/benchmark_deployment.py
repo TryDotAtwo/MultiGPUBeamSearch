@@ -71,8 +71,18 @@ def ordinary(exp, prepared, report):
                 actual["SHARD_COUNT"] != spec["SHARD_COUNT"]):
             raise ValueError("Deployed schedule differs from the admission contract")
         log = (exp.output / f"rank-{rank}.log").read_text(errors="replace")
+        fields = dict(line.split("=", 1) for line in log.splitlines()
+                      if line.startswith(("single_frontier=", "final_birth_placement=")))
+        if "single_frontier" in spec:
+            if int(fields["single_frontier"]) != spec["single_frontier"] or fields["final_birth_placement"] != "0":
+                raise ValueError("automatic storage changed between admission and deployment")
+            report.setdefault("storage", []).append(dict(rank=rank, **fields))
         records = read_worker_depths(log)
         for line in log.splitlines():
+            if line.startswith("ordinal_reuse "):
+                counters = dict(item.split("=") for item in line.split()[1:])
+                records[int(counters["depth"])]["ordinal"] = {
+                    k: int(counters[k]) for k in ("prepass", "credits", "tail", "staged")}
             if not line.startswith("owner_exchange_bytes "):
                 continue
             fields = dict(term.split("=") for term in line.split()[1:])
@@ -116,7 +126,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation", "collect"], required=True)
+    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation", "collect", "ordinal", "ordinal-pair"], required=True)
     parser.add_argument("--width", type=int)
     parser.add_argument("--shards", type=int)
     parser.add_argument("--sort-slots", type=int)
@@ -138,6 +148,12 @@ def main():
         if args.session_case == "storage":
             from benchmark_final_storage import run_storage
             run_storage(exp, prepared, report, path)
+        elif args.session_case == "ordinal":
+            from benchmark_ordinal import check_ordinal
+            check_ordinal(exp, prepared, report, path)
+        elif args.session_case == "ordinal-pair":
+            from benchmark_ordinal import paired
+            paired(exp, prepared, report, path)
         elif args.session_case == "pages":
             from benchmark_solution_pages import run_solution_pages
             run_solution_pages(exp, prepared, report, path)

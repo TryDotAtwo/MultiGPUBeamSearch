@@ -9,7 +9,7 @@ from pathlib import Path
 from .inference_domain import MAX_PROBE_BATCH
 from .autotune import valid_cached_profile
 from .pipeline_profiles import (TUNABLE_KEYS, preserves_forward_batches, validate_rank_plans,
-                                validate_ring_depth)
+                                single_frontier, validate_ring_depth)
 
 KEYS=TUNABLE_KEYS|{'BEAM_ENSEMBLE_INFERENCE_MICRO'}
 
@@ -72,6 +72,11 @@ def _matches_forward_batches(data, identity):
             for row in data["tested"]:
                 if "plans" in row and any(p["SHARD_COUNT"] != fixed for p in row["plans"]):
                     return False
+        requested = identity.get("policy_environment", {}).get("BEAM_SINGLE_FRONTIER")
+        arena = single_frontier(chosen["plans"], requested)
+        if any(single_frontier(row["plans"], requested) != arena
+               for row in data["tested"] if "plans" in row):
+            return False
         outer = chosen["plans"][0]["B_MICRO"]
         return (preserves_forward_batches(outer, identity["parent_batch"],
                     (width - 1) // world + 1,
@@ -157,8 +162,9 @@ def read_profile(path,identity,admit):
         if any(a[k]!=b[k] for a,b in zip(old,plans) for k in geometry):return None
         if len(plans)!=len(old):return None
         from .pipeline_profiles import shared_slot
-        if shared_slot(old) != shared_slot(plans, identity.get('policy_environment', {}).get(
-                'BEAM_STREAM5_SHARED_SLOT')):
+        policy = identity.get('policy_environment', {})
+        if (shared_slot(old) != shared_slot(plans, policy.get('BEAM_STREAM5_SHARED_SLOT'))
+                or single_frontier(old) != single_frontier(plans, policy.get('BEAM_SINGLE_FRONTIER'))):
             return None
         return dict(data,cache_hit=True,current_rank_plans=plans,
             cache_validation='fresh_all_rank_admission_and_geometry',

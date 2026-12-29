@@ -740,7 +740,7 @@ std::uint64_t estimated_sort_work_units(std::uint64_t items, std::uint64_t batch
     return checked_product(items, std::max<std::uint64_t>(ceil_log2_u64(batch), 1ULL), "sort work");
 }
 
-RuntimeConfigBuild build_runtime_config_from_budget(
+static RuntimeConfigBuild build_runtime_layout(
     std::uint64_t beam,
     std::uint32_t world_size,
     std::uint32_t local_rank,
@@ -753,7 +753,9 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t observed_charge,
     bool cohort_shared,
     std::uint32_t cohort_shards,
-    bool direct_history) {
+    bool direct_history,
+    const native_capacity::FrontierFloor* single,
+    bool freeze_exchange) {
     RuntimeConfigBuild build;
     RuntimeConfig& config = build.config;
     config.user_global_beam_width = beam;
@@ -792,7 +794,10 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     config.stream5_recv_capacity_scale_ppm = env_u32("BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM",
         1'000'000);
     config.final_materialize_chunk_candidates = env_u32("BEAM_FINAL_MATERIALIZE_CHUNK_CANDIDATES", 0);
-    config.single_frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U) != 0U;
+    const auto frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U);
+    if (frontier > 1U || (single && env_present("BEAM_SINGLE_FRONTIER") && !frontier))
+        throw std::invalid_argument("BEAM_SINGLE_FRONTIER must be 0 or 1 and cannot be overridden");
+    config.single_frontier = single || frontier;
     const auto reuse_banks = env_u32("BEAM_REUSE_RETIRED_SURVIVORS", 1U);
     if (reuse_banks > 1U) throw std::invalid_argument("BEAM_REUSE_RETIRED_SURVIVORS must be 0 or 1");
     config.reuse_retired_survivors = reuse_banks != 0U;
@@ -854,6 +859,13 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     build.preferred_ring_count = build.resident_staging_slots
         ? useful_ring_count(config, build.resident_staging_slots, std::min(depth, overlap_ring_count))
         : 0U;
+    // A layout with a different flush can have a smaller covering grid.
+    // It cannot erase the concurrency target that motivated the rescue.
+    if (single) {
+        build.preferred_ring_count = std::max(build.preferred_ring_count, single->rings);
+        build.resident_staging_slots = std::max(build.resident_staging_slots, single->staging);
+    }
+    const bool restore = single && single->shards;
     const auto shortfall = [&](const RuntimeConfigCandidate& c) {
         return c.ring_slot_count < build.resident_staging_slots ||
                c.config.ring_count < build.preferred_ring_count ||
@@ -886,10 +898,10 @@ RuntimeConfigBuild build_runtime_config_from_budget(
         return true;
     };
     const auto consider = [&](RuntimeConfigCandidate& c, bool rescue) {
-        if (rescue && shortfall(c)) return;
+        if ((rescue || restore) && shortfall(c)) return;
         if (found && order(c) > order(best)) return;
         if (!fits(c)) {
-            if (rescue || pinned_sort || c.preferred_slots <= 1 || (found && !shortfall(best))) return;
+            if (rescue || restore || pinned_sort || c.preferred_slots <= 1 || (found && !shortfall(best))) return;
             // With fixed slab and queue the extra slots repeat the same
             // scratch layout. Find the largest in-budget fallback for fixed K.
             // The original target is still visible to the width selector.
@@ -924,6 +936,10 @@ RuntimeConfigBuild build_runtime_config_from_budget(
         // ordinary layout fit, only the caller's shard constraints apply.
         const bool preserve = rescue && found;
         const auto prior = best.config;
+        // A pressure-induced sort reduction is not a new target. The
+        // exchange retry and the frontier retry both inherit the full goal.
+        const auto required_sort = std::max(restore ? single->sort : 0U,
+                                            preserve ? best.preferred_slots : 0U);
         for (const auto shard_count : shards) {
             if (cohort_shards && shard_count != cohort_shards) continue;
             if (preserve && shard_count != prior.shard_count) continue;
@@ -948,6 +964,11 @@ RuntimeConfigBuild build_runtime_config_from_budget(
                             min_stream4_jobs_per_shard, target_stream4_jobs_per_shard,
                             target_shards_per_sort_slot, stream4_flow_scale_ppm,
                             pool, stream4, pinned_sort, c)) continue;
+                    if (c.preferred_slots < required_sort) {
+                        if (pinned_sort || required_sort > shard_count) continue;
+                        c.preferred_slots = c.config.stream4_active_sort_slots = required_sort;
+                        order_candidate(c, stream4, target_stream4_jobs_per_shard, target_shards_per_sort_slot);
+                    }
                     if (preserve && (c.config.ring_count < prior.ring_count ||
                                      c.config.stream4_active_sort_slots < prior.stream4_active_sort_slots))
                         continue;
@@ -964,7 +985,7 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     // W > 2 already uses source-ordered waves. At W == 2 the only peer
     // sends at most one local transaction, exactly the receive credit.
     // Only a full schedule can replace the ordinary memory fallback.
-    if (world_size > 1 && !config.stream5_shared_slot && !env_present("BEAM_STREAM5_SHARED_SLOT") &&
+    if (!freeze_exchange && world_size > 1 && !config.stream5_shared_slot && !env_present("BEAM_STREAM5_SHARED_SLOT") &&
         (!found || shortfall(best))) {
         visit(depth, true);
         if (!found) {
@@ -1000,6 +1021,35 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     build.stream4_waves_per_depth_est = best.stream4_waves_per_depth;
     build.stream4_sort_work_units_est = best.stream4_sort_work_units;
     return build;
+}
+
+RuntimeConfigBuild build_runtime_config_from_budget(
+    std::uint64_t beam,
+    std::uint32_t world_size,
+    std::uint32_t local_rank,
+    const Stream1ModelConfig& stream1_model,
+    std::uint64_t free_before_bytes,
+    std::uint64_t stream3_resident_candidates,
+    bool compact_history_storage,
+    Stream4Residency stream4,
+    std::uint32_t selected_rows,
+    std::uint64_t observed_charge,
+    bool cohort_shared,
+    std::uint32_t cohort_shards,
+    bool direct_history,
+    const native_capacity::PlanGather& gather,
+    const RuntimeConfigBuild* failed_startup) {
+    const bool manual = env_equals("BEAM_RUNTIME_CONFIG_MODE", "manual") || env_present("BEAM_MANUAL_CONFIG");
+    const bool may_reuse = !manual && !env_present("BEAM_SINGLE_FRONTIER");
+    const bool may_share = !manual && world_size > 1 && !cohort_shared && !env_present("BEAM_STREAM5_SHARED_SLOT");
+    const auto make = [&](bool shared, std::uint32_t shards, const native_capacity::FrontierFloor* single) {
+        return build_runtime_layout(beam, world_size, local_rank, stream1_model, free_before_bytes,
+            stream3_resident_candidates, compact_history_storage, stream4, selected_rows,
+            observed_charge, cohort_shared || shared, cohort_shards ? cohort_shards : shards,
+            direct_history, single, failed_startup != nullptr);
+    };
+    return native_capacity::admit_layout<RuntimeConfigBuild>(
+        may_share, may_reuse, make, gather, failed_startup);
 }
 
 RuntimeConfigBuild build_runtime_config_from_budget(

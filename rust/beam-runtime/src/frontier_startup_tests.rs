@@ -11,7 +11,11 @@ fn rank() {
     if mode != "legacy" && !(mode == "mixed" && rank == 1) {
         ready["startup_protocol"] = json!("cuda-setup-v1");
     }
-    if mode == "layout" {
+    if mode == "recovery" {
+        ready["single_frontier_binding"] = json!(1);
+        ready["shared_slot_binding"] = json!(1);
+    }
+    if mode == "layout" || mode == "recovery" {
         ready["ring_depth_tuning"] = json!(1);
         ready["component_protocol"] = json!("persistent-exact-capacity-v1");
     }
@@ -23,10 +27,10 @@ fn rank() {
         let k = request["beam"].as_u64().unwrap();
         let setup = request["measure_startup"] == true;
         let charge = request["environment"][HEADROOM].as_str().or(inherited.as_deref());
-        if matches!(mode.as_str(), "layout" | "late_oom" | "late_invalid") {
+        if matches!(mode.as_str(), "layout" | "late_oom" | "late_invalid" | "recovery") {
             let charge = charge.unwrap_or("0").parse::<u64>().unwrap();
             let requested = request["environment"]["BEAM_RING_COUNT"].as_str();
-            assert!(requested.is_none() || mode == "layout");
+            assert!(requested.is_none() || mode == "layout" || mode == "recovery");
             let rings = requested
                 .map(|s| s.parse::<u64>().unwrap())
                 .unwrap_or(if charge >= 16 && k >= 10 { 2 } else { 3 });
@@ -41,7 +45,7 @@ fn rank() {
             }
             // One rank cannot upload the final graph set. The other still
             // has to send a valid observation for this to count as an OOM.
-            if setup && rank == 1 && mode != "layout" && k > 10 {
+            if setup && rank == 1 && matches!(mode.as_str(), "late_oom" | "late_invalid") && k > 10 {
                 println!("{}", json!({"admitted":false,"capacity_rejected":true,"reason":"oom"}));
                 continue;
             }
@@ -54,8 +58,34 @@ fn rank() {
                 "resident_staging_slots":1,"estimated_required_device_bytes":8*k,
                 "gpu_budget_bytes":160-charge,"gpu_headroom_bytes":charge
             });
-            if mode == "layout" {
+            if mode == "layout" || mode == "recovery" {
                 plan["ring_depth_tuning"] = json!(1);
+            }
+            let recovered = mode == "recovery" && setup && k > 10;
+            if mode == "recovery" {
+                let env = &request["environment"];
+                let pinned = env["BEAM_SINGLE_FRONTIER"].as_str();
+                if pinned.is_some() {
+                    // Loaded dimensions must survive a higher headroom charge.
+                    assert_eq!(pinned, Some("1"));
+                    assert_eq!(env["BEAM_STREAM5_SHARED_SLOT"], "0");
+                    assert_eq!(env["BEAM_STREAM4_ACTIVE_SORT_SLOTS"], "2");
+                    assert_eq!(env["BEAM_STREAM4_BATCH_CANDIDATES"], "4");
+                    assert_eq!(env["BEAM_STREAM3_RING_SLOTS"], "1");
+                    assert_eq!(env["BEAM_SHARD_COUNT"], "1");
+                    assert_eq!(requested, Some("3"));
+                    assert_eq!(k, 15);
+                    assert!(!setup);
+                }
+                let single = recovered || pinned.is_some();
+                // Available host memory changes when the measured planner is
+                // replaced. It must not trigger another GPU allocation.
+                plan["history_shared_available_bytes"] = json!(if inherited.is_some() { 99 } else { 100 });
+                plan["single_frontier_binding"] = json!(1);
+                plan["single_frontier"] = json!(u8::from(single));
+                plan["STREAM5_SHARED_SLOT"] = json!(0);
+                plan["STREAM4_ACTIVE_SORT_SLOTS"] = json!(if single { 2 } else { 1 });
+                plan["STREAM4_BATCH_CANDIDATES"] = json!(4);
             }
             if setup {
                 plan["startup_overhead_bytes"] = if k > 11 && mode == "late_invalid" {
@@ -72,7 +102,11 @@ fn rank() {
                     json!(rank * extra)
                 };
             }
-            println!("{}", json!({"admitted":true,"plan":plan}));
+            let mut row = json!({"admitted":true,"plan":plan});
+            if recovered {
+                row["single_frontier_recovery"] = json!(true);
+            }
+            println!("{row}");
             continue;
         }
         assert_eq!(setup, mode != "legacy" && inherited.is_none() && !measured);
@@ -174,7 +208,7 @@ fn startup_discovery_retains_the_cohort_charge_only_for_its_profile() {
             assert!(matches!(result, Err(Error::Message(m)) if m.contains("startup")));
         }
     }
-    for mode in ["layout", "late_oom", "late_invalid"] {
+    for mode in ["layout", "late_oom", "late_invalid", "recovery"] {
         let root = dir.join(mode);
         fs::create_dir(&root).unwrap();
         request.execution.cwd = root.clone();
@@ -193,7 +227,25 @@ fn startup_discovery_retains_the_cohort_charge_only_for_its_profile() {
         assert_eq!(env[HEADROOM], "16");
         let trace = || fs::read_to_string(root.join("setups")).unwrap();
         let ring = Environment::from([("BEAM_RING_COUNT".into(), "3".into())]);
-        if mode == "layout" {
+        if mode == "recovery" {
+            assert_eq!(capacity["effective_beam"], 15);
+            assert_eq!(capacity["plans"][1]["single_frontier"], 1);
+            assert_eq!(trace(), "8 0 3\n15 8 3\n");
+            let path = owner.directory("fixed").unwrap();
+            let mut planner = owner.planner(&env, &path, owner.remaining().unwrap()).unwrap();
+            // Reuse the physical recovery even when the fixed-K request now
+            // includes the logical partition. Another K still starts unbound.
+            let fixed = Environment::from([("BEAM_SHARD_COUNT".into(), "1".into())]);
+            let again = planner.admit_selected(15, &fixed).unwrap();
+            assert_eq!(again[0]["single_frontier"], 1);
+            assert_eq!(planner.admit(13, &fixed).unwrap()[0]["single_frontier"], 0);
+            // At K=13 the charge is unchanged. Return the recovered layout,
+            // not the arithmetic double-frontier proposal.
+            let smaller = planner.admit_selected(13, &fixed).unwrap();
+            assert_eq!(smaller[0]["single_frontier"], 1);
+            owner.close(&mut planner, &path, &env).unwrap();
+            assert_eq!(trace(), "8 0 3\n15 8 3\n13 16 2\n");
+        } else if mode == "layout" {
             assert_eq!(capacity["effective_beam"], 15);
             assert_eq!(capacity["plans"][1]["RING_COUNT"], 2);
             assert_eq!(trace(), "8 0 3\n15 8 3\n15 16 2\n");

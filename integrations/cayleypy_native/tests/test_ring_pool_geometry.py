@@ -123,8 +123,12 @@ def test_single_frontier_placement_and_rust_options_boundary():
     assert env == {'BEAM_SINGLE_FRONTIER': '1', 'BEAM_FINAL_BIRTH_PLACEMENT': '1'}
     assert owner_environment(NativeOptions(final_birth_placement=True), 2) == {
         'BEAM_FINAL_BIRTH_PLACEMENT': '1'}
-    with pytest.raises(ValueError, match="requires final_birth_placement"):
-        owner_environment(NativeOptions(single_frontier=True, final_birth_placement=False), 2)
+    ordinal = NativeOptions(single_frontier=True, final_birth_placement=False)
+    assert owner_environment(ordinal, 2) == {
+        'BEAM_SINGLE_FRONTIER': '1', 'BEAM_FINAL_BIRTH_PLACEMENT': '0'}
+    for world in (1, 2):
+        assert owner_environment(NativeOptions(single_frontier=False), world) == {
+            'BEAM_SINGLE_FRONTIER': '0'}
     opts = NativeOptions(single_frontier=True, stream5_compact_wire=True)
     assert not set(options_descriptor(opts)).intersection(_CUDA_FLAGS)
     for name in ('single_frontier', 'final_birth_placement'):
