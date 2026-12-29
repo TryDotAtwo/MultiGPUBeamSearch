@@ -1,3 +1,7 @@
+## 2026-12-29 - Ship heterogeneous schedule intersection through the public adapter
+
+- [The immutable release archive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52486082644) reproduces the native and CMake inputs including the two-process admission fixture.
+
 ## 2026-12-29 - Intersect native schedules on a heterogeneous cohort
 
 - Resolve a conflict between independently feasible local geometries with a bounded-memory ordered intersection. Preserve the fast vote, current arena, already agreed logical shard partition, model grouping and measured concurrency floors.
