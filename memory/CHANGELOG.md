@@ -1,3 +1,37 @@
+## 2026-12-29 - Distinguish arithmetic re-admission from unexplained allocation failure
+
+- [Earlier startup evidence](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327) contains 18 observations. Re-query the updated byte model after a terminal failure. When the new floor rejects the same width, use arithmetic for the remaining interior. Always confirm the deployed layout. Keep physical recovery for a byte estimate contradicted by the device.
+- Bound the native automatic parent packet by depth D minus one, including when numerical K exceeds the entire layer. [Prior installed and CUDA check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52437774060) passed 64 wheel and 12 Rust cases, compiled the component producer and checked non-divisible transport.
+
+## 2026-12-29 - Price the first downstream observation and use the deployed transfer format
+
+- [Native feasibility and compiled CUDA](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52435692406) covered the initial native width change. [Python component and admission checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52436856739) exercised both sides of the first purchase, its timeout and the warm decision.
+- Before paying for component data, compare the expected continuation against immediate execution. Include adverse timing outcomes, startup, workload, warm-up and deployment. Account for fixed CUDA graph tails. Remove the timed component warm-up and align the versioned observed sample range across CUDA, Python and Rust, retaining legacy evidence rules.
+- Measure count exchange and the selected 24- or 32-byte record width, excluding self and covering non-divisible packets. Add the separate one-node scheduler acceptance hook for max and numeric K with independent solution replay.
+
+## 2026-12-29 - Admit a common native width and account for the first finalization
+
+- The arithmetic frontier of 79,405,056 left 768 modeled bytes, and [rank 1 failed](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52434099478) during its first target grouping. Use eager module loading for capacity discovery and its worker, open the reduction channels and include pinned history mappings, a short target index and both final sort sizes in startup measurement. Treat only allocation errors as resource failures.
+- Add the direct single-root max command. Agree on the logical problem and capacity inputs before a distributed decision. Start inference from the cohort's resident thread count, intersect the physical frontier bound with permutation structure and retain numeric K on feasibility recovery. Ranks share vetoes and the largest observed overhead. A higher charge invalidates old approvals.
+- The admission reflects this setup, not proof of monotone geometry, an optimal speed or completion of a physical layer. The cluster transport remains externally scheduled.
+
+## 2026-12-29 - Measure ordinary inference reuse separately from end-to-end cost
+
+- [Two ordinary calls](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327) reused B = 1434 on the second call with no further inference worker start or warm-up. Preserve the additional component calibration and both wall times.
+- [Retained rank stderr](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52434099478) identifies a CUDA out-of-memory error at the first final request radix sort of the separate width diagnostic. Keep that width unverified and record the failed admission alongside the prior outcomes.
+
+## 2026-12-29 - Count sub-capacity work and preserve scheduler ownership
+
+- [Installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52432551978) accepted both quota inversions, the unchanged shard partition, 34 adapter and 18 Rust regressions.
+- Completed calls now retain a histogram of actual global and largest local parent counts and durations below K. Only complete all-rank publications contribute. Keep this estimate out of the prior for full steps.
+- Reject nested independent launches by assigned torchrun and srun workers. Keep explicit Torch, allocation shells and single-task Slurm jobs. The cluster launcher remains the point of entry for existing multi-process allocations.
+
+## 2026-12-29 - Preserve logical tie order across acquisition and account for CUDA Graph padding
+
+- Admit the original control before looking up comparisons. Carry its logical shards through workload identity, optional trials and re-admission. Release the retained planner only for a paid measurement or a validated replacement.
+- With 17 local parents and service 1+B per captured graph, the probe 8 versus 16 reports 18 versus 17 while the real replay counts predict 27 versus 34. Include the left edge 9 of that two-replay plateau. The 8 versus 6 inversion tests the other direction.
+- Both Rust and Python keep original measurements, project fixed graphs by measured per-replay cost, reject mixed executors and check integer keys. Eager execution uses measured cohorts without assuming graph padding.
+
 ## 2026-12-29 - Isolate control setup, warm reuse and stripe coverage on one build
 
 - [Installed control checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52430776304) passed 76 Python and 19 Rust cases including the real control path with stubbed GPU workers, actual workload history and repeated use of a verified pair.

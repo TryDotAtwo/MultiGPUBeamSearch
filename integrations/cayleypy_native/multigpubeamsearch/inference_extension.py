@@ -18,8 +18,23 @@ def offer(control, width, moves, depth, history, previous, remaining, *, trial_l
     actions = alternatives(control, width)
     if not actions:
         return dict(reason='no_remaining_work_change')
-    return _choose(price(control, width, moves, depth, history, previous, remaining, target,
-                         trial_limit=trial_limit) for target in actions)
+    return _best_experiment(control, width, moves, depth, history, previous, remaining, actions,
+                            trial_limit=trial_limit)
+
+
+def _best_experiment(control, width, moves, depth, history, previous, remaining, actions, **kwargs):
+    from .inference_admission import measured_candidates
+    evidence = measured_candidates(control)
+    def quote(t):
+        return price(control, width, moves, depth, history, previous, remaining, t,
+                     evidence=evidence, **kwargs)
+    # Every proposal needs these same observations. A missing cohort
+    # cannot justify pricing thousands of plateau edges separately.
+    if not history or not previous:
+        return quote(actions[0])
+    chosen = _choose(quote(t) for t in actions)
+    chosen['alternatives_considered'] = len(actions)
+    return chosen
 
 
 def comparison_counts(width, world, batches):
@@ -76,7 +91,7 @@ def _same_reference(control, observation):
 
 
 def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_limit=None,
-            cached=None, accepted=None):
+            cached=None, accepted=None, known_targets=None):
     """Use exact hits first. Re-price from execution history after each response.
 
     A measurement does not supply a completed search on its winner. Keep
@@ -84,7 +99,7 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
     """
     from .autotune import valid_comparison
     from .errors import NativeBackendError
-    from .inference_admission import measured_candidates
+    from .inference_purchase import comparison_forecast
     trace = []
     current = control
     visited = {current['parent_batch']}
@@ -104,25 +119,30 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             break
         hits = []
         if cached is not None:
-            for target in pending:
+            known = known_targets(b) if known_targets is not None else pending
+            for target in sorted(set(pending).intersection(known)):
                 row = cached((b, target), domain(target))
                 if row is not None and valid_comparison(row, (b, target)):
                     hits.append((row, target))
         if hits:
-            measured, target = min(hits, key=lambda hit: (
-                hit[0]['parent_batch'] == b, hit[0]['estimate']['median'], hit[1]))
+            def retained_gain(hit):
+                row, t = hit
+                by_batch = comparison_forecast(row, (b, t))['by_batch']
+                return (row['parent_batch'] != b,
+                        1 - by_batch[str(t)]['median_seconds'] / by_batch[str(b)]['median_seconds'], -t)
+            measured, target = max(hits, key=retained_gain)
             decision = dict(incumbent=b, proposal=target, reason='reuse',
                             elapsed_seconds=time.monotonic()-started)
             trace.append(decision)
         else:
             work = work_for(current)
-            history, previous = work.read(), work.observed_cost()
+            history = work.read()
+            previous = (work.observed_cost(include_partial=True)
+                        if history and history.completed else None)
             remaining = deadline - time.monotonic()
-            offers = [price(current, width, moves, depth, history, previous, remaining,
-                            t, trial_limit=trial_limit, outcomes=outcomes,
-                            observed_prices=costs) for t in pending]
-            decision = _choose(offers)
-            decision['alternatives'] = [row for row in offers if row is not decision]
+            decision = _best_experiment(
+                current, width, moves, depth, history, previous, remaining, pending,
+                trial_limit=trial_limit, outcomes=outcomes, observed_prices=costs)
             trace.append(decision)
             if decision['reason'] != 'offer':
                 break
@@ -153,8 +173,8 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             decision['result'] = 'reference_projection_changed'
             break
         if measured['parent_batch'] == b:
-            ref = {r['parent_batch']: r['estimate'] for r in measured_candidates(measured)}
-            outcomes.append(-int(ref[b]['high'] < ref[target]['low']))
+            ref = comparison_forecast(measured, (b, target))['by_batch']
+            outcomes.append(-int(ref[str(b)]['high_seconds'] < ref[str(target)]['low_seconds']))
             decision['result'] = 'retained_reference'
             continue
         decision['result'] = 'faster_inference'

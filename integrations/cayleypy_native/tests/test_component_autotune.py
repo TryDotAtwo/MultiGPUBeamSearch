@@ -178,3 +178,19 @@ def test_invalid_component_time_is_still_fatal():
     import pytest
     with pytest.raises(ValueError):
         _run_retry_test([[float("nan")]*5])
+
+
+def test_versioned_component_ranges_keep_whole_rank_cohorts():
+    import pytest
+    from multigpubeamsearch.component_observations import cohort_size
+
+    sample = dict(stream3_seconds=[1., 2.], stream4_group_seconds=[3., 4.],
+                  union_seconds=[5., 6.], transport=[dict(items=4, seconds=[.3, .4])])
+    with pytest.raises(ValueError):
+        cohort_size([sample])
+    current = dict(sample, component_sample_protocol="observed-range-v1")
+    assert cohort_size([current, current]) == 2
+    with pytest.raises(ValueError):
+        cohort_size([current, sample])
+    with pytest.raises(ValueError):
+        cohort_size([current, dict(current, transport=[dict(items=4, seconds=[.3])])])

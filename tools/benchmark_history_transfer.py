@@ -176,7 +176,14 @@ def observe_auto(exp, prepared, report, path):
             moves = list(resolve_move_path(exp.graph, result.path))
             if not replay(list(map(int, exp.start)), list(exp.contract.center), exp.contract.generators, moves):
                 raise ValueError("Invalid ordinary result path")
+        pipeline = profile["pipeline_calibration"]
+        purchases = pipeline.get("adaptive_search", {}).get("component_purchase", {})
+        opening = purchases.get("opening", {})
+        first = {k: opening.get(k) for k in (
+            "reason", "paired_protocol", "projected_downstream_seconds", "saving_ceiling_seconds",
+            "control_seconds", "challenger_seconds", "deployment_seconds", "net_expected_seconds")}
         call = dict(invocation=name, width=width, depth=depth, ranks=ranks, wall_seconds=wall,
+                    component_opening=first, component_stop=purchases.get("stop_reason"),
                     status=meta["status"], batch=inf["parent_batch"], control=control,
                     calibration_seconds=profile["calibration_total_wall_seconds"],
                     admission_seconds=flow["elapsed_admission_seconds"],
@@ -197,12 +204,13 @@ def observe_auto(exp, prepared, report, path):
 def run_boundary(exp, prepared, contract, invocation, report, path):
     """Use the deployed planner and a real grown layer on the same binary."""
     from benchmark_capacity import full_step
-    from multigpubeamsearch.maximum_beam import discover_capacity
+    from multigpubeamsearch.maximum_beam import capacity_environment, discover_capacity
 
     directory = prepared.options.cache_dir / "capacity-check"
     directory.mkdir()
     build = json.loads((prepared.options.runner_path.parent / "native-build.json").read_text())
     env = dict(invocation["env"])
+    env.update(capacity_environment())
     # The action runs after the pair. Its elapsed time is outside both arms.
     env.pop("BEAM_PROFILE_HISTORY_COPY", None)
     started = time.monotonic()
@@ -431,12 +439,16 @@ def main():
     parser.add_argument("--depth", type=int, required=True)
     parser.add_argument("--observe-auto", action="store_true",
                         help="Use the same build to observe an ordinary cold and warm search.")
+    parser.add_argument("--observe-native", action="store_true",
+                        help="Check scheduler-owned numeric and automatic widths on rotation inputs.")
     parser.add_argument("--boundary-only", action="store_true",
                         help="Initialize the adapter on one layer and measure just the chosen large layer.")
     parser.add_argument("--search-timeout", type=int, required=True)
     parser.add_argument("--build-jobs", type=int, default=NativeOptions.build_jobs)
     args = parser.parse_args()
     args.hamming = True
+    if args.observe_native and not args.boundary_only:
+        parser.error("--observe-native requires --boundary-only")
     if args.observe_auto and (not args.boundary_only or args.runner is not None):
         parser.error("--observe-auto needs --boundary-only and a fresh build")
     if args.depth <= 0 or args.search_timeout <= 0 or args.beam_width <= 0:
@@ -469,6 +481,15 @@ def main():
                     auto_error = exc
                     report["ordinary_failure"] = type(exc).__name__
                     print("ORDINARY_AUTO_FAILURE", type(exc).__name__, flush=True)
+                    write_json(path, report)
+            if args.observe_native:
+                from benchmark_native_admission import run_native_admission
+                try:
+                    run_native_admission(exp, prepared, report, path)
+                except Exception as exc:
+                    auto_error = auto_error or exc
+                    report["native_failure"] = type(exc).__name__
+                    print("NATIVE_AUTO_FAILURE", type(exc).__name__, flush=True)
                     write_json(path, report)
             # Exercise real setup and capture the deployed runner environment.
             # The single seed step is outside the saturated layer timing.

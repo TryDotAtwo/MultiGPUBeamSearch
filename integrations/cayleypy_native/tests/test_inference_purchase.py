@@ -1,5 +1,6 @@
 """Run the ordinary inference purchase decision with a controlled host clock."""
 import hashlib
+import math
 from types import SimpleNamespace as NS
 
 import pytest
@@ -135,11 +136,68 @@ def test_ordinary_offer_changes_with_the_price_of_a_launch(sweep):
     for record in row['records']:
         record['executor'] = 'native_cuda_graph'
     history = WorkHistory(1, 1, 4900)
-    # Seventeen local parents. A larger batch removes a dispatch, a
-    # smaller fixed graph removes tail padding. The larger test costs more.
+    # Real quota = 17. The left edge of the two-replay plateau is 9.
+    from multigpubeamsearch.inference_purchase import alternatives, price
+    cost = dict(admission_seconds=.01, full_step_seconds=.1)
     def next_offer(remaining):
-        return offer(row, 34, 3, 5000, history,
-                     dict(admission_seconds=.01, full_step_seconds=.1), remaining)
-    assert next_offer(20.)['proposal'] == 16
-    tight = next_offer(1.13)
-    assert tight['proposal'] == 6 and tight['reason'] == 'offer'
+        return offer(row, 34, 3, 5000, history, cost, remaining)
+    assert 9 in alternatives(row, 34)
+    assert next_offer(20.)['proposal'] == 17
+    for t in (9, 6):
+        budget = price(row, 34, 3, 5000, history, cost, 20., t)['estimated_trial_seconds']
+        tight = next_offer(math.nextafter(budget, math.inf))
+        assert tight['proposal'] == t and tight['reason'] == 'offer'
+
+
+@pytest.mark.parametrize('target,control_time,candidate_time,winner', [
+    (16, 18., 17., 8), (6, 9., 14., 6), (9, 18., 10., 9)])
+def test_cuda_graph_tail_can_reverse_the_raw_comparison(target, control_time, candidate_time, winner):
+    from multigpubeamsearch.inference_purchase import measured_winner
+    data = dict(parent_batch=8, comparison_status='keys_equal',
+                signature=dict(world_size=2, requested_beam_width=34, probe_parents=max(target, 8)),
+                records=[dict(batch=b, device=r, parents=max(target, 8), executor='native_cuda_graph',
+                              seconds=[t]*7, correctness_passed=True, numeric_error=0,
+                              torch_reserved_peak_bytes=0)
+                         for r in (0, 1) for b, t in ((8, control_time), (target, candidate_time))])
+    selected, forecast = measured_winner(data, (8, target))
+    assert selected == winner
+    assert forecast['by_batch']['8']['median_seconds'] == pytest.approx(27.)
+    assert forecast['by_batch'][str(target)]['median_seconds'] == pytest.approx(
+        ((17+target-1)//target) * (1+target))
+    data['records'][-1]['executor'] = 'libtorch_eager'
+    assert measured_winner(data, (8, target))[1]['kind'] == 'executor_mismatch'
+
+
+def test_terminal_partially_filled_layers_pay_only_for_changed_work(sweep, tmp_path):
+    from multigpubeamsearch.forward_work import SearchExposure, Workload
+    from multigpubeamsearch.runtime_report import observed_depths
+
+    run, _ = sweep
+    control = run('partial', 80, width=160_000)
+    work = Workload(tmp_path / 'work.sqlite', 'root', 'context').for_start((1, 2))
+    # The successful final expansion lacks a completed publication. It
+    # contributes no credit even though its frontier equals the requested K.
+    output = []
+    sizes = [3**d for d in range(11)] + [160_000]
+    for r in range(2):
+        output.append(f'[rank {r}]')
+        for d, size in enumerate(sizes):
+            output.append(f'runtime_depth_start={d} frontier_size={(size+1-r)//2}')
+            if d + 1 < len(sizes):
+                output.append(f'runtime_depth_done={d} depth_sec=10')
+    receipt = {}
+    rows = observed_depths('\n'.join(output), 2, 160_000, .001,
+                           exposure=receipt, solved=True, depth_limit=80)
+    assert rows == [] and receipt['complete']
+    assert receipt['partial'][-1] == (59049, 29525, 10.)
+    tracker = SearchExposure(work, 80, 69, .001, receipt['partial'])
+    tracker.commit((1, 2), rows, False, .1)
+    assert not work.read().completed
+    tracker.commit((1, 2), rows, True, .1)
+    assert work.observed_cost() is None
+    decision = offer(control, 160_000, 3, 80, work.read(),
+                     work.observed_cost(include_partial=True), 60.)
+    assert decision['expected_steps'] == 0
+    assert decision['prior_partial_steps'] == 11
+    assert decision['reason'] == 'offer'
+    assert decision['expected_prefix_saving_seconds'] > decision['estimated_trial_seconds']

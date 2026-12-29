@@ -479,7 +479,7 @@ without treating an older snapshot as the current contract.
 | Choice | Current basis and limitation |
 | --- | --- |
 | Inference proposals | The former 8,192 default and 65,536 API cutoff no longer delimit public calibration. The adapter computes model rows per parent and an initial device-dependent observation. The initial candidate covers the observed cohort. New comparisons target dispatch changes or fixed-graph padding. Interior optima and nonmonotone capacity islands can be missed. |
-| Timing quality | Online selection uses every complete repeat's slowest rank. A timing improvement must survive any reweighting of the observed cohort. This can retain a slow reference after an outlier. The observed range is descriptive and cannot cover unseen operating conditions. Five repeats are the existing reader contract. The MLP helper emits seven. |
+| Timing quality | Online selection uses every complete repeat's slowest rank. A timing improvement must survive any reweighting of the observed cohort. This can retain a slow reference after an outlier. The observed range is descriptive and cannot cover unseen operating conditions. Unversioned receipts and full-step timings require at least five readings. New component receipts use the minimum pair for observing within-profile variation. The MLP helper emits seven. |
 | Default concurrency | Native Stream 4 uses loaded-kernel residency, concurrency support, physical shard rows and job bounds. The initial ring count covers feeding and draining within real transactions. Extra rings require evidence and a feasible deployed shape. |
 | Buffer policy | The Torch total floor is a runner contract. Remaining admission uses measured peak, external growth and production setup. Shards charge writable credits. Pressure may cut the exact global set before the usual sweep of both banks. Multi-rank progress follows completed work. |
 | Cold ranking | Lower bounds on waves per shard and waves per device, independent jobs and sort work rank feasible candidates. The resulting schedule can differ from the fastest measured schedule. |
@@ -489,3 +489,59 @@ The most consequential open cost in both new observations is preparation
 on fresh machines. Reuse an existing verified build when available. Further
 physical measurements are warranted when a target workload and its expected
 remaining duration could repay that cost and change the selected plan.
+
+## First optional component measurement
+
+A paid component update requires applicable completed work before measuring
+the baseline. Under a fixed CUDA graph, even the final partial packet pays
+for a complete replay. Subtract its projected inference share from a
+previous complete layer to forecast exposed downstream time. This estimate
+can be wrong when stages overlap or the measured operating point changes.
+It is neither a measured service attribution nor an upper bound on a
+different implementation.
+
+The cold model treats each active service as a possible dominant cost.
+The symmetric categorical Jeffreys prior gives equal predictive weight to
+each label before observations. Within each hypothesis, consider changes to
+job count, unchanged time, and changed volume. Price the actual number of
+transactions, including a first cold call, rank startup, a fresh challenger
+and the final setup if the winner changes. A worse measurement earns no
+switch credit and still consumes time. After the baseline, use the observed
+service and elapsed cost to update the next decision. The component-only
+path estimates savings. Only matched complete searches establish a wall
+time improvement.
+
+The paired protocol warms each actual operation once. Two following
+readings are the minimum that expose within-profile variation. Adding a
+reading cannot make overlapping observed ranges disjoint. This rule does
+not make the range a confidence interval. Legacy variants retain their
+independent minimum count. The transport probe measures one gross packet,
+including the count collective and the deployed record width. Cyclic
+balanced traffic is synthetic. It prices no extra skew waves, credit stalls
+or host-side synchronization delays beyond the isolated service.
+
+## Reuse through the public search
+
+[Run 52431337327](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327)
+used the same build and two RTX 3060 ranks for both calls. The
+untrained Hamming scorer, input 1020, K = 2,097,152 and depth 9 were held
+fixed. Both calls exhausted the depth budget with four saturated layers.
+
+| Invocation | Inference worker starts | Warm-ups per rank | Parents | Pipeline choice | Planning, s | Call, s |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Cold | 2 | 1 | 1434 | admitted control | 3.281 | 11.546 |
+| Warm | 0 | 0 | 1434 | component calibration | 4.211 | 12.501 |
+
+Build preparation took 267.559 s once. The first call had no applicable
+work history. The next predicted three full layers and rejected both
+inference challenges at estimated net values of −3.149 and −3.537 s.
+The independent component calibration still ran. This pair establishes
+reuse of inference measurements. It does not establish a total speedup
+or validate later changes to prediction at partially filled widths.
+
+In the separate large-width diagnostic, both ranks again admitted
+79,405,056 at startup. Rank 1 exhausted memory on the first final request
+radix sort. The byte model had only 768 bytes left on each rank. The
+earlier failure in [run 52426466786](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
+was a stripe coverage check. No completed large layer time is inferred
+from either failure. Both rentals were released.

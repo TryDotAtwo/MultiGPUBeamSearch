@@ -26,11 +26,19 @@ def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, expo
             if not math.isfinite(value) or value<=0:raise ValueError('invalid complete depth duration')
             done[key]=value
     reports=[]
+    partial=[]
     for depth in sorted({d for d,r in done}):
         keys=[(depth,r) for r in range(world)]
         if any(k not in starts or k not in done for k in keys):continue
         parents=sum(starts[k] for k in keys)
-        if parents!=effective_beam:continue
+        if parents != effective_beam:
+            if exposure is not None:
+                present = [starts[k] for k in keys]
+                if min(present) < 0 or parents > effective_beam:
+                    raise ValueError('invalid rank frontier counts')
+                if parents:
+                    partial.append((parents, max(present), max(done[k] for k in keys)))
+            continue
         full=max(done[k] for k in keys);reference=parents*seconds_per_global_parent
         reports.append({'depth':depth,'parents':parents,'full_step_seconds':full,
             'stream1_reference_seconds':reference,'throughput_loss_fraction':1-reference/full,
@@ -52,4 +60,6 @@ def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, expo
         elif depth_limit is not None and not solved:
             complete = complete and len(levels) == depth_limit
         exposure["complete"] = complete
+        if complete and partial:
+            exposure["partial"] = tuple(partial)
     return reports

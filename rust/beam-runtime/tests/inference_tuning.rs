@@ -15,6 +15,8 @@ struct Engine {
     max_rows: Option<u64>,
     throttled: bool,
     equal_keys: bool,
+    executor: Option<&'static str>,
+    differing_rank: Option<(u64, u64)>,
 }
 impl InferenceEvaluator for Engine {
     fn capacity(&self) -> u64 {
@@ -59,11 +61,28 @@ impl InferenceEvaluator for Engine {
         } else {
             1.
         };
-        let rows = if failures.is_empty() {
+        let mut rows: Vec<_> = if failures.is_empty() {
             (0..2).map(|rank|json!({"batch":batch,"parents":parents,"device":rank,"seconds":vec![seconds;7],"numeric_error":0,"correctness_passed":true,"torch_reserved_peak_bytes":batch*1000})).collect()
         } else {
             vec![]
         };
+        if let Some(executor) = self.executor {
+            // One unit of launch overhead plus one per captured parent.
+            // Alternate the slow rank to test the per-repeat critical path.
+            let wall = (batch + 1) as f64 * parents.div_ceil(batch) as f64;
+            for row in &mut rows {
+                let rank = row["device"].as_u64().unwrap();
+                row["executor"] = json!(if self.differing_rank == Some((batch, rank)) {
+                    "libtorch_eager"
+                } else {
+                    executor
+                });
+                let times: Vec<_> = (0u64..7)
+                    .map(|i| if i % 2 == rank { wall } else { wall / 2. })
+                    .collect();
+                row["seconds"] = json!(times);
+            }
+        }
         Ok(ProbeResult {
             batch: Batch { rows, failures },
             telemetry,
@@ -79,6 +98,8 @@ fn engine() -> Engine {
         max_rows: None,
         throttled: false,
         equal_keys: false,
+        executor: None,
+        differing_rank: None,
     }
 }
 fn config() -> TuneConfig {
@@ -148,6 +169,88 @@ fn only_the_pair_chosen_by_the_caller_can_promote_after_matching_keys() {
     assert_eq!(overlap.calls, [256, 128]);
     assert_eq!(result.parent_batch, 256);
 }
+
+fn graph_request(challenger: u64) -> (Engine, TuneConfig) {
+    let mut engine = engine();
+    engine.executor = Some("native_cuda_graph");
+    engine.equal_keys = true;
+    let mut config = config();
+    config.cap = 8.max(challenger);
+    config.parents = config.cap;
+    config.probe_pair = Some([8, challenger]);
+    config.probe_start = Some(vec![1, 0]);
+    config.probe_width = Some(34);
+    (engine, config)
+}
+
+#[test]
+fn graph_pair_compares_a_largest_rank_forecast_and_retains_raw_receipts() {
+    let budget = Duration::from_secs(60);
+    // At P=16, 18 -> 17 looks faster. For n=17, 27 -> 34 is slower.
+    let (mut helper, config) = graph_request(16);
+    let result = tune_inference(&mut helper, &config, budget).unwrap();
+    assert_eq!(result.parent_batch, 8);
+    assert_eq!(result.estimate.median, 18. / 32.);
+    assert_eq!(result.comparison_promoted, Some(false));
+    assert_eq!(result.records[2]["seconds"][0], 17.);
+    let f = result.comparison_forecast.as_ref().unwrap();
+    assert_eq!((f.parents_per_rank, f.largest_rank_parents), (16, 17));
+    assert_eq!((f.by_batch[&8].probe_replays, f.by_batch[&8].rank_replays), (2, 3));
+    assert_eq!(f.by_batch[&8].low_seconds, 27.);
+    assert_eq!(f.by_batch[&16].high_seconds, 34.);
+    let mut data = json!(result);
+    data["signature"] = json!({"world_size":2,"probe_parents":16,"probe_capacity":16,
+        "max_batch":16,"device_indices":[0,1],"gpu_uuids":["a","b"]});
+    // A consumer retrying the raw probe favorite cannot bypass the decision.
+    data["parent_batch"] = json!(16);
+    let admitted = measured_candidates(&data, 16).unwrap();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].parent_batch, 8);
+
+    // At P=8, 9 -> 14 looks slower. For n=17, 27 -> 21 is faster.
+    let (mut helper, config) = graph_request(6);
+    let result = tune_inference(&mut helper, &config, budget).unwrap();
+    assert_eq!(result.parent_batch, 6);
+    assert_eq!(result.estimate.median, 14. / 16.);
+    assert_eq!(result.comparison_promoted, Some(true));
+    assert!(!result.stat_rejected.contains_key("6"));
+    let f = result.comparison_forecast.unwrap();
+    assert_eq!((f.by_batch[&6].probe_replays, f.by_batch[&6].rank_replays), (2, 3));
+    assert_eq!(f.by_batch[&8].low_seconds, 27.);
+    assert_eq!(f.by_batch[&6].high_seconds, 21.);
+}
+
+#[test]
+fn graph_projection_is_never_a_substitute_for_keys_or_a_common_executor() {
+    let budget = Duration::from_secs(60);
+    let (mut missing, mut config) = graph_request(6);
+    config.probe_width = Some(33);
+    missing.equal_keys = false;
+    let result = tune_inference(&mut missing, &config, budget).unwrap();
+    assert_eq!(result.parent_batch, 8);
+    assert_eq!(result.comparison_promoted, Some(false));
+    assert_eq!(result.comparison_forecast.unwrap().largest_rank_parents, 17);
+    let (mut mixed, config) = graph_request(16);
+    mixed.differing_rank = Some((16, 1));
+    let result = tune_inference(&mut mixed, &config, budget).unwrap();
+    assert_eq!(result.parent_batch, 8);
+    assert_eq!(result.comparison_status.as_deref(), Some("executor_mismatch"));
+    assert!(result.comparison_forecast.is_none());
+    let (mut eager, config) = graph_request(16);
+    eager.executor = Some("libtorch_eager");
+    let result = tune_inference(&mut eager, &config, budget).unwrap();
+    assert_eq!(result.parent_batch, 16);
+    assert!(result.comparison_forecast.is_none());
+}
+
+#[test]
+fn a_direct_pair_respects_rank_size_even_with_a_larger_pool() {
+    let (mut helper, mut config) = graph_request(16);
+    config.probe_width = Some(30);
+    assert!(tune_inference(&mut helper, &config, Duration::from_secs(60)).is_err());
+    assert!(helper.calls.is_empty());
+}
+
 #[test]
 fn explicit_capacity_rejection_uses_smaller_rows_and_throttling_rejects_entire_selection() {
     let mut smaller = engine();

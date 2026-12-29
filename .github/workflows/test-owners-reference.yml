@@ -1,4 +1,4 @@
-name: Verify real inference reuse and corrected placement in one dual GPU lease
+name: Check bound finalization and scheduler execution on one dual GPU host
 on:
   push:
     branches: [codex/owner-terminal-history-20261228]
@@ -29,7 +29,7 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 jobs:
   acceptance:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '3127b8c3390a775b8ff87ce42b5a35688d4497d8'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'bf06ff853f1df91aa728050a35b388df243e1d04'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -37,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check supplied benchmark and controller
-        run: python3 -m py_compile tools/benchmark_working_width.py tools/benchmark_history_transfer.py tools/benchmark_reference.py tools/owner_vast.py
+        run: python3 -m py_compile tools/benchmark_working_width.py tools/benchmark_history_transfer.py tools/benchmark_native_admission.py tools/benchmark_reference.py tools/owner_vast.py
       - name: Package only tracked build sources
         run: |
           git archive --format=tar.gz HEAD CMakeLists.txt cmake third_party src cuda tests tools integrations native rust Cargo.toml Cargo.lock > "$RUNNER_TEMP/source.tar.gz"
@@ -81,7 +81,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   watchdog:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '3127b8c3390a775b8ff87ce42b5a35688d4497d8'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'bf06ff853f1df91aa728050a35b388df243e1d04'
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:

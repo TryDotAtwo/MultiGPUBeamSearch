@@ -1,7 +1,7 @@
 //! Inference calibration control, process lifetime, telemetry and selection.
 use crate::{
     inference::{validate_receipt, Batch, InferencePool},
-    inference_comparison::{valid_pair, Capture},
+    inference_comparison::{pair_timing, valid_pair, Capture, PairTiming},
     inference_cost::ProbeCosts,
     telemetry::{Receipt, Telemetry},
     Error, Result,
@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use crate::inference_comparison::{ReplayForecast, ReplayInterval};
 pub const INFERENCE_TRIAL_POLICY: &str = "requested-pair-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -137,6 +138,10 @@ pub struct Selection {
     pub probe_pair: Option<[u64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_forecast: Option<ReplayForecast>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_promoted: Option<bool>,
     pub phase: String,
     pub parent_batch: u64,
     pub reserve_bytes: u64,
@@ -215,7 +220,7 @@ fn tune(
     }
     let pair = config.probe_pair;
     if pair.is_some_and(|p| {
-        recovery || config.capacity_bootstrap || !valid_pair(p, config.cap)
+        recovery || config.capacity_bootstrap || !valid_pair(p, config.cap, config.probe_width, config.world)
     }) || config.probe_width == Some(0)
     {
         return Err(Error::Message("invalid requested inference comparison".into()));
@@ -397,31 +402,53 @@ fn tune(
             )));
         }
     }
-    let (mut winner, stat_rejected) = select_inference(&samples, &baseline)?;
     let mut comparison_status = None;
-    if let Some([_, challenger]) = pair {
+    let mut comparison_forecast = None;
+    let mut comparison_promoted = None;
+    let (estimate, stat_rejected) = if let Some(batches @ [incumbent, challenger]) = pair {
         let control = estimate(&baseline, &samples)?;
-        let candidate = estimate(&challenger.to_string(), &samples);
+        let name = challenger.to_string();
+        let candidate = estimate(&name, &samples);
         let status = if candidate.is_err() {
             "incomplete"
-        } else if config.probe_start.is_none() || config.probe_width.is_none() {
-            "different_or_missing_keys"
-        } else {
-            match evaluator.keys_agree(deadline) {
-                Ok(true) if Instant::now() < deadline => "keys_equal",
-                Ok(true) | Err(Error::ProbeTimeout(_)) => "comparison_timeout",
-                Ok(false) => "different_or_missing_keys",
-                Err(error) => return Err(error),
+        } else if let (Some(_), Some(width)) = (&config.probe_start, config.probe_width) {
+            let timing = pair_timing(config, batches, width, &records, &samples)?;
+            if matches!(timing, PairTiming::Incompatible) {
+                "executor_mismatch"
+            } else {
+                if let PairTiming::Forecast(forecast) = timing {
+                    comparison_forecast = Some(forecast);
+                }
+                match evaluator.keys_agree(deadline) {
+                    Ok(true) if Instant::now() < deadline => "keys_equal",
+                    Ok(true) | Err(Error::ProbeTimeout(_)) => "comparison_timeout",
+                    Ok(false) => "different_or_missing_keys",
+                    Err(error) => return Err(error),
+                }
             }
+        } else {
+            "different_or_missing_keys"
         };
-        // Retain the control for missing keys, incomplete cohorts and
-        // overlapping timing intervals, even if a median looks faster.
-        if status != "keys_equal" || !candidate.is_ok_and(|other| other.high < control.low) {
-            winner = control;
-        }
+        let separated = match &comparison_forecast {
+            Some(f) => f.by_batch[&challenger].high_seconds < f.by_batch[&incumbent].low_seconds,
+            None => candidate.as_ref().is_ok_and(|other| other.high < control.low),
+        };
+        let promote = status == "keys_equal" && separated;
+        comparison_promoted = Some(promote);
         comparison_status = Some(status.to_owned());
-    }
-    let estimate = winner;
+        if promote {
+            (candidate?, BTreeMap::new())
+        } else {
+            let reason = match status {
+                "keys_equal" if comparison_forecast.is_some() => "no separated replay forecast gain",
+                "keys_equal" => "no separated measured gain",
+                _ => status,
+            };
+            (control, BTreeMap::from([(name, reason.to_owned())]))
+        }
+    } else {
+        select_inference(&samples, &baseline)?
+    };
     let parent_batch = estimate
         .profile
         .parse()
@@ -438,6 +465,8 @@ fn tune(
         trial_policy: INFERENCE_TRIAL_POLICY.into(),
         probe_pair: pair,
         comparison_status,
+        comparison_forecast,
+        comparison_promoted,
         phase: "inference_verified".into(),
         parent_batch,
         reserve_bytes,

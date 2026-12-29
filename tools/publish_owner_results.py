@@ -69,7 +69,8 @@ def main():
               "cls": "cls", "boundary": "boundary", "ordinary": "ordinary",
               "staging": "staging", "lifetime": "lifetime", "eager": "eager",
               "envelope": "envelope", "envelope_timings": "envelope_timings",
-              "history_transfer": "history_transfer", "layer_admission": "layer_admission"}
+              "history_transfer": "history_transfer", "layer_admission": "layer_admission",
+              "inference_reuse": "inference_reuse"}
     for table in tables.values():
         name = table + ".jsonl"
         path = source / name

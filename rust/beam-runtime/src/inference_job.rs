@@ -192,7 +192,7 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
     fields.remove("paired_batches");
     fields.remove("paired_counts");
     if let Some(pair) = request.probe_pair {
-        if request.capacity_bootstrap || !valid_pair(pair, cap) {
+        if request.capacity_bootstrap || !valid_pair(pair, cap, Some(request.beam_width), world) {
             return Err(Error::Message("invalid requested inference comparison".into()));
         }
         if let Some(root) = &request.probe_start {

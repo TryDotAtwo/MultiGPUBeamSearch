@@ -1,4 +1,5 @@
 #include "history_backpointer.hpp"
+#include "cuda_check.hpp"
 #include "final_materialize.hpp"
 #include "final_state_ops.cuh"
 
@@ -443,6 +444,7 @@ void final_index_births_cuda(
     if (count != 0U) {
         index_births_kernel<<<1U + (count - 1U) / 128U, 128, 0, stream>>>(
             candidates, count, keys, indices);
+        BEAM_CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -453,6 +455,7 @@ void final_index_targets_cuda(
     if (count != 0U) {
         index_targets_kernel<<<1U + (count - 1U) / 128U, 128, 0, stream>>>(
             birth_order, count, spans, span_count, keys, indices);
+        BEAM_CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -495,9 +498,7 @@ void final_sort_requests_by_key_cuda(
         0,
         32,
         stream);
-    if (status != cudaSuccess) {
-        throw std::runtime_error(std::string("final request radix sort: ") + cudaGetErrorString(status));
-    }
+    cuda_check(status, "final request radix sort", __FILE__, __LINE__);
 }
 
 void final_count_sorted_rank_keys_cuda(

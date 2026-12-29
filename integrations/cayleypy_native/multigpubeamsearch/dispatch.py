@@ -15,7 +15,7 @@ from cayleypy import CayleyGraph
 import cayleypy
 from cayleypy.algo.beam_search import BeamSearchAlgorithm
 
-from .backend import (native_depth_budget, prepare_runtime, run_native, runtime_devices,
+from .backend import (_require_local_launch, native_depth_budget, prepare_runtime, run_native, runtime_devices,
                       validate_touch_bfs_contract)
 from .contracts import GraphContract
 from .errors import NativeBackendError, NativeFallbackWarning, NativeUnavailable
@@ -185,6 +185,9 @@ def _discard_fallback_run(run_dir: Path | None) -> None:
 def _search(original, graph, kwargs, options, mode):
     from .persistent import current_session
     mode = _mode(mode)
+    if mode != "torch":
+        # Even option validation can trigger auto fallback before device discovery.
+        _require_local_launch()
     session = current_session()
     if session is None:
         if mode in ("native", "auto") and _rust_resident_available():
