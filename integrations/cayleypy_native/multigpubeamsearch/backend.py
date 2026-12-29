@@ -214,7 +214,31 @@ def prepare_runtime(contract, model, options, run_dir, devices, *,
     return PreparedRuntime(runner, metadata, architectures, profile)
 
 
+def _require_local_launch():
+    """A local search owns its workers. An assigned rank cannot start another search."""
+    env = os.environ
+    torch_rank = any(k in env for k in ("RANK", "LOCAL_RANK", "TORCHELASTIC_RUN_ID"))
+    torch_group = torch_rank and (
+        env.get("WORLD_SIZE", "1") != "1" or env.get("LOCAL_WORLD_SIZE", "1") != "1"
+        or env.get("RANK", "0") != "0" or env.get("LOCAL_RANK", "0") != "0"
+    )
+    # An allocation may contain many tasks while this step runs just one.
+    # A batch script or allocation shell can also inherit allocation counts.
+    step = env.get("SLURM_STEP_ID", env.get("SLURM_STEPID"))
+    tasks = env.get("SLURM_STEP_NUM_TASKS", env.get("SLURM_NTASKS"))
+    srun_group = (
+        "SLURM_PROCID" in env and step not in ("batch", "extern", "interactive")
+        and (env["SLURM_PROCID"] != "0" or tasks != "1")
+    )
+    if torch_group or srun_group:
+        raise NativeBackendError(
+            "Local beam search would start independent searches in torchrun or srun ranks. "
+            "Launch -m multigpubeamsearch.cluster_worker once per assigned GPU for one global beam."
+        )
+
+
 def runtime_devices(graph, options) -> tuple[int, ...]:
+    _require_local_launch()
     if platform.system() != "Linux":
         raise NativeUnavailable("native beam currently requires Linux/CUDA/NCCL")
     if any(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID")):
@@ -1076,7 +1100,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         from .forward_work import SearchExposure
         tracker = SearchExposure(work, forward_depth_limit,
             full_step_limit(effective, contract.move_count, forward_depth_limit),
-            calibration['estimate']['median'])
+            calibration['estimate']['median'], exposure.get('partial', ()))
         if resident_session is None:
             tracker.commit(contract.start, reports, exposure.get("complete"), admission_seconds)
         else:
