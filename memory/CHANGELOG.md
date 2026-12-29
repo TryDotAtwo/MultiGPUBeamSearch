@@ -1,3 +1,7 @@
+## 2026-12-29 - Pin public adapter builds to the new layout agreement
+
+- [Archive verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445982888) matched setup_sources extraction and the native build-input digest of d829366d.
+
 ## 2026-12-29 - Try shared receive storage before reducing parallel work
 
 - Keep the logical beam and partition, vote on a common Stream 5 protocol, and pin the deployed choice through request, startup and cache. Explicit private and shared settings remain binding.
