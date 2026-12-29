@@ -1,4 +1,4 @@
-name: Read only Vast cluster availability for Beam
+name: Distinguish an empty cluster filter from a market outage
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
@@ -22,14 +22,9 @@ jobs:
           def hardware(row):
               return any(re.search(r"(?:^|_)(?:rdma|roce|infiniband|ib|ib_bw|mlx5)(?:$|_)",key,re.I)
                          and value not in (None,False,"0",0,"","false") for key,value in row.items())
-          rows=[r for r in query("/instances/")["instances"] if str(r.get("label","")).startswith(("mgb-owner-", "multigpubeam", "mgb-"))]
-          print("VAST_PROJECT_LEASES",len(rows),"EXPLICIT_RDMA",sum(map(hardware,rows)))
-          filters={"cluster_id":{"neq":None},"rentable":{"eq":True},"rented":{"eq":False},"type":"on-demand","verified":{"eq":True}}
-          try: data=query("/bundles/",filters)
-          except HTTPError as e:
-              if e.code not in (400,422): raise
-              del filters["cluster_id"]
-              data=query("/bundles/",filters)
+          filters={"rentable":{"eq":True},"rented":{"eq":False},"verified":{"eq":True},"type":"on-demand"}
+          data=query("/bundles/",filters)
+          print("VAST_OFFER_METADATA",sum("cluster_id" in r for r in data.get("offers",[])),sum(hardware(r) for r in data.get("offers",[])))
           groups=collections.defaultdict(set)
           fabrics=collections.defaultdict(set)
           for r in data.get("offers",[]):
