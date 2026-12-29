@@ -550,8 +550,7 @@ def attributed(record):
 def run():
     budget, _, seconds = limits()
     fetch_artifact(cuda_bundle_url("OWNER_SOURCE_ID"), SOURCE_ZIP, os.environ["OWNER_SOURCE_HASH"])
-    fetch_artifact(cuda_bundle_url(), CUDA_ZIP, CUDA_HASH)
-    print("OWNER_ARTIFACTS_READY", flush=True)
+    print("OWNER_SOURCE_READY", flush=True)
     if os.environ.get("GITHUB_RUN_ATTEMPT") != "1" or owned():
         raise RuntimeError("Use a fresh workflow run after the previous owned lease is released")
     source = os.environ["SOURCE_SHA"]
@@ -570,7 +569,7 @@ def run():
     occupied = {str(entry["machine_id"]) for entry in instances() if entry.get("machine_id") is not None}
     offers = [offer for offer in market() if str(offer["machine"]) not in failed | occupied]
     delivered = set()
-    for artifact in ("READY_LARGE_ID", "READY_EAGER_ID", "READY_ENVELOPE_ID", "READY_HISTORY_ID", "READY_SERIES_ID", "READY_FRONTIER_ID", "READY_SOLUTIONS_ID"):
+    for artifact in ("READY_LARGE_ID", "READY_EAGER_ID", "READY_ENVELOPE_ID", "READY_HISTORY_ID", "READY_SERIES_ID", "READY_FRONTIER_ID", "READY_SOLUTIONS_ID", "READY_ORDINAL_ID"):
         # A previous host may have failed a benchmark after it successfully
         # delivered a verified working runtime. Only prefer completed transfers.
         lease = delivery_lease(artifact)
@@ -597,6 +596,10 @@ def run():
     save(record)
     try:
         for offer in offers:
+            # Reopening the request cannot extend the original campaign.
+            seconds = min(seconds, int(os.environ["ABSOLUTE_EXIT_UNIX"]) - math.ceil(time.time()))
+            if seconds <= EXIT_SECONDS + search_timeout:
+                raise RuntimeError("original trial and cleanup no longer fit")
             record.update(offer, cleanup="pending", create_unix=time.time())
             save(record)
             started = time.monotonic()
@@ -630,6 +633,9 @@ def run():
         record.update(actual_hourly_usd=rate, status="running")
         save(record)
         end = record["create_unix"] + seconds
+        # A guest stuck in loading has no consumer for this dependency.
+        fetch_artifact(cuda_bundle_url(), CUDA_ZIP, CUDA_HASH)
+        print("OWNER_ARTIFACTS_READY", flush=True)
         copy = stage_inputs(ssh, directory, min(time.monotonic()+660+1200, started+seconds-160))
         with (OUT / "remote.log").open("a", encoding="utf-8") as log:
             subprocess.run(ssh + [shlex.join(["bash", "-s", "--", directory, source])],
@@ -719,7 +725,7 @@ def watch():
                 # The create/connect quote binds transfer/storage costs. Stop on
                 # a later rate increase even if the instance omits those fields.
                 expired = expired or rate > min(ceiling, original_rate) or began + min(seconds, cost_seconds) < time.time()
-            if stopped or expired:
+            if stopped or expired or time.time() + POLL_SECONDS + API_SECONDS >= int(os.environ["ABSOLUTE_EXIT_UNIX"]):
                 break
         except (OSError, KeyError, ValueError):
             pass

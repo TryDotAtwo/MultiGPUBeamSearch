@@ -1,4 +1,4 @@
-name: Installed scheduler and cold model admission on one retained dual GPU host
+name: Complete installed scheduler admission within the original deployment window
 on:
   push:
     branches: [codex/owner-terminal-history-20261228]
@@ -8,8 +8,10 @@ permissions:
   contents: read
 env:
   PROJECT_BUDGET_USD: '30'
-  PROJECT_COMMITTED_USD: '2.765'
-  BUDGET_USD: '2'
+  PROJECT_COMMITTED_USD: '2.767'
+  BUDGET_USD: '1.998'
+  PREVIOUS_STUCK_PROVISION: '18136801381'
+  ABSOLUTE_EXIT_UNIX: '1798545508'
   SESSION_REGIME: 'compatible-dual-release-revisions'
   SESSION_CONTINUE: '1'
   SESSION_ARGUMENTS: '["--session-case","scheduled","--graph","cube","--depth","5","--width","65536"]'
@@ -42,7 +44,7 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 jobs:
   acceptance:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '9e609bc325b338c733a1d80d3570e35a69a98942'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'f955c2744a3fb00f4abd17295cbb2bbfb1dfca10'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -130,7 +132,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   watchdog:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '9e609bc325b338c733a1d80d3570e35a69a98942'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'f955c2744a3fb00f4abd17295cbb2bbfb1dfca10'
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:
