@@ -70,10 +70,11 @@ def _check(exp, contract, logs, request, row):
     ranks = row["ranks"] = [_rank(log, rank, world) for rank, log in enumerate(logs)]
     parents = row["global_parents"] = [sum(layer) for layer in zip(*(r["parents"] for r in ranks))]
     expected = m + 1 if request == "max" else request
+    parent_quota = (m + world) // world
     if (parents != [1, m, m + 1] or any(r["parents"][-1] == 0 for r in ranks)
             or any(r["width"] != expected or r["width_upper"] != expected for r in ranks)
             or len({r["batch"] for r in ranks}) != 1
-            or not 0 < ranks[0]["batch"] <= (expected + world - 1) // world):
+            or not 0 < ranks[0]["batch"] <= parent_quota):
         raise ValueError("Incorrect rotation frontier, width or automatic batch")
     row.update(common_width=ranks[0]["width"], common_batch=ranks[0]["batch"])
     # Rank zero emits the collection. Check every path against the original

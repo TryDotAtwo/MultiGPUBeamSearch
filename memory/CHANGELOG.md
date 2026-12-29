@@ -1,3 +1,8 @@
+## 2026-12-29 - Distinguish arithmetic re-admission from unexplained allocation failure
+
+- [Earlier startup evidence](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327) contains 18 observations. Re-query the updated byte model after a terminal failure. When the new floor rejects the same width, use arithmetic for the remaining interior. Always confirm the deployed layout. Keep physical recovery for a byte estimate contradicted by the device.
+- Bound the native automatic parent packet by depth D minus one, including when numerical K exceeds the entire layer. [Prior installed and CUDA check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52437774060) passed 64 wheel and 12 Rust cases, compiled the component producer and checked non-divisible transport.
+
 ## 2026-12-29 - Price the first downstream observation and use the deployed transfer format
 
 - [Native feasibility and compiled CUDA](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52435692406) covered the initial native width change. [Python component and admission checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52436856739) exercised both sides of the first purchase, its timeout and the warm decision.

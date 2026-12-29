@@ -213,3 +213,27 @@ def test_cache_cannot_define_its_own_required_parallelism():
                   STREAM4_ACTIVE_SORT_SLOTS=1, STREAM1_CONCURRENCY=1)
     assert parallel_plan([pinned])
     assert not parallel_plan([pinned], control=[incumbent])
+
+
+def test_charge_explains_rejection_without_uploading_every_interior_width(monkeypatch, tmp_path):
+    from multigpubeamsearch.maximum_beam import size_regular
+
+    def layout(req, row):
+        k = req["beam"]
+        row.update(preferred_sort_slots=1, preferred_ring_count=1, resident_staging_slots=1,
+                   STREAM4_ACTIVE_SORT_SLOTS=1, RING_COUNT=1, STREAM3_RING_SLOTS=1,
+                   STREAM1_CONCURRENCY=1, estimated_required_device_bytes=k)
+        if k > row["gpu_budget_bytes"]:
+            return dict(capacity_rejected=True, admitted=False, reason="known charge")
+        if req.get("measure_startup") and k == 60:
+            row["startup_overhead_bytes"] = 50
+        return dict(admitted=True, plan=row)
+
+    with launch(monkeypatch, tmp_path) as session:
+        for rank in session.sessions:
+            rank.override = layout
+        result = size_regular(60, admit=session.admit, deadline=float("inf"),
+                              confirm=session.confirm_startup)
+        assert result["effective_beam"] == 50
+        for rank in session.sessions:
+            assert [q["beam"] for q in rank.requests if q.get("measure_startup")] == [30, 60, 50]

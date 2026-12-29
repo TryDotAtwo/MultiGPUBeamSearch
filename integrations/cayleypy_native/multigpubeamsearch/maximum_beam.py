@@ -194,9 +194,17 @@ def size_regular(upper, *, admit, deadline, try_ceiling=False, confirm=None):
             break
         # An observed charge can invalidate the entire arithmetic interval.
         # Do not publish any arithmetic-only lower bound after a rejection.
-        checks.append(dict(beam=low, status=result, terminal_rejection=True))
+        # A measured high-water mark can explain the refusal entirely.
+        # In that case another batch of allocations would only re-measure
+        # the same charge. Fall back to physical bisection only if the
+        # actual failed K would still be accepted by the updated model.
+        try:
+            physical_search = status(low, admit(low, {})) == 'admitted'
+        except CapacityRejected:
+            physical_search = False
+        checks.append(dict(beam=low, status=result, terminal_rejection=True,
+                           physical_recovery=physical_search))
         high,low,winner=low,0,None
-        physical_search=True
     if winner is None:
         if high-low>1:
             raise TimeoutError('capacity planning deadline expired before admission')

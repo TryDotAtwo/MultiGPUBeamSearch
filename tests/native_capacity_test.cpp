@@ -70,6 +70,17 @@ int main() {
     assert(recovered.rejected_above == 8);
     assert(observed.back() == std::make_tuple(Count{7}, Count{9}));
 
+    // Conversely, if re-pricing alone excludes a previously admitted K,
+    // no interior width needs to allocate the arena for this decision.
+    observed.clear();
+    const auto repriced = choose(16, 1, 1, true, true, true, 0,
+        [&](Count k, unsigned, Count reserve, bool physical) {
+            if (physical && k + reserve <= 16) observed.emplace_back(k, reserve);
+            return Admission{k + reserve <= 16, physical ? 3U : 0U};
+        });
+    assert(repriced.width == 13 && repriced.headroom == 3);
+    assert(observed.size() == 2 && observed[0].first == 16 && observed[1].first == 13);
+
     // A mathematical ceiling can settle both choices in one setup.
     const auto tiny = choose(23, 5, 200, true, true, true, 0,
         [](Count k, unsigned batch, Count, bool) {

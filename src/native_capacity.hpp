@@ -132,9 +132,11 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
                     && !fits(lo, true)) {
                     // Discard the entire arithmetic-only bracket. A failure
                     // at startup need not have been part of the byte model.
+                    // When the new measured floor alone explains the
+                    // failure, arithmetic can locate the next boundary.
+                    physical = fits(lo, false);
                     hi = lo;
                     lo = 0;
-                    physical = true;
                 }
             }
             if (lo) {

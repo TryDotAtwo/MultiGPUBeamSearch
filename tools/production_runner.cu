@@ -5802,7 +5802,7 @@ int run_production_runner(int argc, char** argv) {
         const bool flat_epilogue = !use_libtorch_stream1_executor &&
             stream1_model.backend == STREAM1_BACKEND_MLP &&
             stream1_model.normalization != STREAM1_NORM_LAYERNORM;
-        const auto initial_batch = automatic_batch
+        auto initial_batch = automatic_batch
             ? native_capacity::cold_batch(cohort_thread_rows, factor, MOVE_COUNT, STATE_STORAGE_LEN,
                                          flat_epilogue ? stream1_model.hidden2 : 0U)
             : stream1_parent_batch_from_row_budget(requested_rows, stream1_model);
@@ -5817,6 +5817,16 @@ int run_production_runner(int argc, char** argv) {
         const auto upper = automatic_width ? native_domain::layer_ceiling(
             host_initial.v, STATE_LEN, host_generators, cli_depth_limit,
             physical_ceiling, STATE_STORAGE_LEN) : beam;
+        if (automatic_batch) {
+            // Depth D only expands parents through D-1. A fixed width is
+            // still exact when the graph cannot fill that many positions.
+            // The packet never needs more than the hardware scale.
+            const auto cap = std::min<std::uint64_t>(upper,
+                static_cast<std::uint64_t>(initial_batch) * world_size);
+            const auto parents = native_domain::layer_ceiling(host_initial.v, STATE_LEN, host_generators,
+                cli_depth_limit ? cli_depth_limit - 1U : 0U, cap, STATE_STORAGE_LEN);
+            initial_batch = static_cast<std::uint32_t>(native_capacity::local_quota(parents, world_size));
+        }
         const auto make = [&](std::uint64_t k, std::uint32_t b, std::uint64_t charge) {
             const auto rows = stream1_inference_rows(b, stream1_model);
             if (rows > UINT32_MAX) throw std::overflow_error("inference row count overflow");
