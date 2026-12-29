@@ -179,6 +179,23 @@ void require_packed_receiver(RuntimeConfig config) {
     // The last rank still has the old quota and must use the new common stride.
     config.world_size = distributed::max_world_size;
     config.local_rank = config.world_size - 1;
+    // A single parent per rank can be smaller than an all-gather packet.
+    auto narrow = config;
+    narrow.user_global_beam_width = narrow.world_size;
+    narrow.compact_final_selection = true;
+    narrow.single_frontier = false;
+    for (bool reuse : {false, true}) {
+        narrow.reuse_retired_survivors = reuse;
+        const auto plan = make_static_memory_plan(narrow);
+        require(plan.frontier_states == 1 &&
+                plan.post_depth_scratch_bytes >= solution_scratch_bytes(narrow.world_size) &&
+                plan.final_history_buffer_bytes() >= solution_sync_bytes(narrow.world_size),
+                "one-parent layout lost distributed control space");
+        StaticDeviceMemory memory;
+        allocate_static_device_memory(plan, memory);
+        require_final_layout_preserves_persistent_stream_storage(plan, memory);
+        free_static_device_memory(memory);
+    }
     const auto bits = [](std::uint32_t count) {
         unsigned n = 0;
         for (--count; count; count >>= 1) ++n;

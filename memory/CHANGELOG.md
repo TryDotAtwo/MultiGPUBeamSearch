@@ -1,3 +1,17 @@
+## 2026-12-29 - Protect distributed reconstruction at narrow local widths
+
+- Size the device workspace by the actual all-gather packet, query and response as well as the local frontier. Reserve packet capacity for tracked solutions independently of the stored link stride. Keep the larger search arena unchanged when the control messages already fit.
+- Add a direct two-rank case where each device owns a single state. Both ranks must reach the last layer and all returned paths must replay.
+
+## 2026-12-29 - Check the remaining clock before an optional GPU comparison
+
+- Account for time spent generating, pricing and looking up candidate shapes. Recheck the allowance before closing a live planner and leave the projected re-admission time available. An expired cache scan cannot promote its first result. The reservation covers predicted time, not a worst-case guarantee.
+- [The installed wheel](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52457216485) passed 13 cold, cached, request, shape, comparison and budget checks, including a controlled clock that exhausts the trial window before release of the admitted control.
+
+## 2026-12-29 - Bind the release archive after the native and controller revisions
+
+- [Source setup and managed-build tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52456786946) verified both source digests and ten host-side checks, including actual runner cache lookup with stub builds, changes of Rust controller and ABI layout, CUDA invalidation and NCCL identity.
+
 ## 2026-12-29 - Separate CMake compilation inputs from the inspected Rust worker
 
 - The [source and consumer trace](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52456190757) shows the managed runner and shared library build from CMake inputs. Cargo compiles the controller separately. Include C++ ABI headers, CUDA, CMake, toolchain, shape and options in the compiled artifact key. Older trees keep the complete source key. The public source archive still binds the full native suite.

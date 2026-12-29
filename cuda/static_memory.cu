@@ -733,11 +733,11 @@ std::size_t bytes_final_materialize(const StaticMemoryPlan& plan, const FinalLay
         cursor.take<State128>(shape.parent_chunk, alignof(State128));
         cursor.take<std::uint32_t>(2ULL * shape.parent_groups + 1U, 256);
         // Pre-selection collectives may use this area before the banks retire.
-        cursor.take<std::uint64_t>(single_frontier_post_depth_bytes / sizeof(std::uint64_t), 256);
+        cursor.take<std::uint64_t>(plan.post_depth_scratch_bytes / sizeof(std::uint64_t), 256);
         cursor.take<std::uint32_t>(shape.frontier, 256); // grouped child indices
         cursor.take<std::uint32_t>(shape.frontier, 256); // next logical map
     } else {
-        cursor.take<State128>(shape.frontier, alignof(State128));
+        cursor.take_bytes(plan.frontier_workspace_bytes(), alignof(State128));
     }
     if (config.world_size > 1U) {
         cursor.take<std::uint32_t>(shape.final_slots * shape.final_exchange, 256);
@@ -826,8 +826,8 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     plan.current_frontier_bytes = static_cast<std::size_t>(plan.frontier_states) * sizeof(State128);
     plan.frontier_parent_chunk = final_shape.parent_chunk;
     plan.frontier_group_count = final_shape.parent_groups;
-    plan.post_depth_scratch_bytes = config.single_frontier
-        ? single_frontier_post_depth_bytes : plan.current_frontier_bytes;
+    plan.post_depth_scratch_bytes = std::max(solution_scratch_bytes(config.world_size),
+        config.single_frontier ? single_frontier_post_depth_bytes : plan.current_frontier_bytes);
     plan.solved_bytes = bytes_solved(config);
     plan.layout_phase2_select_bytes = bytes_final_select(config, final_shape);
     plan.layout_phase3_materialize_bytes = bytes_final_materialize(plan, final_shape);
@@ -848,8 +848,10 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
             const std::size_t packets = static_cast<std::size_t>(config.world_size) + 1;
             const std::size_t gather = packets * SOLVE_GATHER_MAX_RECORDS *
                                        SOLVE_GATHER_WORDS_PER_RECORD * sizeof(std::uint64_t);
-            plan.post_depth_scratch_bytes = std::min(plan.current_frontier_bytes, gather);
-            reusable = plan.current_frontier_bytes - plan.post_depth_scratch_bytes;
+            const auto workspace = plan.frontier_workspace_bytes();
+            plan.post_depth_scratch_bytes = std::max(solution_scratch_bytes(config.world_size),
+                                                    std::min(workspace, gather));
+            reusable = workspace - plan.post_depth_scratch_bytes;
         }
     }
     const std::size_t bank_bytes = plan.survivor_count * sizeof(CandidateMeta);
@@ -1100,8 +1102,8 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
         memory.frontier_next_logical_to_physical =
             final_materialize.take<std::uint32_t>(plan.frontier_states, 256);
     } else {
-        memory.final.next_frontier_states_tmp =
-            final_materialize.take<State128>(plan.frontier_states, alignof(State128));
+        memory.final.next_frontier_states_tmp = reinterpret_cast<State128*>(
+            final_materialize.take<std::byte>(plan.frontier_workspace_bytes(), alignof(State128)));
         memory.final.post_depth_scratch =
             reinterpret_cast<std::uint64_t*>(memory.final.next_frontier_states_tmp);
     }

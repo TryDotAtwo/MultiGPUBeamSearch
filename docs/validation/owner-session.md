@@ -88,3 +88,24 @@ exercise source updates, late and missing work, dispatch, restart and
 cleanup with simulated provider calls. [Build keys](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52441094557)
 were checked with the real source digest and a sentinel. No live restart
 or physical cross-revision saving was measured by these checks.
+
+## CMake and the controller
+
+[This check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52456786946)
+compares the public archive with the checkout using both the complete
+source digest and the declared CMake input digest. The release still
+requires the matching C++/CUDA/Rust source bundle. The project's CMake
+targets declare that they do not consume Rust or Cargo. Their compiled
+artifact key includes ABI headers even inside the Rust tree. Foreign
+and older trees without the declaration retain the full key. The
+compiler, shape, build settings, source paths, libraries and actual
+binary digests still have to match.
+
+The on-disk shared library record for this scope binds the compiled
+inputs. The runtime check also binds the full current source bundle and
+the installed worker. Reuse of an ABI inspection requires the same
+specification and the same library bytes. In the hosted test a different
+controller reused the library, an incompatible layout failed and a new
+ABI header disqualified the old artifact. The test used stand-ins for
+the compiler and worker and supplies no GPU timing. Moving between
+different absolute source directories can still require a rebuild.

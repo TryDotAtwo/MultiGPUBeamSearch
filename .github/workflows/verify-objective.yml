@@ -1,4 +1,4 @@
-name: Preserve CMake output and inspect new controller ABI before reuse
+name: Bind solution packet sizes and verify narrow frontier release
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -15,9 +15,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Verify sizes and native bounds
+        run: |
+          set -eu
+          g++ -std=c++17 -Wall -Wextra -Isrc -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3 src/config.cpp tests/config_limits_tests.cpp -o "$RUNNER_TEMP/limits"
+          "$RUNNER_TEMP/limits"
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: 932adf26647f1adb43fc224fd71d19e7a94da061
+          REV: b221015470e368e92790eebdbb0b4a2fec2e1924
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail
@@ -52,9 +57,3 @@ jobs:
           assert source_digest(opts.source_dir,cmake_only=True)==source_digest(Path.cwd(),cmake_only=True)
           print("VERIFIED_PUBLIC_SOURCE",rev,src.sha256)
           PY
-      - name: Exercise managed runner, library and worker invalidation
-        working-directory: integrations/cayleypy_native/tests
-        run: |
-          python -m pip install -q pytest
-          PYTHONPATH=.. python -m pytest -q test_public_index_sort_build.py::test_managed_builds_separate_index_mode_and_reject_tampered_receipt test_native_library.py::test_controller_replacement_reuses_library_and_rechecks_abi test_native_library.py::test_wrong_abi_layout_or_changed_source_is_rejected test_backend.py::test_runtime_preparation_rechecks_cached_nccl_bytes test_build.py::test_abi_and_rust_changes_invalidate_native_cache
-          git grep -nE 'native-library-build[.]json|source_scope|source_digest\(' -- ../multigpubeamsearch | cut -c1-210

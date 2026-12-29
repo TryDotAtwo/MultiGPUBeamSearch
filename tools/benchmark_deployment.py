@@ -116,7 +116,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena"], required=True)
+    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow"], required=True)
     parser.add_argument("--width", type=int)
     parser.add_argument("--shards", type=int)
     parser.add_argument("--sort-slots", type=int)
@@ -138,6 +138,10 @@ def main():
         if args.session_case == "storage":
             from benchmark_final_storage import run_storage
             run_storage(exp, prepared, report, path)
+        elif args.session_case == "narrow":
+            from benchmark_native_admission import run_native_admission
+            run_native_admission(exp, prepared, report, path, placed=True, narrow=True)
+            report["status"] = "narrow_replay"
         elif args.session_case == "arena":
             from benchmark_final_storage import check_arena
             from benchmark_native_admission import run_native_admission

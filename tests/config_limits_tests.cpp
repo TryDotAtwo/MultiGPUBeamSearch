@@ -17,6 +17,11 @@ template <class F> void rejects(F fn, const char* message) {
 
 int main() {
     using namespace beam;
+    // One local send, one packet per rank and the reconstruction RPC.
+    static_assert(solution_scratch_bytes(1) == 0);
+    static_assert(solution_sync_bytes(2) == 3 * 8 * sizeof(std::uint64_t));
+    static_assert(solution_scratch_bytes(2) == (3 * 8 + 4 + 2) * sizeof(std::uint64_t));
+    static_assert(solution_scratch_bytes(128) == (129 * 8 + 4 + 2) * sizeof(std::uint64_t));
     try {
         rejects([] { round_up(UINT64_MAX, 1024); }, "round_up must reject overflow, not wrap to zero");
         require(round_up(UINT64_MAX - 1023, 1024) == UINT64_MAX - 1023, "aligned maximum stays unchanged");

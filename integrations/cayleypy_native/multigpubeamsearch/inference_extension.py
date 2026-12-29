@@ -131,6 +131,10 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         return current is control and (control_available is None or control_available())
 
     while True:
+        started = time.monotonic()
+        if started >= deadline:
+            trace.append(dict(reason="deadline"))
+            break
         b = current['parent_batch']
         work = work_for(current)
         history = work.read()
@@ -164,10 +168,6 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             # probe. A later hop in the chain may have a different mask.
             return dict(current['signature']['inference_domain'], paired_reference=reference,
                         source='priced_launch_comparison', probe_cap=max(b, target))
-        started = time.monotonic()
-        if started >= deadline:
-            trace.append(dict(reason="deadline"))
-            break
         def forecast(row, target):
             return workload_forecast(row, (b, target), moves, depth, history, previous,
                                      admission_due=incremental_admission())
@@ -181,6 +181,10 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
                 if (row is not None and row.get('signature', {}).get('requested_beam_width') == width
                         and valid_comparison(row, (b, target), reference=reference)):
                     hits.append((row, target, forecast(row, target)))
+        if time.monotonic() >= deadline:
+            # A partially read cache must not award the first hit.
+            trace.append(dict(reason='deadline'))
+            break
         if not hits and not pending:
             trace.append(dict(reason='no_remaining_work_change'))
             break
@@ -199,11 +203,20 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
                 current, width, moves, depth, history, previous, remaining, pending,
                 trial_limit=trial_limit, outcomes=outcomes, observed_prices=costs,
                 admission_due=incremental_admission())
+            issued = time.monotonic()
+            decision['selection_seconds'] = issued - started
             trace.append(decision)
             if decision['reason'] != 'offer':
                 break
+            # The quote used the clock before ranking the proposals. An
+            # exclusive comparison closes a live planner. Recheck the
+            # actual time left before giving up that working admission.
+            room = deadline - issued - decision['admission_seconds']
+            if room < decision['estimated_comparison_seconds']:
+                decision['reason'] = 'insufficient_time_for_trial_and_admission'
+                break
+            decision['trial_seconds'] = min(decision['trial_seconds'], room)
             target = decision['proposal']
-            issued = time.monotonic()
             try:
                 measured = probe((b, target), domain(target), decision['trial_seconds'])
                 if time.monotonic() > min(deadline, issued+decision['trial_seconds']):
@@ -240,6 +253,10 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             else:
                 outcomes.append(projection['direction'])
             continue
+        # Even a cache hit can require closing the admitted control.
+        if time.monotonic() + previous['admission_seconds'] > deadline:
+            decision['result'] = 'insufficient_time_for_admission'
+            break
         decision['result'] = 'faster_inference'
         # The signed pair answers the full-width question. Admission needs
         # the selected batch's own reserve and estimate, including when a

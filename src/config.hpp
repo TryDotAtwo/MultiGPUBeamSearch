@@ -15,6 +15,20 @@ inline constexpr std::size_t STATE_VALUE_PAD = STATE_LEN > 128 ? 256 : 128;
 inline constexpr std::size_t MOVE_COUNT = BEAM_MOVE_COUNT;
 // Each solved-record gather sends one packet and receives one per rank.
 inline constexpr std::size_t SOLVE_GATHER_WORDS_PER_RECORD = 8;
+// Packets live alongside one query and one response while tracing a path.
+inline constexpr std::uint32_t SOLUTION_PACKET_WORDS = 8;
+inline constexpr std::uint32_t SOLUTION_QUERY_WORDS = 4;
+inline constexpr std::uint32_t SOLUTION_RESPONSE_WORDS = 2;
+constexpr std::size_t solution_sync_bytes(std::uint32_t world) {
+    return world > 1U ? (std::size_t(world) + 1U) * SOLUTION_PACKET_WORDS * sizeof(std::uint64_t) : 0;
+}
+constexpr std::size_t solution_scratch_bytes(std::uint32_t world) {
+    if (world <= 1U) return 0;
+    const auto trace = solution_sync_bytes(world)
+        + (SOLUTION_QUERY_WORDS + SOLUTION_RESPONSE_WORDS) * sizeof(std::uint64_t);
+    const auto gather = (std::size_t(world) + 1U) * SOLVE_GATHER_WORDS_PER_RECORD * sizeof(std::uint64_t);
+    return trace > gather ? trace : gather;
+}
 inline constexpr std::size_t SOLVE_GATHER_MAX_RECORDS = 65'536;
 inline constexpr std::size_t FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET = STATE_LEN;
 static_assert(STATE_LEN > 0);
