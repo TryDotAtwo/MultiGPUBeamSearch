@@ -1,9 +1,10 @@
 //! Exact-capacity downstream probes. Their sum is a proxy, never a depth time.
 use crate::{telemetry::Receipt, Error, Result};
 use beam_core::{
-    calibration::{estimate, select_separated, Measurement},
+    calibration::Measurement,
     components::{
-        service_envelope, validate_components, ComponentPlan, ComponentReceipt, ServiceEnvelope,
+        estimate_component, select_components, service_envelope, validate_components, ComponentPlan,
+        ComponentReceipt, ServiceEnvelope,
     },
     planning::{preserves_forward_batches, SHARD_COUNT},
     profile_policy::{self, Environment, Hardware, Proposals, SearchGeometry},
@@ -156,7 +157,7 @@ pub fn validate_trial(config: &TuneConfig, trial: &Trial) -> Result<Vec<Measurem
     {
         return Err(contract("component GPU telemetry missing or throttled"));
     }
-    (0..5)
+    (0..rows[0].stream3_seconds.len())
         .map(|i| {
             let service = service_envelope(
                 &rows,
@@ -238,7 +239,7 @@ fn run(
     // Never discard an observed control to buy an unpriced replacement.
     let base = measure_profile(evaluator, config, "baseline", baseline)?;
     let mut samples = validate_trial(config, &base)?;
-    estimate("baseline", &samples)?;
+    estimate_component("baseline", &samples)?;
     let plan = checked_plans(config, &base.plans)?.remove(0);
     let shape = SearchGeometry {
         beam: config.beam,
@@ -283,7 +284,7 @@ fn run(
             Err(error) => return Err(error),
         }
     }
-    let (winner, mut rejections) = select_separated(&samples, "baseline")?;
+    let (winner, mut rejections) = select_components(&samples, "baseline")?;
     for trial in &tested {
         if let Some(reason) = &trial.rejected {
             rejections.insert(trial.name.clone(), reason.clone());

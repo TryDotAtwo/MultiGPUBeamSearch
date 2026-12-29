@@ -1,4 +1,5 @@
 #include "../src/native_capacity.hpp"
+#include "../src/transport_probe_plan.hpp"
 
 #include <cassert>
 #include <tuple>
@@ -8,6 +9,19 @@ using namespace beam::native_capacity;
 using Count = std::uint64_t;
 
 int main() {
+    // Exercise both a non-divisible packet and empty remote destinations.
+    for (const unsigned q : {1U, 11U}) {
+        std::vector<beam::component_probe::PeerPlan> plans;
+        constexpr unsigned world = 3;
+        for (unsigned r = 0; r < world; ++r) plans.emplace_back(q, r, world);
+        for (unsigned r = 0; r < world; ++r) {
+            assert(!plans[r].send[r] && !plans[r].recv[r]);
+            assert(plans[r].send_offsets.back() == q - q / world);
+            assert(plans[r].recv_offsets.back() == q - q / world);
+            for (unsigned d = 0; d < world; ++d)
+                assert(plans[r].send[d] == plans[d].recv[r]);
+        }
+    }
     // Same logical states, different padding. A changed target is observable.
     std::uint8_t a[]{0, 1, 2}, b[]{0, 1, 3}, c[]{1, 0, 2};
     const std::string digest(64, '0');

@@ -1,0 +1,153 @@
+"""Exercise production_runner's automatic admission on one physical node."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+import json
+import math
+import os
+import re
+import time
+import uuid
+
+from benchmark_owner import VramSampler, write_json
+from owner_evidence import replay
+
+
+@contextmanager
+def _sample(devices, row):
+    # Optional NVML failures must neither skip the launch nor mask a rank error.
+    monitor = ExitStack()
+    try:
+        if "CUDA_VISIBLE_DEVICES" in os.environ:
+            from torch.cuda import _get_nvml_device_index
+            devices = tuple(_get_nvml_device_index(d) for d in devices)
+        sampler = monitor.enter_context(VramSampler(devices))
+    except Exception:
+        row["vram_status"] = "unavailable"
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            monitor.close()
+        except Exception:
+            row["vram_status"] = "unavailable"
+        else:
+            row.update(vram_status="sampled", peak_used_bytes=sampler.peaks, idle_used_bytes=sampler.idle,
+                       samples=sampler.samples, interval_seconds=sampler.interval)
+
+
+def _rank(log, rank, world):
+    data = log.read_text(encoding="utf-8", errors="replace")
+    placement = re.findall(r"communicator_rank=(\d+) world_size=(\d+) node_local_rank=(\d+) "
+                           r"local_world_size=(\d+) cuda_ordinal=(\d+)", data)
+    if [tuple(map(int, p)) for p in placement] != [(rank, world, rank, world, rank)]:
+        raise ValueError("Unexpected one-node CUDA placement")
+    fields = dict(re.findall(r"^native_control_(\w+)=(\S+)$", data, re.M))
+    item = {key: int(fields[key]) for key in ("width", "width_upper", "batch", "headroom_bytes",
+                                              "probes", "setup_requests")}
+    seconds = float(fields["seconds"])
+    if not math.isfinite(seconds) or seconds < 0 or not 0 < item["setup_requests"] <= item["probes"]:
+        raise ValueError("Missing physical admission or invalid timing")
+    effective = re.findall(r"^GLOBAL_BEAM_WIDTH_EFFECTIVE=(\d+)$", data, re.M)
+    if effective != [str(item["width"])]:
+        raise ValueError("Executed width differs from the native selection")
+    if world > 1:
+        admitted = re.findall(r"cluster_plan_admitted=1 planning_free_bytes=(\d+) global_beam=(\d+)", data)
+        if len(admitted) != 1 or int(admitted[0][1]) != item["width"]:
+            raise ValueError("Missing collective agreement on executed width")
+        item["planning_free_bytes"] = int(admitted[0][0])
+    layers = re.findall(r"runtime_depth_start=(\d+) frontier_size=(\d+)", data)
+    if [int(d) for d, _ in layers] != [0, 1, 2]:
+        raise ValueError("Incomplete three-step rotation search")
+    return dict(item, rank=rank, cuda_ordinal=int(placement[0][-1]), effective_width=int(effective[0]),
+                control_seconds=seconds, parents=[int(n) for _, n in layers])
+
+
+def _check(exp, contract, logs, request, row):
+    world, m = len(logs), contract.move_count
+    ranks = row["ranks"] = [_rank(log, rank, world) for rank, log in enumerate(logs)]
+    parents = row["global_parents"] = [sum(layer) for layer in zip(*(r["parents"] for r in ranks))]
+    expected = m + 1 if request == "max" else request
+    if (parents != [1, m, m + 1] or any(r["parents"][-1] == 0 for r in ranks)
+            or any(r["width"] != expected or r["width_upper"] != expected for r in ranks)
+            or len({r["batch"] for r in ranks}) != 1
+            or not 0 < ranks[0]["batch"] <= (expected + world - 1) // world):
+        raise ValueError("Incorrect rotation frontier, width or automatic batch")
+    row.update(common_width=ranks[0]["width"], common_batch=ranks[0]["batch"])
+    # Rank zero emits the collection. Check every path against the original
+    # permutations without assuming that equal-score parents agree across worlds.
+    path, width, meta = exp.backend.parse_terminal(logs[0], contract, max_steps=3)
+    solutions = meta["collected_solutions"]
+    owners = [s["owner_rank"] for s in solutions]
+    if (width != expected or not path or len(path) != 3 or len(solutions) != m or set(owners) != set(range(world))
+            or any(len(s["path"]) != 3 or s["touch_depth"] or
+                   not replay(contract.start, list(contract.center), contract.generators, s["path"])
+                   for s in solutions)):
+        raise ValueError("Missing owners or invalid three-step rotation solutions")
+    row.update(native_seconds=meta["native_seconds"], replayed=len(solutions), solution_length=len(path),
+               solutions_by_rank=[owners.count(r) for r in range(world)], status="passed")
+
+
+def run_native_admission(exp, prepared, report, path):
+    """Use the already built release runner and fresh inputs at the same ABI."""
+    from benchmark_history_transfer import RANKS, replay_contract
+    from multigpubeamsearch import rust_control
+    from multigpubeamsearch.models import prepare_model, verify_prepared_model
+
+    calls = report["native_admission_calls"] = []
+    contract = replay_contract(exp.contract)
+    work = (prepared.options.cache_dir / "native-admission" / uuid.uuid4().hex).resolve()
+    work.mkdir(parents=True)
+    model = prepare_model(None, contract, prepared.options, work)
+    runtime = exp.backend.prepare_runtime(contract, model, prepared.options, work, RANKS, touch_bfs_radius=0)
+    if runtime.build_metadata["binary_sha256"] != prepared.runner_sha256:
+        raise ValueError("Rotation fixture changed the release runner")
+    runner = exp.backend.snapshot_runtime_runner(runtime, work)
+    nccl = exp.backend.snapshot_runtime_nccl(runtime, work)
+    puzzle, inputs = work / "puzzle_info.json", work / "test.csv"
+    if not rust_control.write_search_inputs(contract, work):
+        puzzle.write_text(json.dumps(contract.to_puzzle_info()) + "\n", encoding="utf-8")
+        inputs.write_text('initial_state_id,initial_state\n0,"' + ",".join(map(str, contract.start)) + '"\n',
+                          encoding="utf-8")
+    verify_prepared_model(model, contract)
+
+    # The full rotation period is twice the reachable layer. Numeric K must
+    # survive this distinction even though both calls select their own batch.
+    period = 2 * (contract.move_count + 1)
+    for devices, request in ((RANKS[:1], "max"), (RANKS, "max"), (RANKS, period)):
+        world = len(devices)
+        row = dict(physical_nodes=1, world_size=world, automatic_width=request == "max", status="launch_failed")
+        if request != "max":
+            row["requested_width"] = request
+        calls.append(row)
+        run_id = uuid.uuid4().hex
+        env = exp.original_env(devices, work)
+        env.update(NCCL_SOCKET_IFNAME="lo", NCCL_DEBUG="WARN", BEAM_RUNTIME_DEPTH_TIMING="1",
+                   LD_LIBRARY_PATH=os.pathsep.join(filter(None, (str(nccl.parent), env.get("LD_LIBRARY_PATH")))),
+                   BEAM_GENERATOR_PATH=str(puzzle), BEAM_PUZZLE_INFO_JSON=str(puzzle),
+                   BEAM_TEST_CSV=str(inputs), BEAM_WEIGHT_DIR=str(model.weights_dir),
+                   BEAM_SOLVED_NEIGHBORHOOD_RADIUS="0", BEAM_STREAM2_SUFFIX_RADIUS="0",
+                   BEAM_SOLVE_BUCKET_MODE="1", BEAM_SOLVE_BUCKET_EXTRA_DEPTHS="0",
+                   BEAM_SOLVE_BUCKET_MAX_SOLUTIONS="0", BEAM_SOLVE_BUCKET_RESULT_TSV="collected-solutions.tsv")
+
+        def launch(rank):
+            worker = dict(env, RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(rank),
+                          LOCAL_WORLD_SIZE=str(world), GROUP_RANK="0", TORCHELASTIC_RUN_ID=run_id)
+            directory = exp.beam.run_cluster_rank([str(runner), "0", "3", str(request)], shared_dir=work,
+                                                  run_id=run_id, timeout=exp.args.search_timeout, environ=worker)
+            return directory / "native.log"
+
+        try:
+            with _sample(devices, row):
+                start = time.monotonic()
+                try:
+                    with ThreadPoolExecutor(max_workers=world) as pool:
+                        logs = list(pool.map(launch, range(world)))
+                finally:
+                    row["launch_wall_seconds"] = time.monotonic() - start
+            row["status"] = "validation_failed"
+            _check(exp, contract, logs, request, row)
+        finally:
+            write_json(path, report)

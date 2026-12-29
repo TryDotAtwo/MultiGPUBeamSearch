@@ -4,6 +4,9 @@
 #include "../cuda/static_memory.hpp"
 #include "../cuda/stream3.hpp"
 #include "../cuda/stream4.hpp"
+#include "../cuda/stream5.hpp"
+#include "../src/owner_wire.hpp"
+#include "../src/transport_probe_plan.hpp"
 #include "../third_party/nlohmann/json.hpp"
 #include "cuda_check.hpp"
 #include <nccl.h>
@@ -34,23 +37,35 @@ __global__ void validate_sorted(const CandidateMeta* rows,std::uint32_t n,std::u
     if(i && (rows[i-1].hash.hi>rows[i].hash.hi ||
        (rows[i-1].hash.hi==rows[i].hash.hi && rows[i-1].hash.lo>=rows[i].hash.lo))) atomicAdd(error,1U);
 }
-__global__ void validate_transport(const CandidateMeta* rows,std::uint32_t per_peer,
-                                  std::uint32_t world,std::uint32_t rank,std::uint32_t* error) {
+template<bool Verify>
+__global__ void transport_words(std::uint64_t* rows, std::uint32_t words,
+                                const std::uint32_t* offsets, std::uint32_t world,
+                                std::uint32_t rank, std::uint32_t* error) {
     const auto i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=per_peer*world) return;
-    const auto peer=i/per_peer,local=i%per_peer;
-    const auto expected=(static_cast<std::uint64_t>(peer)<<48)|(rank*per_peer+local);
-    if(rows[i].parent_idx!=expected) atomicAdd(error,1U);
+    if (i >= offsets[world]) return;
+    const auto peer = owner_wire::source(offsets, i, world, rank);
+    const auto src = Verify ? peer : rank;
+    const auto dst = Verify ? rank : peer;
+    for (unsigned j=0; j<words; ++j) {
+        const auto stamp = (static_cast<std::uint64_t>(src) << 56) |
+                           (static_cast<std::uint64_t>(dst) << 48) |
+                           (static_cast<std::uint64_t>(i-offsets[peer]) * words + j);
+        auto& word = rows[static_cast<std::uint64_t>(i)*words+j];
+        if constexpr (Verify) {
+            if (word != stamp) atomicExch(error,1U);
+        } else word = stamp;
+    }
 }
 template<class Reset,class Run>
-nlohmann::json timings(cudaStream_t stream,Reset reset,Run run,bool collective=false) {
+nlohmann::json timings(cudaStream_t stream,Reset reset,Run run) {
     cudaEvent_t begin,end;BEAM_CUDA_CHECK(cudaEventCreate(&begin));BEAM_CUDA_CHECK(cudaEventCreate(&end));
-    const auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(80);
-    unsigned warmups=0;
-    do {reset();run();BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));++warmups;}
-    while(collective ? warmups<5 : (warmups<3 || std::chrono::steady_clock::now()<until));
+    // The first cold transaction initializes this exact path. Two complete
+    // observations are the minimum for estimating within-arm variation.
+    // More observations can widen an observed range but cannot separate
+    // ranges that already intersect. Every NCCL participant does equal work.
+    reset(); run(); BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
     nlohmann::json samples=nlohmann::json::array();
-    for(unsigned repeat=0;repeat<5;++repeat) {
+    for(unsigned repeat=0;repeat<2;++repeat) {
         reset();BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
         BEAM_CUDA_CHECK(cudaEventRecord(begin,stream));run();BEAM_CUDA_CHECK(cudaEventRecord(end,stream));
         BEAM_CUDA_CHECK(cudaEventSynchronize(end));float ms;
@@ -139,17 +154,43 @@ inline nlohmann::json run(const StaticMemoryPlan& p,StaticDeviceMemory& m,ncclCo
     std::uint32_t clean_pair[2];BEAM_CUDA_CHECK(cudaMemcpy(clean_pair,v.clean_count,8,cudaMemcpyDeviceToHost));
     if(static_cast<std::uint64_t>(clean_pair[0])+clean_pair[1]!=2ULL*capacity) throw std::runtime_error("component union lost synthetic unique candidates");
     nlohmann::json transport=nlohmann::json::array();
-    if(c.world_size>1) for(unsigned divisor:{2U,1U}) {
-        const auto per_peer=std::max(1U,q/(divisor*c.world_size));const auto items=per_peer*c.world_size;
-        if(items>p.stream5_send_slot_capacity || items>p.stream5_recv_slot_capacity) throw std::runtime_error("component transport exceeds admitted slot");
-        auto reset5=[&](){metadata<<<(items+255)/256,256,0,s5>>>(v.remote_send_buffer,items,c.local_rank);};
-        auto work5=[&](){nccl_check(ncclGroupStart());for(unsigned peer=0;peer<c.world_size;++peer) {
-            nccl_check(ncclSend(v.remote_send_buffer+peer*per_peer,per_peer*sizeof(CandidateMeta),ncclUint8,peer,comm,s5));
-            nccl_check(ncclRecv(v.remote_recv_buffer+peer*per_peer,per_peer*sizeof(CandidateMeta),ncclUint8,peer,comm,s5));
-        }nccl_check(ncclGroupEnd());};
-        const auto t5=timings(s5,reset5,work5,true);
-        validate_transport<<<(items+255)/256,256,0,s5>>>(v.remote_recv_buffer,per_peer,c.world_size,c.local_rank,error);
-        BEAM_CUDA_CHECK(cudaStreamSynchronize(s5));transport.push_back({{"items",items},{"seconds",t5}});
+    if (c.world_size > 1) {
+        const auto rank=c.local_rank, world=c.world_size;
+        const PeerPlan peers(q,rank,world);
+        const auto remote=peers.send_offsets.back();
+        if (remote != peers.recv_offsets.back() || remote>p.stream5_send_slot_capacity ||
+            remote>p.stream5_recv_slot_capacity)
+            throw std::runtime_error("component transport exceeds admitted slot");
+        const auto words = c.stream5_compact_wire ? owner_wire::words :
+                           static_cast<unsigned>(sizeof(CandidateMeta)/sizeof(std::uint64_t));
+        auto upload=[&](auto* dst, const auto& src) {
+            BEAM_CUDA_CHECK(cudaMemcpyAsync(dst,src.data(),src.size()*sizeof(src[0]),cudaMemcpyHostToDevice,s5));
+        };
+        upload(v.send_count,peers.send);
+        upload(v.send_offset,peers.send_offsets);
+        upload(v.recv_offset,peers.recv_offsets);
+        auto reset5=[&]() {
+            transport_words<false><<<1+(remote-1)/256,256,0,s5>>>(
+                reinterpret_cast<std::uint64_t*>(v.remote_send_buffer),words,v.send_offset,world,rank,error);
+            BEAM_CUDA_CHECK(cudaGetLastError());
+        };
+        auto work5=[&]() {
+            // Match the count exchange and payload ABI. This isolated
+            // service excludes host scheduling and any extra receive waves.
+            if (c.stream5_shared_slot || world>2U)
+                nccl_check(ncclAllGather(v.send_count,v.recv_count,world,ncclUint32,comm,s5));
+            else stream5_exchange_counts_nccl_cuda(v.send_count,v.recv_count,rank,world,comm,s5);
+            stream5_exchange_u64_payload_nccl_cuda(
+                v.remote_send_buffer,v.remote_recv_buffer,peers.send.data(),peers.send_offsets.data(),
+                peers.recv.data(),peers.recv_offsets.data(),words,rank,world,comm,s5);
+        };
+        const auto t5=timings(s5,reset5,work5);
+        transport_words<true><<<1+(remote-1)/256,256,0,s5>>>(
+            reinterpret_cast<std::uint64_t*>(v.remote_recv_buffer),words,v.recv_offset,world,rank,error);
+        BEAM_CUDA_CHECK(cudaGetLastError());
+        BEAM_CUDA_CHECK(cudaStreamSynchronize(s5));
+        transport.push_back({{"items",q},{"remote_items",remote},
+                             {"wire_record_bytes",words*sizeof(std::uint64_t)},{"seconds",t5}});
     }
     std::uint32_t errors=0;BEAM_CUDA_CHECK(cudaMemcpy(&errors,error,4,cudaMemcpyDeviceToHost));
     if(errors) throw std::runtime_error("component sorted/transport correctness gate failed");
@@ -158,6 +199,7 @@ inline nlohmann::json run(const StaticMemoryPlan& p,StaticDeviceMemory& m,ncclCo
     BEAM_CUDA_CHECK(cudaEventDestroy(ready));BEAM_CUDA_CHECK(cudaStreamDestroy(s3));
     BEAM_CUDA_CHECK(cudaStreamDestroy(s4));BEAM_CUDA_CHECK(cudaStreamDestroy(s5));
     return {{"component_calibration",true},{"rank",c.local_rank},{"correctness_passed",true},
+        {"component_sample_protocol","observed-range-v1"},
         {"scope","synthetic_unique_metadata_at_exact_admitted_capacities"},{"outer_candidates",q},
         {"shard_capacity",capacity},{"sort_jobs_concurrent",jobs},{"stream3_seconds",t3},
         {"stream4_group_seconds",t4},{"union_seconds",tu},{"transport",transport},

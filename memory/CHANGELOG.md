@@ -1,3 +1,9 @@
+## 2026-12-29 - Price the first downstream observation and use the deployed transfer format
+
+- [Native feasibility and compiled CUDA](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52435692406) covered the initial native width change. [Python component and admission checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52436856739) exercised both sides of the first purchase, its timeout and the warm decision.
+- Before paying for component data, compare the expected continuation against immediate execution. Include adverse timing outcomes, startup, workload, warm-up and deployment. Account for fixed CUDA graph tails. Remove the timed component warm-up and align the versioned observed sample range across CUDA, Python and Rust, retaining legacy evidence rules.
+- Measure count exchange and the selected 24- or 32-byte record width, excluding self and covering non-divisible packets. Add the separate one-node scheduler acceptance hook for max and numeric K with independent solution replay.
+
 ## 2026-12-29 - Admit a common native width and account for the first finalization
 
 - The arithmetic frontier of 79,405,056 left 768 modeled bytes, and [rank 1 failed](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52434099478) during its first target grouping. Use eager module loading for capacity discovery and its worker, open the reduction channels and include pinned history mappings, a short target index and both final sort sizes in startup measurement. Treat only allocation errors as resource failures.

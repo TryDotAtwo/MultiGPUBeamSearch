@@ -48,8 +48,9 @@ def estimate(profile: str, samples: Sequence[Measurement], *, min_repeats=5,
              bootstrap_repeats=None, seed=0, max_relative_mad=None) -> Estimate:
     """Summarize complete repeats without turning timing noise into a failed search.
 
-    The native full-step and component protocols supply five measured
-    repeats. With no requested tolerance, report the observed support.
+    Legacy receipts and full-step measurements require five observations.
+    A validated component range can request the paired minimum.
+    With no requested tolerance, report the observed support.
     These are the extreme medians obtainable by reweighting this cohort.
     Additional caller restrictions affect only that explicit analysis.
     """

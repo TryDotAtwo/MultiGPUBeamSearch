@@ -5692,6 +5692,7 @@ int run_production_runner(int argc, char** argv) {
         std::optional<StaticMemoryPlan> component_plan;
         std::cout<<nlohmann::json({{"ready",true},{"rank",rank},{"free_bytes_snapshot",free_before},
             {"component_protocol","persistent-exact-capacity-v1"},
+            {"component_sample_protocol","observed-range-v1"},
             {"ring_depth_tuning",1},{"startup_protocol","cuda-setup-v1"}}).dump()<<std::endl;
         std::string line;
         while(std::getline(std::cin,line)) {

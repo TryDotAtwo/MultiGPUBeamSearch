@@ -252,3 +252,70 @@ def test_no_component_timing_or_cache_publication_without_exposed_work(tmp_path,
     assert not result['pipeline_verified'] and not result['search_complete']
     assert result['adaptive_search']['stop_reason']=='unknown_remaining_work'
     assert result['environment']['BEAM_STREAM3_RING_SLOTS']=='3'
+
+
+@pytest.mark.parametrize("layers, step, expected, stop", [
+    (4, .50, [], "insufficient_exposed_step_time"),
+    (4, 1., [], "no_profitable_component_control"),
+    (100, 1., [8], "component_control_timeout"),
+    (100, 1., [8, 16], None),
+])
+def test_ordinary_search_prices_the_first_component_and_its_followup(
+        tmp_path, monkeypatch, layers, step, expected, stop):
+    from multigpubeamsearch import adaptive_profiles, forward_work, pipeline_cache, shared_profiles
+
+    setup_probe(monkeypatch)
+    calls = []
+    key = "BEAM_STREAM4_BATCH_CANDIDATES"
+
+    def admit(self, env):
+        return [dict(WORLD_SIZE=2, LOCAL_RANK=i, GLOBAL_BEAM_WIDTH_EFFECTIVE=self.beam,
+                     frontier_state_capacity=17, B_MICRO=8, SHARD_COUNT=2,
+                     SHARD_CAPACITY_CANDIDATES=64, STREAM3_RING_SLOTS=1,
+                     STREAM4_BATCH_CANDIDATES=int(env.get(key, 8)),
+                     STREAM4_ACTIVE_SORT_SLOTS=1, STREAM4_BATCH_ALIGNMENT=8)
+                for i in range(2)]
+
+    def measure(self, env, plans, *, move_count):
+        calls.append(int(env[key]))
+        if stop == "component_control_timeout":
+            raise TimeoutError
+        return [dict(outer_candidates=24, shard_capacity=64, sort_jobs_concurrent=1,
+                     component_sample_protocol="observed-range-v1",
+                     stream3_seconds=[.001]*2, stream4_group_seconds=[.1]*2,
+                     union_seconds=[.01]*2, transport=[dict(items=24, seconds=[.001]*2)])
+                for _ in plans]
+
+    monkeypatch.setattr(module.NativePipelineProbe, "admit", admit)
+    monkeypatch.setattr(module.NativePipelineProbe, "measure_components", measure, raising=False)
+    monkeypatch.setattr(adaptive_profiles, "context", lambda *a: {})
+    monkeypatch.setattr(adaptive_profiles, "proposals", lambda shape, base, context, **kw:
+                        ([("wider", dict(base, **{key: "16"}))], {}))
+    monkeypatch.setattr(pipeline_cache, "cache_identity", lambda *a, **kw: None)
+    monkeypatch.setattr(shared_profiles, "lookup", lambda *a: None)
+
+    contract = SimpleNamespace(graph_hash="fixture", move_count=3, start=(0, 1))
+    model = SimpleNamespace(backend="ensemble", artifact_hash="model")
+    runtime = SimpleNamespace(build_metadata=dict(shape=dict(storage_len=16),
+        component_calibration_protocol="exact-capacity-v1"))
+    options = SimpleNamespace(cache_dir=tmp_path, calibration_pipeline_seconds=60,
+        calibration_full_frontier=False, solution_mode="first", collect_extra_depths=0,
+        max_collected_solutions=1, touch_bfs_radius=0, touch_bfs_max_entries=1)
+    inference = dict(parent_batch=8, estimate=dict(median=.01), cache_hit=True,
+        signature=dict(probe_parents=16), records=[dict(batch=8, executor="native_cuda_graph")]*2)
+    args = (contract, model, runtime, options, [0, 1], 33)
+    work = forward_work.workload(*args, 104, {}, signature=inference["signature"])
+    assert work.record(layers, 100, layer_seconds=(step,)*layers, admission_seconds=.2)
+    session = SimpleNamespace(supports_components=True, component_sample_protocol="observed-range-v1",
+                              startup_seconds=.1, set_deadline=lambda t: None, close=lambda: None)
+    result = module.tune_downstream(*args, tmp_path, {}, "runner", inference,
+                                    forward_depth_limit=104, prior_work=work.read(), planning_session=session)
+    receipt = result["adaptive_search"]["component_purchase"]
+    # 17 parents need three replays, versus two in the 16-parent cohort.
+    assert receipt["opening"]["frozen_forecast_seconds"] == pytest.approx(.48)
+    assert calls == expected
+    if stop:
+        assert result["phase"] == "admitted_control" and receipt["stop_reason"] == stop
+    else:
+        assert result["selection"] == "coarse-wider"
+        assert receipt["service_to_wall_scale"] == pytest.approx(.52 / .826)

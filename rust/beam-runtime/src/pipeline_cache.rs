@@ -5,8 +5,7 @@ use crate::{
     Error, Result,
 };
 use beam_core::{
-    calibration::select_separated,
-    components::{service_envelope, ComponentReceipt},
+    components::{select_components, service_envelope, validate_sample_count, ComponentReceipt},
     planning::{preserves_forward_batches, SHARD_COUNT},
     profile_policy::{self, Environment},
 };
@@ -99,7 +98,7 @@ pub fn validate_components(config: &TuneConfig, data: &Selection) -> Result<()> 
             return Err(invalid());
         }
     }
-    let (winner, _) = select_separated(&samples, "baseline")?;
+    let (winner, _) = select_components(&samples, "baseline")?;
     let chosen = data
         .tested
         .iter()
@@ -469,6 +468,22 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
     if rows.len() as u64 != world {
         return false;
     }
+    let first = &rows[0]; // nonempty world and exact rank count checked above
+    let protocol = match first.get("component_sample_protocol") {
+        Some(Value::String(tag)) => Some(tag.as_str()),
+        None => None,
+        _ => return false,
+    };
+    let Some(reference) = first.get("stream3_seconds").and_then(Value::as_array) else {
+        return false;
+    };
+    let repeats = reference.len();
+    if validate_sample_count(protocol, repeats).is_err() {
+        return false;
+    }
+    let Some(volumes) = first.get("transport").and_then(Value::as_array) else {
+        return false;
+    };
     let mut ranks = vec![false; rows.len()];
     for row in rows {
         let Some(rank) = row.get("rank").and_then(Value::as_u64) else {
@@ -481,7 +496,8 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
             return false;
         }
         ranks[rank] = true;
-        if row.get("correctness_passed") != Some(&Value::Bool(true))
+        if row.get("component_sample_protocol") != first.get("component_sample_protocol")
+            || row.get("correctness_passed") != Some(&Value::Bool(true))
             || row.get("full_step_verified") != Some(&Value::Bool(false))
             || row.get("shard_capacity") != plans[rank].get("SHARD_CAPACITY_CANDIDATES")
         {
@@ -491,7 +507,7 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
             let Some(samples) = row.get(key).and_then(Value::as_array) else {
                 return false;
             };
-            if samples.len() < 5
+            if samples.len() != repeats
                 || samples
                     .iter()
                     .any(|sample| !public_positive_seconds(sample))
@@ -502,7 +518,10 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
         let Some(transfers) = row.get("transport").and_then(Value::as_array) else {
             return false;
         };
-        for transfer in transfers {
+        if transfers.len() != volumes.len() {
+            return false;
+        }
+        for (transfer, volume) in transfers.iter().zip(volumes) {
             let Some(items) = transfer.get("items").and_then(Value::as_u64) else {
                 return false;
             };
@@ -510,7 +529,8 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
                 return false;
             };
             if items == 0
-                || samples.len() < 5
+                || transfer.get("items") != volume.get("items")
+                || samples.len() != repeats
                 || samples
                     .iter()
                     .any(|sample| !public_positive_seconds(sample))
