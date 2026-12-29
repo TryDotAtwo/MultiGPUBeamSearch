@@ -1,3 +1,8 @@
+## 2026-12-29 - Measure ordinary inference reuse separately from end-to-end cost
+
+- [Two ordinary calls](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327) reused B = 1434 on the second call with no further inference worker start or warm-up. Preserve the additional component calibration and both wall times.
+- [Retained rank stderr](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52434099478) identifies a CUDA out-of-memory error at the first final request radix sort of the separate width diagnostic. Keep that width unverified and record the failed admission alongside the prior outcomes.
+
 ## 2026-12-29 - Count sub-capacity work and preserve scheduler ownership
 
 - [Installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52432551978) accepted both quota inversions, the unchanged shard partition, 34 adapter and 18 Rust regressions.

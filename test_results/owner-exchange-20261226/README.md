@@ -154,6 +154,32 @@ does not establish a saturated layer time. The host was released. See the
 [benchmark](../../tools/benchmark_history_transfer.py) and the
 [selection audit](../../docs/validation/selection-domain-audit.md).
 
+## Reuse through the public search
+
+[Run 52431337327](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327)
+used the same build and two RTX 3060 ranks for both calls. The
+untrained Hamming scorer, input 1020, K = 2,097,152 and depth 9 were held
+fixed. Both calls exhausted the depth budget with four saturated layers.
+
+| Invocation | Inference worker starts | Warm-ups per rank | Parents | Pipeline choice | Planning, s | Call, s |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Cold | 2 | 1 | 1434 | admitted control | 3.281 | 11.546 |
+| Warm | 0 | 0 | 1434 | component calibration | 4.211 | 12.501 |
+
+Build preparation took 267.559 s once. The first call had no applicable
+work history. The next predicted three full layers and rejected both
+inference challenges at estimated net values of −3.149 and −3.537 s.
+The independent component calibration still ran. This pair establishes
+reuse of inference measurements. It does not establish a total speedup
+or validate later changes to prediction at partially filled widths.
+
+In the separate large-width diagnostic, both ranks again admitted
+79,405,056 at startup. Rank 1 exhausted memory on the first final request
+radix sort. The byte model had only 768 bytes left on each rank. The
+earlier failure in [run 52426466786](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
+was a stripe coverage check. No completed large layer time is inferred
+from either failure. Both rentals were released.
+
 ## Remote publication
 
 The account owner can run [one-time setup](../../tools/bootstrap_beam_publisher.py)
