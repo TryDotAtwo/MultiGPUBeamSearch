@@ -88,13 +88,15 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         no_work=('unknown_forward_depth' if selector is None else
                  'unknown_remaining_work' if selector.expected is None else 'no_exposed_full_steps')
 
-    def admitted_control(context, policy):
+    def admitted_control(context, policy, *, reason=None):
+        if reason is None:
+            reason = no_work
         # Admission is useful by itself. A missing forecast cannot pay for a
         # component trial, a shared proposal or a legacy full-step fixture.
         # An explicit request for verification still owns its control trial.
         verify_prepared_model(model,contract)
-        trace=dict(context=context,rounds=[],stop_reason=no_work,
-                   component_purchase=dict(stop_reason=no_work))
+        trace=dict(context=context,rounds=[],stop_reason=reason,
+                   component_purchase=dict(stop_reason=reason))
         if selector is not None:
             trace['selector']=selector.trace
         plan=initial_plans[0]
@@ -150,8 +152,31 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             identity['runtime_metadata']=runtime.build_metadata
             identity['adaptive_context']=adaptive_context
         path=cache_path(options.cache_dir,identity) if identity is not None else None
+        def confirm_choice(data, plans):
+            # Compare against the unpinned control. A proposal cannot certify
+            # its own reduced concurrency by freezing different defaults.
+            from .beam_capacity import CapacityRejected
+            from .maximum_beam import parallel_plan
+            if inference.get('inference_admission', {}).get('preserve_parallel') and not parallel_plan(
+                    plans, control=initial_plans):
+                return False
+            if session is None or not getattr(session, 'startup', None):
+                return True
+            try:
+                data['current_rank_plans'] = session.confirm_choice(
+                    beam_width, data['environment'], plans, runner=runner, environment=environment,
+                    directory=directory, deadline=deadline)
+            except CapacityRejected:
+                return False
+            data['deployment_startup'] = dict(session.startup)
+            actual.environment.update(BEAM_GPU_HEADROOM_BYTES=environment['BEAM_GPU_HEADROOM_BYTES'])
+            return True
+
         if path is not None:
             cached=read_profile(path,identity,actual.admit)
+            if cached is not None and not confirm_choice(cached, cached['current_rank_plans']):
+                return admitted_control(adaptive_context, adaptive.POLICY,
+                                        reason='cached_layout_not_deployable')
             if cached is not None:
                 verify_prepared_model(model,contract)
                 if routes:
@@ -256,6 +281,13 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 picked=next(row for row in data["tested"] if row["name"]==leader.profile)
                 data.update(selection=leader.profile,selection_rejections=failed,
                     estimate=picked["estimate"],environment=picked["environment"])
+                if leader.profile != 'baseline' and not confirm_choice(data, picked['plans']):
+                    fallback=admitted_control(adaptive_context,adaptive.POLICY,
+                                              reason='component_layout_not_deployable')
+                    fallback.update(tested=data['tested'], rejected_selection=leader.profile,
+                                    rejected_search=search_trace)
+                    (directory/'selection.json').write_text(json.dumps(fallback, indent=2))
+                    return fallback
         if (path is not None and not options.calibration_full_frontier
                 and not (purchase and (purchase.trace.get("stop_reason")
                                        or purchase.trace.get("incomplete_components")))):

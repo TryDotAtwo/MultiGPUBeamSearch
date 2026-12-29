@@ -199,7 +199,11 @@ def test_cached_full_profile_is_reused_before_expensive_verification_budget(tmp_
     cached=dict(phase='pipeline_measured',cache_hit=True)
     monkeypatch.setattr(pipeline_cache,'cache_identity',lambda *a,**kw:{})
     monkeypatch.setattr(pipeline_cache,'cache_path',lambda *a:tmp_path/'cached.json')
-    monkeypatch.setattr(pipeline_cache,'read_profile',lambda *a:cached)
+    def cache_hit(path, identity, admit):
+        cached['environment'] = {}
+        cached['current_rank_plans'] = admit(cached['environment'])
+        return cached
+    monkeypatch.setattr(pipeline_cache,'read_profile',cache_hit)
     monkeypatch.setattr(adaptive_profiles,'context',lambda *a:{})
     def forbidden(*a,**kw):raise AssertionError('cache hit must not budget or rerun full verification')
     monkeypatch.setattr(working_capacity,'verification_cost',forbidden)

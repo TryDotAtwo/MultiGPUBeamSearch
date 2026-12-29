@@ -261,6 +261,7 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             chosen["inference_admission"]["recovery"] = recovery_note
         chosen["inference_admission"]["requested_beam"]=beam
         chosen["inference_admission"]["plans"]=plans
+        chosen["inference_admission"]["preserve_parallel"]=preserve_parallel
         if verified_startup:
             chosen["inference_admission"]["startup"] = verified_startup
         if chosen["inference_admission"]["attempts"][-1].get("shared_receive_admitted"):

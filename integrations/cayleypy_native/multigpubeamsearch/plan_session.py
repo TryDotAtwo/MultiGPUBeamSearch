@@ -9,8 +9,23 @@ from .pipeline_profiles import validate_rank_plans
 
 def _layout(plans):
     """The worker fixes the model and devices. Retain all layout fields, including K."""
-    accounting = {'startup_overhead_bytes', 'gpu_headroom_bytes', 'gpu_budget_bytes'}
-    return [{k: v for k, v in row.items() if k not in accounting} for row in plans]
+    # Pinning an already chosen layout may change the descriptive defaults,
+    # but does not instantiate another graph. Keep actual ABI fields by default.
+    metadata = {'startup_overhead_bytes', 'gpu_headroom_bytes', 'gpu_budget_bytes',
+                'preferred_sort_slots', 'preferred_staging_slots', 'preferred_ring_count',
+                'resident_staging_slots'}
+    return [{k: v for k, v in row.items() if k not in metadata} for row in plans]
+
+
+def _matches_execution(left, right):
+    # A plan-only subprocess also prints counters outside the session schema.
+    fields = ('WORLD_SIZE', 'LOCAL_RANK', 'GLOBAL_BEAM_WIDTH_EFFECTIVE', 'B_MICRO',
+              'STREAM1_CONCURRENCY', 'SHARD_COUNT', 'SHARD_CAPACITY_CANDIDATES',
+              'STREAM3_RING_SLOTS', 'RING_COUNT', 'STREAM4_BATCH_CANDIDATES',
+              'STREAM4_ACTIVE_SORT_SLOTS', 'STREAM4_BATCH_ALIGNMENT',
+              'frontier_state_capacity', 'estimated_required_device_bytes')
+    return len(left) == len(right) and all(
+        all(a.get(k) == b.get(k) for k in fields) for a, b in zip(left, right))
 
 
 class NativePlanSession:
@@ -181,6 +196,40 @@ class NativePlanSession:
             # Each further upload requires a strict increase within finite VRAM.
             plans = self.admit(beam, environment)
         return plans
+
+    def confirm_choice(self, beam, request, plans, *, runner, environment, directory, deadline):
+        """Bind a changed cache or component choice to production startup.
+
+        Optional probes may have released the worker, disabled the solved
+        neighborhood or used fixture-only history. Only the real control
+        environment transfers. Roll a failed proposal back to the control.
+        """
+        from contextlib import nullcontext
+        if self.startup is None or _matches_execution(self._observed_layout, plans):
+            return plans
+        previous = self.startup, self._observed_layout
+        launch = dict(environment)
+        launch.pop('BEAM_GPU_HEADROOM_BYTES', None)  # this is our measured cost
+        retained = bool(self.sessions)
+        holder = nullcontext(self) if retained else NativePlanSession(
+            runner, launch, len(plans), directory / 'deployment', deadline=deadline)
+        with holder as worker:
+            if not worker._can_observe:
+                raise ValueError('native setup capability changed before deployment')
+            worker.startup, worker._observed_layout = previous
+            try:
+                proposed = plans if retained else worker.admit(beam, request)
+                if not _matches_execution(plans, proposed):
+                    raise CapacityRejected('production launch changed the measured plan')
+                actual = worker.confirm_startup(beam, request, proposed)
+                if not _matches_execution(plans, actual):
+                    raise CapacityRejected('loaded graph budget changed the measured plan')
+            except BaseException:
+                self.startup, self._observed_layout = previous
+                raise
+            self.startup, self._observed_layout = worker.startup, worker._observed_layout
+        environment['BEAM_GPU_HEADROOM_BYTES'] = str(self.startup['headroom_bytes'])
+        return actual
 
     def set_deadline(self, deadline):
         """Rebind the retained owner to the downstream phase's bounded budget."""
