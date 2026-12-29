@@ -150,12 +150,18 @@ def test_eager_domain_prices_only_matched_exposures(sweep):
     assert alternatives(data, 62, prefix=prefix, include_full=False) == (16, 24)
     # Test the plateau jumps against the exact domain of this estimator.
     # A whole layer need not be a multiple of its control batch.
+    def launches(n, b):
+        return [min(b, n-i) for i in range(0, n, b)]
+    def matched(n, t):
+        count, tail = divmod(n, t)
+        common = launches(tail, t)
+        return launches(n, 8) == launches(t, 8)*count + common
     for peak in range(9, 128):
         observed = ((2*(peak-1), peak-1, 1, .01),)
-        assert alternatives(data, 2*peak) == tuple(t for t in range(9, peak+1)
-            if t == peak or (t % 8 == 0 and peak % t <= 8))
-        assert alternatives(data, 2*peak, prefix=observed) == tuple(t for t in range(9, peak)
-            if t % 8 == 0 and max(peak % t, (peak-1) % t) <= 8)
+        valid = tuple(t for t in range(9, peak+1) if matched(peak, t))
+        assert alternatives(data, 2*peak) == valid
+        assert alternatives(data, 2*peak, prefix=observed) == tuple(
+            t for t in valid if matched(peak-1, t))
 
 
 def test_ordinary_offer_changes_with_the_price_of_a_launch(sweep):
