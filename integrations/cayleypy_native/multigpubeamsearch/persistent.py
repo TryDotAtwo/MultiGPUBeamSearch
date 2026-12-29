@@ -83,6 +83,7 @@ class NativeSession:
         self._history_tracker = None
         self._rust_metadata_owned = False
         self._resolved_beam_width = None
+        self._prepared_geometry = None
         self._token = None
         self._lock = threading.Lock()
         self._operation_lock = threading.Lock()
@@ -188,6 +189,7 @@ class NativeSession:
         self._history_tracker = None
         self._rust_metadata_owned = False
         self._resolved_beam_width = None
+        self._prepared_geometry = None
 
     def cancel(self):
         """Request cancellation of the active Rust search; the session then closes."""
@@ -420,6 +422,14 @@ class NativeSession:
                         rust_identity_match = matcher(identity_key)
             identity_changed = (identity != self._identity if rust_identity_match is None
                                 else not rust_identity_match)
+            if (not identity_changed and self._workers is not None
+                    and self._prepared_geometry is not None
+                    and not self._prepared_geometry.accepts(contract)):
+                # The resource identity can match while this root changes
+                # the usable K, expansion shape or sampled numerical evidence.
+                # Release GPU arenas before fresh admission sees free memory.
+                self._release()
+                identity_changed = True
             preserve_rust_owner = (identity_changed and self._engine == 'rust'
                 and self._workers is not None
                 and callable(getattr(self._workers, 'configure', None)))
@@ -522,6 +532,9 @@ class NativeSession:
                 self._metadata = (None if rust_owns_metadata
                                   else deepcopy(outcome.metadata))
                 self._resolved_beam_width = outcome.effective_beam_width
+                from .resident_geometry import ResidentGeometry
+                self._prepared_geometry = ResidentGeometry.prepared(
+                    contract, outcome, len(devices), automatic=beam_width == 'max')
                 rust_outcome_owned = rust_owns_metadata
             if rust_outcome_owned:
                 owner_metadata = outcome.metadata.get('persistent_session')

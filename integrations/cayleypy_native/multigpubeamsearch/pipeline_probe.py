@@ -12,7 +12,7 @@ import uuid
 
 from .calibration_stats import Measurement
 from .pipeline_profiles import (validate_forward_batches, validate_rank_plans, rank_frontier_counts,
-                                shared_slot, supports_ring_depth, validate_ring_depth)
+                                shared_slot, single_frontier, supports_ring_depth, validate_ring_depth)
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
 
@@ -189,7 +189,15 @@ class NativePipelineProbe:
         if not verified_telemetry(receipt, self.telemetry_signature):
             raise ValueError(f'{stage} calibration missing complete GPU telemetry')
 
+    def _check_frontier(self, environment, plans):
+        key = "BEAM_SINGLE_FRONTIER"
+        fixed = self.environment.get(key)
+        if fixed is not None and environment.get(key, fixed) != fixed:
+            raise ValueError("proposal changes the admitted single_frontier")
+        return single_frontier(plans, environment.get(key, fixed))
+
     def measure_components(self, environment, plans, *, move_count):
+        self._check_frontier(environment, plans)
         with CalibrationTelemetry() as telemetry:
             if self.planning_session is not None and self.planning_session.supports_components:
                 values_by_rank=self.planning_session.measure_components(self.beam,environment)
@@ -249,6 +257,7 @@ class NativePipelineProbe:
         validate_rank_plans(plans)
         key = "BEAM_STREAM5_SHARED_SLOT"
         shared_slot(plans, environment.get(key, self.environment.get(key)))
+        arena = self._check_frontier(environment, plans)
         actual = plans[0]["SHARD_COUNT"]
         if ((requested is not None and int(requested) != actual) or
                 (fixed is not None and fixed != actual)):
@@ -258,6 +267,10 @@ class NativePipelineProbe:
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != self.beam:
             raise ValueError('native admission changes requested logical beam')
         self._check_forwards(environment, plans)
+        if arena is not None:
+            self.environment["BEAM_SINGLE_FRONTIER"] = arena
+            if self.planning_session is not None and hasattr(self.planning_session, "bind_frontier"):
+                self.planning_session.bind_frontier(plans)
         self._logical_shards = actual
         return plans
 
@@ -274,6 +287,7 @@ class NativePipelineProbe:
                     raise ValueError("ensemble outer slot differs from admitted parents")
 
     def measure(self, environment, plans):
+        arena = self._check_frontier(environment, plans)
         self._check_forwards(environment, plans)
         for rank, path in enumerate(() if self.grow else self.fixtures):
             if path.stat().st_size != rank_frontier_counts(plans)[rank] * self.physical_bytes:
@@ -281,6 +295,11 @@ class NativePipelineProbe:
         with CalibrationTelemetry() as telemetry:
             texts = self._run(environment, planning=False)
         self._check_telemetry(telemetry, 'full-step')
+        if arena is not None:
+            for text, plan in zip(texts, plans):
+                actual = set(re.findall(r"^single_frontier=(\d+)$", text, re.MULTILINE))
+                if (actual or plan.get("single_frontier_binding")) and actual != {arena}:
+                    raise ValueError("full trial ran with a different single_frontier")
         if 'BEAM_SHARD_COUNT' in environment:
             for text, plan in zip(texts, plans):
                 actual = {int(v) for v in re.findall(r"^SHARD_COUNT=(\d+)$", text, re.MULTILINE)}

@@ -149,10 +149,10 @@ def select_admitted(calibration, admit, *, challenger=None, recovery=None):
 
 def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environment,runner,calibration,
                     *, retain_session=False, deadline=None, challenger=None,
-                    recovery_probe=None, capacity=None, preserve_parallel=False):
+                    recovery_probe=None, capacity=None, preserve_parallel=False, previous_admission=None):
     """Fresh native memory snapshots use each batch's own calibrated reserve."""
     from .plan_session import NativePlanSession
-    from .pipeline_profiles import shared_slot
+    from .pipeline_profiles import shared_slot, single_frontier
     from .inference_recovery import (
         check_deadline, check_recovery_plans, recovery_candidates, resident_parents,
     )
@@ -173,13 +173,26 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
     fixed_shards = environment.get("BEAM_SHARD_COUNT")
     slot_key = "BEAM_STREAM5_SHARED_SLOT"
     original_slot = environment.get(slot_key)
+    arena_key = "BEAM_SINGLE_FRONTIER"
+    original_arena = environment.get(arena_key)
+    # Only the live caller can mark a reserve as the output of this search's
+    # first admission. A profile loaded from disk grants no such authority.
+    previous = previous_admission or {}
+    headroom = "BEAM_GPU_HEADROOM_BYTES"
+    prior_setup = previous.get("startup")
+    measured_charge = (prior_setup is not None and
+                       environment.get(headroom) == str(prior_setup["headroom_bytes"]))
     # A previous automatic control is evidence for that batch. It must not
     # become a user pin when an optional challenger requires readmission.
     if calibration.get("inference_admission", {}).get("automatic_slot"):
         original_slot = None
     if getattr(options, "stream5_shared_slot", None) is not None and len(devices) > 1:
         original_slot = str(int(options.stream5_shared_slot))
-    sized_slot = None
+    if calibration.get("inference_admission", {}).get("automatic_single_frontier"):
+        original_arena = None
+    if getattr(options, "single_frontier", None) is not None:
+        original_arena = str(int(options.single_frontier))
+    sized_slot = sized_arena = None
     if preserve_parallel and capacity and capacity.get("plans"):
         sized = capacity["plans"]
         if (capacity.get("effective_beam") != beam or len(sized) != len(devices)
@@ -190,6 +203,20 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             raise ValueError("capacity changed the configured logical partition")
         fixed_shards = selected_shards
         sized_slot = shared_slot(sized, original_slot)
+        sized_arena = single_frontier(sized, original_arena)
+
+    # A declined optional probe may still have released all workers. Retain
+    # the actual control (including a physical fallback), ahead of a max
+    # sizing record. Other batches keep the same tie partition only.
+    prior_plans = previous.get("plans")
+    same_partition = (prior_plans and previous.get("requested_beam") == beam and
+                      len(prior_plans) == len(devices) and
+                      all(str(p.get("SHARD_COUNT")) == fixed_shards for p in prior_plans))
+    if same_partition:
+        sized_slot = shared_slot(prior_plans, original_slot)
+        sized_arena = single_frontier(prior_plans, original_arena)
+    evidence = previous if same_partition else capacity or {}
+    setup = evidence.get("startup")
 
     def recover(trials, attempts):
         nonlocal recovery_started
@@ -205,11 +232,11 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             bind_folded_input(recovered_binding, evidence, len(devices))
             yield evidence, candidate
 
-    def slot_for(candidate):
-        if original_slot is not None:
-            return original_slot
+    def layout_for(candidate, original, sized):
+        if original is not None:
+            return original
         if not candidate.get("extended_trial") and candidate["parent_batch"] == calibration["parent_batch"]:
-            return sized_slot
+            return sized
         return None
 
     def try_layout(candidate, shared):
@@ -217,6 +244,10 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         env=dict(environment,BEAM_B_MICRO=str(candidate["parent_batch"]*multiplier),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(candidate["parent_batch"]),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(candidate["reserve_bytes"]))
+        if measured_charge:
+            # The plan owner installs a reused charge per request or measures
+            # the new form. A process-level reserve disables both mechanisms.
+            env.pop(headroom)
         if fixed_shards is not None:
             env["BEAM_SHARD_COUNT"] = fixed_shards
         if candidate.get("recovered"):
@@ -230,30 +261,37 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             if candidate.get('extended_trial'):
                 source = next(e for e in reversed(trials) if e['parent_batch'] == candidate['parent_batch'])
             bind_folded_input(env, dict(source, parent_batch=candidate["parent_batch"]), len(devices))
-        selected = "1" if shared else slot_for(candidate)
-        if selected is None:
-            env.pop(slot_key, None)
-        else:
-            env[slot_key] = selected
-        setup = (capacity or {}).get("startup")
+        slot = "1" if shared else layout_for(candidate, original_slot, sized_slot)
+        arena = layout_for(candidate, original_arena, sized_arena)
+        for key, selected in ((slot_key, slot), (arena_key, arena)):
+            if selected is None:
+                env.pop(key, None)
+            else:
+                env[key] = selected
         reuse = (setup and setup.get("profile") and setup.get("beam") == beam and
+                 headroom not in env and not candidate.get("extended_trial") and
+                 (same_partition or preserve_parallel or not setup.get("single_frontier_recovery")) and
                  all(env.get(k) == v for k, v in setup["profile"].items()))
         trial=str(candidate["parent_batch"])+("-shared" if shared else "")
         session=NativePlanSession(runner,env,len(devices),root/trial,
                                   deadline=deadline)
         try:
             if reuse and hasattr(session, "reuse_startup"):
-                session.reuse_startup(capacity, beam)
+                session.reuse_startup(evidence, beam)
             arm = getattr(session, "arm_startup_measurement", None)
             if arm is not None:
                 arm()
             request = {k: env[k] for k in ("BEAM_B_MICRO", "BEAM_ENSEMBLE_INFERENCE_MICRO")}
             if fixed_shards is not None:
                 request["BEAM_SHARD_COUNT"] = fixed_shards
+            if reuse and setup.get("single_frontier_recovery"):
+                from .plan_session import recovery_schedule
+                request.update(recovery_schedule(evidence["plans"]))
             plans=session.admit(beam, request)
             if hasattr(session, "confirm_startup"):
                 plans=session.confirm_startup(beam, request, plans)
             received = shared_slot(plans, env.get(slot_key))
+            single_frontier(plans, arena)
             if hasattr(session, "bind_exchange"):
                 session.bind_exchange(plans)
             if received is not None and len(devices) > 1:
@@ -273,10 +311,18 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             raise
         if getattr(session, "startup", None) is not None:
             verified_startup.update(session.startup)
-        if "BEAM_GPU_HEADROOM_BYTES" in env:
-            environment["BEAM_GPU_HEADROOM_BYTES"] = env["BEAM_GPU_HEADROOM_BYTES"]
+            verified_startup["profile"] = {
+                **{k: env.get(k) for k in (
+                    "BEAM_B_MICRO", "BEAM_ENSEMBLE_INFERENCE_MICRO", "BEAM_ENSEMBLE_RESERVE_BYTES",
+                    "BEAM_STREAM1_FOLDED_PROFILE", "BEAM_COMPACT_HISTORY", "BEAM_FINAL_BIRTH_PLACEMENT")},
+                "BEAM_SHARD_COUNT": str(plans[0]["SHARD_COUNT"]),
+                arena_key: single_frontier(plans) or arena,
+                slot_key: received if len(devices) > 1 and received is not None else slot,
+            }
+        if headroom in env:
+            environment[headroom] = env[headroom]
         elif verified_startup:
-            environment["BEAM_GPU_HEADROOM_BYTES"] = str(verified_startup["headroom_bytes"])
+            environment[headroom] = str(verified_startup["headroom_bytes"])
         if retain_session:retained.append(session)
         else:session.close()
         return plans
@@ -287,7 +333,8 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             if isinstance(error.__cause__, TimeoutError):
                 raise error.__cause__
             check_deadline(deadline)
-            if (len(devices) < 2 or original_slot is not None or slot_for(candidate) == "1"
+            if (len(devices) < 2 or original_slot is not None
+                    or layout_for(candidate, original_slot, sized_slot) == "1"
                     or candidate.get("shared_receive_admitted")):
                 raise
         # An actual rejection justifies trying the smaller layout before
@@ -311,6 +358,14 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         chosen["inference_admission"]["preserve_parallel"]=preserve_parallel
         if verified_startup:
             chosen["inference_admission"]["startup"] = verified_startup
+        arena = single_frontier(plans, original_arena)
+        if arena is not None:
+            environment[arena_key] = arena
+            chosen["inference_admission"]["automatic_single_frontier"] = original_arena is None
+        elif original_arena is not None:
+            environment[arena_key] = original_arena
+        else:
+            environment.pop(arena_key, None)
         actual = shared_slot(plans, original_slot)
         if len(devices) > 1 and actual is not None:
             environment[slot_key] = actual

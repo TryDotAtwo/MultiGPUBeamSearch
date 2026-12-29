@@ -1,5 +1,11 @@
 //! Calibration caches are evidence, never authority to skip native admission.
-use crate::{artifacts, inference::validate_receipt, telemetry::Receipt, Error, Result};
+use crate::{
+    artifacts,
+    inference::validate_receipt,
+    inference_comparison::{pair_timing, valid_pair, PairTiming, EAGER_KIND, REPLAY_KIND},
+    telemetry::Receipt,
+    Error, Result,
+};
 use beam_core::calibration::{estimate, Measurement};
 use serde_json::{json, Value};
 use std::{
@@ -48,17 +54,6 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
     if rows.len() != world {
         return Err(invalid());
     }
-    // The job cache stores controls only. An externally supplied selection
-    // can still reach admission or downstream preparation. A legacy graph
-    // promotion was computed before accounting for each rank's own quota.
-    if data["probe_pair"][1].as_u64() == Some(batch)
-        && rows.iter().any(|r| r["executor"] == "native_cuda_graph")
-        && (data["comparison_status"] != "keys_equal"
-            || data["comparison_promoted"] != true
-            || data["comparison_forecast"]["kind"] != crate::inference_comparison::REPLAY_KIND)
-    {
-        return Err(invalid());
-    }
     let parents = rows[0]["parents"]
         .as_u64()
         .filter(|n| *n > 0)
@@ -81,6 +76,38 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
         }
     }
     let global = parents.checked_mul(world as u64).ok_or_else(invalid)?;
+    // Job caches store controls only, but a previously exported pair can
+    // also reach admission. Older eager promotions used the probe workload
+    // even if deployment changed its tail. Require raw support for a transfer.
+    if data["probe_pair"][1].as_u64() == Some(batch) {
+        if data["comparison_status"] != "keys_equal" || data["comparison_promoted"] != true {
+            return Err(invalid());
+        }
+        let kind = &data["comparison_forecast"]["kind"];
+        if rows.iter().any(|r| r["executor"] == "native_cuda_graph") {
+            if kind != REPLAY_KIND {
+                return Err(invalid());
+            }
+        } else {
+            let width = signature["requested_beam_width"].as_u64().ok_or_else(invalid)?;
+            if width != global {
+                let pair: [u64; 2] = serde_json::from_value(data["probe_pair"].clone())?;
+                if kind != EAGER_KIND || !valid_pair(pair, capacity, Some(width), world as u32) {
+                    return Err(invalid());
+                }
+                let records = data["records"].as_array().ok_or_else(invalid)?;
+                let projection = pair_timing(pair, width, world as u32, parents, records)?;
+                let PairTiming::Forecast(f) = projection else {
+                    return Err(invalid());
+                };
+                if f.kind != EAGER_KIND
+                    || f.by_batch[&batch].high_seconds >= f.by_batch[&pair[0]].low_seconds
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut peak = 0u64;
     let mut repeats = usize::MAX;

@@ -16,13 +16,13 @@ def owner_environment(options, world_size: int) -> dict[str, str]:
     """Fixed search policy shared by memory planning, probes and rank launch."""
     single = getattr(options, "single_frontier", None)
     birth = getattr(options, "final_birth_placement", None)
-    env = {"BEAM_SINGLE_FRONTIER": "1"} if single else {}
+    env = {} if single is None else {"BEAM_SINGLE_FRONTIER": str(int(single))}
     if world_size <= 1:
         return env
-    if single and birth is False:
-        raise ValueError("multi-rank single_frontier requires final_birth_placement")
-    if single or birth:
-        env["BEAM_FINAL_BIRTH_PLACEMENT"] = "1"
+    # Preserve the historical explicit opt-in. Automatic memory relief must
+    # keep ordinal placement, including when the planner later selects one arena.
+    if birth is not None or single is True:
+        env["BEAM_FINAL_BIRTH_PLACEMENT"] = "1" if birth is None else str(int(birth))
     env.update({"BEAM_" + name.upper(): "1" for name in _OWNER_FLAGS
                 if getattr(options, name, False)})
     # Missing lets the planner share the slot under memory pressure.
@@ -66,8 +66,8 @@ class NativeOptions:
     stream3_owner_tiled: bool | None = None
     stream5_shared_slot: bool | None = None
     stream5_compact_wire: bool | None = None
-    # Multi-rank reuse implies birth placement, which can change future
-    # duplicate tie breaks. Keep both opt-in for ordinal callers.
+    # Only explicit True with unspecified placement retains the historical
+    # birth order. Set final_birth_placement=False for single-arena ordinal.
     single_frontier: bool | None = None
     final_birth_placement: bool | None = None
     # "width" resolves K only. "working" opts into the legacy paired experiment.

@@ -1,3 +1,58 @@
+## 2026-12-29 - Record the physical ordinal comparison and public sizing trace
+
+- [Six tasks on one reused pair](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52476472953) passed. Confirmed teardown and a single attributed bill of $0.084. [Measurements](../test_results/owner-ordinal-20261229/README.md) distinguish fixed width, max, recovery cost and independent solution replay. Conserved decoded ancestry and reported the unfavorable small-width memory delta.
+
+## 2026-12-29 - Recognize dependent orbits and protect wide exchange admission
+
+- Carry an elementary projection of invariant position orbits with compatible recolorings through native auto-sizing and CayleyPy. No state, move identity or physical order changes. [Both consumers](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52480376570) retained independent colorings when the map failed.
+- Size staged request slots in uint64 before checking CUB’s signed count. An oversized geometry no longer aborts the search for another feasible plan. Do not charge the request sort to local or direct ordinal publication.
+- For explicit reflection on repeated labels, distinguish invalid solutions from a valid reflected word that does not transfer to the original start. Keep the original answer and each independently replayable path. [Limits, CUDA compilation and installed reflection](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52480796461) passed.
+
+## 2026-12-29 - Reserve collective votes once and reuse response buffers for ordinal delivery
+
+- Allocate permanent rank vote storage before sizing the frontier. Use the recovered physical layout during readmission, including the warm inference path. A failed batch no longer removes untested larger batches without a monotonicity proof.
+- In single-arena direct ordinal mode, deposit the already selected links in global order, reuse the two response slabs for requests and size common packets from the live phase overlay. Keep staged, explicit-scale and birth paths available.
+- [Installed admission and Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52478222916) and [CUDA compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52478480571) passed. Runtime speed and hardware equivalence require physical evidence.
+
+## 2026-12-29 - Pin the negotiated native frontier implementation
+
+- [Archive and negotiated layout](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52476201678) verified the public release through setup_sources and built both modified CUDA translation units. Pin the installed acquisition path to 91f2bd3e so an unconfigured installation gets the same implementation.
+
+## 2026-12-29 - Retire parents after the last read while preserving every logical ordinal
+
+- Let unpinned plans recover useful overlap or a failed allocation on one arena. Carry the resolved choice through native admission, Python, Rust, probes, cache and execution. Preserve explicit policies and the prior Python birth-placement opt-in.
+- Reuse retired donor storage for per-parent reference counts. Bound source and target packets, including rank-skewed demand and cyclic dependencies. The [proof and contracts](../docs/validation/ordinal-frontier.md) distinguish physical slots from history ordinals.
+- [CPU schedule, admission and Rust binding](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52474193478) passed. [Installed policy](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52474611236) passed 53 cases and exposed missing mock concurrency. [The three corrected cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52474994040) passed. The same job compiled dispatcher, layout and config. [Runner and device fixture](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52475421307) compiled with the release debug definition. Physical execution and the revised snapshot sizing remain to be measured.
+
+## 2026-12-29 - Bound the cost of proposing inference experiments before ranking
+
+- Check indexed pairs before pricing new probes. Missing exposure cannot buy a trial or promote a measured pair. Bound fresh offers by the caller's budget and the full exposed time.
+- [Installed cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471212144) passed 13 cases including billion-width arithmetic and identified one wrong eager stop reason. Fixed the first eligible eager comparison and [checked the affected case](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471817747) with its real CayleyPy dependency. No GPU allocation.
+
+## 2026-12-29 - Ship the matching eager loader and native source identity
+
+- [Public setup](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52470534924) resolved the archive for `cbcb7cf5867c2e248e98d7bbee67e53254108493` with digest `ed9d449c15bbcd41c6a7ea251f44efba5c00b5968f2d90b3ce8029aafb81daaa`. The extracted native and CMake build inputs matched the checked-out revision. This check ran on hosted CPU without Torch installation.
+
+## 2026-12-29 - Choose a feasible installed inference plan before building
+
+- The standalone CUTLASS MLP Q epilogue needs eight-element rows. Previously the automatic path chose this kernel and rejected the model even though the eager implementation writes exactly MOVE_COUNT keys. Keep the existing score reference wherever it works. Honor explicit executors and a supplied runner's capabilities, with the usual binary and architecture checks. Do not infer cross-backend key equivalence.
+- The Rust request uses dtype, head, cohort SMs, geometry and any compiled route. PyO3 exposes the plan and the compatibility route. Python applies its executor and initial profile. New calls cover the largest observed resident thread count rounded to full parents. An absent launch limit in the old runner has the native ABI default. Paired measurements and capacity admission still decide the calibrated slot.
+- [Installed check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52470114489) passed 21 cases including the real Rust plan, adapter, prebuilt runner provenance and explicit failures. The production LibTorch CPU readout loaded weights without a normalization field and produced all six expected ordered keys for a two-parent, three-move fixture. The controlled devices do not establish GPU performance.
+
+## 2026-12-29 - Pin the paired eager helper inputs and check prefix-only evidence
+
+- [Source and installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52468251037) verified the public archive for `3a9ed042a4b78a01b0f91fe63067bf69b4a83bcd` (`9ea519f029b5acfd690666dc2cd516f83063a9809d308e81f50bbeca0287c1ba`) against the build inputs. Four installed checks covered prefix-only evidence, the unmeasured legacy residual, matched dispatch exposures and the legacy helper fallback. No new device timings.
+
+## 2026-12-29 - Price the actual eager dispatches before transferring a timing
+
+- Count full launches and tails separately on each active communicator rank. Key checks now also cover relevant prefix tails. Charge extra dispatches on a paid comparison and use the warm capture as the first run of each new shape. Keep the original P measurements and the actual per-rank series. Each helper reuses its CUDA events. The legacy model requires both quota sizes to tile and bounds changes in the bottleneck.
+- [Both LibTorch translation units](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467503775) compiled with CUDA headers. [Installed Python](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467601564) passed 29 checks including opposite outcomes at 1023 + 1024 parents and cached choices. The [explicit Rust comparison and admission](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467835396) passed five. Integrate helper b4c120f6e84dd703c8fff2cf5f9ec7051a6cc948 and Rust f79cd449824146950a74b1a3fb4f40eff70948fa. Scripted durations are independent of hardware latency.
+
+## 2026-12-29 - Bind the resident choice to usable width, parent work and paired keys
+
+- Preserve the typed resource identity across starts. Before reusing it, check whether the new input changes the admitted geometry. Use label-bijection invariance, then recompute just the layer and expansion bounds if needed. An accepted score-key comparison with a different first row cannot justify the next request. Release incompatible GPU allocations before the next admission.
+- The [installed public dispatch](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52466250953) passed with both Python and the compiled Rust preparation owner. The cyclic test requested max across roots with widths 2, 2, 4, 4, 2 and kept explicit K = 8 while the parent horizon changed. This covers session decisions with a simulated worker. [Public owner CPU checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52466250947) also passed.
+
 ## 2026-12-29 - Recover seven ordered public paths and execute the two CUDA arena tests
 
 - [One host and four queued tasks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52462440652) completed in 997.86 s for $0.050. The three cache hits reused the same runner, including the last revision. Confirmed release after the series. All eight native comparisons passed. The ordinary two-device CayleyPy call collected five plus two paths at K = 4. The K = 2 call replayed one from each device.

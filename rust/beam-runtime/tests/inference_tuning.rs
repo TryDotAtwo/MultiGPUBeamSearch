@@ -12,12 +12,14 @@ struct Engine {
     timeouts: Vec<Duration>,
     fail_at: Option<(u64, Error)>,
     closed: bool,
+    min_rows: Option<u64>,
     max_rows: Option<u64>,
     throttled: bool,
     equal_keys: bool,
     executor: Option<&'static str>,
     differing_rank: Option<(u64, u64)>,
     seconds_per_replay: std::collections::BTreeMap<u64, [f64; 2]>,
+    eager: std::collections::BTreeMap<(u64, u64), serde_json::Value>,
 }
 impl InferenceEvaluator for Engine {
     fn capacity(&self) -> u64 {
@@ -46,7 +48,9 @@ impl InferenceEvaluator for Engine {
             interval_seconds: 5.,
         };
         telemetry.samples[1][0].throttled = self.throttled;
-        let failures = if self.max_rows.is_some_and(|limit| batch > limit) {
+        let failures = if self.min_rows.is_some_and(|limit| batch < limit)
+            || self.max_rows.is_some_and(|limit| batch > limit)
+        {
             vec![RankFailure {
                 rank: 1,
                 error: "CUDA capacity rejected".into(),
@@ -72,7 +76,7 @@ impl InferenceEvaluator for Engine {
             // Alternate the slow rank to test the per-repeat critical path.
             let launches = parents.div_ceil(batch) as f64;
             let wall = (batch + 1) as f64 * launches;
-            if self.seconds_per_replay.contains_key(&batch) {
+            if self.seconds_per_replay.contains_key(&batch) || !self.eager.is_empty() {
                 rows.reverse();
             }
             for row in &mut rows {
@@ -89,6 +93,9 @@ impl InferenceEvaluator for Engine {
                         .collect(),
                 };
                 row["seconds"] = json!(times);
+                if let Some(dispatches) = self.eager.get(&(batch, rank)) {
+                    row["eager_dispatch_seconds"] = dispatches.clone();
+                }
             }
         }
         Ok(ProbeResult {
@@ -103,12 +110,14 @@ fn engine() -> Engine {
         timeouts: vec![],
         fail_at: None,
         closed: false,
+        min_rows: None,
         max_rows: None,
         throttled: false,
         equal_keys: false,
         executor: None,
         differing_rank: None,
         seconds_per_replay: Default::default(),
+        eager: Default::default(),
     }
 }
 fn config() -> TuneConfig {
@@ -284,8 +293,52 @@ fn graph_projection_is_never_a_substitute_for_keys_or_a_common_executor() {
     let (mut eager, config) = graph_request(16);
     eager.executor = Some("libtorch_eager");
     let result = tune_inference(&mut eager, &config, budget).unwrap();
-    assert_eq!(result.parent_batch, 16);
+    // P=16 does not price the seventeenth eager row on either rank.
+    assert_eq!(result.parent_batch, 8);
+    assert_eq!(result.comparison_status.as_deref(), Some("missing_eager_timing"));
     assert!(result.comparison_forecast.is_none());
+}
+
+#[test]
+fn eager_pair_prices_full_and_tail_shapes_before_the_rank_maximum() {
+    let budget = Duration::from_secs(60);
+    let (mut helper, mut options) = graph_request(6);
+    helper.executor = Some("libtorch_eager");
+    options.probe_width = Some(33);
+    // P=8 costs 9 and 14. At quotas [17,16], B=8 can reuse full groups.
+    // B=6 needs a separate full dispatch and tails 5 and 4 respectively.
+    // Arrival order is reversed. Charging the wrong tail costs 200.
+    helper.eager = [
+        ((8, 0), json!({"1":vec![1.;7]})),
+        ((8, 1), json!({"1":vec![200.;7]})),
+        ((6, 0), json!({"6":vec![4.;7],"5":vec![2.;7],"4":vec![200.;7]})),
+        ((6, 1), json!({"6":vec![5.;7],"5":vec![200.;7],"4":vec![3.;7]})),
+    ].into();
+    let result = tune_inference(&mut helper, &options, budget).unwrap();
+    assert_eq!(result.records[0]["device"], 1);
+    assert_eq!(result.comparison_status.as_deref(), Some("keys_equal"));
+    assert_eq!(result.parent_batch, 6);
+    assert_eq!(result.estimate.median, 14. / 16.);
+    let f = result.comparison_forecast.as_ref().unwrap();
+    assert_eq!(f.kind, "libtorch_eager_rank_dispatch_forecast");
+    assert_eq!(f.by_batch[&8].rank_replays_by_rank, [3, 2]);
+    assert_eq!((f.by_batch[&8].low_seconds, f.by_batch[&8].high_seconds), (18., 19.));
+    assert_eq!(f.by_batch[&6].high_seconds, 13.);
+
+    // A short tail receipt cannot justify a fresh or exported promotion.
+    let mut data = json!(result);
+    data["signature"] = json!({"world_size":2,"probe_parents":8,"probe_capacity":8,
+        "max_batch":8,"device_indices":[0,1],"gpu_uuids":["a","b"],"requested_beam_width":33});
+    assert_eq!(measured_candidates(&data, 8).unwrap()[0].parent_batch, 6);
+    let short = json!(vec![3.;6]);
+    data["records"][2]["eager_dispatch_seconds"]["4"] = short.clone();
+    let admitted = measured_candidates(&data, 8).unwrap();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].parent_batch, 8);
+    helper.eager.get_mut(&(6, 1)).unwrap()["4"] = short;
+    let result = tune_inference(&mut helper, &options, budget).unwrap();
+    assert_eq!(result.parent_batch, 8);
+    assert_eq!(result.comparison_status.as_deref(), Some("missing_eager_timing"));
 }
 
 #[test]
@@ -322,6 +375,36 @@ fn an_odd_capacity_recovers_all_the_way_to_one_parent() {
     assert_eq!(result.parent_batch, 1);
     assert_eq!(small.calls, [17, 9, 5, 3, 2, 1]);
     assert!(result.capacity_limited_search);
+}
+
+#[test]
+fn shared_oom_tries_smaller_controls_first_but_keeps_nonmonotone_fallbacks() {
+    let mut options = config();
+    options.shared_batch = Some(128);
+    let mut small = engine();
+    small.max_rows = Some(64);
+    let budget = Duration::from_secs(60);
+    let result = tune_inference(&mut small, &options, budget).unwrap();
+    assert_eq!(small.calls, [128, 64]);
+    assert_eq!(result.parent_batch, 64);
+    assert!(result.capacity_limited_search && !result.shared_profile_validated);
+    assert!(!result.stat_rejected.contains_key(&options.cap.to_string()));
+    assert!(small.timeouts[1] <= small.timeouts[0]);
+
+    // An off-ladder proposal and every smaller shape fail. Only an
+    // intermediate larger shape fits, so neither end is a capacity bound.
+    options.cap = 8;
+    options.shared_batch = Some(3);
+    let mut irregular = engine();
+    irregular.min_rows = Some(4);
+    irregular.max_rows = Some(4);
+    let result = tune_inference(&mut irregular, &options, budget).unwrap();
+    assert_eq!(irregular.calls, [3, 2, 1, 8, 4]);
+    assert_eq!(result.parent_batch, 4);
+    assert!(result
+        .measurements
+        .iter()
+        .all(|m| m.parents == options.parents * u64::from(options.world)));
 }
 
 #[test]

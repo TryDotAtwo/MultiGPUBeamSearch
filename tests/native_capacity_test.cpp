@@ -32,15 +32,22 @@ int main() {
         assert(beam::folded_schedule(gpu, 8, 1024, 3).rows == 1);
     }
     {
-        const auto p = fields(PlanState::admitted, 0, 7, 3, 2, 400, 6);
-        const auto s = fields(PlanState::admitted, 1, 7, 3, 2, 400, 6);
-        const auto other = fields(PlanState::admitted, 1, 8, 3, 2, 400, 6);
-        const auto oom = fields(PlanState::capacity, 0, 0, 0, 0, 0, 0);
-        const auto fatal = fields(PlanState::failure, 0, 0, 0, 0, 0, 0);
+        const auto p = fields(PlanState::admitted, 0, 7, 3, 2, 400, 6, 0, 6, 2, 3, 1, 32);
+        auto s = p, other = p, single = p;
+        s[1] = other[1] = 1;
+        other[2] = 8;
+        single[7] = 1;
+        PlanVote oom{}, fatal{};
+        oom[0] = static_cast<Count>(PlanState::capacity);
+        fatal[0] = static_cast<Count>(PlanState::failure);
+        assert(agree_layout({p, single}, true).action == LayoutAction::reject);
+        const auto partial = agree_layout({oom, p}, false);
+        assert(partial.action == LayoutAction::reject && partial.floor.shards == 7 &&
+               partial.floor.sort == 6 && partial.floor.rings == 2 && partial.floor.staging == 3);
         assert(agree_layout({p, p}, true).action == LayoutAction::accept);
         const auto mixed = agree_layout({p, s, p}, true);
-        assert(mixed.action == LayoutAction::share && mixed.shards == 7);
-        assert(agree_layout({p, other}, true).shards == 0);
+        assert(mixed.action == LayoutAction::share && mixed.floor.shards == 7);
+        assert(agree_layout({p, other}, true).floor.shards == 0);
         assert(agree_layout({s, s}, false).action == LayoutAction::accept);
         assert(agree_layout({s, other}, false).action == LayoutAction::reject);
         assert(agree_layout({s, p}, false).action == LayoutAction::reject);
@@ -68,11 +75,88 @@ int main() {
     assert(cold_batch(19, 3, 3, 8, 0) == 7);
     assert(cold_batch(19, 1, 3, 8, 0) == 19);
     struct Build {
-        struct Config { unsigned stream4_active_sort_slots, ring_count, inference_parallelism; } config;
+        struct Config {
+            unsigned stream4_active_sort_slots, ring_count, inference_parallelism;
+            bool single_frontier = false, stream5_shared_slot = false;
+            unsigned shard_count = 7, stream4_batch_candidates = 400, b_micro = 32;
+            Count user_global_beam_width = 91;
+        } config;
         unsigned preferred_sort_slots, preferred_ring_count, stream3_ring_slots, resident_staging_slots;
+        Count gpu_headroom_bytes = 0, gpu_budget_bytes = 0;
     };
     Build plan{{2, 3, 1}, 2, 3, 4, 4};
     assert(parallel(plan));
+    {
+        const auto control = plan;
+        auto limited = control;
+        --limited.config.stream4_active_sort_slots;
+        auto weaker = limited;
+        --weaker.preferred_sort_slots;
+        assert(parallel(weaker) && !parallel(weaker, control));
+        unsigned attempts = 0;
+        auto make = [&](bool share, unsigned shards, const FrontierFloor* floor) {
+            ++attempts;
+            assert(!share);  // Explicit private S5 cannot disable frontier rescue.
+            if (!floor) return limited;
+            assert(shards == control.config.shard_count && floor->sort == control.preferred_sort_slots);
+            auto single = control;
+            single.config.single_frontier = true;
+            return single;
+        };
+        const auto fixed = admit_layout<Build>(false, false, make, {});
+        assert(attempts == 1 && !fixed.config.single_frontier && !parallel(fixed));
+        const auto rescued = admit_layout<Build>(false, true, make, {});
+        assert(attempts == 3 && rescued.config.single_frontier && parallel(rescued, control));
+        const auto healthy = [&](bool, unsigned, const FrontierFloor* floor) {
+            auto result = control;
+            result.config.single_frontier = floor != nullptr;
+            return result;
+        };
+        assert(!admit_layout<Build>(true, true, healthy, {}).config.single_frontier);
+        auto pinned = limited;
+        pinned.config.single_frontier = true;
+        assert(admit_layout<Build>(true, false,
+            [&](bool, unsigned, const FrontierFloor* floor) {
+                assert(!floor);
+                return pinned;
+            }, {}).config.single_frontier);
+        // One rank missed arithmetic admission, even though our own
+        // schedule is complete. Both must make the same second decision.
+        const auto peer = [](PlanVote local) {
+            auto remote = local;
+            if (!local[7]) remote[0] = static_cast<Count>(PlanState::capacity);
+            return std::vector<PlanVote>{remote, local};
+        };
+        assert(admit_layout<Build>(false, true, healthy, peer).config.single_frontier);
+        const auto no_room = [&](bool, unsigned, const FrontierFloor* floor) {
+            if (!floor) return limited;
+            throw std::runtime_error("no runtime config fits GPU/final-layout budget: test");
+        };
+        const auto fallback = admit_layout<Build>(false, true, no_room, {});
+        assert(!fallback.config.single_frontier && !parallel(fallback));
+        bool fatal = false;
+        try {
+            admit_layout<Build>(false, true,
+                [&](bool, unsigned, const FrontierFloor* floor) {
+                    if (!floor) return limited;
+                    throw std::runtime_error("invalid graph");
+                }, {});
+        } catch (const std::runtime_error& error) {
+            fatal = std::string(error.what()) == "invalid graph";
+        }
+        assert(fatal);
+        // A physical OOM uses the failed schedule as its reference.
+        // Repricing must retain the executable and use the largest rank.
+        const auto physical = admit_layout<Build>(false, true, make, {}, &control);
+        assert(attempts == 4 && physical.config.single_frontier);
+        Startup<Build> measured{physical, 4, 8, 92, true};
+        assert(!measured.reprice(91, 32, 4, 100));
+        assert(!measured.reprice(91, 32, 9, 100));
+        assert(!measured.reprice(90, 32, 8, 100));
+        assert(!measured.reprice(91, 31, 8, 100));
+        assert(measured.reprice(91, 32, 8, 100));
+        assert(measured.build.gpu_budget_bytes == 92 && measured.build.config.single_frontier);
+    }
     plan.config.ring_count--;
     assert(!parallel(plan));
     plan.config.ring_count++;

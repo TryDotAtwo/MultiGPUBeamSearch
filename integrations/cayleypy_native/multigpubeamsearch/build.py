@@ -179,13 +179,21 @@ def discover_nccl(*, digest_cache=None) -> dict[str, str]:
     raise NativeUnavailable("native build requires installed NCCL headers and libnccl.so (system or nvidia-nccl Python package)")
 
 
-def validate_runner(runner: Path, contract, backend: str, architectures: tuple[int, ...]) -> dict[str, Any]:
+def runner_manifest(runner: Path) -> dict[str, Any]:
+    """Read declared capabilities. validate_runner still verifies the artifact."""
     try:
         metadata = json.loads((runner.parent / "native-build.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise NativeUnavailable(f"native runner build metadata is missing or invalid: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise NativeUnavailable("native runner metadata must be an object")
+    return metadata
+
+
+def validate_runner(runner: Path, contract, backend: str, architectures: tuple[int, ...]) -> dict[str, Any]:
+    metadata = runner_manifest(runner)
     expected = {"schema_version": 1, "shape": shape_contract(contract), "backend": backend}
-    if not isinstance(metadata, dict) or any(metadata.get(k) != v for k, v in expected.items()):
+    if any(metadata.get(k) != v for k, v in expected.items()):
         raise NativeUnavailable("native runner metadata does not match requested shape/backend")
     arch = metadata.get("cuda_architectures")
     if not isinstance(arch, list) or any(type(v) is not int for v in arch) or not set(architectures).issubset(arch):
@@ -311,6 +319,9 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
     if calibration_target:
         helper_source = (source / 'tools' / (calibration_target + '.cpp')).read_text(encoding='utf-8')
         specification['calibration_protocol'] = 'json-session-v1' if '--session' in helper_source else 'oneshot'
+        if 'eager_dispatch_counts' in helper_source:
+            from .inference_eager import PROTOCOL
+            specification['eager_dispatch_protocol'] = PROTOCOL
     specification['plan_calibration_protocol'] = ('json-session-v1' if
         'BEAM_CALIBRATION_PLAN_SESSION' in (source / 'tools' / 'production_runner.cu').read_text(encoding='utf-8') else 'oneshot')
     specification['frontier_calibration_protocol'] = ('natural-growth-v1' if

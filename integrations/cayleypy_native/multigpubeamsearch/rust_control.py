@@ -32,6 +32,37 @@ def extension():
     raise NativeUnavailable('the matching Rust/PyO3 runtime is not installed')
 
 
+def resolve_inference_plan(request):
+    """Decode a typed native decision. Only older extensions may lack v2."""
+    try:
+        native = extension()
+    except (NativeUnavailable, ImportError):
+        return None
+    version = getattr(native, "INFERENCE_PLAN_POLICY", None)
+    if version is None:
+        return None
+    if version != "cohort-shape-v2":
+        raise NativeUnavailable("the installed Rust runtime uses a different inference policy")
+    try:
+        result = native.resolve_inference_plan(json.dumps(request, allow_nan=False))
+        plan = json.loads(result)
+    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        raise NativeUnavailable(str(exc)) from exc
+    if (not isinstance(plan, dict) or set(plan) != {"backend", "policy", "inference_row_limit"}
+            or plan["backend"] not in ("cutlass", "libtorch")
+            or not isinstance(plan["policy"], str) or not plan["policy"]
+            or type(plan["inference_row_limit"]) is not int
+            or not 0 < plan["inference_row_limit"] <= (1 << 32) - 1):
+        raise NativeUnavailable("Rust runtime returned an invalid inference plan")
+    return plan
+
+
+def resolve_inference_backend(request):
+    """Compatibility entry point for callers requesting the route alone."""
+    plan = resolve_inference_plan(request)
+    return None if plan is None else plan["backend"]
+
+
 def worker_executable():
     """Return this distribution's worker without loading the CUDA engine."""
     name = 'beam-runner.exe' if os.name == 'nt' else 'beam-runner'
@@ -489,6 +520,7 @@ def inference_select_compatible(samples, baseline):
 def _inference_request(contract, model, runtime, options, devices, beam_width,
                        run_dir, environment, *, capacity_bootstrap=False, pair=None):
     from .autotune import calibration_signature
+    from .options import owner_environment
     from .build import file_sha256
     from .models import verify_prepared_model
     from .shared_profiles import lookup
@@ -512,7 +544,8 @@ def _inference_request(contract, model, runtime, options, devices, beam_width,
         signature=calibration_signature(contract, model, runtime, devices, beam_width),
         beam_width=beam_width, protocol=runtime.build_metadata.get('calibration_protocol', 'oneshot'),
         capacity_bootstrap=capacity_bootstrap, run_dir=str(Path(run_dir).resolve()),
-        environment=dict(environment), shared_profile=None if capacity_bootstrap or pair is not None else
+        environment=dict(environment, **owner_environment(options, len(devices))),
+        shared_profile=None if capacity_bootstrap or pair is not None else
             lookup(contract, model, runtime, options, devices, beam_width))
     from .inference_domain import probe_domain
     domain = probe_domain(contract, model, runtime, options, devices, bootstrap=capacity_bootstrap)
@@ -601,10 +634,18 @@ def tune_downstream(contract, model, runtime, options, devices, beam_width,
         files.append(dict(path=str(path), sha256=file_sha256(path), bytes=path.stat().st_size))
     hardware = [torch.cuda.get_device_properties(device) for device in devices]
     row_factor = contract.move_count if model.backend == 'mlp' and model.manifest['output_dim'] == 1 else 1
+    from .options import owner_environment
+    from .pipeline_profiles import single_frontier
+    launch = dict(environment, **owner_environment(options, len(devices)))
+    plans = inference.get("inference_admission", {}).get("plans")
+    if plans:
+        arena = single_frontier(plans, launch.get("BEAM_SINGLE_FRONTIER"))
+        if arena is not None:
+            launch["BEAM_SINGLE_FRONTIER"] = arena
     request = dict(options=options_descriptor(options),
         graph=dict(center=contract.center, generators=contract.generators),
         runner=dict(path=str(Path(runner).resolve()), sha256=runtime.build_metadata['binary_sha256'], bytes=None),
-        artifacts=files, inference=inference, environment=dict(environment), beam_width=beam_width,
+        artifacts=files, inference=inference, environment=launch, beam_width=beam_width,
         row_factor=row_factor, hardware=dict(sm_count=min(p.multi_processor_count for p in hardware),
             l2_bytes=min(getattr(p, 'L2_cache_size', getattr(p, 'l2_cache_size', 0)) for p in hardware)),
         run_dir=str(Path(run_dir).resolve()), cwd=str(Path.cwd()),

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -441,8 +442,8 @@ std::size_t stream4_cub_temp_bytes(std::uint32_t stream4_capacity) {
                                                       std::max(score_sort_bytes, score_reduce_bytes))), 256);
 }
 
-std::size_t final_materialize_cub_temp_bytes(std::uint32_t max_requests) {
-    if (max_requests > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+std::size_t final_materialize_cub_temp_bytes(std::uint64_t max_requests) {
+    if (max_requests > std::numeric_limits<int>::max()) {
         throw std::invalid_argument("final materialize request count exceeds CUB int count range");
     }
     std::uint32_t* key_in = nullptr;
@@ -646,6 +647,17 @@ struct FinalLayoutShape {
     std::uint32_t parent_groups = 0;
 };
 
+// ceil(sqrt(n / d)). The products here contain one uint32 capacity,
+// at most 128 ranks and the state stride. Correct for square boundaries
+// using integers and never rely on the floating approximation to fit.
+std::uint64_t root_ceiling(std::uint64_t n, std::uint64_t d) {
+    const auto value = n / d + (n % d != 0);
+    auto root = static_cast<std::uint64_t>(std::sqrt(static_cast<double>(value)));
+    while (root * root < value) ++root;
+    while (root && (root - 1) * (root - 1) >= value) --root;
+    return root;
+}
+
 constexpr std::size_t single_frontier_post_depth_bytes = 128U * 1024U;
 
 FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const DerivedConfig& derived) {
@@ -665,26 +677,31 @@ FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const Deri
         shape.donor_stride = shape.history_stride;
     }
     shape.requests = shape.frontier;
-    const std::uint64_t requested_final_chunk =
-        config.final_materialize_chunk_candidates == 0U
-            ? static_cast<std::uint64_t>(config.stream3_batch_candidates)
-            : static_cast<std::uint64_t>(config.final_materialize_chunk_candidates);
-    shape.final_chunk = std::max<std::uint64_t>(1ULL, std::min<std::uint64_t>(shape.frontier, requested_final_chunk));
-    shape.final_exchange = std::max<std::uint64_t>(
-        shape.final_chunk,
-        (shape.final_chunk * static_cast<std::uint64_t>(config.final_materialize_exchange_scale_ppm) +
-         999'999ULL) /
-            1'000'000ULL);
+    const auto extent = final_materialize_extent(config, shape.frontier);
+    shape.final_chunk = extent.chunk;
+    shape.final_exchange = extent.exchange;
     shape.final_slots = FINAL_MATERIALIZE_SLOT_COUNT;
     shape.survivors =
         static_cast<std::uint64_t>(storage_shard_count) * config.shard_capacity_candidates;
     shape.selected_capacity = std::min<std::uint64_t>(derived.global_beam_width_effective, shape.survivors);
     shape.survivor_blocks = (shape.survivors + 255ULL) / 256ULL;
     if (config.single_frontier) {
-        // A common parent chunk size is required even when ranks tune their
-        // inference and exchange batches independently.
-        shape.parent_chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(shape.frontier, 32768U));
-        const auto chunks = (shape.frontier + shape.parent_chunk - 1ULL) / shape.parent_chunk;
+        // For C parents the continuous snapshot + bucket footprint is
+        // sizeof(State)*C + scale*frontier/C. Start at its minimum and
+        // allow a whole donor strip per credit round, even after rounding
+        // on narrow rank matchings. A group must count all generated moves.
+        const std::uint64_t scale = 2ULL * sizeof(std::uint32_t) * config.world_size;
+        const auto balanced = root_ceiling(scale * shape.frontier, sizeof(State128));
+        const auto strip = shape.final_chunk + 2ULL * (config.world_size - 1U);
+        const std::uint64_t max_group = UINT32_MAX / MOVE_COUNT;
+        shape.parent_chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            {shape.frontier, max_group, std::max<std::uint64_t>(strip, balanced)}));
+        // Birth placement agrees on the smallest C across ranks. The
+        // reciprocal square root is a monotone upper bound on the number
+        // of chunks at that size, even across different exchange batches.
+        const auto chunks = std::min(shape.frontier, std::max(
+            root_ceiling(shape.frontier * sizeof(State128), scale),
+            (shape.frontier + max_group - 1U) / max_group));
         const auto groups = chunks * config.world_size;
         if (groups > std::numeric_limits<std::uint32_t>::max() / 2U) {
             throw std::invalid_argument("single frontier has too many parent chunks");
@@ -694,10 +711,19 @@ FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const Deri
     return shape;
 }
 
+// All ordinals have reached the history array before the first reference
+// count is written. The two interpretations never overlap in time.
+std::uint64_t donor_storage(bool reuse, std::uint64_t selected, std::size_t stride,
+                            std::uint64_t capacity) {
+    return std::max<std::uint64_t>(selected * stride, reuse ? capacity * sizeof(std::uint32_t) : 0);
+}
+
 template <typename CursorT>
 void take_final_common(CursorT& cursor, const RuntimeConfig& config, const FinalLayoutShape& shape) {
     if (config.world_size > 1U) {
-        cursor.template take<std::byte>(shape.selected_capacity * shape.donor_stride, alignof(CandidateMeta));
+        cursor.template take<std::byte>(
+            donor_storage(config.single_frontier, shape.selected_capacity, shape.donor_stride, shape.frontier),
+            alignof(CandidateMeta));
     } else {
         cursor.template take<std::byte>(shape.frontier * shape.history_stride, alignof(CandidateMeta));
         cursor.template take<FinalRequest>(shape.requests);
@@ -739,7 +765,11 @@ std::size_t bytes_final_materialize(const StaticMemoryPlan& plan, const FinalLay
     } else {
         cursor.take_bytes(plan.frontier_workspace_bytes(), alignof(State128));
     }
-    if (config.world_size > 1U) {
+    if (config.direct_ordinal) {
+        cursor.take<std::uint32_t>(plan.ordinal_packet_capacity, 256);
+        cursor.take<FinalResponse>(plan.ordinal_packet_capacity);
+        cursor.take<FinalResponse>(plan.ordinal_packet_capacity);
+    } else if (config.world_size > 1U) {
         cursor.take<std::uint32_t>(shape.final_slots * shape.final_exchange, 256);
         cursor.take<std::uint32_t>(shape.final_slots * shape.final_exchange, 256);
         cursor.take<FinalRequest>(shape.final_slots * shape.final_exchange, alignof(FinalRequest));
@@ -749,7 +779,7 @@ std::size_t bytes_final_materialize(const StaticMemoryPlan& plan, const FinalLay
         cursor.take<FinalResponse>(shape.final_slots * shape.final_exchange, alignof(FinalResponse));
         cursor.take<FinalHistoryRecord>(shape.final_slots * shape.final_chunk, alignof(FinalHistoryRecord));
         cursor.take<FinalHistoryRecord>(shape.final_slots * shape.final_exchange, alignof(FinalHistoryRecord));
-        cursor.take_bytes(final_materialize_cub_temp_bytes(static_cast<std::uint32_t>(shape.final_exchange)), 256);
+        cursor.take_bytes(plan.final_materialize_cub_temp_bytes, 256);
     }
     return align_up_size(cursor.offset, 256);
 }
@@ -797,18 +827,18 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
         (plan.stream3_count * static_cast<std::uint64_t>(config.stream5_recv_capacity_scale_ppm) + 999'999ULL) /
             1'000'000ULL);
     plan.final_materialize_slot_count = FINAL_MATERIALIZE_SLOT_COUNT;
-    const std::uint64_t requested_final_chunk =
-        config.final_materialize_chunk_candidates == 0U
-            ? plan.stream3_count
-            : static_cast<std::uint64_t>(config.final_materialize_chunk_candidates);
-    plan.final_materialize_chunk_capacity =
-        std::max<std::uint64_t>(1ULL, std::min<std::uint64_t>(plan.frontier_states, requested_final_chunk));
-    plan.final_materialize_exchange_capacity = std::max<std::uint64_t>(
-        plan.final_materialize_chunk_capacity,
-        (plan.final_materialize_chunk_capacity *
-             static_cast<std::uint64_t>(config.final_materialize_exchange_scale_ppm) +
-         999'999ULL) /
-            1'000'000ULL);
+    plan.final_materialize_chunk_capacity = final_shape.final_chunk;
+    plan.final_materialize_exchange_capacity = final_shape.final_exchange;
+    // One source can have at most MOVE_COUNT uses per parent, and no
+    // more requests than there are winners. This bound covers targets too.
+    const auto packet_ceiling = std::min<std::uint64_t>(
+        {UINT32_MAX, derived.global_beam_width_effective, plan.frontier_states * MOVE_COUNT});
+    if (config.direct_ordinal) {
+        if (!config.single_frontier || !config.compact_final_selection || config.world_size <= 1U)
+            throw std::invalid_argument("direct ordinal storage requires packed distributed donors");
+        plan.ordinal_packet_capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            packet_ceiling, final_shape.final_slots * final_shape.final_exchange));
+    }
     plan.storage_shard_count = storage_shard_count_for(config);
     plan.survivor_count =
         static_cast<std::uint64_t>(plan.storage_shard_count) * config.shard_capacity_candidates;
@@ -821,8 +851,8 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     plan.stream4_cub_temp_bytes = stream4_cub_temp_bytes(config.shard_capacity_candidates);
     plan.layout_union_bytes = bytes_union(config);
     plan.union_cub_temp_bytes = union_capacity(config) ? stream4_cub_temp_bytes(union_capacity(config)) : 0;
-    plan.final_materialize_cub_temp_bytes = final_materialize_cub_temp_bytes(
-        static_cast<std::uint32_t>(plan.final_materialize_exchange_capacity));
+    plan.final_materialize_cub_temp_bytes = uses_final_request_sort(config)
+        ? final_materialize_cub_temp_bytes(plan.final_materialize_exchange_capacity) : 0;
     plan.current_frontier_bytes = static_cast<std::size_t>(plan.frontier_states) * sizeof(State128);
     plan.frontier_parent_chunk = final_shape.parent_chunk;
     plan.frontier_group_count = final_shape.parent_groups;
@@ -861,6 +891,24 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
                                          plan.layout_phase3_materialize_bytes - share});
     plan.layout_phase1_streams_bytes = bytes_streams(config, derived, survivor_floor, plan.survivor_offset_bytes);
     plan.layout_streams_bytes = plan.layout_phase1_streams_bytes;
+    if (config.automatic_ordinal_packets && config.direct_ordinal) {
+        // Use the largest joint packet that fits in the already allocated
+        // phase budget. This does not shrink any ring, slot or shard. The
+        // exchange uses no CUB sort, so the exact cursor is monotone in n.
+        const auto end = plan.survivor_offset_bytes + share;
+        auto lo = plan.ordinal_packet_capacity;
+        auto hi = static_cast<std::uint32_t>(packet_ceiling);
+        while (lo < hi) {
+            const auto probe = hi - (hi - lo) / 2U;
+            plan.ordinal_packet_capacity = probe;
+            if (bytes_final_materialize(plan, final_shape) <= end) lo = probe;
+            else hi = probe - 1U;
+        }
+        plan.ordinal_packet_capacity = lo;
+        plan.layout_phase3_materialize_bytes = bytes_final_materialize(plan, final_shape);
+        plan.layout_final_bytes = plan.layout_final_budget_bytes =
+            std::max(plan.layout_final_budget_bytes, plan.layout_phase3_materialize_bytes);
+    }
     if (plan.layout_phase3_materialize_bytes > plan.survivor_offset_bytes)
         plan.survivor_overlap_bytes = plan.layout_phase3_materialize_bytes - plan.survivor_offset_bytes;
     plan.scratch_pool_bytes = std::max({
@@ -1060,7 +1108,8 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
     Cursor final_common{reinterpret_cast<std::byte*>(memory.scratch_pool), 0};
     if (plan.config.world_size > 1U) {
         memory.final.final_selected_buffer = final_common.take<std::byte>(
-            plan.final_selected_candidate_capacity * plan.final_selected_entry_bytes, alignof(CandidateMeta));
+            donor_storage(plan.config.single_frontier, plan.final_selected_candidate_capacity,
+                          plan.final_selected_entry_bytes, plan.frontier_states), alignof(CandidateMeta));
     } else {
         memory.final.final_candidate_buffer = reinterpret_cast<CandidateMeta*>(
             final_common.take<std::byte>(plan.final_history_buffer_bytes(), alignof(CandidateMeta)));
@@ -1107,7 +1156,21 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
         memory.final.post_depth_scratch =
             reinterpret_cast<std::uint64_t*>(memory.final.next_frontier_states_tmp);
     }
-    if (plan.config.world_size > 1U) {
+    if (plan.config.direct_ordinal) {
+        // Request sends complete before this rank builds any child into
+        // the send area. Request reads and retirement finish before the
+        // reverse exchange can overwrite the receive area. Both aliases
+        // belong to the same stream. Only the ordinal vector spans both.
+        static_assert(sizeof(FinalResponse) >= sizeof(FinalRequest));
+        static_assert(alignof(FinalResponse) >= alignof(FinalRequest));
+        const auto n = plan.ordinal_packet_capacity;
+        auto& arena = memory.final;
+        arena.final_mat_key_a = final_materialize.take<std::uint32_t>(n, 256);
+        arena.final_mat_response_send = final_materialize.take<FinalResponse>(n);
+        arena.final_mat_response_recv = final_materialize.take<FinalResponse>(n);
+        arena.final_mat_request_a = reinterpret_cast<FinalRequest*>(arena.final_mat_response_send);
+        arena.final_mat_request_recv = reinterpret_cast<FinalRequest*>(arena.final_mat_response_recv);
+    } else if (plan.config.world_size > 1U) {
         const std::uint64_t final_slot_items =
             static_cast<std::uint64_t>(plan.final_materialize_slot_count) *
             plan.final_materialize_exchange_capacity;

@@ -82,6 +82,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace beam;
@@ -3214,11 +3215,16 @@ struct NcclRuntime {
         return *this;
     }
 
-    ~NcclRuntime() {
+    void abort() noexcept {
         if (comm != nullptr) {
-            if (std::uncaught_exceptions() > 0) ncclCommAbort(comm);
-            else ncclCommDestroy(comm);
+            ncclCommAbort(comm);
+            comm = nullptr;
         }
+    }
+
+    ~NcclRuntime() {
+        if (std::uncaught_exceptions() > 0) abort();
+        else if (comm != nullptr) ncclCommDestroy(comm);
     }
 };
 
@@ -3291,51 +3297,83 @@ NcclRuntime create_nccl_runtime(std::uint32_t world_size, std::uint32_t rank) {
     return runtime;
 }
 
-// Startup only. A common memory floor keeps the automatic profile search
-// deterministic across nodes. Compare its result before any depth collective.
-template<std::size_t N>
-std::vector<std::array<std::uint64_t, N>> gather_cluster_fields(
-    const std::array<std::uint64_t, N>& local, std::uint32_t world, ncclComm_t comm,
-    std::uint32_t open_peer_channels_for = UINT32_MAX) {
-    std::vector<std::array<std::uint64_t, N>> rows(world);
+// An allocation failure in the vote itself cannot be a vote against K.
+// Reserve one sender and one packet per rank before measuring free VRAM.
+// The synchronous D2H below retires the exchange before the next use.
+template<std::size_t RowBytes>
+class ClusterVotes {
+    NcclRuntime& owner;
+    const std::uint32_t world;
     std::uint64_t* scratch = nullptr;
-    BEAM_CUDA_CHECK(cudaMalloc(&scratch, (world + 1) * N * sizeof(std::uint64_t)));
-    try {
-        BEAM_CUDA_CHECK(cudaMemcpy(scratch, local.data(), sizeof(local), cudaMemcpyHostToDevice));
-        if (open_peer_channels_for < world) {
-            // Send the initial placement/ABI agreement over the same peer
-            // links that exchange counts in the first search round. Connect
-            // them before the free-memory snapshot, not at a full frontier.
-            require_nccl(ncclGroupStart(), "ncclGroupStart placement");
-            ncclResult_t status = ncclSuccess;
-            for (std::uint32_t peer=0; peer<world && status==ncclSuccess; ++peer) {
-                if (peer == open_peer_channels_for) continue;
-                status = ncclSend(scratch, N, ncclUint64, peer, comm, nullptr);
-                if (status == ncclSuccess)
-                    status = ncclRecv(scratch + N * (1U + peer), N, ncclUint64, peer, comm, nullptr);
-            }
-            const auto end = ncclGroupEnd();
-            require_nccl(status, "placement peer negotiation");
-            require_nccl(end, "ncclGroupEnd placement");
-            // Depth zero and a previously empty rank must not be the first
-            // users of reduction channels after the arena has filled VRAM.
-            require_nccl(ncclAllReduce(scratch, scratch + N * (1U + open_peer_channels_for),
-                                       1, ncclUint64, ncclMax, comm, nullptr),
-                         "ncclAllReduce placement");
-            BEAM_CUDA_CHECK(cudaMemcpy(scratch + N * (1U + open_peer_channels_for),
-                                       scratch, sizeof(local), cudaMemcpyDeviceToDevice));
-        } else {
-            require_nccl(ncclAllGather(scratch, scratch + N, N, ncclUint64, comm, nullptr),
-                         "ncclAllGather cluster admission");
-        }
-        BEAM_CUDA_CHECK(cudaMemcpy(rows.data(), scratch + N, rows.size() * sizeof(local), cudaMemcpyDeviceToHost));
-    } catch (...) {
-        cudaFree(scratch);
-        throw;
+
+public:
+    ClusterVotes(NcclRuntime& runtime, std::uint32_t size) : owner(runtime), world(size) {
+        if (world <= 1U) return;
+        const auto packets = static_cast<std::uint64_t>(world) + 1U;
+        if (packets > std::numeric_limits<std::size_t>::max() / RowBytes)
+            throw std::overflow_error("cluster admission buffer size overflow");
+        BEAM_CUDA_CHECK(cudaMalloc(&scratch, static_cast<std::size_t>(packets) * RowBytes));
     }
-    BEAM_CUDA_CHECK(cudaFree(scratch));
-    return rows;
-}
+    ClusterVotes(const ClusterVotes&) = delete;
+    ClusterVotes& operator=(const ClusterVotes&) = delete;
+    ~ClusterVotes() {
+        if (std::uncaught_exceptions() > 0) owner.abort();
+        if (scratch) cudaFree(scratch);
+    }
+
+    template<std::size_t N>
+    std::vector<std::array<std::uint64_t, N>> gather(
+        const std::array<std::uint64_t, N>& local,
+        std::uint32_t open_peer_channels_for = UINT32_MAX) const {
+        static_assert(sizeof(local) == N * sizeof(std::uint64_t) && sizeof(local) <= RowBytes,
+                      "include this packet in the cluster admission reservation");
+        if (world <= 1U) return {local};
+        const auto comm = owner.comm;
+        try {
+            std::vector<std::array<std::uint64_t, N>> rows(world);
+            BEAM_CUDA_CHECK(cudaMemcpy(scratch, local.data(), sizeof(local), cudaMemcpyHostToDevice));
+            if (open_peer_channels_for < world) {
+                // Send the initial placement/ABI agreement over the same peer
+                // links that exchange counts in the first search round. Connect
+                // them before the free-memory snapshot, not at a full frontier.
+                require_nccl(ncclGroupStart(), "ncclGroupStart placement");
+                ncclResult_t status = ncclSuccess;
+                for (std::uint32_t peer=0; peer<world && status==ncclSuccess; ++peer) {
+                    if (peer == open_peer_channels_for) continue;
+                    status = ncclSend(scratch, N, ncclUint64, peer, comm, nullptr);
+                    if (status == ncclSuccess)
+                        status = ncclRecv(scratch + N * (1U + peer), N, ncclUint64, peer, comm, nullptr);
+                }
+                const auto end = ncclGroupEnd();
+                require_nccl(status, "placement peer negotiation");
+                require_nccl(end, "ncclGroupEnd placement");
+                // Depth zero and a previously empty rank must not be the first
+                // users of reduction channels after the arena has filled VRAM.
+                require_nccl(ncclAllReduce(scratch, scratch + N * (1U + open_peer_channels_for),
+                                           1, ncclUint64, ncclMax, comm, nullptr),
+                             "ncclAllReduce placement");
+                BEAM_CUDA_CHECK(cudaMemcpy(scratch + N * (1U + open_peer_channels_for),
+                                           scratch, sizeof(local), cudaMemcpyDeviceToDevice));
+            } else {
+                require_nccl(ncclAllGather(scratch, scratch + N, N, ncclUint64, comm, nullptr),
+                             "ncclAllGather cluster admission");
+            }
+            BEAM_CUDA_CHECK(cudaMemcpy(rows.data(), scratch + N, rows.size() * sizeof(local), cudaMemcpyDeviceToHost));
+            return rows;
+        } catch (...) {
+            // A peer may already be waiting. Abort before any CUDA cleanup
+            // or caller can enter the next vote with another packet type.
+            owner.abort();
+            throw;
+        }
+    }
+};
+
+// Only emitted after the whole cohort has voted on a disposable upload.
+// A raw DeviceCapacityError outside that upload is an infrastructure error.
+struct RejectedSetup : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 // A deployment can supply its physical host identity even when ranks
 // have different hostnames or kernel boot IDs (for example in guests).
@@ -3720,7 +3758,10 @@ int run_production_runner(int argc, char** argv) {
         !env_u32("BEAM_BENCHMARK_GROW_STEPS", 0U);
     const bool automatic_batch = regular_root && !env_present("BEAM_B_MICRO") &&
         (automatic_width || env_bool("BEAM_CLUSTER_LAUNCH", false) || !env_present("BEAM_RUNTIME_CONFIG_MODE"));
-    const bool selecting = automatic_width || automatic_batch;
+    // A direct fixed-K/fixed-B call can still need physical arena recovery.
+    // A controller that already bound the arena keeps its one-shot launch.
+    const bool selecting = automatic_width || automatic_batch ||
+        (regular_root && env_present("BEAM_B_MICRO") && !env_present("BEAM_SINGLE_FRONTIER"));
     const int device_local_rank = distributed::select_cuda_device(placement.local_rank);
     std::cout << "communicator_rank=" << rank << " world_size=" << world_size
               << " node_local_rank=" << placement.local_rank << " local_world_size=" << placement.local_world_size
@@ -3740,32 +3781,63 @@ int run_production_runner(int argc, char** argv) {
         ;
     bool compact_storage = request_compact;
     bool direct_history = false;
+    bool packed_ordinal = false;
+    const auto execution_protocol = [&](std::uint64_t k, const RuntimeConfig& config,
+                                        const StaticMemoryPlan& plan, std::uint32_t stream1_transformer_micro) {
+        return native_capacity::fields(
+            cli_puzzle_id, cli_depth_limit, k, plan.derived.global_beam_width_effective,
+            config.shard_count, config.stream4_batch_alignment, config.b_micro, config.ring_count,
+            config.stream3_batch_candidates, config.stream4_batch_candidates,
+            config.stream4_active_sort_slots, config.global_threshold_update_period_shards,
+            plan.stream5_slot_count, plan.stream5_send_slot_capacity, plan.stream5_recv_slot_capacity,
+            config.stream3_owner_tiled, config.stream5_shared_slot, config.stream5_compact_wire,
+            config.reuse_retired_survivors, config.single_frontier,
+            config.direct_ordinal,
+            config.direct_ordinal ? 0ULL : plan.final_materialize_chunk_capacity,
+            config.direct_ordinal ? 0ULL : plan.final_materialize_exchange_capacity,
+            static_cast<std::uint64_t>(solve_bucket_mode), static_cast<std::uint64_t>(repair_resident_mode),
+            solve_bucket_extra_depths, solve_bucket_stop_depth, solve_bucket_max_solutions,
+            plan.final_history_entry_bytes, plan.frontier_states, MOVE_COUNT, direct_history,
+            config.inference_parallelism, stream1_transformer_micro, solve_bucket_known_length);
+    };
+    using ExecutionPacket = decltype(execution_protocol(beam, std::declval<const RuntimeConfig&>(),
+                                                         std::declval<const StaticMemoryPlan&>(), 0U));
+    using ProblemPacket = decltype(native_capacity::problem<STATE_LEN>(
+        std::declval<const std::string&>(), host_initial.v, host_target.v));
+    // The graph packet grows with the compiled state, and visibility with
+    // the rank ABI. Every gather, including the smaller setup and host
+    // votes, is checked against this reservation at compile time.
+    constexpr auto vote_row_bytes = std::max({sizeof(ExecutionPacket), sizeof(ProblemPacket),
+        sizeof(distributed::locality::Visibility), sizeof(native_capacity::PlanVote)});
+    ClusterVotes<vote_row_bytes> votes(nccl_runtime, world_size);
     if (world_size > 1U) {
         const bool enabled = env_bool("BEAM_FINAL_BIRTH_PLACEMENT", false);
-        const bool single_frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U) != 0U;
+        const auto single_frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U);
         namespace locality = distributed::locality;
         const bool discover = enabled && !env_present("BEAM_FINAL_PHYSICAL_NODE_ID");
         const auto inventory = discover ? visible_cuda_devices() : std::vector<locality::Device>{};
         const auto device = static_cast<std::size_t>(device_local_rank) < inventory.size()
                                 ? inventory[device_local_rank] : locality::Device{};
-        const auto rows = gather_cluster_fields<10>(
+        const auto rows = votes.gather<11>(
             {static_cast<std::uint64_t>(enabled), enabled ? read_final_node_id() : unknown_final_node,
              static_cast<std::uint64_t>(single_frontier), static_cast<std::uint64_t>(request_compact),
              static_cast<std::uint64_t>(env_bool("BEAM_DIRECT_HISTORY", true)),
              static_cast<std::uint64_t>(discover), device[0], device[1],
-             placement.local_world_size, placement.local_rank},
-            world_size, nccl_runtime.comm, rank);
+             placement.local_world_size, placement.local_rank,
+             static_cast<std::uint64_t>(env_u32("BEAM_COMPACT_FINAL_SELECTION", 1U) != 0U)},
+            rank);
         compact_storage = std::all_of(rows.begin(), rows.end(), [](const auto& row){ return row[3] != 0; });
         direct_history = compact_storage &&
             std::all_of(rows.begin(), rows.end(), [](const auto& row){ return row[4] != 0; });
+        // A wide reference donor can still use the compact wire but it
+        // needs packing. Only switch the collective sequence unanimously.
+        packed_ordinal = direct_history && !enabled &&
+            std::all_of(rows.begin(), rows.end(), [](const auto& row) { return row[10] != 0; });
         if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row[0] != enabled; })) {
             throw std::runtime_error("BEAM_FINAL_BIRTH_PLACEMENT differs across ranks");
         }
         if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row[2] != single_frontier; })) {
             throw std::runtime_error("BEAM_SINGLE_FRONTIER differs across ranks");
-        }
-        if (single_frontier && !enabled) {
-            throw std::runtime_error("multi-rank BEAM_SINGLE_FRONTIER requires BEAM_FINAL_BIRTH_PLACEMENT");
         }
         if (enabled) {
             if (std::all_of(rows.begin(), rows.end(), [](const auto& row) {
@@ -3782,8 +3854,7 @@ int run_production_runner(int argc, char** argv) {
                 for (const auto& row : rows)
                     peers.push_back({{row[6], row[7]}, static_cast<std::uint32_t>(row[8]),
                                      static_cast<std::uint32_t>(row[9])});
-                const auto masks = gather_cluster_fields(locality::visible_peers(peers, inventory),
-                                                         world_size, nccl_runtime.comm);
+                const auto masks = votes.gather(locality::visible_peers(peers, inventory));
                 collective.final_node_ids = locality::groups(peers, masks);
                 collective.final_cuda_groups = !collective.final_node_ids.empty();
             }
@@ -3806,17 +3877,18 @@ int run_production_runner(int argc, char** argv) {
         const auto request = native_capacity::fields(automatic_width, beam, automatic_batch,
             regular_root, cli_depth_limit, cli_puzzle_id, requested_rows, requested_charge, manual_layout,
             env_present("BEAM_STREAM5_SHARED_SLOT"), env_u32("BEAM_STREAM5_SHARED_SLOT", 0),
+            env_present("BEAM_SINGLE_FRONTIER"), selecting,
             env_bool("BEAM_CALIBRATION_PLAN_SESSION", false), env_u32("BEAM_STREAM1_CONCURRENCY", 1),
             env_u32("BEAM_STREAM1_TRANSFORMER_MICRO", 0), env_u32("BEAM_ENSEMBLE_INFERENCE_MICRO", 0),
             stream1_model.backend, stream1_model.output_dim, stream1_model.num_classes,
             stream1_model.hidden1, stream1_model.hidden2, stream1_model.normalization,
             stream1_model.dtype, resolved_stream1_executor, STATE_LEN, STATE_STORAGE_LEN, MOVE_COUNT);
-        for (const auto& row : gather_cluster_fields(request, world_size, nccl_runtime.comm))
+        for (const auto& row : votes.gather(request))
             if (row != request) throw std::runtime_error("cluster ranks disagree on the search request");
         const auto identity = native_capacity::problem<STATE_LEN>(
             beam::input::loaded_permutation_graph_sha256(host_central, host_generators),
             host_initial.v, host_target.v);
-        for (const auto& row : gather_cluster_fields(identity, world_size, nccl_runtime.comm))
+        for (const auto& row : votes.gather(identity))
             if (row != identity) throw std::runtime_error("cluster graph, root or target mismatch");
     }
     if (automatic_width && !regular_root)
@@ -3914,7 +3986,7 @@ int run_production_runner(int argc, char** argv) {
         [&](const auto& fields) {
             using Packet = std::decay_t<decltype(fields)>;
             if (world_size == 1U) return std::vector<Packet>{fields};
-            return gather_cluster_fields(fields, world_size, nccl_runtime.comm);
+            return votes.gather(fields);
         });
     const auto host_admission = [&](const StaticMemoryPlan& p) {
         const auto check = cohort.check(p.frontier_states, MOVE_COUNT, host_snapshot);
@@ -3926,8 +3998,8 @@ int run_production_runner(int argc, char** argv) {
         // Only live ranks with an agreed execution plan may vote here.
         const auto check = cohort.check(p.frontier_states, MOVE_COUNT, host_inputs.snapshot());
         if (!measurement && world_size > 1U) {
-            const auto rows = gather_cluster_fields(native_capacity::fields(check.fits,
-                check.required, check.headroom, check.available), world_size, nccl_runtime.comm);
+            const auto rows = votes.gather(native_capacity::fields(check.fits,
+                check.required, check.headroom, check.available));
             for (const auto& row : rows) {
                 if (!row[0]) {
                     auto peer = check;
@@ -3951,7 +4023,7 @@ int run_production_runner(int argc, char** argv) {
     // path inspect the loaded kernels once, before the free-memory snapshot.
     // Do not launch a timing trial for every candidate K. Explicit rank
     // profiles and the adapter's measured partition always take precedence.
-    const bool cold_projection = selecting && !use_libtorch_stream1_executor &&
+    const bool cold_projection = (automatic_width || automatic_batch) && !use_libtorch_stream1_executor &&
         stream1_model.backend == STREAM1_BACKEND_MLP &&
         !env_present("BEAM_STREAM1_FOLDED_PROFILE") &&
         !env_present("BEAM_STREAM1_PACK_FOLDED_ROWS") &&
@@ -3986,10 +4058,9 @@ int run_production_runner(int argc, char** argv) {
     std::size_t planning_free = free_before;
     auto mark_candidates = rank_mark_candidates;
     if (cluster_search) {
-        for (const auto& row : gather_cluster_fields<5>(
-                 {free_before, rank_mark_candidates, rank_sort.blocks_per_wave,
-                  rank_sort.concurrent_blocks, cohort_thread_rows},
-                 world_size, nccl_runtime.comm)) {
+        for (const auto& row : votes.gather(native_capacity::fields(
+                 free_before, rank_mark_candidates, rank_sort.blocks_per_wave,
+                 rank_sort.concurrent_blocks, cohort_thread_rows))) {
             planning_free = std::min(planning_free, static_cast<std::size_t>(row[0]));
             mark_candidates = std::max(mark_candidates, row[1]);
             sort_residency.blocks_per_wave = std::min(sort_residency.blocks_per_wave, row[2]);
@@ -4000,48 +4071,16 @@ int run_production_runner(int argc, char** argv) {
     // This is the common entry to arithmetic planning, not a collective
     // inside run_plan. A failed startup allocation may leave only a subset
     // of workers in run_plan. Every proposal is made by the full cohort.
+    native_capacity::PlanGather gather_plans;
+    if (cluster_search) gather_plans = [&](const native_capacity::PlanVote& local) {
+        return votes.gather(local);
+    };
     const auto cohort_build = [&](std::uint64_t k, std::uint32_t rows = 0,
-                                  std::uint64_t charge = 0) -> RuntimeConfigBuild {
-        const auto make = [&](bool shared, std::uint32_t shards) {
-            return build_runtime_config_from_budget(k, world_size, rank, stream1_model,
-                planning_free, mark_candidates, compact_storage, sort_residency,
-                rows, charge, shared, shards, direct_history);
-        };
-        if (!cluster_search || manual_layout || env_present("BEAM_STREAM5_SHARED_SLOT"))
-            return make(false, 0);
-        bool shared = false;
-        std::uint32_t shards = 0;
-        for (;;) {
-            native_capacity::PlanVote local{};
-            std::optional<RuntimeConfigBuild> candidate;
-            std::exception_ptr failure;
-            try {
-                candidate = make(shared, shards);
-                const auto& c = candidate->config;
-                local = native_capacity::fields(native_capacity::PlanState::admitted,
-                    c.stream5_shared_slot, c.shard_count, candidate->stream3_ring_slots,
-                    c.ring_count, c.stream4_batch_candidates, c.stream4_active_sort_slots);
-            } catch (const std::runtime_error& e) {
-                if (std::string(e.what()).rfind("no runtime config fits GPU/final-layout budget:",0) != 0)
-                    failure = std::current_exception();
-            } catch (...) {
-                failure = std::current_exception();
-            }
-            if (!candidate) local[0] = static_cast<std::uint64_t>(failure ?
-                native_capacity::PlanState::failure : native_capacity::PlanState::capacity);
-            const auto decision = native_capacity::agree_layout(
-                gather_cluster_fields(local, world_size, nccl_runtime.comm), !shared);
-            if (decision.action == native_capacity::LayoutAction::accept)
-                return std::move(*candidate);
-            if (decision.action == native_capacity::LayoutAction::fail) {
-                if (failure) std::rethrow_exception(failure);
-                throw std::runtime_error("peer failed native layout planning");
-            }
-            if (decision.action == native_capacity::LayoutAction::reject)
-                throw std::runtime_error("no runtime config fits GPU/final-layout budget: no common rank layout");
-            shared = true;
-            shards = decision.shards;
-        }
+                                  std::uint64_t charge = 0,
+                                  const RuntimeConfigBuild* failed = nullptr) {
+        return build_runtime_config_from_budget(k, world_size, rank, stream1_model,
+            planning_free, mark_candidates, compact_storage, sort_residency,
+            rows, charge, false, 0, direct_history, gather_plans, failed, packed_ordinal);
     };
     // Allocation and graph capture use the production implementation. A
     // startup measurement returns before any search, history or output.
@@ -4080,22 +4119,12 @@ int run_production_runner(int argc, char** argv) {
     std::cout << "reuse_retired_survivors=" << static_cast<unsigned>(plan.config.reuse_retired_survivors) << "\n"
               << "survivor_overlap_bytes=" << plan.survivor_overlap_bytes << "\n"
               << "single_frontier=" << static_cast<unsigned>(plan.config.single_frontier) << "\n"
+              << "single_frontier_binding=1\n"
+              << "ordinal_packet_capacity=" << plan.ordinal_packet_capacity << "\n"
               << "final_birth_placement=" << static_cast<unsigned>(collective.final_placement_control != nullptr) << "\n";
     if (cluster_search && !startup_overhead) {
-        const auto protocol = native_capacity::fields(
-            cli_puzzle_id, cli_depth_limit, beam, plan.derived.global_beam_width_effective,
-            config.shard_count, config.stream4_batch_alignment, config.b_micro, config.ring_count,
-            config.stream3_batch_candidates, config.stream4_batch_candidates,
-            config.stream4_active_sort_slots, config.global_threshold_update_period_shards,
-            plan.stream5_slot_count, plan.stream5_send_slot_capacity, plan.stream5_recv_slot_capacity,
-            config.stream3_owner_tiled, config.stream5_shared_slot, config.stream5_compact_wire,
-            config.reuse_retired_survivors,
-            plan.final_materialize_chunk_capacity, plan.final_materialize_exchange_capacity,
-            static_cast<std::uint64_t>(solve_bucket_mode), static_cast<std::uint64_t>(repair_resident_mode),
-            solve_bucket_extra_depths, solve_bucket_stop_depth, solve_bucket_max_solutions,
-            plan.final_history_entry_bytes, plan.frontier_states, MOVE_COUNT, direct_history,
-            config.inference_parallelism, stream1_transformer_micro, solve_bucket_known_length);
-        for (const auto& row : gather_cluster_fields(protocol, world_size, nccl_runtime.comm))
+        const auto protocol = execution_protocol(beam, config, plan, stream1_transformer_micro);
+        for (const auto& row : votes.gather(protocol))
             if (row != protocol) throw std::runtime_error("cluster ranks disagree on search or exchange geometry");
         std::cout << "cluster_plan_admitted=1 planning_free_bytes=" << planning_free
                   << " global_beam=" << plan.derived.global_beam_width_effective << '\n';
@@ -4335,10 +4364,7 @@ int run_production_runner(int argc, char** argv) {
     DispatcherEvents events;
     CudaGraphJobTemplates graphs;
     beam::native::ScopeExit dispatch_owner([&] {
-        if(!startup_overhead && std::uncaught_exceptions() && nccl_runtime.comm) {
-            ncclCommAbort(nccl_runtime.comm);
-            nccl_runtime.comm = nullptr;
-        }
+        if (!startup_overhead && std::uncaught_exceptions()) nccl_runtime.abort();
         cudaDeviceSynchronize();
         destroy_cuda_graph_job_templates(graphs);
         destroy_dispatcher_events(events);
@@ -4587,7 +4613,11 @@ int run_production_runner(int argc, char** argv) {
             copy_slots.gpu_layout = HistoryBackpointerLayout::select(plan.frontier_states, world_size, MOVE_COUNT);
         copy_slots.initialize_copy_slots(static_cast<std::uint32_t>(plan.frontier_states),
             history_slot_count, env_u32("BEAM_PROFILE_HISTORY_COPY", 0) != 0);
-        if (world_size > 1U) {
+        if (config.direct_ordinal) {
+            // This path has no request sort. Load the kernels in the same
+            // context before pricing startup, without entering NCCL.
+            prepare_ordinal_kernels();
+        } else if (world_size > 1U) {
             // Finalization is outside the captured graphs. Touch its short
             // and largest permitted transactions in the disposable arena.
             // Neither branch reads a frontier or enters a collective.
@@ -5562,6 +5592,12 @@ int run_production_runner(int argc, char** argv) {
                       << " counts_tx=" << state.candidate_count_bytes
                       << " final_payload_tx=" << final_state.final_peer_payload_bytes
                       << " final_counts_tx=" << final_state.final_peer_count_bytes << '\n';
+            if (final_state.ordinal_tail_rounds || final_state.ordinal_credit_rounds)
+                std::cout << "ordinal_reuse depth=" << depth << " rank=" << rank
+                          << " prepass=" << static_cast<unsigned>(final_state.ordinal_prepass)
+                          << " credits=" << final_state.ordinal_credit_rounds
+                          << " tail=" << final_state.ordinal_tail_rounds
+                          << " staged=" << final_state.ordinal_staged << '\n';
         }
         if(runtime_depth_timing) std::cout << "runtime_depth_done=" << depth
             << " depth_sec=" << depth_sec << std::endl;
@@ -5821,12 +5857,77 @@ int run_production_runner(int argc, char** argv) {
     return 0;
     };
 
+    using Startup = native_capacity::Startup<RuntimeConfigBuild>;
+    std::uint64_t setup_attempts = 0;
+    // Upload is local and disposable. Only after every rank left run_plan
+    // may a failed device allocation trigger a joint retry with the same K.
+    const auto admit = [&](std::uint64_t k, std::uint32_t rows, std::uint64_t charge, bool physical) {
+        Startup current{cohort_build(k, rows, charge)};
+        for (;;) {
+            const auto& build = current.build;
+            bool host_refused = false, device_refused = false;
+            std::exception_ptr failure, history, device;
+            const bool upload = physical && (!automatic_width || native_capacity::parallel(build));
+            if (upload) ++setup_attempts;
+            try {
+                (void)host_admission(build.plan);
+                if (upload) {
+                    std::ostringstream startup_log;
+                    auto* previous = std::cout.rdbuf(startup_log.rdbuf());
+                    beam::native::ScopeExit restore([&] { std::cout.rdbuf(previous); });
+                    run_plan(k, build, &current.local_setup);
+                }
+            } catch (const host_memory::HistoryCapacityError&) {
+                host_refused = true;
+                history = std::current_exception();
+            } catch (const DeviceCapacityError&) {
+                device_refused = true;
+                device = std::current_exception();
+                const auto pending = cudaGetLastError();
+                if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation)
+                    failure = std::make_exception_ptr(std::runtime_error(cudaGetErrorString(pending)));
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            current.peak = current.local_setup;
+            current.required = build.estimated_required_device_bytes;
+            if (cluster_search) {
+                const auto verdict = native_capacity::fields(host_refused, device_refused,
+                    static_cast<bool>(failure), current.peak, current.required);
+                for (const auto& row : votes.gather(verdict)) {
+                    host_refused |= row[0] != 0;
+                    device_refused |= row[1] != 0;
+                    if (row[2] && !failure)
+                        failure = std::make_exception_ptr(std::runtime_error("peer failed native admission"));
+                    current.peak = std::max(current.peak, row[3]);
+                    current.required = std::max(current.required, row[4]);
+                }
+            }
+            if (failure) std::rethrow_exception(failure);
+            if (host_refused) {
+                if (history) std::rethrow_exception(history);
+                throw host_memory::HistoryCapacityError("peer refused native history capacity");
+            }
+            if (!device_refused) return current;
+            if (!upload || manual_layout || env_present("BEAM_SINGLE_FRONTIER") || build.config.single_frontier) {
+                if (!device) throw RejectedSetup("peer CUDA setup allocation");
+                try {
+                    std::rethrow_exception(device);
+                } catch (const DeviceCapacityError& error) {
+                    throw RejectedSetup(error.what());
+                }
+            }
+            current = Startup{cohort_build(k, rows, charge, &build)};
+            current.recovered = true;
+        }
+    };
+
     if(env_bool("BEAM_CALIBRATION_PLAN_SESSION",false)) {
         // One context/NCCL owner and one model manifest for all capacity queries.
         // Only a requested setup observation allocates graphs. No depth is run.
         const std::vector<std::string> allowed={"BEAM_B_MICRO","BEAM_STREAM3_RING_SLOTS","BEAM_RING_COUNT",
             "BEAM_SHARD_COUNT","BEAM_STREAM4_BATCH_CANDIDATES","BEAM_STREAM4_ACTIVE_SORT_SLOTS",
-            "BEAM_GPU_HEADROOM_BYTES","BEAM_STREAM5_SHARED_SLOT"};
+            "BEAM_GPU_HEADROOM_BYTES","BEAM_STREAM5_SHARED_SLOT","BEAM_SINGLE_FRONTIER"};
         std::map<std::string,std::string> original;
         for(const auto& key:allowed) if(const char* value=std::getenv(key.c_str())) original[key]=value;
         std::optional<StaticDeviceMemory> component_memory;
@@ -5834,7 +5935,8 @@ int run_production_runner(int argc, char** argv) {
         std::cout<<nlohmann::json({{"ready",true},{"rank",rank},{"free_bytes_snapshot",free_before},
             {"component_protocol","persistent-exact-capacity-v1"},
             {"component_sample_protocol","observed-range-v1"},
-            {"ring_depth_tuning",1},{"shared_slot_binding",1},{"startup_protocol","cuda-setup-v1"}}).dump()<<std::endl;
+            {"ring_depth_tuning",1},{"shared_slot_binding",1},{"single_frontier_binding",1},
+            {"startup_protocol","cuda-setup-v1"}}).dump()<<std::endl;
         std::string line;
         while(std::getline(std::cin,line)) {
             const auto request=nlohmann::json::parse(line);
@@ -5863,15 +5965,29 @@ int run_production_runner(int argc, char** argv) {
                     throw std::runtime_error("plan session cannot change semantic/capacity policy");
                 const auto value=item.value().get<std::string>();
                 parse_u64(value.c_str(),item.key().c_str());
-                if(item.key()=="BEAM_STREAM5_SHARED_SLOT" &&
+                if((item.key()=="BEAM_STREAM5_SHARED_SLOT" || item.key()=="BEAM_SINGLE_FRONTIER") &&
                    ((value!="0" && value!="1") ||
                     (original.count(item.key()) && original.at(item.key())!=value)))
-                    throw std::runtime_error("plan session cannot change an explicit Stream5 slot");
+                    throw std::runtime_error("plan session cannot change an explicit layout pin: "+item.key());
                 setenv(item.key().c_str(),value.c_str(),1);
             }
             const auto requested=request.at("beam").get<std::uint64_t>();
+            const bool measure = request.value("measure_startup", false);
+            if (cluster_search) {
+                // A per-request pin can change the number of votes. Agree
+                // before branching even if one rank has no candidate.
+                const auto policy = native_capacity::fields(requested, measure,
+                    request.value("prepare_component", false),
+                    env_present("BEAM_SINGLE_FRONTIER"), env_u32("BEAM_SINGLE_FRONTIER", 0),
+                    env_present("BEAM_STREAM5_SHARED_SLOT"), env_u32("BEAM_STREAM5_SHARED_SLOT", 0));
+                for (const auto& peer : votes.gather(policy))
+                    if (policy != peer) throw std::runtime_error("cluster ranks disagree on planner request");
+            }
             try {
-                const auto build=cohort_build(requested);
+                if (measure && (component_memory || request.value("prepare_component", false)))
+                    throw std::runtime_error("cannot measure startup with a live component arena");
+                const auto chosen = measure ? admit(requested, 0, 0, true) : Startup{cohort_build(requested)};
+                const auto& build=chosen.build;
                 const auto& c=build.config;const auto& p=build.plan;
                 if(request.value("prepare_component",false)) {
                     if(component_memory) throw std::runtime_error("component session allocation is already owned");
@@ -5894,7 +6010,8 @@ int run_production_runner(int argc, char** argv) {
                     {"STREAM3_OWNER_TILED",static_cast<unsigned>(c.stream3_owner_tiled)},
                     {"STREAM5_SHARED_SLOT",static_cast<unsigned>(c.stream5_shared_slot)},
                     {"STREAM5_COMPACT_WIRE",static_cast<unsigned>(c.stream5_compact_wire)},
-                    {"single_frontier", static_cast<unsigned>(c.single_frontier)},
+                    {"single_frontier", static_cast<unsigned>(p.config.single_frontier)},
+                    {"single_frontier_binding",1},
                     {"reuse_retired_survivors", static_cast<unsigned>(c.reuse_retired_survivors)},
                     {"survivor_overlap_bytes", p.survivor_overlap_bytes},
                     {"final_birth_placement", static_cast<unsigned>(collective.final_placement_control != nullptr)},
@@ -5925,27 +6042,13 @@ int run_production_runner(int argc, char** argv) {
                     {"GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS",c.global_threshold_update_period_shards},
                     {"gpu_headroom_bytes",build.gpu_headroom_bytes},
                     {"gpu_budget_bytes",build.gpu_budget_bytes}}}};
-                if (request.value("measure_startup", false)) {
-                    if (component_memory)
-                        throw std::runtime_error("cannot measure startup with a live component arena");
-                    std::uint64_t overhead = 0;
-                    {
-                        std::ostringstream startup_log;
-                        auto* previous = std::cout.rdbuf(startup_log.rdbuf());
-                        beam::native::ScopeExit restore([&] { std::cout.rdbuf(previous); });
-                        run_plan(requested, build, &overhead);
-                    }
-                    receipt["plan"]["startup_overhead_bytes"] = overhead;
-                }
+                if (measure) receipt["plan"]["startup_overhead_bytes"] = chosen.local_setup;
+                if (chosen.recovered) receipt["single_frontier_recovery"] = true;
                 std::cout<<receipt.dump()<<std::endl;
             } catch(const host_memory::HistoryCapacityError& error) {
                 std::cout<<nlohmann::json({{"admitted",false},{"capacity_rejected",true},
                     {"reason",error.what()}}).dump()<<std::endl;
-            } catch(const DeviceCapacityError& error) {
-                if (!request.value("measure_startup", false)) throw;
-                const auto pending = cudaGetLastError();
-                if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation)
-                    BEAM_CUDA_CHECK(pending);
+            } catch(const RejectedSetup& error) {
                 std::cout<<nlohmann::json({{"admitted",false},{"capacity_rejected",true},
                     {"reason",std::string("CUDA setup allocation: ")+error.what()}}).dump()<<std::endl;
             } catch(const std::runtime_error& error) {
@@ -5988,66 +6091,42 @@ int run_production_runner(int argc, char** argv) {
                 cli_depth_limit ? cli_depth_limit - 1U : 0U, cap, STATE_STORAGE_LEN);
             initial_batch = static_cast<std::uint32_t>(native_capacity::local_quota(parents, world_size));
         }
-        const auto make = [&](std::uint64_t k, std::uint32_t b, std::uint64_t charge) {
-            const auto rows = stream1_inference_rows(b, stream1_model);
-            if (rows > UINT32_MAX) throw std::overflow_error("inference row count overflow");
-            return cohort_build(k, static_cast<std::uint32_t>(rows), charge);
-        };
+        std::optional<Startup> confirmed;
         const auto probe = [&](std::uint64_t k, std::uint32_t batch, std::uint64_t charge, bool physical) {
-            std::uint64_t observed = 0;
-            bool admitted = false;
-            std::exception_ptr failure;
+            if (physical && confirmed && confirmed->reprice(k, batch, charge, planning_free))
+                return native_capacity::Admission{true, confirmed->peak};
+            const auto rows = stream1_inference_rows(batch, stream1_model);
+            if (rows > UINT32_MAX) throw std::overflow_error("inference row count overflow");
             try {
-                const auto build = make(k, batch, charge);
-                (void)host_admission(build.plan);
-                admitted = !automatic_width || native_capacity::parallel(build);
-                if (admitted && physical) {
-                    std::ostringstream startup_log;
-                    auto* previous = std::cout.rdbuf(startup_log.rdbuf());
-                    beam::native::ScopeExit restore([&] { std::cout.rdbuf(previous); });
-                    run_plan(k, build, &observed);
-                }
+                auto result = admit(k, static_cast<std::uint32_t>(rows), charge, physical);
+                if (automatic_width && !native_capacity::parallel(result.build))
+                    return native_capacity::Admission{false, 0};
+                const auto peak = result.peak;
+                if (physical) confirmed = std::move(result);
+                return native_capacity::Admission{true, peak};
             } catch (const host_memory::HistoryCapacityError& error) {
-                admitted = false;
                 std::cout << "history_capacity_rejection=" << error.what() << '\n';
-            } catch (const DeviceCapacityError&) {
-                admitted = false;
-                const auto pending = cudaGetLastError();
-                if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation)
-                    failure = std::make_exception_ptr(std::runtime_error(cudaGetErrorString(pending)));
+            } catch (const RejectedSetup&) {
+                // Only a completed vote can reject this K for a setup OOM.
             } catch (const std::runtime_error& error) {
-                admitted = false;
-                if (std::string(error.what()).rfind("no runtime config fits GPU/final-layout budget:", 0) != 0)
-                    failure = std::current_exception();
-            } catch (...) {
-                failure = std::current_exception();
+                if (!native_capacity::capacity_error(error)) throw;
             }
-            // No rank exits on a local refusal before its peers receive
-            // the same result. Fatal errors never become capacity evidence.
-            if (cluster_search) {
-                const auto verdict = native_capacity::fields(admitted, observed, static_cast<bool>(failure));
-                for (const auto& row : gather_cluster_fields(verdict, world_size, nccl_runtime.comm)) {
-                    admitted = admitted && row[0];
-                    observed = std::max(observed, row[1]);
-                    if (row[2] && !failure)
-                        failure = std::make_exception_ptr(std::runtime_error("peer failed native admission"));
-                }
-            }
-            if (failure) std::rethrow_exception(failure);
-            return native_capacity::Admission{admitted, observed};
+            return native_capacity::Admission{false, 0};
         };
         const auto selected = native_capacity::choose(upper, world_size, initial_batch,
             automatic_width, automatic_batch, upper < physical_ceiling, requested_charge, probe);
-        const auto build = make(selected.width, selected.batch, selected.headroom);
+        if (!confirmed || !confirmed->reprice(selected.width, selected.batch, selected.headroom, planning_free))
+            throw std::logic_error("native selection lost the confirmed executable");
         const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         std::cout << "native_control_width=" << selected.width << "\n"
                   << "native_control_batch=" << selected.batch << "\n"
                   << "native_control_width_upper=" << upper << "\n"
                   << "native_control_headroom_bytes=" << selected.headroom << "\n"
                   << "native_control_probes=" << selected.tests << "\n"
-                  << "native_control_setup_requests=" << selected.starts << "\n"
+                  << "native_control_setup_requests=" << setup_attempts << "\n"
+                  << "single_frontier_recovery=" << static_cast<unsigned>(confirmed->recovered) << "\n"
                   << "native_control_seconds=" << elapsed << "\n";
-        return run_plan(selected.width, build, nullptr);
+        return run_plan(selected.width, confirmed->build, nullptr);
     }
     const RuntimeConfigBuild config_build = cohort_build(beam);
     return run_plan(beam, config_build, nullptr);

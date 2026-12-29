@@ -153,12 +153,14 @@ def test_only_selected_max_lends_its_tie_partition_to_recovery(tmp_path, monkeyp
     class Session:
         def __init__(self, runner, env, world, path, deadline):
             self.fixed = env.get("BEAM_SHARD_COUNT")
+            assert env.get("BEAM_SINGLE_FRONTIER") == ("1" if automatic else None)
         def admit(self, beam, request):
             assert self.fixed == request.get("BEAM_SHARD_COUNT")
             attempts.append(self.fixed)
             if len(attempts)==1:
                 raise CapacityRejected("no room")
-            return [dict(SHARD_COUNT=int(self.fixed or 2), preferred_ring_count=2,
+            return [dict(SHARD_COUNT=int(self.fixed or 2), single_frontier=int(automatic),
+                         preferred_ring_count=2,
                          resident_staging_slots=1, preferred_sort_slots=1, RING_COUNT=2,
                          STREAM3_RING_SLOTS=1, STREAM4_ACTIVE_SORT_SLOTS=1, STREAM1_CONCURRENCY=1)]*2
         def close(self): pass
@@ -166,12 +168,14 @@ def test_only_selected_max_lends_its_tie_partition_to_recovery(tmp_path, monkeyp
     monkeypatch.setattr(models, "verify_prepared_model", lambda *args: None)
     env = {}
     capacity = dict(effective_beam=1048576 if automatic else 2097152,
-                    plans=[dict(SHARD_COUNT=4)]*2)
+                    plans=[dict(SHARD_COUNT=4, single_frontier=1)]*2)
     inference_admission.admit_inference(None,SimpleNamespace(backend='ensemble'),None,
         NativeOptions(),(0,1),1048576,tmp_path,env,None,fixture(),
         preserve_parallel=automatic,capacity=capacity)
     assert attempts == (["4", "4"] if automatic else [None, None])
     assert env["BEAM_SHARD_COUNT"] == ("4" if automatic else "2")
+    assert env["BEAM_SINGLE_FRONTIER"] == str(int(automatic))
+    assert "BEAM_FINAL_BIRTH_PLACEMENT" not in env
 
 
 @pytest.mark.parametrize("pin, expected", [(None, "1"), (False, "0"), (True, "1")])
@@ -201,3 +205,43 @@ def test_preserve_slot_to_deployment(monkeypatch, tmp_path, pin, expected):
     assert result["parent_batch"] == 8192 and env["BEAM_SHARD_COUNT"] == "5"
     assert env[key] == expected and session_slots == [int(expected)]
     assert result["inference_admission"]["automatic_slot"] is (pin is None)
+    assert "BEAM_SINGLE_FRONTIER" not in env  # legacy planner without arena field
+
+
+@pytest.mark.parametrize("pin", [None, False, True])
+def test_one_rank_readmission_reopens_only_automatic_arena(monkeypatch, tmp_path, pin):
+    from types import SimpleNamespace
+    from multigpubeamsearch import plan_session, models, inference_admission
+    from multigpubeamsearch.options import NativeOptions, owner_environment
+
+    key = "BEAM_SINGLE_FRONTIER"
+    options = NativeOptions(single_frontier=pin)
+    env = owner_environment(options, 1)
+    expected = None if pin is None else str(int(pin))
+
+    class Session:
+        def __init__(self, runner, environment, world, path, deadline):
+            assert environment.get(key) == expected and world == 1
+        def admit(self, beam, request):
+            first = request["BEAM_B_MICRO"] == "8192"
+            assert request.get("BEAM_SHARD_COUNT") == (None if first else "5")
+            return [dict(SHARD_COUNT=5, single_frontier=int(first if pin is None else pin),
+                         preferred_ring_count=2, resident_staging_slots=1, preferred_sort_slots=1,
+                         RING_COUNT=2, STREAM3_RING_SLOTS=1, STREAM4_ACTIVE_SORT_SLOTS=1,
+                         STREAM1_CONCURRENCY=1)]
+        def close(self):
+            pass
+
+    monkeypatch.setattr(plan_session, "NativePlanSession", Session)
+    monkeypatch.setattr(models, "verify_prepared_model", lambda *args: None)
+    data = fixture()
+    data["signature"]["world_size"] = 1
+    data["records"] = [r for r in data["records"] if r["device"] == 0]
+    challenger = dict(data, parent_batch=2048)
+    for name, trial in (("initial", None), ("challenger", challenger)):
+        run = tmp_path / name
+        run.mkdir()
+        inference_admission.admit_inference(None, SimpleNamespace(backend="ensemble"), None,
+            options, (0,), 16384, run, env, None, data, challenger=trial)
+        assert env[key] == (str(int(trial is None)) if pin is None else expected)
+        assert data["inference_admission"]["automatic_single_frontier"] is (pin is None)

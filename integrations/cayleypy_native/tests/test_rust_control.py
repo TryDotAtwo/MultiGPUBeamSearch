@@ -43,11 +43,12 @@ def test_thin_adapter_passes_validated_model_and_options_to_one_rust_call(monkey
         def __init__(self,request):calls.append(json.loads(request))
         def run(self):return json.dumps(dict(phase='inference_verified',parent_batch=8))
     monkeypatch.setattr(rust_control,'extension',lambda:SimpleNamespace(InferenceCalibration=Calibration))
-    options=NativeOptions(cache_dir=tmp_path/'cache',calibration_max_batch=32)
+    options=NativeOptions(cache_dir=tmp_path/'cache',calibration_max_batch=32,single_frontier=False)
     outcome=rust_control.tune_inference(contract,model,runtime,options,(0,),64,tmp_path,{})
     assert outcome['parent_batch']==8 and len(calls)==1 and len(verified)==2
     request=calls[0]
     assert request['options']['calibration_max_batch']==32
+    assert request['environment']['BEAM_SINGLE_FRONTIER']=='0'
     assert request['graph']==dict(center=[0,1],generators=[[1,0]])
     assert len(request['artifacts'])==2 and request['helper']['sha256']==runtime.build_metadata['calibration_binary_sha256']
     assert request['probe_manifest']==dict(weights_dir=str(weights))
@@ -70,7 +71,8 @@ def test_downstream_adapter_only_transfers_model_hardware_and_job_descriptor(mon
         def __init__(self,request):calls.append(json.loads(request))
         def run(self):return json.dumps(dict(phase='component_calibrated',pipeline_verified=False))
     monkeypatch.setattr(rust_control,'extension',lambda:SimpleNamespace(DownstreamCalibration=Job))
-    inference=dict(parent_batch=16,signature={'bound':'input'})
+    inference=dict(parent_batch=16,signature={'bound':'input'},
+                   inference_admission={'plans':[dict(single_frontier=1)]*2})
     result=rust_control.tune_downstream(contract,model,runtime,NativeOptions(cache_dir=tmp_path/'cache'),
         (0,1),65,tmp_path,{'BEAM_TEST_CSV':'/input/test.csv'},runner,inference)
     assert result['pipeline_verified'] is False and len(calls)==1 and len(verified)==2
@@ -79,4 +81,6 @@ def test_downstream_adapter_only_transfers_model_hardware_and_job_descriptor(mon
     assert request['hardware']==dict(sm_count=28,l2_bytes=3<<20)
     assert request['inference']==inference and request['grow'] is True
     assert request['environment']['BEAM_TEST_CSV']=='/input/test.csv'
+    assert request['environment']['BEAM_SINGLE_FRONTIER']=='1'
+    assert 'BEAM_FINAL_BIRTH_PLACEMENT' not in request['environment']
     assert not (tmp_path/'pipeline-calibration').exists()

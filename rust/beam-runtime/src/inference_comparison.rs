@@ -57,11 +57,13 @@ pub struct ReplayForecast {
 
 pub(crate) enum PairTiming {
     Incompatible,
+    MissingEagerTiming,
     Measured,
     Forecast(ReplayForecast),
 }
 
 pub(crate) const REPLAY_KIND: &str = "native_cuda_graph_rank_replay_forecast";
+pub(crate) const EAGER_KIND: &str = "libtorch_eager_rank_dispatch_forecast";
 
 /// Called after rank receipt validation. The benchmark gives every worker
 /// P parents. In the search, rank r executes ceil(quota[r] / B) replays.
@@ -106,10 +108,18 @@ fn replay_interval(records: &[Value], width: u64, world: u32, batch: u64) -> Res
             *critical = (*critical).max(scaled);
         }
     }
+    interval(times, probe_replays, rank_replays_by_rank).ok_or_else(invalid)
+}
+
+fn interval(
+    mut times: Vec<f64>,
+    probe_replays: u64,
+    rank_replays_by_rank: Vec<u64>,
+) -> Option<ReplayInterval> {
     times.sort_by(f64::total_cmp);
     let len = times.len();
     if len == 0 || times[0] <= 0. {
-        return Err(invalid());
+        return None;
     }
     let mid = len / 2;
     let median_seconds = if len % 2 == 0 {
@@ -117,9 +127,9 @@ fn replay_interval(records: &[Value], width: u64, world: u32, batch: u64) -> Res
     } else {
         times[mid]
     };
-    Ok(ReplayInterval {
+    Some(ReplayInterval {
         probe_replays,
-        rank_replays: width.div_ceil(u64::from(world)).div_ceil(batch),
+        rank_replays: *rank_replays_by_rank.iter().max()?,
         rank_replays_by_rank,
         low_seconds: times[0],
         median_seconds,
@@ -147,38 +157,171 @@ pub(crate) fn selected_replay(data: &Value, width: u64) -> Result<Option<ReplayI
     replay_interval(records, width, world, batch).map(Some)
 }
 
-/// The native CUDA graph is captured for the full batch. Updating the
-/// valid row count on a tail still replays that graph. Eager execution
-/// can instead narrow the forward itself and has no such extrapolation.
-pub(crate) fn pair_timing(
-    config: &TuneConfig,
+/// One eager probe processes P rows. If it ends on a short dispatch,
+/// its group time does not identify the cost of a full dispatch.
+#[derive(Clone, Copy)]
+enum EagerPlan {
+    Groups(u64),
+    Split { full: u64, tail: u64 },
+}
+
+fn eager_plan(quota: u64, parents: u64, batch: u64) -> EagerPlan {
+    if quota == 0 || quota == parents || (parents % batch == 0 && quota % parents == 0) {
+        EagerPlan::Groups(quota / parents)
+    } else {
+        EagerPlan::Split { full: quota / batch, tail: quota % batch }
+    }
+}
+
+/// The common manifest needs the union of shapes for the two possible
+/// quota sizes. The projection below still uses the *ordered* rank quotas.
+pub(crate) fn eager_dispatch_counts(
     pair: [u64; 2],
     width: u64,
+    world: u32,
+    parents: u64,
+) -> Counts {
+    let world = u64::from(world);
+    let mut counts = Counts::new();
+    for batch in pair {
+        let mut needed = BTreeSet::new();
+        for quota in [width / world, width.div_ceil(world)] {
+            if let EagerPlan::Split { full, tail } = eager_plan(quota, parents, batch) {
+                if full > 0 && parents % batch != 0 {
+                    needed.insert(batch);
+                }
+                if tail > 0 {
+                    needed.insert(tail);
+                }
+            }
+        }
+        if !needed.is_empty() {
+            counts.insert(batch.to_string(), needed);
+        }
+    }
+    counts
+}
+
+fn eager_interval(
+    records: &[Value],
+    width: u64,
+    world: u32,
+    parents: u64,
+    batch: u64,
+    captured: &BTreeSet<u64>,
+) -> Option<ReplayInterval> {
+    let mut rows: Vec<_> = records
+        .iter()
+        .filter(|row| row["batch"].as_u64() == Some(batch))
+        .collect();
+    if rows.len() != world as usize {
+        return None;
+    }
+    rows.sort_unstable_by_key(|row| row["device"].as_u64());
+    let mut times = Vec::<f64>::new();
+    let mut launches = Vec::with_capacity(rows.len());
+    let ranked = rows.into_iter().zip(rank_frontier_quotas(width, world));
+    for (rank, (row, quota)) in ranked.enumerate() {
+        // Admission can receive a serialized pair. Bind both cohorts,
+        // including the unselected control, to the same rank and workload.
+        crate::inference::validate_receipt(row, rank as u32, batch, parents).ok()?;
+        let raw = row["seconds"].as_array()?;
+        let mut dispatch = BTreeMap::new();
+        if let Some(extra) = row.get("eager_dispatch_seconds") {
+            for (key, values) in extra.as_object()? {
+                let count = key.parse::<u64>().ok()?;
+                let samples = values.as_array()?;
+                if count.to_string() != key.as_str()
+                    || !captured.contains(&count)
+                    || samples.len() != raw.len()
+                    || samples.iter().any(|t| !t.as_f64().is_some_and(|s| s.is_finite() && s > 0.))
+                {
+                    return None;
+                }
+                dispatch.insert(count, samples);
+            }
+        }
+        launches.push(quota.div_ceil(batch));
+        if rank == 0 {
+            times.resize(raw.len(), 0.);
+        }
+        times.truncate(raw.len());
+        let plan = eager_plan(quota, parents, batch);
+        for (i, critical) in times.iter_mut().enumerate() {
+            let measured = raw[i].as_f64()?;
+            let timed = |n: u64| dispatch.get(&n)?.get(i)?.as_f64();
+            let seconds = match plan {
+                EagerPlan::Groups(groups) => measured * groups as f64,
+                EagerPlan::Split { full, tail } => {
+                    let unit = if full == 0 {
+                        0.
+                    } else if parents % batch == 0 {
+                        measured / (parents / batch) as f64
+                    } else {
+                        timed(batch)?
+                    };
+                    unit * full as f64 + if tail == 0 { 0. } else { timed(tail)? }
+                }
+            };
+            if !seconds.is_finite() || (quota > 0 && seconds <= 0.) {
+                return None;
+            }
+            *critical = (*critical).max(seconds);
+        }
+    }
+    interval(times, parents.div_ceil(batch), launches)
+}
+
+/// A missing executor tag is the ensemble protocol. Older eager helpers
+/// can still support the exact measured workload and whole measured groups.
+pub(crate) fn pair_timing(
+    pair: [u64; 2],
+    width: u64,
+    world: u32,
+    parents: u64,
     records: &[Value],
 ) -> Result<PairTiming> {
-    // tune() already verified the complete, distinct rank receipts and
-    // accepted both timing cohorts. A missing tag is the ensemble protocol.
     let executor = records.first().and_then(|r| r.get("executor"));
-    if records.len() != 2 * config.world as usize
+    if records.len() != 2 * world as usize
         || records.iter().any(|row| row.get("executor") != executor)
         || executor.is_some_and(|tag| tag.as_str().unwrap_or_default().is_empty())
     {
         return Ok(PairTiming::Incompatible);
     }
-    if executor.and_then(Value::as_str) != Some("native_cuda_graph") {
-        return Ok(PairTiming::Measured);
-    }
-    let largest_rank_parents = width.div_ceil(u64::from(config.world));
+    let graph = executor.and_then(Value::as_str) == Some("native_cuda_graph");
     let mut by_batch = BTreeMap::new();
-    for batch in pair {
-        by_batch.insert(batch, replay_interval(records, width, config.world, batch)?);
+    if graph {
+        for batch in pair {
+            by_batch.insert(batch, replay_interval(records, width, world, batch)?);
+        }
+    } else {
+        if width == parents * u64::from(world) {
+            return Ok(PairTiming::Measured);
+        }
+        if executor.is_some_and(|tag| tag != "libtorch_eager") {
+            return Ok(PairTiming::Incompatible);
+        }
+        let captured = counts(pair, width, world, parents);
+        for batch in pair {
+            let Some(timing) = eager_interval(
+                records,
+                width,
+                world,
+                parents,
+                batch,
+                &captured[&batch.to_string()],
+            ) else {
+                return Ok(PairTiming::MissingEagerTiming);
+            };
+            by_batch.insert(batch, timing);
+        }
     }
     Ok(PairTiming::Forecast(ReplayForecast {
-        kind: REPLAY_KIND.into(),
+        kind: (if graph { REPLAY_KIND } else { EAGER_KIND }).into(),
         width,
-        world: config.world,
-        parents_per_rank: config.parents,
-        largest_rank_parents,
+        world,
+        parents_per_rank: parents,
+        largest_rank_parents: width.div_ceil(u64::from(world)),
         by_batch,
     }))
 }
@@ -344,6 +487,8 @@ mod tests {
         config.probe_start = Some(vec![1, 0]);
         let capture = Capture::prepare(&dir, &config).unwrap();
         assert_eq!(json!(capture.counts), json!({"3":[1,2,3],"5":[1,3,4,5]}));
+        // Rank 0 is timed directly. Only rank 1's eight rows need new shapes.
+        assert_eq!(json!(eager_dispatch_counts(capture.pair, 17, 2, 9)), json!({"3":[2],"5":[3,5]}));
         assert!(!capture.keys_agree(|| Ok(()))?);
         for rank in 0..capture.world {
             for b in capture.pair {

@@ -4,7 +4,7 @@ import time
 import uuid
 from .calibration_session import InferenceSession
 from .beam_capacity import CapacityRejected
-from .pipeline_profiles import shared_slot, validate_rank_plans
+from .pipeline_profiles import shared_slot, single_frontier, validate_rank_plans
 
 
 def _layout(plans):
@@ -23,9 +23,28 @@ def _matches_execution(left, right):
               'STREAM1_CONCURRENCY', 'SHARD_COUNT', 'SHARD_CAPACITY_CANDIDATES',
               'STREAM3_RING_SLOTS', 'RING_COUNT', 'STREAM4_BATCH_CANDIDATES',
               'STREAM4_ACTIVE_SORT_SLOTS', 'STREAM4_BATCH_ALIGNMENT', 'STREAM5_SHARED_SLOT',
-              'frontier_state_capacity', 'estimated_required_device_bytes')
+              'single_frontier', 'frontier_state_capacity', 'estimated_required_device_bytes')
     return len(left) == len(right) and all(
         all(a.get(k) == b.get(k) for k in fields) for a, b in zip(left, right))
+
+
+def recovery_schedule(plans):
+    """Reproduce the loaded schedule. B_MICRO may be a scalar head's row budget."""
+    keys = ("SHARD_COUNT", "STREAM3_RING_SLOTS", "STREAM4_ACTIVE_SORT_SLOTS",
+            "STREAM4_BATCH_CANDIDATES", "RING_COUNT")
+    return {"BEAM_" + key: str(plans[0][key]) for key in keys}
+
+
+def _arena_recovery(before, after):
+    """A physical allocation refusal may change the arena, never the search."""
+    from .maximum_beam import parallel_plan
+    fixed = ('WORLD_SIZE', 'LOCAL_RANK', 'GLOBAL_BEAM_WIDTH_EFFECTIVE', 'B_MICRO',
+             'STREAM1_CONCURRENCY', 'SHARD_COUNT', 'STREAM5_SHARED_SLOT')
+    lanes = ('STREAM4_ACTIVE_SORT_SLOTS', 'STREAM3_RING_SLOTS', 'RING_COUNT')
+    return (single_frontier(before) == '0' and single_frontier(after) == '1'
+            and parallel_plan(after, control=before) and parallel_plan(after)
+            and all(all(a.get(k) == b.get(k) for k in fixed)
+                    and all(b[k] >= a[k] for k in lanes) for a, b in zip(before, after)))
 
 
 class NativePlanSession:
@@ -38,6 +57,11 @@ class NativePlanSession:
         self._observe = False
         startup_modes = []
         slot_modes = []
+        frontier_modes = []
+        self._initial_frontier = environment.get("BEAM_SINGLE_FRONTIER")
+        self._bound_frontier = None
+        self._recovered_requests = {}
+        self._last_recovery = self._using_recovery = False
         self._initial_slot = environment.get("BEAM_STREAM5_SHARED_SLOT")
         self._bound_slot = None
         self.inference_micro=environment.get('BEAM_ENSEMBLE_INFERENCE_MICRO')
@@ -63,6 +87,13 @@ class NativePlanSession:
                     raise RuntimeError('unknown native startup protocol')
                 startup_modes.append('startup_protocol' in ready)
                 slot_modes.append(ready.get("shared_slot_binding") == 1)
+                binding = ready.get("single_frontier_binding")
+                if "single_frontier_binding" in ready and (type(binding) is not int or binding != 1):
+                    raise RuntimeError("invalid single_frontier binding protocol")
+                frontier_modes.append(binding == 1)
+            if any(frontier_modes) and not all(frontier_modes):
+                raise RuntimeError("mixed single_frontier binding protocol")
+            self._supports_frontier_binding = all(frontier_modes)
             if any(slot_modes) and not all(slot_modes):
                 raise RuntimeError("mixed Stream5 slot binding protocol")
             self._supports_slot_binding = all(slot_modes)
@@ -106,6 +137,7 @@ class NativePlanSession:
 
     def bind_exchange(self, plans):
         """Freeze the final admission for later component and deploy requests."""
+        self.bind_frontier(plans)
         value = shared_slot(plans, self._initial_slot)
         if len(plans) > 1 and self._supports_slot_binding:
             if value is None:
@@ -114,19 +146,48 @@ class NativePlanSession:
                 raise ValueError("cannot rebind a deployed Stream5 slot")
             self._bound_slot = value
 
+    def bind_frontier(self, plans):
+        """A fixed deployment and its probes must use the same frontier storage."""
+        value = single_frontier(plans, self._initial_frontier)
+        if self._supports_frontier_binding and value is None:
+            raise ValueError("missing negotiated single_frontier")
+        if self._bound_frontier is not None and self._bound_frontier != value:
+            raise ValueError("cannot rebind a deployed single_frontier")
+        self._bound_frontier = value
+
     def _query(self, beam, environment, measure):
+        # A successful physical fallback also covers the arithmetic recheck
+        # with updated setup cost. It cannot bind an unrelated K or candidate.
+        layout_key = (beam, tuple(sorted((k, v) for k, v in environment.items()
+                                         if k != 'BEAM_GPU_HEADROOM_BYTES')))
+        recovered_plans = getattr(self, "_recovered_requests", {}).get(layout_key)
+        self._using_recovery = recovered_plans is not None
+        if recovered_plans:
+            environment = dict(environment, BEAM_SINGLE_FRONTIER="1")
+            same_charge = int(environment.get("BEAM_GPU_HEADROOM_BYTES", 0)) == recovered_plans[0]["gpu_headroom_bytes"]
+            if same_charge:
+                environment.update(recovery_schedule(recovered_plans))
+                slot = shared_slot(recovered_plans)
+                if len(recovered_plans) > 1 and slot is not None:
+                    environment["BEAM_STREAM5_SHARED_SLOT"] = slot
+        expected_frontier = environment.get("BEAM_SINGLE_FRONTIER", getattr(self, "_initial_frontier", None))
         request = {'beam': beam, 'environment': environment}
         if measure:
             request['measure_startup'] = True
         for session in self.sessions:
             session.send_request(request)
         rows = [session.receive() for session in self.sessions]
-        plans, failed = [], []
+        plans, failed, recoveries = [], [], []
         charged = environment.get('BEAM_GPU_HEADROOM_BYTES', getattr(self, '_inherited_headroom', None))
         has_setup = getattr(self, '_has_setup_protocol', False)
         for rank, row in enumerate(rows):
             if not isinstance(row, dict):
                 raise RuntimeError('invalid native planning response')
+            recovered = row.get("single_frontier_recovery", False)
+            if type(recovered) is not bool or (recovered and (not measure or expected_frontier is not None
+                    or not getattr(self, "_supports_frontier_binding", False))):
+                raise ValueError("unexpected single_frontier recovery")
+            recoveries.append(recovered)
             if row.get('capacity_rejected') is True:
                 if (row.get('admitted', False) is not False or 'plan' in row or
                         not isinstance(row.get('reason'), str)):
@@ -140,6 +201,10 @@ class NativePlanSession:
             if ('LOCAL_RANK' in plan and (type(plan['LOCAL_RANK']) is not int or plan['LOCAL_RANK'] != rank)
                     or plan.get('WORLD_SIZE') != len(rows)):
                 raise ValueError('native plan has the wrong communicator rank')
+            actual_frontier = single_frontier([plan], expected_frontier)
+            if getattr(self, "_supports_frontier_binding", False) and (
+                    plan.get("single_frontier_binding") != 1 or actual_frontier is None):
+                raise ValueError("missing negotiated single_frontier")
             if has_setup or 'final_history_entry_bytes' in plan:
                 width = plan.get('final_history_entry_bytes')
                 if (type(width) is not int or width not in (4, 8, 32)
@@ -158,6 +223,9 @@ class NativePlanSession:
                 if type(amount) is not int or not 0 <= amount < 1 << 64:
                     raise ValueError('invalid observed CUDA setup overhead')
             plans.append(plan)
+        self._last_recovery = any(recoveries)
+        if self._last_recovery and (failed or not all(recoveries) or single_frontier(plans) != "1"):
+            raise ValueError("inconsistent single_frontier recovery")
         if failed:
             # One capacity refusal must not hide another worker's protocol error.
             for plan in plans:
@@ -179,6 +247,14 @@ class NativePlanSession:
                 raise ValueError("missing negotiated STREAM5_SHARED_SLOT")
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] < beam:
             raise ValueError('native planner shrank requested frontier')
+        if recovered_plans:
+            from .maximum_beam import parallel_plan
+            if same_charge and not _matches_execution(recovered_plans, plans):
+                raise ValueError("native admission changed the recovered layout")
+            if not parallel_plan(plans, control=recovered_plans) or not parallel_plan(plans):
+                raise CapacityRejected("recovered frontier lost execution parallelism")
+        if self._last_recovery or (recovered_plans and measure):
+            self._recovered_requests[layout_key] = plans
         return plans
 
     def admit(self, beam, environment):
@@ -198,6 +274,8 @@ class NativePlanSession:
         peaks = observed if previous is None else [
             max(a, b) for a, b in zip(previous['measured_by_rank'], observed, strict=True)]
         self.startup = dict(beam=beam, measured_by_rank=peaks, headroom_bytes=max(peaks))
+        if self._last_recovery or self._using_recovery:
+            self.startup["single_frontier_recovery"] = True
         if previous is not None:
             self.startup.update(final_by_rank=observed,
                                 observations=previous.get('observations', 1) + 1)
@@ -214,7 +292,13 @@ class NativePlanSession:
         while self._observed_layout != _layout(plans):
             env = self._environment(environment)
             measured = self._query(beam, env, True)
-            if _layout(measured) != _layout(plans):
+            if self._last_recovery:
+                if not _arena_recovery(plans, measured):
+                    raise ValueError("invalid single_frontier recovery layout")
+                # This cohort has already loaded the replacement. Only a
+                # higher setup charge can require a further admission.
+                plans = measured
+            elif _layout(measured) != _layout(plans):
                 raise ValueError('native setup changed layout for an identical request')
             charged = self.startup['headroom_bytes']
             self._record_startup(beam, measured)
@@ -277,6 +361,13 @@ class NativePlanSession:
             raise ValueError("planner cannot tune the bound Stream5 slot")
         if bound is not None and bound != self._initial_slot:
             environment[key] = bound
+        key = "BEAM_SINGLE_FRONTIER"
+        bound = getattr(self, "_bound_frontier", None)
+        fixed = bound if bound is not None else getattr(self, "_initial_frontier", None)
+        if key in environment and environment.pop(key) != fixed:
+            raise ValueError("planner cannot tune the bound single_frontier")
+        if fixed is not None and getattr(self, "_supports_frontier_binding", False):
+            environment[key] = fixed
         if 'BEAM_ENSEMBLE_INFERENCE_MICRO' in environment:
             if environment.pop('BEAM_ENSEMBLE_INFERENCE_MICRO')!=self.inference_micro:
                 raise ValueError('planner cannot change the frozen model inference microbatch')

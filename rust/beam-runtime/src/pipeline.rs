@@ -1,7 +1,7 @@
 //! Coarse native pipeline calibration. Complete steps are the timing unit.
 use crate::{
     calibration::{bind_shards, tune_profiles, Environment, Profile, ProfileEvaluator, Selection},
-    planning::PlanningSession,
+    planning::{frontier, PlanningSession},
     probes::ProbeCohort,
     telemetry::Telemetry,
 };
@@ -329,6 +329,12 @@ impl ProfileEvaluator for PipelineProbe {
         // rather than asking a fresh worker to choose another tie order.
         let mut bound = environment.clone();
         bind_shards(&mut bound, typed[0].shards)?;
+        let single = frontier::bind(&mut bound, plans)?;
+        if single.is_some_and(|n| {
+            self.config.environment.get(frontier::SINGLE).is_some_and(|v| v != &n.to_string())
+        }) {
+            return Err(Error::Message("configured single_frontier changed".into()));
+        }
         if self
             .config
             .environment
@@ -350,6 +356,9 @@ impl ProfileEvaluator for PipelineProbe {
                 return Err(Error::Message(
                     "full-step runner changed logical shard count".into(),
                 ));
+            }
+            if single.is_some_and(|n| fields.get("single_frontier") != Some(&n)) {
+                return Err(Error::Message("full-step runner changed single_frontier".into()));
             }
             if self.config.grow
                 && fields.get("calibration_saturated_steps") != Some(&(self.config.repeats as u64))

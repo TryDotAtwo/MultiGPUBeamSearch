@@ -178,27 +178,11 @@ def prepare_runtime(contract, model, options, run_dir, devices, *,
     if options.inference_backend == "cutlass" and model.backend == "mlp" and model.manifest["output_dim"] != 1 and model.manifest["output_dim"] % 8:
         raise NativeUnavailable("native MLP Q-head output_dim must be a multiple of 8 for CUTLASS row alignment; scalar output_dim=1 is supported")
     import torch
-    try:
-        architectures = tuple(sorted({major * 10 + minor for major, minor in
-                                      (torch.cuda.get_device_capability(d) for d in devices)}))
-    except (RuntimeError, AssertionError) as exc:
-        raise NativeUnavailable(f"cannot inspect requested native CUDA architecture: {exc}") from exc
-    if model.manifest.get("dtype") == "bf16" and any(sm < 80 for sm in architectures):
-        raise NativeUnavailable("native BF16 Stream1 requires SM80+ on every selected GPU; use FP16 on SM75")
-    if model.manifest.get("dtype") == "fp16" and any(sm < 75 for sm in architectures):
-        raise NativeUnavailable("this native FP16 MLP backend uses SM75+ TensorOp kernels; older GPU executors need a separate adapter")
-    executor = options.inference_backend
-    if executor == "auto":
-        # One executor for every rank. The common automatic CUTLASS path
-        # includes SM80 ensemble kernels. Keep pre-SM80 cohorts on the
-        # portable route, even when a runtime rewrites the product name.
-        # Explicit SM75 FP16 MLP CUTLASS remains available.
-        executor = "libtorch" if any(sm < 80 for sm in architectures) else "cutlass"
-    if model.backend == "ensemble" and executor == "cutlass" and any(sm < 80 for sm in architectures):
-        raise NativeUnavailable("ensemble CUTLASS requires SM80+ on every selected GPU")
+    from .inference_backend import inference_plan
+
+    plan, architectures = inference_plan(contract, model, options, devices, _NATIVE_DEFAULT_ROWS)
+    executor = plan["backend"]
     options = replace(options, inference_backend=executor)
-    if executor == "cutlass" and model.backend == "mlp" and model.manifest["output_dim"] != 1 and model.manifest["output_dim"] % 8:
-        raise NativeUnavailable("native MLP Q-head output_dim must be a multiple of 8 for CUTLASS row alignment; scalar output_dim=1 is supported")
     from .build import ensure_runner
     run_dir = Path(run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -207,8 +191,8 @@ def prepare_runtime(contract, model, options, run_dir, devices, *,
     else:
         runner, metadata = ensure_runner(contract, model, options, architectures, run_dir,
                                          nccl_digest_cache=nccl_digest_cache)
-    profile = {"policy": "libtorch-conservative-v1" if executor == "libtorch" else "cutlass-default-v1",
-               "inference_backend": executor, "inference_row_limit": 2048 if executor == "libtorch" else 8192,
+    profile = {"policy": plan["policy"], "inference_backend": executor,
+               "inference_row_limit": plan["inference_row_limit"],
                "cuda_architectures": list(architectures), "gpu_names": [torch.cuda.get_device_name(d) for d in devices],
                "memory_planning": "native_auto", "autotuned": False}
     return PreparedRuntime(runner, metadata, architectures, profile)
@@ -934,6 +918,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     contract, model, runtime, options, devices, beam_width, recheck,
                     env, runner, calibration, retain_session=True, deadline=pipeline_deadline,
                     challenger=challenger, capacity=capacity if sized else None,
+                    previous_admission=calibration["inference_admission"],
                     preserve_parallel=maximum_requested)
                 plan_admission_seconds = time.monotonic() - readmit_started
                 admission_seconds += plan_admission_seconds
@@ -962,13 +947,17 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             microbatch_metadata['derived_parent_batch']=int(env['BEAM_B_MICRO'])//rows_per_parent
             microbatch_metadata['derived_candidates_per_slot']=microbatch_metadata['derived_parent_batch']*contract.move_count
             microbatch_metadata['inference_parent_batch']=calibration['parent_batch']
+        elif calibration.get("inference_admission", {}).get("startup", {}).get("single_frontier_recovery"):
+            from .plan_session import recovery_schedule
+            env.update(recovery_schedule(calibration["inference_admission"]["plans"]))
         runtime.profile.update(autotuned=selected,pipeline_autotuned=selected,
             pipeline_calibration=downstream,calibration_total_wall_seconds=time.monotonic()-calibration_started)
         if maximum_requested:
             if applied:
                 capacity['execution_profile'] = dict(downstream['environment'])
-                if 'BEAM_STREAM5_SHARED_SLOT' in env:
-                    capacity['execution_profile']['BEAM_STREAM5_SHARED_SLOT'] = env['BEAM_STREAM5_SHARED_SLOT']
+                for key in ('BEAM_STREAM5_SHARED_SLOT', 'BEAM_SINGLE_FRONTIER'):
+                    if key in env:
+                        capacity['execution_profile'][key] = env[key]
             capacity.update(full_step_verified=False, full_step_source=None,
                 capacity_scope='native memory admission only', working_capacity=None)
             (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
@@ -1097,7 +1086,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     import re
     execution_parameters = {}
     for file in [log, *run_dir.glob('resident-session/bootstrap-*.log')]:
-        for name, value in re.findall(r'^([A-Z][A-Z0-9_]+)=(\d+)$', file.read_text(errors='replace'), re.M):
+        for name, value in re.findall(r'^([A-Z][A-Z0-9_]+|single_frontier|final_birth_placement)=(\d+)$',
+                                      file.read_text(errors='replace'), re.M):
+            if name in ('single_frontier', 'final_birth_placement'):
+                expected = env.get('BEAM_' + name.upper())
+                if (value not in ('0', '1') or (expected is not None and value != expected)
+                        or execution_parameters.get(name, int(value)) != int(value)):
+                    raise NativeBackendError("native execution changed " + name)
             execution_parameters[name] = int(value)
     metadata.update(execution_parameters=execution_parameters, model_manifest=model.manifest,
                     solution_mode=options.solution_mode, collect_extra_depths=options.collect_extra_depths,

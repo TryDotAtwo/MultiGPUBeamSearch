@@ -54,7 +54,7 @@ def fingerprint(contract, logs, times, width):
     return dict(entries=checked, remote_parents=remote, layers=layers)
 
 
-def run_storage(exp, prepared, report, path):
+def run_storage(exp, prepared, report, path, *, single=None):
     args = exp.args
     if not args.width or not args.shards or not args.sort_slots:
         raise ValueError("Supply a matching width, logical shard count and sort concurrency")
@@ -62,6 +62,9 @@ def run_storage(exp, prepared, report, path):
     env = environment(RANKS)
     env.update(BEAM_SOLVE_BUCKET_MODE="0", BEAM_HISTORY_MODE="disk",
                BEAM_SHARD_COUNT=str(args.shards), BEAM_STREAM4_ACTIVE_SORT_SLOTS=str(args.sort_slots))
+    if single is not None:
+        env.update(BEAM_SINGLE_FRONTIER=str(int(single)), BEAM_FINAL_BIRTH_PLACEMENT="0",
+                   BEAM_PROFILE_HISTORY_COPY="1")
     with VramSampler(RANKS) as sampler:
         start = time.monotonic()
         logs = launch_search(exp, runner, work, env, len(RANKS), uuid.uuid4().hex, args.depth, args.width)
@@ -77,6 +80,9 @@ def run_storage(exp, prepared, report, path):
         # Older runners do not report a donor stride.
         stats["donor_bytes"] = int(values["FINAL_DONOR_ENTRY_BYTES"]) if "FINAL_DONOR_ENTRY_BYTES" in values else None
         stats["wire_bytes"] = int(values["FINAL_HISTORY_RECORD_BYTES"])
+        if single is not None:
+            from benchmark_ordinal import read_ordinal
+            stats["ordinal"] = read_ordinal(log, timings, single)
         report["ranks"].append(stats)
         times.append(timings)
     full = [d for d in range(args.depth) if sum(t[d]["parents"] for t in times) == args.width]
@@ -85,7 +91,10 @@ def run_storage(exp, prepared, report, path):
         raise ValueError("Missing complete beam")
     report.update(full_depths=full, full_seconds=elapsed, full_median_seconds=statistics.median(elapsed))
     write_json(path, report)
-    write_json(exp.output / "layers.json", times)
+    name = "layers.json" if single is None else f"layers-{int(single)}.json"
+    write_json(exp.output / name, times)
+    if single is not None:
+        report["timed_full_layers"] = [[t[d] for t in times] for d in full]
     report["ordered"] = fingerprint(exp.contract, logs, times, args.width)
     report["status"] = "depth_limit"
     print("FINAL_STORAGE", report["ordered"]["entries"], elapsed, flush=True)

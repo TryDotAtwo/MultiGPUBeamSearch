@@ -3,7 +3,7 @@ use crate::{
     artifacts::{self, Artifact},
     calibration::Environment,
     inference::{InferencePool, PoolConfig, Protocol},
-    inference_comparison::{counts, valid_pair},
+    inference_comparison::{counts, eager_dispatch_counts, valid_pair},
     inference_tuning::{ProbeScope, TuneConfig, INFERENCE_TRIAL_POLICY},
     profile_cache, telemetry, Error, Result,
 };
@@ -436,6 +436,15 @@ pub(crate) fn run_prepared(
     let inputs = directory.join("inputs");
     fs::create_dir(&inputs)?;
     let mut manifest = request.probe_manifest.clone();
+    // Only the job that owns these inputs may request dispatch measurements.
+    // Never inherit an optional comparison from a model or into recovery.
+    manifest.as_object_mut().unwrap().remove("eager_dispatch_counts");
+    if let Some(pair) = request.probe_pair.filter(|_| recovery.is_none()) {
+        let needed = eager_dispatch_counts(pair, request.beam_width, prepared.world, prepared.parents);
+        if !needed.is_empty() {
+            manifest["eager_dispatch_counts"] = json!(needed);
+        }
+    }
     manifest["calibration_states"] = json!(prepared.samples);
     manifest["generators"] = json!(request.graph.generators);
     artifacts::atomic_json(
