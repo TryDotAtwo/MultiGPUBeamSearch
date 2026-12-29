@@ -1207,3 +1207,40 @@ The three other checks in that run hit an outdated test double. The
 [updated fixture](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670)
 verifies the actual forward horizon at both inference and the explicit
 working reference. No CUDA history timing was inferred from the CPU run.
+
+## Disagreement between native rank plans
+
+Common residency and memory bounds do not force CUB temporary sizes to
+match across devices. A vote over independent local winners could reject
+a width even when a different schedule fit every rank. A pinned or already
+single frontier left no further retry.
+
+[Admission](../../src/native_capacity.hpp) retains the single vote for
+identical plans, the existing shared-slot retry and the joint failure
+rules. With distinct local plans for the same arena and inference geometry,
+each [native planner](../../cuda/runtime_config.cpp) can now name its
+first feasible key at or above a lower bound. The order prefers complete
+concurrency and then a private receive slot. The existing work score at
+the preferred lane count precedes the remaining schedule fields. For one
+shape, a larger feasible number of sort lanes comes first. Those lanes
+repeat the same scratch allocation. The feasible lane interval and the
+order cutoff can both be found by bisection. A fixed-width fallback keeps
+the original concurrency target visible to max.
+
+Begin without a lower bound. If the proposals differ, their maximum
+is a lower bound for the first common member. At least one rank advances
+and no common key is skipped. Retain the other nominations until passed.
+The finite lists need not be materialized. Exhaustion is conclusive for
+the generated sets, with no optimality claim over ungenerated shapes.
+The same K, inference partition, explicit pins and any already agreed
+logical shard count remain binding. Check the full layout protocol again
+before returning an intersection. An unexpected peer error stays fatal.
+
+[Two CPU processes and the release compile](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52485765757)
+used the production planner, [synthetic rank scratch requirements](../../tests/native_schedule_intersection.cpp)
+and a socket pair. The local staging sets {1,4} and {1,2} reached 1
+while retaining the required resident wave, two rings and four logical
+shards. The disjoint case refused the width. Lane limits 3 and 2 agreed
+on 2 and retained a target of 4. Identical proposals cost one vote.
+The exercise also injected a planning failure on only one rank. These
+checks do not measure physical NCCL progress or cross-node performance.

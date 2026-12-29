@@ -1,13 +1,13 @@
-name: Negotiate a common geometry after conflicting local fit estimates
+name: Price changing the worker group on a real resident request
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  nvcc:
+  installed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -15,25 +15,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Prepare CUDA 12.8 compiler and NCCL headers
+      - working-directory: integrations/cayleypy_native/tests
         run: |
-          set -euo pipefail
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          python -m pip install -q --no-deps ..
+          cp test_inference_extension.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
-          curl --retry 2 -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get -qq update
-          sudo apt-get -qq install --no-install-recommends -y cuda-nvcc-12-8 cuda-cccl-12-8 cuda-cudart-dev-12-8 cuda-nvtx-12-8
-          python -m pip install --no-deps -q nvidia-nccl-cu12==2.26.2
-      - name: Invoke the actual C++ planner on two heterogeneous rank processes
-        run: |
-          set -euo pipefail
-          root=/usr/local/cuda-12.8
-          args=(-std=c++17 -Isrc -Icuda -Itools -Ithird_party -I. -Inative -I"$root/include"
-                -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16
-                -DBEAM_ENABLE_DEBUG=0 -DBEAM_MOVE_COUNT=3 -DBEAM_HAS_LIBTORCH_STREAM1=0 -DBEAM_HAS_CUTLASS=0)
-          g++ "${args[@]}" src/config.cpp cuda/runtime_config.cpp tests/native_schedule_intersection.cpp -o "$RUNNER_TEMP/planner"
-          timeout 30 "$RUNNER_TEMP/planner"
-          g++ "${args[@]}" tests/native_capacity_test.cpp -o "$RUNNER_TEMP/admit"
-          "$RUNNER_TEMP/admit"
-          site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-          "$root/bin/nvcc" "${args[@]}" -I"$site/nvidia/nccl/include" --expt-relaxed-constexpr -arch=sm_86 -c tools/production_runner.cu -o "$RUNNER_TEMP/runner.o"
+          python -I -c 'from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)'
+          python -I -m pytest -q test_inference_extension.py::test_renewal_prices_the_next_request_before_releasing_workers test_inference_extension.py::test_quote_never_probes_and_only_transfers_cost_between_roots

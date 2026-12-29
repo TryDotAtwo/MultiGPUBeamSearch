@@ -372,6 +372,17 @@ def _comparison_cost(control, target):
         return None
 
 
+def exposure_bound(selector, previous):
+    """Upper bound on the forecast, not on unobserved physical performance.
+
+    The estimator clips each positive saving to that layer's recorded
+    duration, even if every launch could be eliminated with certainty.
+    """
+    prefix = math.fsum(row[3] for row in previous.get('prefix', ()))
+    full = previous['full_step_seconds'] if selector.expected else 0.
+    return selector.expected * full + prefix / selector.history.completed
+
+
 def purchase_window(control, selector, previous, remaining, trial_limit, *,
                     admission_due=True, observed_prices=()):
     """Necessary conditions for paying for a new comparison under price().
@@ -396,13 +407,7 @@ def purchase_window(control, selector, previous, remaining, trial_limit, *,
     if legal < begin:
         return None, dict(reason='no_remaining_work_change')
     center = min(legal, max(begin, b))
-    # Even eliminating all forecast service at probability one cannot save
-    # more than the sum of exposed time. The estimator clips each positive
-    # saving to that layer's recorded duration. This is a bound on its
-    # forecast, never an assertion about unobserved physical performance.
-    prefix = math.fsum(row[3] for row in previous.get('prefix', ()))
-    full = previous['full_step_seconds'] if selector.expected else 0.
-    upper = selector.expected * full + prefix / selector.history.completed
+    upper = exposure_bound(selector, previous)
     admission = previous['admission_seconds']
     incremental = admission if admission_due else 0.
     time = remaining - admission
