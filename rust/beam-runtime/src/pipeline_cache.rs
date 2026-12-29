@@ -122,6 +122,7 @@ pub fn same_geometry(left: &[Value], right: &[Value]) -> bool {
         "SHARD_CAPACITY_CANDIDATES",
         "STREAM3_RING_SLOTS",
         "RING_COUNT",
+        "ring_depth_tuning",
         "STREAM4_ACTIVE_SORT_SLOTS",
         "STREAM4_BATCH_CANDIDATES",
         "STREAM4_BATCH_ALIGNMENT",
@@ -204,6 +205,7 @@ pub fn read_components(
 const PUBLIC_PROFILE_ENV_KEYS: &[&str] = &[
     "BEAM_B_MICRO",
     "BEAM_STREAM3_RING_SLOTS",
+    beam_core::planning::RING_COUNT,
     "BEAM_SHARD_COUNT",
     "BEAM_STREAM4_BATCH_CANDIDATES",
     "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
@@ -386,6 +388,12 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
     };
     if !public_rank_plans_valid(plans) || plans.len() as u64 != world {
         return false;
+    }
+    if let Some(depth) = environment.get(beam_core::planning::RING_COUNT) {
+        let requested = depth.as_str().and_then(|s| s.parse::<u64>().ok());
+        if requested.is_none() || crate::planning::ring_depth(plans).ok() != Some(requested) {
+            return false;
+        }
     }
     let Some(outer) = plans[0].get("B_MICRO").and_then(Value::as_u64) else {
         return false;

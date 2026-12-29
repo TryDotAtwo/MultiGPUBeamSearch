@@ -1,21 +1,21 @@
-name: Check physical admission on the deployed layout
+name: Check deployed inference and ring controls in the Rust consumer
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
+    paths: [.github/workflows/verify-objective.yml]
 permissions:
   contents: read
 jobs:
-  installed:
+  rust:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
+      - name: Identify production scheduler callers and direct regression targets
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_startup_measurement.py test_inference_admission.py test_inference_recovery.py test_maximum_inference_seed.py
+          git grep -nE 'useful_ring_count|BEAM_RING_COUNT_LIMIT|build_runtime_config_from_budget\(' -- tests src tools 'integrations/cayleypy_native/tests' ':!*.lock' | cut -c1-160 || true
+      - name: Exercise planner startup, recovery, cache and layout handoff
+        run: |
+          cargo test --locked -p beam-runtime --lib --test maximum_beam --test component_tuning --test frontier_policy -- startup_ same_integer_scheduler ring_depth_ unpriced_job admission_changes_only
+          cargo test --locked -p beam-core --test profile_policy

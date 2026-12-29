@@ -220,8 +220,10 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
             capacity["maximum_objective"] = json!(options.maximum_objective);
         }
         artifacts::atomic_json(&owner.root.join("capacity.json"), &capacity)?;
+        let mut pipeline =
+            owner.downstream(beam, &inference, &owner.environment(&inference)?, paired)?;
+        // A selected cache hit can have raised the measured deployment charge.
         let mut environment = owner.environment(&inference)?;
-        let mut pipeline = owner.downstream(beam, &inference, &environment, paired)?;
         let mut width = beam;
         let mut working = Value::Null;
         if maximum && (paired || options.calibration_full_frontier) {
