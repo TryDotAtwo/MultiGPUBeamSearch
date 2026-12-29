@@ -1,3 +1,17 @@
+## 2026-12-29 - Check the narrow layout arithmetic and archive
+
+- [Host contract and source verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52458114585) passed the packet-size checks for one, two and 128 ranks. The public source archive matched both the complete and CMake digests. The additional allocation test for a simulated 128-rank plan is separate from physical cluster validation.
+
+## 2026-12-29 - Protect distributed reconstruction at narrow local widths
+
+- Size the device workspace by the actual all-gather packet, query and response as well as the local frontier. Reserve packet capacity for tracked solutions independently of the stored link stride. Keep the larger search arena unchanged when the control messages already fit.
+- Add a direct two-rank case where each device owns a single state. Both ranks must reach the last layer and all returned paths must replay.
+
+## 2026-12-29 - Check the remaining clock before an optional GPU comparison
+
+- Account for time spent generating, pricing and looking up candidate shapes. Recheck the allowance before closing a live planner and leave the projected re-admission time available. An expired cache scan cannot promote its first result. The reservation covers predicted time, not a worst-case guarantee.
+- [The installed wheel](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52457216485) passed 13 cold, cached, request, shape, comparison and budget checks, including a controlled clock that exhausts the trial window before release of the admitted control.
+
 ## 2026-12-29 - Bind the release archive after the native and controller revisions
 
 - [Source setup and managed-build tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52456786946) verified both source digests and ten host-side checks, including actual runner cache lookup with stub builds, changes of Rust controller and ABI layout, CUDA invalidation and NCCL identity.

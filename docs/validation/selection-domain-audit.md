@@ -836,3 +836,46 @@ interval can supply evidence even if a new probe there is not priced.
 Inspect actual cache hints within the legal domain separately. The
 same signature, matched keys, control projection, recorded exposure
 and admission checks still apply.
+
+## Packed winners and workspace lifetimes
+
+Stream 3 retains the original candidate id. Stream 4 sorts full records
+and eliminates duplicates under the existing identity contract. Do not
+compress away the score or tie information until the global threshold,
+equal-score allocation and survivor order have all been resolved.
+
+After that decision, [a donor entry](../../src/final_winners.hpp) can
+contain the local parent, parent rank, selection owner and move alone.
+For a maximum local parent capacity P, W ranks and M legal moves, let
+b(n) be the bit length of n−1. The required width is
+b(P) + 2b(W) + b(M). The compact route uses a 32- or 64-bit word.
+Every rank uses the same upper quota, including at uneven K. At K of
+three billion, W of 128 and M of 30 this needs 25 + 14 + 5 = 44 bits.
+The path retains the full record for wide history consumers and
+diagnostics. A single rank has no distinct donor region.
+
+The score histogram uses the slot's retired hash array. Each slot
+reserves the same stride in the dispatcher and the component probe.
+A count and a key fit in the old 128-bit hash stride. During a dirty
+union the two counters follow the two index arrays in the value buffer.
+Two 4-byte indices per candidate and two counters fit for every positive
+capacity C since 8C + 8 ≤ 32C. The named storage falls from 124C to
+100C before alignment and CUB temporary storage. Neither this difference
+nor donor size alone predicts the realized peak. The deployed plan takes
+the maximum of the simultaneous requirements for the live phases.
+
+### Small frontiers can have larger messages than states
+
+A reconstruction uses one eight-word send, W eight-word receive packets,
+a four-word query and a two-word answer. The collected-solution path
+needs at least one group of W+1 records. On a distributed launch, reserve
+the larger requirement before exposing any suffix of the staging area
+to retired survivor banks. The next-frontier view is still limited to P
+actual states. The tracked-solution packet uses the history buffer at
+a different lifetime and has its own packet floor. Neither floor changes
+the logical history size or the width of a transferred link.
+
+On two ranks with a single local 128-byte state, the next-frontier
+view previously offered 128 bytes. A one-record gather alone needs
+192 bytes, and tracing the path needs 240. At 128 ranks the latter
+needs 8,304 bytes. These are message sizes calculated from the protocol.

@@ -25,6 +25,10 @@ the transfer allowance, cleanup and storage. Set the original workload
 scope and compatible receipts at dispatch. Set continuation only while
 there is planned work. The first observation uploads before the controller
 waits. A separate watchdog checks the original contract clock and price.
+The [paired-storage workflow](https://github.com/TryDotAtwo/MultiGPUBeamSearch/blob/f9a1417dad648058d02771898be0e51499d31993/.github/workflows/test-owners-reference.yml)
+shows how the [controller](https://github.com/TryDotAtwo/MultiGPUBeamSearch/blob/f9a1417dad648058d02771898be0e51499d31993/tools/owner_vast.py)
+was used for a specific series. The authorization, spend, artifacts
+and lease deadline in that historical run belong only to that series.
 
 Publish a new sequence in `.github/beam-session.json` on the controller
 branch. This path does not retrigger provisioning. Each request names

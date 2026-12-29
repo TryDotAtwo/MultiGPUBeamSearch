@@ -17,7 +17,7 @@ import numpy as np
 
 from benchmark_history_transfer import ENTRY, RANKS
 from benchmark_native_admission import launch_search, native_inputs
-from benchmark_owner import VramSampler, write_json
+from benchmark_owner import VramSampler, native_test_build, write_json
 from benchmark_projection_cluster import worker
 
 
@@ -93,12 +93,18 @@ def run_storage(exp, prepared, report, path):
 
 def check_arena(exp, prepared, report, path):
     # Share the already prepared CMake directory, objects and driver.
-    build = prepared.options.runner_path.parent
+    build = native_test_build(prepared)
     targets = ["static_memory_cuda_tests", "union_memory_cuda_tests"]
     checks = report["arena_checks"] = []
+    report["arena_stage"] = "build"
+    write_json(path, report)
     subprocess.run(["cmake", "--build", str(build), "--target", *targets,
                     "--parallel", str(exp.args.build_jobs)], check=True)
     for target in targets:
+        report["arena_stage"] = target
+        write_json(path, report)
         subprocess.run([str(build / target)], cwd=exp.root, check=True)
         checks.append(target)
         write_json(path, report)
+    report["arena_stage"] = "passed"
+    write_json(path, report)
