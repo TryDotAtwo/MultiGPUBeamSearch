@@ -1,3 +1,9 @@
+## 2026-12-29 - Price and reuse the Stream 5 wire choice at matching topology
+
+- Include 24-byte transport in the paid full-step routing proposals when the planner advertises it. Price against measured transport, require the record width on every rank and preserve the admitted geometry, original parent order and local 32-byte slot ABI.
+- Keep pure wire pairs independently of the geometry search's stop reason. The default path can consume these complete observations without requesting a full benchmark. Bind the exact root, topology and hardware, reject unknown and empty topology snapshots, account for the growth and warmup difference and recompute value for the specific remaining work.
+- [Installed selector and worker launch](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52491001490) passed three checks with scripted two-rank timing, including retained raw, compact promotion, changed start, changed links and operator pin. Unknown topology handling also covers an empty prior digest. No new GPU result is implied.
+
 ## 2026-12-29 - Exclude impossible permutation requests before GPU setup
 
 - Intersect required block rotations and joint orbit signs at total solution depth. Every rejection is a necessary-condition proof. A compatible progression never shortens or otherwise changes a search. Include per-request analysis time and wall to the adapter result.

@@ -135,9 +135,12 @@ def test_paid_pair_applies_to_the_admitted_default_only_with_remaining_work(tmp_
     assert promotion['extra_non_saturated_seconds'] == pytest.approx(3.)
     sig['topology_sha256'] = 'new-links'
     assert call() is None
+    from hashlib import sha256
+    sig['topology_sha256'] = sha256(b'').hexdigest()
+    assert call() is None
     sig['topology_sha256'] = 'links'
     assert call(replace(opts, stream5_compact_wire=False)) is None
     graph.start = (2, 0, 1)
     assert call() is None
-    assert deployments == ['1', None, '1', None, '0', None]
+    assert deployments == ['1', None, '1', None, None, '0', None]
     assert measured == [True]

@@ -60,6 +60,12 @@ def _pair_path(identity, root, plans, contract, grow, width, repeats):
     from .reference_cache import reference_cache
     if not identity or not grow or compact_wire(plans) != "0":
         return None
+    sig = identity["signature"]
+    if (sig.get("world_size") != len(plans) or sig.get("requested_beam_width") != width
+            or any(sig.get(key) == sha256(b"").hexdigest()
+                   for key in ("topology_sha256", "hardware_sha256"))
+            or any(p["GLOBAL_BEAM_WIDTH_EFFECTIVE"] != width for p in plans)):
+        return None
     validate_rank_plans(plans)
     # Remove only volatile admission counters by projecting onto execution
     # dimensions. Include the active topology, device order and exact root.
@@ -105,14 +111,20 @@ def _compare(pair, key, width, world, count):
 def _publish(path, data, width, world, count):
     report = data.get("owner_calibration", {})
     info = report.get("wire_pair")
-    if not info or data.get("cache_hit") or data.get("pipeline_verified") is not True:
+    loss = report.get("wire_excluded")
+    if not (info or loss) or data.get("cache_hit") or data.get("pipeline_verified") is not True:
         return
     def named(records, name):
         return [asdict(replace(Measurement(**r), profile=name)) for r in records]
-    pair = dict(key=path.stem, raw=named(data["measurements"], "raw"),
-                compact=named(report["cohorts"][info["candidate"]], "compact"),
-                control_wall=info["control_wall"], compact_wall=info["compact_wall"])
-    _compare(pair, path.stem, width, world, count)
+    if loss:
+        # A newly excluded compact trial supersedes an old positive pair.
+        # This marker has no timing cohort and can never approve a switch.
+        pair = dict(key=path.stem, excluded=loss)
+    else:
+        pair = dict(key=path.stem, raw=named(data["measurements"], "raw"),
+                    compact=named(report["cohorts"][info["candidate"]], "compact"),
+                    control_wall=info["control_wall"], compact_wall=info["compact_wall"])
+        _compare(pair, path.stem, width, world, count)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix("." + uuid4().hex + ".tmp")
     try:
@@ -133,7 +145,9 @@ def apply_pair(data, contract, model, runtime, options, devices, width, environm
     full = options.calibration_full_frontier
     if (began >= deadline or depth is None or len(devices) < 2
             or WIRE_KEY in environment or getattr(options, "stream5_compact_wire", None) is not None
-            or (full and not data.get("owner_calibration", {}).get("wire_pair"))
+            or full != (data.get("phase") == "pipeline_measured")
+            or (full and not any(data.get("owner_calibration", {}).get(k)
+                                 for k in ("wire_pair", "wire_excluded")))
             or data.get("phase") not in ("admitted_control", "component_calibrated", "pipeline_measured")):
         return
     try:
@@ -157,6 +171,8 @@ def apply_pair(data, contract, model, runtime, options, devices, width, environm
         if not path.is_file():
             return
         pair = json.loads(path.read_text())
+        if "excluded" in pair:
+            return
         gap, overhead = _compare(pair, path.stem, width, len(plans), count)
         applied = dict(environment, **data["environment"])
         history = workload(contract, model, runtime, options, devices, width, depth,

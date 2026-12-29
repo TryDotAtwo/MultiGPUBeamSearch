@@ -138,8 +138,9 @@ def graph_samples(contract, count=None):
 def calibration_signature(contract,model,runtime,devices,beam_width):
     import torch
     try:
-        topology=subprocess.run(['nvidia-smi','topo','-m'],capture_output=True,text=True,timeout=10).stdout
-    except (OSError,subprocess.TimeoutExpired):topology='unavailable'
+        topology=subprocess.run(['nvidia-smi','topo','-m'],capture_output=True,text=True,timeout=10,check=True).stdout
+        if not topology.strip():topology='unavailable'
+    except (OSError,subprocess.SubprocessError):topology='unavailable'
     try:
         hardware=subprocess.run(['nvidia-smi','--query-gpu=uuid,driver_version,power.limit',
             '--format=csv,noheader'],capture_output=True,text=True,timeout=10,check=True).stdout

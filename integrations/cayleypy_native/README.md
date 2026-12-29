@@ -994,8 +994,16 @@ Native execution supports permutation graphs with state length up to 150 and mod
 
 ### Owner transport format
 
-Use `NativeOptions(stream5_compact_wire=True)` for 24-byte remote candidates.
-The direct runner accepts `BEAM_STREAM5_COMPACT_WIRE=1`. The receiver recovers
+Pin `NativeOptions(stream5_compact_wire=True)` for 24-byte remote candidates
+or pass `False` for 32. The direct runner accepts `BEAM_STREAM5_COMPACT_WIRE=1`.
+The default `None` can buy a full-layer comparison as part of requested
+full-frontier calibration. A regular call can reuse a measured pair at the
+same root, hardware, topology, inference and admitted geometry. It accounts
+for the observed time outside the saturated cohort and the expected number
+of full layers. Absent usable evidence, the ordinary encoding stays active.
+See `profile.pipeline_calibration.wire_decision` for a replayed decision.
+
+The receiver recovers
 the sender from the current NCCL receive intervals. Hash128, score keys, moves,
 parent links and order are unchanged. This is independent of the number of
 send slots. The final materialization protocol is unaffected.
