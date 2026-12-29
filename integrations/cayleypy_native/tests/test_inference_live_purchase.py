@@ -12,8 +12,7 @@ from multigpubeamsearch import (
 from multigpubeamsearch.bayesian_selector import full_step_limit
 
 
-@pytest.mark.parametrize('slow_tail', [False, True])
-def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path, monkeypatch, slow_tail):
+def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path, monkeypatch):
     devices = (0, 1)
     root = tuple(range(11))
     graph = NS(start=root, move_count=2, graph_hash='cycle-and-swap', replay=lambda _: False,
@@ -26,7 +25,6 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
     runtime = NS(runner=tmp_path / 'runner', build_metadata=dict(
         calibration_binary_name=helper.name, calibration_binary_sha256=digest,
         calibration_protocol='json-session-v1', inference_backend='libtorch',
-        eager_dispatch_protocol='eager-dispatch-v1',
         shape=dict(storage_len=16), binary_sha256='runner'))
     options = NativeOptions(cache_dir=tmp_path / 'cache', report_calibration=False)
     # Two scalar rows per parent. The larger batch covers the longest rank,
@@ -67,11 +65,6 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
             self.starts = 0
             self.inputs = inputs
             self.counts = json.loads(env.get('MGB_INFERENCE_COMPARE_COUNTS', '{}'))
-            self.timings = json.loads((inputs / 'calibration.json').read_text()).get('eager_dispatch_counts')
-            if self.counts:
-                assert self.timings == {str(cap): [cap - 1], str(2*cap): [2*cap - 1]}
-            else:
-                assert self.timings is None
             active.add(self)
 
         def measure(self, batch, parents, deadline):
@@ -85,13 +78,7 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
                         bytes([rank]) * (4 * n * graph.move_count))
             # At identical parent counts the second shape avoids one dispatch.
             seconds = .04 * (parents // batch)
-            def extras(r):
-                # Both timed P series favor the larger batch. Only the
-                # actual short quota on rank one can reverse this choice.
-                timing = .11 if slow_tail and r == 1 and batch > cap else .04
-                return {str(n): [timing] * 7 for n in (self.timings or {}).get(str(batch), ())}
             return [dict(device=r, batch=batch, parents=parents, seconds=[seconds] * 7,
-                         executor='libtorch_eager', eager_dispatch_seconds=extras(r),
                          correctness_passed=True, numeric_error=0,
                          torch_reserved_peak_bytes=(1 << 30) + r + batch) for r in devices], []
 
@@ -145,8 +132,6 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
             assert work.key != other.key
             limit = full_step_limit(beam, contract.move_count, depth)
             assert work.record(256, limit, layer_seconds=[.12] * 256, admission_seconds=.1)
-        elif slow_tail:
-            assert 'comparison_status' not in evidence
         else:
             assert evidence['comparison_status'] == 'keys_equal'
             assert evidence['signature']['paired_batches'] == [cap, 2 * cap]
@@ -158,8 +143,7 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
     monkeypatch.setattr(plan_session, 'NativePlanSession', Plan)
     monkeypatch.setattr(pipeline_autotune, 'tune_downstream', downstream)
 
-    selected = cap if slow_tail else 2 * cap
-    for turn, expected in enumerate((cap, selected, selected)):
+    for turn, expected in enumerate((cap, 2 * cap, 2 * cap)):
         runtime.profile = {}
         directory = tmp_path / f'call-{turn}'
         with pytest.raises(Delivered):
@@ -172,9 +156,6 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
             decision = runtime.profile['inference_exploration']['decisions'][0]
             assert decision['previous_calls'] == 1 and decision['expected_steps'] == .75 * 256
             assert decision['expected_net_seconds'] > 0
-            assert decision['extra_dispatch_seconds'] > 0
-            assert decision['workload_forecast']['selected_batch'] == selected
-            assert decision['workload_forecast']['kind'] == 'rank_eager_dispatches'
             assert decision['incremental_admission_seconds'] == .1
             # The paid comparison already closed the planner processes.
             assert decision['workload_forecast']['admission_seconds'] == 0.
@@ -182,9 +163,7 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
             decision = runtime.profile['inference_exploration']['decisions'][0]
             assert decision['reason'] == 'reuse'
             assert decision['workload_forecast']['admission_seconds'] == .1
-            assert decision['workload_forecast']['selected_batch'] == selected
         assert not active and admissions[-1] == expected
         assert launches == [(cap, 2)] + ([(2 * cap, 2)] if turn else [])
         assert probes == [(cap, cap)] + ([(2 * cap, cap), (2 * cap, 2 * cap)] if turn else [])
-    # A rejected cache hit leaves the admitted worker open.
-    assert admissions == [cap, cap, selected, cap] + ([] if slow_tail else [selected])
+    assert admissions == [cap, cap, 2 * cap, cap, 2 * cap]

@@ -9,7 +9,6 @@
 #include <c10/core/InferenceMode.h>
 #include "stream1_mlp_probe_session.hpp"
 #include "inference_footprint.hpp"
-#include "eager_dispatch_timing.hpp"
 
 int main(int argc,char** argv) {
     const bool session=argc==6 && std::string(argv[5])=="--session";
@@ -61,10 +60,8 @@ int main(int argc,char** argv) {
         };
         // Identical eager forward, quantization, and score-ring copy to the ordinary
         // RingSlotLauncher; no native scalar score offset and no CUDA Graph capture.
-        auto run=[&](unsigned n, bool check_finite=false) {
+        auto run=[&](unsigned n) {
             auto scores=logits(states.narrow(0,0,n));
-            if(check_finite && !torch::isfinite(scores).all().item<bool>())
-                throw std::runtime_error("nonfinite MLP comparison scores");
             keys.narrow(0,0,n).copy_(torch::round(torch::clamp(scores,0.,beam::SCORE_MAX_Q)*beam::SCORE_SCALE).to(torch::kInt32),true);
         };
         run(batch);BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -89,24 +86,16 @@ int main(int argc,char** argv) {
             BEAM_CUDA_CHECK(cudaEventRecord(end,stream));BEAM_CUDA_CHECK(cudaEventSynchronize(end));
             float ms;BEAM_CUDA_CHECK(cudaEventElapsedTime(&ms,begin,end));seconds.push_back(ms/1000.);
         }
-        auto capture=[&](bool check_finite) {
-            beam::calibration::capture_mlp_keys(argv[1],device,batch,keys);
-            beam::calibration::capture_comparison(argv[1],device,batch,keys,
-                [&](unsigned n){run(n,check_finite);});
-        };
-        auto dispatch=beam::calibration::measure_eager_dispatches(
-            spec,"eager_dispatch_counts",batch,seconds.size(),stream,begin,end,
-            [&]{capture(true);},run);
         const auto stats=c10::cuda::CUDACachingAllocator::getDeviceStats(device);
         const auto free=beam::calibration::free_device_bytes();
-        if(dispatch.empty())capture(false);
+        beam::calibration::capture_mlp_keys(argv[1],device,batch,keys);
+        beam::calibration::capture_comparison(argv[1],device,batch,keys,run);
         auto receipt=nlohmann::json({{"batch",batch},{"parents",parents},{"device",device},
             {"seconds",seconds},{"correctness_passed",true},{"numeric_error",0},
             {"batch_invariance_max_key_error",error},{"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},
             {"outside_allocator_bytes",beam::calibration::outside_allocator(
                 memory_baseline,free,stats.reserved_bytes[0].current)},
             {"model_count",1},{"executor","libtorch_eager"},{"score_input","graph_states"}});
-        if(!dispatch.empty())receipt["eager_dispatch_seconds"]=std::move(dispatch);
         BEAM_CUDA_CHECK(cudaEventDestroy(begin));BEAM_CUDA_CHECK(cudaEventDestroy(end));
         return receipt;
     });

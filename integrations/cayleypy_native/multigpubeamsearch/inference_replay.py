@@ -18,11 +18,11 @@ def _interval(values):
     return dict(low=min(values), median=median(values), high=max(values))
 
 
-class RankLaunchModel:
+class ReplayModel:
     """Retain repeat alignment and rank identity from one verified batch.
 
-    Forecast the dispatch-limited case with equal cost per launch.
-    A balanced frontier has only two quotas. Grouping by which ranks get
+    A partial last job still replays the full captured graph. For any
+    balanced frontier only two quotas exist. Grouping by which ranks get
     the longer quota costs O(W * repeats) once per observed remainder,
     rather than once per proposed launch shape.
     """
@@ -33,12 +33,12 @@ class RankLaunchModel:
         self.probes = _ceil(signature['probe_parents'], batch)
         rows = sorted((r for r in data['records'] if r['batch'] == batch),
                       key=lambda r: r['device'])
-        if len(rows) != self.world or any(type(r['device']) is not int or r['device'] != i
-                                           for i, r in enumerate(rows)):
+        if (len(rows) != self.world or any(type(r['device']) is not int or r['device'] != i
+                or r.get('executor') != 'native_cuda_graph' for i, r in enumerate(rows))):
             raise ValueError('missing measured rank')
         self.repeats = tuple(zip(*(r['seconds'] for r in rows)))
         if not self.repeats:
-            raise ValueError('empty rank timing cohort')
+            raise ValueError('empty CUDA graph timing cohort')
         self.uniform = _interval([max(row) for row in self.repeats])
         self._groups = {}
 
@@ -61,18 +61,8 @@ class RankLaunchModel:
             row = _interval([max(x * long, y * short) / self.probes
                              for x, y in self._groups[extra]])
         if not all(math.isfinite(t) and t > 0 for t in row.values()):
-            raise ValueError('invalid rank launch forecast')
+            raise ValueError('invalid CUDA graph replay forecast')
         return row
-
-
-class ReplayModel(RankLaunchModel):
-    """A partial CUDA Graph job pays the cost of its entire capture."""
-
-    def __init__(self, data, batch):
-        if any(r.get('executor') != 'native_cuda_graph'
-               for r in data['records'] if r['batch'] == batch):
-            raise ValueError('missing measured rank')
-        super().__init__(data, batch)
 
 
 def selected_model(inference, world=None):

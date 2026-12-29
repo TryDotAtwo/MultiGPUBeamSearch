@@ -311,9 +311,6 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
     if calibration_target:
         helper_source = (source / 'tools' / (calibration_target + '.cpp')).read_text(encoding='utf-8')
         specification['calibration_protocol'] = 'json-session-v1' if '--session' in helper_source else 'oneshot'
-        if 'eager_dispatch_counts' in helper_source:
-            from .inference_eager import PROTOCOL
-            specification['eager_dispatch_protocol'] = PROTOCOL
     specification['plan_calibration_protocol'] = ('json-session-v1' if
         'BEAM_CALIBRATION_PLAN_SESSION' in (source / 'tools' / 'production_runner.cu').read_text(encoding='utf-8') else 'oneshot')
     specification['frontier_calibration_protocol'] = ('natural-growth-v1' if
