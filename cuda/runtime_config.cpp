@@ -755,7 +755,7 @@ static RuntimeConfigBuild build_runtime_layout(
     std::uint32_t cohort_shards,
     bool direct_history,
     const native_capacity::FrontierFloor* single,
-    bool freeze_exchange, bool ordinal_placement) {
+    bool freeze_exchange, bool ordinal_placement, native_capacity::ScheduleCursor* cursor = nullptr) {
     RuntimeConfigBuild build;
     RuntimeConfig& config = build.config;
     config.user_global_beam_width = beam;
@@ -906,13 +906,49 @@ static RuntimeConfigBuild build_runtime_layout(
     };
     const auto consider = [&](RuntimeConfigCandidate& c, bool rescue) {
         if ((rescue || restore) && shortfall(c)) return;
-        if (found && order(c) > order(best)) return;
+        // On disagreement use the common work order at the preferred
+        // lane count. Local CUB bytes affect membership only. For one
+        // shape, adding lanes cannot increase the ordered key. The
+        // ordinary pass keeps its existing local memory tie-break.
+        const auto desired = c.score;
+        const auto key = [&] {
+            const auto& x = c.config;
+            const auto pair = [](std::uint32_t a, std::uint32_t b) {
+                return (static_cast<std::uint64_t>(a) << 32) | b;
+            };
+            native_capacity::PlanVote value{};
+            value[1] = (static_cast<std::uint64_t>(shortfall(c)) << 1) | x.stream5_shared_slot;
+            static_assert(std::tuple_size<ScheduleOrder>::value + 4 == std::tuple_size<decltype(value)>::value);
+            std::copy(desired.begin(), desired.end(), value.begin() + 2);
+            // Ring depth is the last member of ScheduleOrder.
+            value[11] = pair(x.shard_count, c.ring_slot_count);
+            value[12] = pair(x.stream4_batch_candidates, UINT32_MAX - x.stream4_active_sort_slots);
+            return value;
+        };
+        if (cursor) {
+            if (key() < cursor->lower) {
+                if (restore || pinned_sort) return;
+                auto hi = c.config.stream4_active_sort_slots;
+                c.config.stream4_active_sort_slots = 1;
+                if (key() < cursor->lower) return;
+                auto lo = 1U;
+                while (hi - lo > 1) {
+                    const auto mid = lo + (hi - lo) / 2;
+                    c.config.stream4_active_sort_slots = mid;
+                    if (key() >= cursor->lower) lo = mid;
+                    else hi = mid;
+                }
+                c.config.stream4_active_sort_slots = lo;
+            }
+            if (found && key() >= cursor->selected) return;
+        } else if (found && order(c) > order(best)) return;
         if (!fits(c)) {
-            if (rescue || restore || pinned_sort || c.preferred_slots <= 1 || (found && !shortfall(best))) return;
+            if (rescue || restore || pinned_sort || c.config.stream4_active_sort_slots <= 1 ||
+                (found && !shortfall(best))) return;
             // With fixed slab and queue the extra slots repeat the same
             // scratch layout. Find the largest in-budget fallback for fixed K.
             // The original target is still visible to the width selector.
-            auto upper = c.preferred_slots;
+            auto upper = c.config.stream4_active_sort_slots;
             c.config.stream4_active_sort_slots = 1;
             if (!fits(c)) return;
             RuntimeConfigCandidate admitted = c;
@@ -923,7 +959,17 @@ static RuntimeConfigBuild build_runtime_layout(
                 else upper = c.config.stream4_active_sort_slots;
             }
             c = admitted;
+        }
+        if (c.config.stream4_active_sort_slots != c.preferred_slots)
             order_candidate(c, stream4, target_stream4_jobs_per_shard, target_shards_per_sort_slot);
+        if (cursor) {
+            const auto nomination = key();
+            if (!found || nomination < cursor->selected) {
+                cursor->selected = nomination;
+                best = c;
+                found = true;
+            }
+            return;
         }
         if (!found || order(c) < order(best) ||
             (order(c) == order(best) &&
@@ -985,7 +1031,7 @@ static RuntimeConfigBuild build_runtime_layout(
         }
     };
     visit(depth);
-    if (!found && depth > 1 && !env_present("BEAM_RING_COUNT")) visit(1);
+    if ((!found || cursor) && depth > 1 && !env_present("BEAM_RING_COUNT")) visit(1);
 
     // Stream3 and its remote collection drain before the next Stream3
     // launch. Sharing that slot leaves the inference rings independent.
@@ -994,14 +1040,16 @@ static RuntimeConfigBuild build_runtime_layout(
     // Only a full schedule can replace the ordinary memory fallback.
     if (!freeze_exchange && world_size > 1 && !config.stream5_shared_slot && !env_present("BEAM_STREAM5_SHARED_SLOT") &&
         (!found || shortfall(best))) {
-        visit(depth, true);
-        if (!found) {
+        // The ordered pass must see the same family of controls even
+        // if a better private candidate fits only on this rank.
+        if (!cursor) visit(depth, true);
+        if (!found || cursor) {
             // No private fallback exists. Fixed K still permits an
             // in-budget serial schedule. The max path checks the actual
             // staging, ring and sort counts against the original targets.
             config.stream5_shared_slot = true;
             visit(depth);
-            if (!found && depth > 1 && !env_present("BEAM_RING_COUNT")) visit(1);
+            if ((!found || cursor) && depth > 1 && !env_present("BEAM_RING_COUNT")) visit(1);
         }
     }
 
@@ -1050,14 +1098,24 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     const bool manual = env_equals("BEAM_RUNTIME_CONFIG_MODE", "manual") || env_present("BEAM_MANUAL_CONFIG");
     const bool may_reuse = !manual && !env_present("BEAM_SINGLE_FRONTIER");
     const bool may_share = !manual && world_size > 1 && !cohort_shared && !env_present("BEAM_STREAM5_SHARED_SLOT");
-    const auto make = [&](bool shared, std::uint32_t shards, const native_capacity::FrontierFloor* single) {
+    const auto layout = [&](bool shared, std::uint32_t shards, const native_capacity::FrontierFloor* single,
+                            native_capacity::ScheduleCursor* cursor) {
         return build_runtime_layout(beam, world_size, local_rank, stream1_model, free_before_bytes,
             stream3_resident_candidates, compact_history_storage, stream4, selected_rows,
             observed_charge, cohort_shared || shared, cohort_shards ? cohort_shards : shards,
-            direct_history, single, failed_startup != nullptr, ordinal_placement);
+            direct_history, single, failed_startup != nullptr, ordinal_placement, cursor);
     };
+    const auto make = [&](bool shared, std::uint32_t shards, const native_capacity::FrontierFloor* single) {
+        return layout(shared, shards, single, nullptr);
+    };
+    native_capacity::ScheduleSearch<RuntimeConfigBuild> search;
+    if (!manual && gather)
+        search = [&](bool shared, std::uint32_t shards, const native_capacity::FrontierFloor* single,
+                     native_capacity::ScheduleCursor& cursor) {
+            return layout(shared, shards, single, &cursor);
+        };
     return native_capacity::admit_layout<RuntimeConfigBuild>(
-        may_share, may_reuse, make, gather, failed_startup);
+        may_share, may_reuse, make, gather, failed_startup, search);
 }
 
 RuntimeConfigBuild build_runtime_config_from_budget(

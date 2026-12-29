@@ -1,4 +1,4 @@
-name: Verify the pinned runner and delayed allocation pricing
+name: Verify the heterogeneous schedule release inputs
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -17,7 +17,7 @@ jobs:
           python-version: '3.11'
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: ce721e711f387a72149d24811b031f12c80c6a56
+          REV: 22b9871f3a54659b3153c537ec7815b7bb83bc58
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail
