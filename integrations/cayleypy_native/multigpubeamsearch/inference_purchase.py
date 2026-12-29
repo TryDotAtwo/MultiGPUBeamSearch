@@ -66,7 +66,7 @@ def _left_edges(local, b, legal):
         t = stop + 1
 
 
-def alternatives(control, width):
+def alternatives(control, width, *, prefix=()):
     """Enumerate structural opportunities, never execute a queue of probes."""
     signature = control['signature']
     domain = signature.get('inference_domain')
@@ -78,11 +78,12 @@ def alternatives(control, width):
     jobs = _jobs(local, b)
     rows = [r for r in control['records'] if r['batch'] == b]
     if rows and all(r.get('executor') == 'native_cuda_graph' for r in rows):
-        # Within a plateau a smaller capture pads fewer rows while the
-        # price model charges no more for it. This is dominance in the
-        # forecast, not a claim of monotone hardware performance.
-        return tuple(t for t in _left_edges(local, b, legal)
-                     if _jobs(local, t) < jobs or _jobs(local, t) * t < jobs * b)
+        # A shape dominated at full K may remove padding on shorter levels.
+        peaks = {local, *(peak for _, peak, _, _ in prefix if type(peak) is int and 0 < peak <= local)}
+        return tuple(sorted({
+            t for n in peaks for t in _left_edges(n, b, legal)
+            if _jobs(n, t) < _jobs(n, b) or _jobs(n, t) * t < _jobs(n, b) * b
+        }))
     # An eager tail uses another shape. A one-vs-two probe can measure a
     # single dispatch difference without assuming fixed graph padding.
     larger = min(b + b, legal)
@@ -91,6 +92,95 @@ def alternatives(control, width):
 
 def _positive(n):
     return type(n) in (float, int) and math.isfinite(n) and n > 0
+
+
+def _exposure_error(selector, previous, world):
+    local = _jobs(selector.width, world)
+    prefix = (previous or {}).get('prefix', ())
+    if (not selector.history.completed or not previous
+            or not (selector.expected or prefix)):
+        return 'no_completed_exposure_or_cost'
+    if (any(not (type(n) is int and type(peak) is int and type(visits) is int
+                 and 0 < peak <= min(n, local) and peak * world >= n
+                 and n < selector.width and visits > 0 and _positive(seconds))
+            for n, peak, visits, seconds in prefix)
+            or sum(row[2] for row in prefix) + selector.history.full_layers
+            > selector.depth * selector.history.completed):
+        return 'invalid_prefix_exposure'
+    if (not _positive(previous.get('admission_seconds')) or
+            (selector.expected and not _positive(previous.get('full_step_seconds')))):
+        return 'missing_observed_cost'
+    return None
+
+
+def workload_forecast(data, pair, moves, depth, history, previous, *, admission_due):
+    """Price deployment from a validated pair and this control's actual exposure.
+
+    Keep the pair's recorded full-width winner and timings immutable. A
+    completed measurement is sunk. Switching the original admission requires
+    one new plan across the whole chain of accepted alternatives.
+    """
+    signature = data['signature']
+    width, world, p = (signature[k] for k in ('requested_beam_width', 'world_size', 'probe_parents'))
+    b, t = pair
+    out = dict(full_width_winner=data['parent_batch'], selected_batch=b, direction=0)
+    if type(depth) is not int or depth <= 0:
+        return dict(out, reason='unknown_forward_work')
+    selector = FullStepSelector(width, moves, depth, history=history)
+    out.update(expected_steps=selector.expected, previous_calls=selector.history.completed)
+    issue = _exposure_error(selector, previous, world)
+    if issue:
+        return dict(out, reason=issue)
+    prefix = previous.get('prefix', ())
+    layers = [(peak, visits / selector.history.completed, seconds / visits)
+              for _, peak, visits, seconds in prefix]
+    if selector.expected:
+        layers.append((_jobs(width, world), selector.expected, previous['full_step_seconds']))
+    graph = all(r.get('executor') == 'native_cuda_graph' for r in data['records'])
+    estimates = {r['parent_batch']: r['estimate'] for r in measured_candidates(data)}
+    admission = previous['admission_seconds'] if admission_due else 0.
+    out.update(admission_seconds=admission, prior_partial_steps=sum(row[2] for row in prefix),
+               kind='fixed_graph_replays' if graph else 'matched_eager_groups')
+    # Convert per-global-parent estimates back to the measured cohort.
+    # Fixed graph tails run the captured shape. Eager can tile a measured
+    # cohort only at a boundary common to both shapes. Identical residual
+    # launches cancel. A different unmeasured tail cannot justify a switch.
+    units = {x: p * world / (_jobs(p, x) if graph else 1) for x in pair}
+    counts = {x: [] for x in pair}
+    savings = []
+    for peak, frequency, elapsed in layers:
+        if graph:
+            launches = {x: _jobs(peak, x) for x in pair}
+        else:
+            groups, tail = divmod(peak, p)
+            if tail > min(pair) or (peak > p and any(p % x for x in pair)):
+                return dict(out, reason='unmeasured_eager_tail')
+            launches = {x: groups for x in pair}
+        for x in pair:
+            counts[x].append(frequency * launches[x])
+        lower = estimates[b]['low'] * units[b] * launches[b]
+        upper = estimates[t]['high'] * units[t] * launches[t]
+        delta = lower - upper
+        # Credit the fractional gain only on exposed time. Keep the full
+        # downside when a different layer needs more replays.
+        if delta > 0:
+            delta *= min(1., elapsed / lower)
+        savings.append(frequency * delta)
+    rows = {}
+    for x in pair:
+        groups = math.fsum(counts[x])
+        row = {k + '_seconds': estimates[x][k] * units[x] * groups
+               for k in ('low', 'median', 'high')}
+        rows[str(x)] = dict(row, expected_groups=groups)
+    benefit = math.fsum(savings)
+    out.update(by_batch=rows, saving_seconds=benefit, net_seconds=benefit - admission)
+    if rows[str(t)]['low_seconds'] > rows[str(b)]['high_seconds']:
+        return dict(out, direction=-1, reason='projected_regression')
+    if benefit <= 0:
+        return dict(out, reason='no_separated_workload_gain')
+    if benefit <= admission:
+        return dict(out, reason='gain_below_admission_cost')
+    return dict(out, reason='profitable_workload_switch', selected_batch=t, direction=1)
 
 
 def _comparison_cost(control, target):
@@ -127,7 +217,7 @@ def _comparison_cost(control, target):
 
 
 def price(control, width, moves, depth, history, previous, remaining, target, *,
-          trial_limit=None, outcomes=(), observed_prices=(), evidence=None):
+          trial_limit=None, outcomes=(), observed_prices=(), evidence=None, admission_due=True):
     b = control['parent_batch']
     p = control['signature']['probe_parents']
     world = control['signature']['world_size']
@@ -138,21 +228,14 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     selector = FullStepSelector(width, moves, depth, history=history)
     out.update(upper_steps=selector.limit, expected_steps=selector.expected,
                previous_calls=selector.history.completed)
-    prefix = (previous or {}).get('prefix', ())
-    if (not selector.history.completed or not previous
-            or not (selector.expected or prefix)):
-        return dict(out, reason='no_completed_exposure_or_cost')
-    if (any(not (type(n) is int and type(peak) is int and type(visits) is int
-                     and 0 < peak <= min(n, local) and peak * world >= n
-                     and n < width and visits > 0 and _positive(seconds))
-            for n, peak, visits, seconds in prefix)
-            or sum(row[2] for row in prefix) + selector.history.full_layers
-            > depth * selector.history.completed):
-        return dict(out, reason='invalid_prefix_exposure')
+    issue = _exposure_error(selector, previous, world)
+    if issue:
+        return dict(out, reason=issue)
+    prefix = previous.get('prefix', ())
     comparison = _comparison_cost(control, target)
-    admission = previous.get('admission_seconds')
+    admission = previous['admission_seconds']
     step = previous.get('full_step_seconds', 0.)
-    if not all(map(_positive, (comparison, admission))) or (selector.expected and not _positive(step)):
+    if not _positive(comparison):
         return dict(out, reason='missing_observed_cost')
     for response in outcomes:
         selector.counts[response + 1] += 1
@@ -166,7 +249,10 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
         return dict(out, reason='missing_control')
     old_jobs, new_jobs = _jobs(local, b), _jobs(local, target)
     avoided = old_jobs - new_jobs
-    exposed = min(step, ref['low'] * width)
+    graph = all(r.get('executor') == 'native_cuda_graph'
+                for r in control['records'] if r['batch'] == b)
+    replay = ref['low'] * p * world / _jobs(p, b) if graph else None
+    exposed = min(step, replay * old_jobs if graph else ref['low'] * width)
     spread = max(0., (ref['high'] - ref['low']) / ref['median'])
     # Economic scenarios only. When the mechanism dominates, service
     # scales with dispatches (or the fixed graph's padded rows). In
@@ -178,7 +264,8 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     else:
         effect = avoided / old_jobs
         mechanism = 'dispatch_limited_scenario'
-    aligned = exposed * max(0., effect - spread)
+    # A smaller capture proposed by the prefix can cost more at full K.
+    aligned = exposed * (effect - spread if target < b else max(0., effect - spread))
     def by_launches(n):
         rows = (r['estimate'] for r in estimates if _jobs(p, r['parent_batch']) == n)
         return min(rows, key=lambda e: e['median'], default=None)
@@ -199,7 +286,7 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     prefix_totals = []
     for n, peak, visits, seconds in prefix:
         before, after = _jobs(peak, b), _jobs(peak, target)
-        service = min(seconds, visits * ref['low'] * n)
+        service = min(seconds, visits * (replay * before if graph else ref['low'] * n))
         if mechanism == 'measured_one_vs_two':
             value = min(service, visits * (before - after) * dispatch)
         elif target < b:
@@ -215,14 +302,18 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
                expected_prefix_saving_seconds=selector.weights[2] * partial)
     # No recompile in this path. All devices remain rented at the same
     # rate for both actions. Seconds therefore price the entire cohort.
-    cost = comparison + admission
+    # A pending mandatory readmission occupies time even if this new
+    # alternative is skipped. Only the increment lowers economic value.
+    incremental = admission if admission_due else 0.
+    cost = comparison + incremental
     out.update(estimated_trial_seconds=cost, estimated_comparison_seconds=comparison,
-               admission_seconds=admission, expected_saving_per_step=saved,
+               admission_seconds=admission, incremental_admission_seconds=incremental,
+               expected_saving_per_step=saved,
                expected_net_seconds=gross-cost, direction_weights=selector.weights,
                effect_source=mechanism, avoided_dispatches=avoided, prior_step_seconds=step)
     if gross <= cost:
         return dict(out, reason='cost_exceeds_expected_saving')
-    allowance = min(remaining - admission, gross - admission)
+    allowance = min(remaining - admission, gross - incremental)
     if trial_limit is not None:
         allowance = min(allowance, trial_limit)
     if allowance < comparison:
