@@ -145,9 +145,12 @@ def test_eager_domain_prices_only_matched_exposures(sweep):
     run, _ = sweep
     data = run('prefix-shapes', 80, width=62)
     prefix = ((47, 24, 1, .1),)
-    # 16 leaves 15 parents at K. 24 instead leaves a common tail of 7.
-    assert alternatives(data, 62, prefix=prefix) == (24,)
-    assert alternatives(data, 62, prefix=prefix, include_full=False) == (16, 24)
+    # Legacy helpers time only one group. 16 leaves 15 parents at K.
+    # 24 would fit the longer rank but leaves 23 on the shorter one.
+    assert alternatives(data, 62, prefix=prefix) == ()
+    assert alternatives(data, 62, prefix=prefix, include_full=False) == (16,)
+    timed = dict(data, signature=dict(data['signature'], eager_dispatch_protocol='eager-dispatch-v1'))
+    assert {16, 24}.issubset(alternatives(timed, 62, prefix=prefix))
     # Test the plateau jumps against the exact domain of this estimator.
     # A whole layer need not be a multiple of its control batch.
     def launches(n, b):
