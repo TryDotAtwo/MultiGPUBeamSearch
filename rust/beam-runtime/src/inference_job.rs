@@ -11,7 +11,7 @@ use beam_core::{config::NativeOptions, search::PermutationGraph};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs,
     path::PathBuf,
     sync::{
@@ -54,25 +54,54 @@ pub struct Prepared {
     pub uuids: Vec<String>,
     pub shared_batch: Option<u64>,
 }
-fn graph_samples(graph: &PermutationGraph) -> Vec<Vec<u8>> {
-    let mut state = graph.center.clone();
-    let mut scratch = vec![0; state.len()];
-    let mut seed = 20261009u64;
-    let mut samples = Vec::with_capacity(128);
-    for _ in 0..128 {
-        for _ in 0..16 {
-            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
-            let mut z = seed;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-            z ^= z >> 31;
-            let index = ((z as u128 * graph.generators.len() as u128) >> 64) as usize;
-            for (value, source) in scratch.iter_mut().zip(&graph.generators[index]) {
-                *value = state[*source as usize];
+/// Keep one reachable witness per new (position, label), sharing a row
+/// across all discoveries it makes. Draining the queue closes these pairs
+/// under every generator. It does not enumerate joint states.
+fn graph_samples(graph: &PermutationGraph, root: &[u8], limit: u64) -> Vec<Vec<u8>> {
+    let mut samples = vec![root.to_vec()];
+    if limit == 1 {
+        return samples;
+    }
+
+    // A gather g moves the label at g[j] to j. Preserve generator order.
+    let mut edges = vec![Vec::new(); root.len()];
+    for g in &graph.generators {
+        for (dest, &source) in g.iter().enumerate() {
+            let source = source as usize;
+            if source != dest {
+                edges[source].push((dest, g));
             }
-            std::mem::swap(&mut state, &mut scratch);
         }
-        samples.push(state.clone());
+    }
+    let mut seen = vec![[false; u8::MAX as usize + 1]; root.len()];
+    let mut queue = VecDeque::new();
+    for (pos, &label) in root.iter().enumerate() {
+        seen[pos][usize::from(label)] = true;
+        queue.push_back((0usize, pos));
+    }
+    while let Some((row, source)) = queue.pop_front() {
+        let label = usize::from(samples[row][source]);
+        for &(dest, g) in &edges[source] {
+            if seen[dest][label] {
+                continue;
+            }
+            let id = samples.len();
+            let parent = &samples[row];
+            let mut child = Vec::with_capacity(root.len());
+            for (pos, &from) in g.iter().enumerate() {
+                let value = parent[from as usize];
+                child.push(value);
+                let visited = &mut seen[pos][usize::from(value)];
+                if !*visited {
+                    *visited = true;
+                    queue.push_back((id, pos));
+                }
+            }
+            samples.push(child);
+            if samples.len() as u64 == limit {
+                return samples;
+            }
+        }
     }
     samples
 }
@@ -158,7 +187,16 @@ pub fn proposal_limit(request: &Request) -> Result<u64> {
 
 pub fn prepare(request: &Request) -> Result<Prepared> {
     request.options.validate()?;
-    request.graph.validate()?;
+    let root = match (request.probe_pair, request.probe_start.as_deref()) {
+        (Some(_), Some(start)) => {
+            request.graph.validate_start(start)?;
+            start
+        }
+        _ => {
+            request.graph.validate()?;
+            request.graph.center.as_slice()
+        }
+    };
     if request.beam_width == 0
         || !request.signature.is_object()
         || !request.probe_manifest.is_object()
@@ -186,7 +224,7 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
     // The common comparison workload is a complete largest proposal.
     // Allocating a larger dummy workload distorts short or explicit probes.
     let parents = capacity;
-    let mut samples = graph_samples(&request.graph);
+    let mut sample_limit = capacity;
     let mut signature = request.signature.clone();
     let fields = signature.as_object_mut().unwrap();
     fields.remove("paired_batches");
@@ -195,19 +233,17 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
         if request.capacity_bootstrap || !valid_pair(pair, cap, Some(request.beam_width), world) {
             return Err(Error::Message("invalid requested inference comparison".into()));
         }
-        if let Some(root) = &request.probe_start {
-            request.graph.validate_start(root)?;
-            // The root must actually be scored at count one. Both batch
-            // sizes must contain every state used in the repeated period.
-            samples.insert(0, root.clone());
-            samples.truncate(pair[0].min(pair[1]) as usize);
-        }
+        // Both dispatches must see every witness. Without an actual start
+        // the comparison remains diagnostic (Capture::prepare).
+        sample_limit = sample_limit.min(pair[0]).min(pair[1]);
         fields.insert("paired_batches".into(), json!(pair));
         fields.insert(
             "paired_counts".into(),
             json!(counts(pair, request.beam_width, world, parents)),
         );
     }
+    let samples = graph_samples(&request.graph, root, sample_limit);
+    let sample_sha256 = artifacts::sha256_bytes(&serde_json::to_vec(&samples)?);
     for (key, value) in [
         ("trial_policy", json!(INFERENCE_TRIAL_POLICY)),
         ("schema", json!(10)),
@@ -222,22 +258,12 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
         ("probe_protocol", json!(request.protocol)),
         ("artifact_files", json!(request.artifacts)),
         ("probe_manifest", request.probe_manifest.clone()),
-        (
-            "sample_policy",
-            json!(if request.probe_pair.is_some() && request.probe_start.is_some() {
-                "root-prefix-center-splitmix64-128x16-v1"
-            } else {
-                "center-splitmix64-128x16-v1"
-            }),
-        ),
+        ("sample_policy", json!("position-label-witness-v1")),
         (
             "graph_contract_sha256",
             json!(profile_cache::cache_key(&json!(request.graph))?),
         ),
-        (
-            "sample_sha256",
-            json!(profile_cache::cache_key(&json!(samples))?),
-        ),
+        ("sample_sha256", json!(sample_sha256)),
     ] {
         fields.insert(key.into(), value);
     }
@@ -356,6 +382,7 @@ pub(crate) fn run_prepared(
         }
         // Only the actual workspace changes. Preserve P, the input states,
         // artifact identities, rank cohort and requested logical width.
+        // A smaller dispatch reads the same manifest's prefix.
         prepared.cap = r.batch;
         prepared.capacity = r.batch;
         prepared.signature["probe_capacity"] = json!(r.batch);

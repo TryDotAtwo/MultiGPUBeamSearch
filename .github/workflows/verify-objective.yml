@@ -1,27 +1,16 @@
-name: Use reachable legal rows and charge only interpretable inference comparisons
+name: Check Rust inference job sample selection and keys
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  installed:
+  native:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Identify consumers of the changed sample period
-        run: git grep -nE '128x16|sample_policy|graph_samples\(|calibration_states.*128|samples.len\(\), 128' -- integrations rust tools | cut -c1-190
-      - working-directory: integrations/cayleypy_native/tests
-        run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip install -q --no-deps ..
-          cp test_inference_{extension,live_purchase,purchase,recovery}.py test_shared_profiles.py "$RUNNER_TEMP/"
-          cd "$RUNNER_TEMP"
-          python -I -c "from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)"
-          python -I -m pytest -q test_inference_{extension,live_purchase,purchase,recovery}.py test_shared_profiles.py
+      - name: Check the native inference job
+        run: cargo test --locked -p beam-runtime --test inference_job
