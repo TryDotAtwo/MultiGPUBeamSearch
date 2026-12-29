@@ -3486,7 +3486,12 @@ node preference. Group and bound metadata, history, and state exchanges
 independently. Birth, selection owner, and publication rank are distinct.
 Changing physical placement changes subsequent rank/slot tie breaks.
 Exact ordered frontier and path comparisons therefore fix the placement
-policy, rank order, score function, and batch geometry.
+policy, rank order, score function, batch geometry and logical shard count.
+Both the pressure cut and the final selection allocate equal-score slots in
+rank and logical-shard order. The initial admitted search plan defines that
+order. Keep it when comparing profiles, reading caches and retrying physical
+layouts. Physical sort lanes and ring queues remain independently tunable.
+The release runner reports SHARD_COUNT on every rank.
 
 CUDA history staging chooses a 4- or 8-byte backpointer when its layout
 fits the parent capacity, rank count and move set. Otherwise preserve the

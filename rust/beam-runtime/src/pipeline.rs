@@ -1,6 +1,6 @@
 //! Coarse native pipeline calibration. Complete steps are the timing unit.
 use crate::{
-    calibration::{tune_profiles, Environment, Profile, ProfileEvaluator, Selection},
+    calibration::{bind_shards, tune_profiles, Environment, Profile, ProfileEvaluator, Selection},
     planning::PlanningSession,
     probes::ProbeCohort,
     telemetry::Telemetry,
@@ -325,13 +325,30 @@ impl ProfileEvaluator for PipelineProbe {
                 }
             }
         }
-        let (texts, directory, wall, telemetry_verified) = self.run(environment)?;
+        // Direct PyO3 probes can omit the count. Run the admitted geometry
+        // rather than asking a fresh worker to choose another tie order.
+        let mut bound = environment.clone();
+        bind_shards(&mut bound, typed[0].shards)?;
+        if self
+            .config
+            .environment
+            .get(beam_core::planning::SHARD_COUNT)
+            .is_some_and(|s| s.parse::<u64>().ok() != Some(typed[0].shards))
+        {
+            return Err(beam_core::ContractError::Invalid("configured logical shard count").into());
+        }
+        let (texts, directory, wall, telemetry_verified) = self.run(&bound)?;
         let mut seconds = Vec::new();
         for (rank, (text, count)) in texts.iter().zip(&counts).enumerate() {
             let fields = parse_plan(text)?;
             if fields.get("GLOBAL_BEAM_WIDTH_EFFECTIVE") != Some(&self.config.beam) {
                 return Err(Error::Message(
                     "full-step runner changed exact frontier".into(),
+                ));
+            }
+            if fields.get("SHARD_COUNT") != Some(&typed[0].shards) {
+                return Err(Error::Message(
+                    "full-step runner changed logical shard count".into(),
                 ));
             }
             if self.config.grow

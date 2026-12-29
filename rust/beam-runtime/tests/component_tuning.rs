@@ -50,7 +50,7 @@ struct Engine {
 impl ComponentEvaluator for Engine {
     fn admit(&mut self, env: &Environment) -> Result<Vec<Value>> {
         self.events.push(format!("admit:{}", env["BEAM_B_MICRO"]));
-        if env["BEAM_SHARD_COUNT"] == "1" {
+        if env["BEAM_STREAM3_RING_SLOTS"] == "1" {
             return Err(Error::CapacityRejected("precise required/available".into()));
         }
         let n = |key: &str| env[key].parse::<u64>().unwrap();
@@ -137,6 +137,10 @@ fn bounded_component_tuning_keeps_exact_admission_raw_receipts_and_no_full_step_
     assert_ne!(result.selection, "baseline");
     assert!(result.search_complete);
     assert_eq!(result.tested.len(), result.proposals.candidates.len() + 1);
+    assert!(result
+        .tested
+        .iter()
+        .all(|row| row.environment["BEAM_SHARD_COUNT"] == baseline()["BEAM_SHARD_COUNT"]));
     assert!(result.tested.iter().any(|r| r
         .rejected
         .as_deref()
@@ -271,7 +275,7 @@ fn component_cache_recomputes_evidence_and_readmits_exact_geometry() {
         .is_err()
     );
     let valid: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for mutation in 0..5 {
+    for mutation in 0..6 {
         let mut invalid = valid.clone();
         let d = &mut invalid["selection"];
         match mutation {
@@ -279,7 +283,16 @@ fn component_cache_recomputes_evidence_and_readmits_exact_geometry() {
             1 => d["tested"][0]["rank_measurements"][1]["rank"] = json!(0),
             2 => d["selection"] = json!("baseline"),
             3 => d["tested"][0]["telemetry"]["samples"][0][0]["throttled"] = json!(true),
-            _ => d["estimate"]["service_work_seconds"] = json!(0.000001),
+            4 => d["estimate"]["service_work_seconds"] = json!(0.000001),
+            _ => {
+                // The winner still matches the fresh worker, but another
+                // measured trial used a different cutoff tie order.
+                let trial = &mut d["tested"][0];
+                trial["environment"]["BEAM_SHARD_COUNT"] = json!("4");
+                for plan in trial["plans"].as_array_mut().unwrap() {
+                    plan["SHARD_COUNT"] = json!(4);
+                }
+            }
         }
         std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
         assert!(

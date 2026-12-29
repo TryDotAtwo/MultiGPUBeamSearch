@@ -1,3 +1,9 @@
+## 2026-12-29 - Keep the cutoff tie order fixed across physical tuning
+
+- Use the initial admitted logical partition throughout the measured search. At two ranks changing two shards to four reverses the boundary order for hash words (5,0) and (17,0). A correction at final output alone would miss an earlier pressure cut.
+- Carry the current logical shard count through Python candidates, cache, re-admission and Rust controls, trials, recovery and execution. Expose the rank shard count in release logs. Keep physical sorting concurrency free to change.
+- [Native CPU oracle and CUDA plus LibTorch compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52425260429) passed for the preceding constrained-flush and typed recovery changes.
+
 ## 2026-12-29 - Respect explicit flush bounds and classify real startup allocation failures
 
 - For explicit flush constraints replace the historical divisor list with the aligned transitions of estimated jobs, whole-input eligibility and covering sort slots. The default constant-capacity case retains its closed-form solution. Compare transitions with an independent exhaustive small domain.

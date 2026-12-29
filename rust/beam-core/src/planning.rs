@@ -5,10 +5,13 @@ use serde::{Deserialize, Serialize};
 /// Fixed geometry keys required by every worker. Ring depth is optional
 /// because older runners always derive it from the other dimensions.
 pub const RING_COUNT: &str = "BEAM_RING_COUNT";
+// The initial plan chooses this count. Subsequent profiles pass it back
+// unchanged because rank/shard/hash order resolves equal cutoff scores.
+pub const SHARD_COUNT: &str = "BEAM_SHARD_COUNT";
 pub const TUNABLE_KEYS: [&str; 5] = [
     "BEAM_B_MICRO",
     "BEAM_STREAM3_RING_SLOTS",
-    "BEAM_SHARD_COUNT",
+    SHARD_COUNT,
     "BEAM_STREAM4_BATCH_CANDIDATES",
     "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
 ];

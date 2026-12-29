@@ -5,7 +5,7 @@ use beam_core::{
     components::{
         service_envelope, validate_components, ComponentPlan, ComponentReceipt, ServiceEnvelope,
     },
-    planning::preserves_forward_batches,
+    planning::{preserves_forward_batches, SHARD_COUNT},
     profile_policy::{self, Environment, Hardware, Proposals, SearchGeometry},
     ContractError,
 };
@@ -120,7 +120,7 @@ pub fn normalized_environment(config: &TuneConfig, plans: &[Value]) -> Result<En
                 .checked_mul(config.row_factor)
                 .ok_or(ContractError::Overflow("profile outer input rows"))?,
         ),
-        ("BEAM_SHARD_COUNT", p.base.shards),
+        (SHARD_COUNT, p.base.shards),
         ("BEAM_STREAM3_RING_SLOTS", p.staging),
         ("BEAM_STREAM4_ACTIVE_SORT_SLOTS", p.sort_slots),
         ("BEAM_STREAM4_BATCH_CANDIDATES", p.flush),
@@ -185,6 +185,9 @@ pub fn measure_profile(
     profile_policy::validate_environment(environment, config.micro)?;
     let plans = evaluator.admit(environment)?;
     let normalized = normalized_environment(config, &plans)?;
+    if normalized[SHARD_COUNT].parse::<u64>().ok() != environment[SHARD_COUNT].parse::<u64>().ok() {
+        return Err(contract("component admission changed logical shard count"));
+    }
     let probe = evaluator.measure(&normalized, &plans)?;
     let mut trial = Trial {
         name: name.into(),

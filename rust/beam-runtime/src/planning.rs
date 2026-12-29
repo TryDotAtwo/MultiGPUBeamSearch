@@ -1,7 +1,7 @@
 //! Persistent exact-capacity planner; no rank enters NCCL before all are ready.
 use crate::{probes::ProbeCohort, Error, Result};
 use beam_core::planning::{
-    scheduling_key, validate_rank_plans, RankPlan, RING_COUNT, TUNABLE_KEYS,
+    scheduling_key, validate_rank_plans, RankPlan, RING_COUNT, SHARD_COUNT, TUNABLE_KEYS,
 };
 use serde_json::{json, Value};
 use std::{
@@ -186,6 +186,7 @@ fn decode_admission(
 pub struct PlanningSession {
     group: ProbeCohort,
     inference_micro: Option<String>,
+    inherited_shards: Option<u64>,
     components: bool,
     can_measure_startup: bool,
     ring_depth_tuning: bool,
@@ -318,6 +319,7 @@ impl PlanningSession {
             group,
             ring_depth_tuning,
             inference_micro: environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO").cloned(),
+            inherited_shards: environment.get(SHARD_COUNT).and_then(|s| s.parse().ok()),
             components,
             can_measure_startup: startup_supported(&ready)?,
             inherited_headroom: environment.get(HEADROOM).and_then(|s| s.parse().ok()),
@@ -355,6 +357,9 @@ impl PlanningSession {
                     "planner cannot change frozen model inference microbatch".into(),
                 ));
             }
+        }
+        if let Some(shards) = self.inherited_shards {
+            crate::calibration::bind_shards(&mut env, shards)?;
         }
         if env.contains_key(RING_COUNT) && !self.ring_depth_tuning {
             // Profiles cached on a newer worker are ineligible here. Never
@@ -480,6 +485,12 @@ impl PlanningSession {
             .map(|m| m.headroom_bytes)
             .or(self.inherited_headroom);
         let (values, final_by_rank) = decode_admission(&rows, beam, measure_startup, charged)?;
+        if env
+            .get(SHARD_COUNT)
+            .is_some_and(|s| s.parse::<u64>().ok() != values[0]["SHARD_COUNT"].as_u64())
+        {
+            return Err(beam_core::ContractError::Invalid("native logical shard count").into());
+        }
         let rings = ring_depth(&values)?;
         if rings.is_some() != self.ring_depth_tuning
             || environment

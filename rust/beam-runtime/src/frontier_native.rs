@@ -1,7 +1,7 @@
 //! Native process ownership for the coarse frontier job.
 use crate::{
     artifacts,
-    calibration::{Environment, Profile},
+    calibration::{bind_shards, Environment, Profile},
     downstream_job,
     frontier_job::Request,
     inference_admission::{self, Candidate},
@@ -209,32 +209,46 @@ impl<'a> Owner<'a> {
             self.world,
             self.request.inference.graph.generators.len() as u64,
         );
+        // Only max has an accepted plan for this K at this point. An optional
+        // capacity diagnostic must never constrain an ordinary integer search.
+        let maximum = self.request.beam_width == beam_core::capacity::BeamWidth::Maximum;
+        let fixed_shards = if maximum {
+            Some(capacity["plans"][0]["SHARD_COUNT"].as_u64().ok_or_else(|| {
+                Error::Message("missing admitted maximum shard count".into())
+            })?)
+        } else {
+            None
+        };
         let selected = inference_recovery::select(
             inference,
             self.request.inference.options.calibration_max_batch,
             beam,
             resident,
-            self.request.beam_width == beam_core::capacity::BeamWidth::Maximum,
+            maximum,
             |evidence, candidate: &Candidate| {
                 let env =
                     self.environment(&inference_admission::with_candidate(evidence, candidate))?;
                 let path = directory.join(candidate.parent_batch.to_string());
                 fs::create_dir(&path)?;
                 let mut planner = self.planner(&env, &path, self.remaining()?)?;
-                let overrides = Environment::from([
+                let mut overrides = Environment::from([
                     ("BEAM_B_MICRO".into(), env["BEAM_B_MICRO"].clone()),
                     (
                         "BEAM_ENSEMBLE_INFERENCE_MICRO".into(),
                         candidate.parent_batch.to_string(),
                     ),
                 ]);
+                // The same closure admits measured batches and sparse recovery.
+                if let Some(shards) = fixed_shards {
+                    bind_shards(&mut overrides, shards)?;
+                }
                 // A previous discovery pays for exactly the layout it loaded.
                 // Another K or new arithmetic choice must stand on its own.
                 let result = planner
                     .admit_selected(beam, &overrides)
                     .and_then(|plans| {
                         if planner.startup.is_some()
-                            && self.request.beam_width == beam_core::capacity::BeamWidth::Maximum
+                            && maximum
                             && !maximum_beam::parallel_plan(&plans)?
                         {
                             Err(Error::CapacityRejected("reduced parallelism at setup".into()))

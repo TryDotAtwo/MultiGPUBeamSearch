@@ -6,7 +6,9 @@ use crate::{
     component_tuning::{self, ComponentEvaluator, TuneConfig},
     pipeline_cache, profile_cache, Error, Result,
 };
-use beam_core::{config::NativeOptions, profile_policy::Hardware, search::PermutationGraph};
+use beam_core::{
+    config::NativeOptions, planning::SHARD_COUNT, profile_policy::Hardware, search::PermutationGraph,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -208,10 +210,13 @@ fn run_impl(
         .join("pipeline-profiles")
         .join(format!("{}-components.json", prepared.key));
     let ordinary_admission = admission.is_some() && !request.options.calibration_full_frontier;
-    let use_admission = || -> Result<Value> {
-        let plans = request.inference["inference_admission"]["plans"]
+    let live_plans = || {
+        request.inference["inference_admission"]["plans"]
             .as_array()
-            .ok_or_else(|| Error::Message("missing live rank admission".into()))?;
+            .ok_or_else(|| Error::Message("missing live rank admission".into()))
+    };
+    let use_admission = || -> Result<Value> {
+        let plans = live_plans()?;
         let environment = component_tuning::normalized_environment(&prepared.tuning, plans)?;
         let data = json!({
             "phase":"admitted_control","environment":environment,"plans":plans,
@@ -250,16 +255,25 @@ fn run_impl(
         remaining(deadline, &cancel)?,
         cancel.clone(),
     )?;
+    // A standalone job has no trusted control yet. Let the native planner
+    // choose one before a cached winner can impose its own logical partition.
+    let baseline = if admission.is_some() {
+        component_tuning::normalized_environment(&prepared.tuning, live_plans()?)?
+    } else {
+        let initial = owner.admit(&prepared.overrides)?;
+        component_tuning::normalized_environment(&prepared.tuning, &initial)?
+    };
     let hit =
         pipeline_cache::read_components(&cache, &prepared.identity, &prepared.tuning, |env| {
+            if env[SHARD_COUNT] != baseline[SHARD_COUNT] {
+                return Err(beam_core::ContractError::Invalid("cached logical shard count").into());
+            }
             owner.admit(env)
         })?;
     let (components, current) = if let Some(mut hit) = hit {
         if ordinary_admission {
             let prior = admission.expect("live ordinary admission");
-            let control = request.inference["inference_admission"]["plans"]
-                .as_array()
-                .ok_or_else(|| Error::Message("missing live rank admission".into()))?;
+            let control = live_plans()?;
             let parallel = !prior.preserve_parallel
                 || crate::maximum_beam::parallel_against(&hit.current_rank_plans, control)?;
             let eligible = if !parallel {
@@ -285,8 +299,6 @@ fn run_impl(
         owner.close()?;
         return use_admission();
     } else {
-        let initial = owner.admit(&prepared.overrides)?;
-        let baseline = component_tuning::normalized_environment(&prepared.tuning, &initial)?;
         (
             component_tuning::calibrate_control(&mut owner, &prepared.tuning, &baseline, deadline)?,
             None,

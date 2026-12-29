@@ -16,7 +16,11 @@ def context(devices, plans, inference):
             total_memory=p.total_memory,compute=[p.major,p.minor],
             l2_bytes=getattr(p,'L2_cache_size',getattr(p,'l2_cache_size',0))))
     budget=min(p['gpu_budget_bytes'] for p in plans)
+    # Pressure cuts and terminal top-K consume ties in logical shard order.
+    # Native admission picks that order for this search. Physical lanes,
+    # staging and flush sizes still belong to the performance selector.
     return dict(policy=POLICY,hardware=hardware,budget_bytes=budget,
+        logical_shards=plans[0]['SHARD_COUNT'],
         parent_batch=inference['parent_batch'],reserve_bytes=inference['reserve_bytes'],
         signature=inference.get('signature',{}))
 
@@ -44,6 +48,9 @@ def resource_domain(shape, context, frozen):
     """
     limits = context.get("native_bounds", {})
     lo_s, lo_t = limits.get("min_shards",1), limits.get("min_slots",1)
+    pinned = context.get('logical_shards')
+    if pinned is not None:
+        lo_s = max(lo_s, pinned)
     free = max(0,context['budget_bytes']-ceil_div(shape.requested_beam,shape.gpus)*shape.state_bytes)
     q = frozen*shape.moves
     def reserve(rows):
@@ -61,6 +68,8 @@ def resource_domain(shape, context, frozen):
     per_slot = (4+16+32)*q + banks*lo_s*reserve_per_slot
     cub = (2**31-1)//2
     max_t = min((2**31-1)//q, max(0,cub-shape.alignment)//reserve_per_slot, free//per_slot)
+    if pinned is not None:
+        max_s = min(max_s, pinned)
     return (lo_s,min(max_s,limits.get('max_shards',max_s)),
             lo_t,min(max_t,limits.get('max_slots',max_t)))
 
@@ -126,6 +135,9 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
     row_factor=context.get('outer_rows_per_parent',1)
     local=ceil_div(shape.requested_beam,shape.gpus)
     min_shards,max_shards,min_slots,max_slots=resource_domain(shape,context,frozen)
+    logical_shards = context.get("logical_shards")
+    if logical_shards is not None and logical_shards != shards:
+        raise ValueError("refinement center changes the cutoff tie order")
     max_lanes=shards
     pool=[]
     def add(label, **updates):
@@ -196,6 +208,8 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
         if fingerprint in used:continue
         used.add(fingerprint)
         try:
+            if logical_shards is not None and int(env['BEAM_SHARD_COUNT']) != logical_shards:
+                raise ValueError("proposal changes the cutoff tie order")
             parents, remainder = divmod(int(env['BEAM_B_MICRO']), row_factor)
             if remainder or not preserves_forward_batches(parents, frozen, local,
                     may_group=context.get("outer_may_group_forwards", True)):

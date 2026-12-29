@@ -1,13 +1,13 @@
 //! Bounded scheduling proposals. Only the native planner can admit memory.
 use crate::{
     components::ServiceEnvelope,
-    planning::{preserves_forward_batches, scheduling_key, RING_COUNT, TUNABLE_KEYS},
+    planning::{preserves_forward_batches, scheduling_key, RING_COUNT, SHARD_COUNT, TUNABLE_KEYS},
     ContractError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 pub type Environment = BTreeMap<String, String>;
-pub const POLICY: &str = "rust-schedule-transitions-v2";
+pub const POLICY: &str = "rust-schedule-transitions-v3";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hardware {
     pub sm_count: u32,
@@ -88,7 +88,7 @@ pub fn proposals(
     validate_environment(baseline, micro)?;
     let (outer, shards, staging, lanes, batch) = (
         value("BEAM_B_MICRO")?,
-        value("BEAM_SHARD_COUNT")?,
+        value(SHARD_COUNT)?,
         value("BEAM_STREAM3_RING_SLOTS")?,
         value("BEAM_STREAM4_ACTIVE_SORT_SLOTS")?,
         value("BEAM_STREAM4_BATCH_CANDIDATES")?,
@@ -140,7 +140,6 @@ pub fn proposals(
     // coupled changes to sort concurrency, survivor slabs and dispatches.
     let gross = local as u128 * shape.moves as u128;
     let per_shard = gross.div_ceil(shards as u128);
-    let mut shard_seeds = BTreeSet::from([shards.saturating_sub(1).max(1), shards + 1]);
     let mut stage_seeds = BTreeSet::from([staging.saturating_sub(1).max(1), staging + 1]);
     let mut lane_seeds = BTreeSet::from([lanes.saturating_sub(1).max(1), lanes + 1]);
     let mut flush_seeds = BTreeSet::from([
@@ -150,7 +149,6 @@ pub fn proposals(
     let mut outer_seeds = BTreeSet::from([outer.saturating_sub(quantum), outer + quantum]);
     if !fine {
         let sms = hardware.sm_count as u64;
-        shard_seeds.extend([1, lanes, sms, local.div_ceil(shape.alignment)]);
         lane_seeds.extend([1, shards, sms.min(shards)]);
         // Measured downstream release time per transaction and measured
         // producer time per submission. The native planner admits memory.
@@ -161,6 +159,17 @@ pub fn proposals(
         stage_seeds.extend([1, jobs.min(max_staging), window.min(max_staging)]);
         let local_slab = round_up(local.div_ceil(shards) as u128, shape.alignment)?;
         flush_seeds.insert(local_slab);
+        // Vary the slab and sort concurrency together, preserving the donor
+        // order used by both the pressure rebuild and final selection.
+        if local_slab <= (i32::MAX / 2) as u64 {
+            add(
+                format!("slab-{shards}"),
+                vec![
+                    ("BEAM_STREAM4_ACTIVE_SORT_SLOTS", sms.min(shards)),
+                    ("BEAM_STREAM4_BATCH_CANDIDATES", local_slab),
+                ],
+            );
+        }
         if per_shard <= i32::MAX as u128 {
             flush_seeds.insert(round_up(per_shard, shape.alignment)?);
         }
@@ -186,31 +195,6 @@ pub fn proposals(
         let useful = jobs.div_ceil(staging).min(u32::MAX as u64 / staging);
         for depth in depths.into_iter().filter(|r| *r > 0 && *r <= useful) {
             add(format!("rings-{depth}"), vec![(RING_COUNT, depth)]);
-        }
-    }
-    for s in shard_seeds.into_iter().filter(|s| *s <= max_shards) {
-        add(
-            format!("shards-{s}"),
-            vec![
-                ("BEAM_SHARD_COUNT", s),
-                ("BEAM_STREAM4_ACTIVE_SORT_SLOTS", lanes.min(s)),
-            ],
-        );
-        if !fine {
-            let slab = round_up(local.div_ceil(s) as u128, shape.alignment)?;
-            if slab <= (i32::MAX / 2) as u64 {
-                add(
-                    format!("slab-{s}"),
-                    vec![
-                        ("BEAM_SHARD_COUNT", s),
-                        (
-                            "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
-                            s.min(hardware.sm_count as u64),
-                        ),
-                        ("BEAM_STREAM4_BATCH_CANDIDATES", slab),
-                    ],
-                );
-            }
         }
     }
     for n in stage_seeds.into_iter().filter(|t| *t <= max_staging) {
