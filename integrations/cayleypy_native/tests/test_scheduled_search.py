@@ -18,6 +18,7 @@ local_count = 2 if rank < 2 else 1
 assert env['LOCAL_WORLD_SIZE'] == str(local_count)
 assert env['CUDA_VISIBLE_DEVICES'] == ('5', '7', '1')[rank]
 assert env['BEAM_CLUSTER_LAUNCH'] == '1'
+assert 0 < int(env['BEAM_NCCL_RENDEZVOUS_TIMEOUT_SECONDS']) <= 30
 assert env['NCCL_SOCKET_IFNAME'] == 'test-site'
 assert env['BEAM_STREAM1_EXECUTOR'] == 'libtorch_eager'
 assert 'BEAM_B_MICRO' not in env
@@ -51,6 +52,8 @@ def exercise(root, rank):
     from multigpubeamsearch import backend, bootstrap, build, dispatch, models, rust_control
     from multigpubeamsearch.errors import NativeBackendError
     from multigpubeamsearch.options import NativeOptions
+    from multigpubeamsearch.cluster import launch_identity
+    assert launch_identity(dict(os.environ, TORCHELASTIC_RUN_ID='none'), None) == ('slurm-98-6', 0)
     assert rust_control.extension().CLUSTER_RANK_VERSION == 1
     assert rust_control.extension().INFERENCE_PLAN_POLICY == "cohort-shape-v2"
     torch.cuda.is_available = lambda: True
@@ -96,6 +99,7 @@ def exercise(root, rank):
         assert data['state_identity'] == 'affine_injective'
         assert data['effective_beam_width'] == width and data['observed_parent_batch'] == 4
         assert data['inference_backend'] == 'libtorch'
+        assert data['profile']['native_plans'] == [{'B_MICRO': 4}]*3
         cluster = data['cluster']
         assert cluster['rank'] == rank and cluster['world_size'] == 3
         assert cluster['supervisor'] == 'rust'

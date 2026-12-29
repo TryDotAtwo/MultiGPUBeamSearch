@@ -816,7 +816,8 @@ def prepare_model(predictor, contract: GraphContract, options: NativeOptions, ru
         return _validate_artifact(write_hamming_artifact(contract, run_dir), contract, "mlp")
     fmt, state, classes = _known_model(model, contract)
     if options.source_dir is None:
-        raise NativeUnavailable("source_dir is required to export a recognized native model")
+        from .bootstrap import with_model_sources
+        options = with_model_sources(options)
     exporter = options.source_dir / "tools" / "export_stream1_mlp.py"
     if not exporter.is_file():
         raise NativeUnavailable(f"native exporter is unavailable at {exporter}")

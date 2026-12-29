@@ -1,3 +1,13 @@
+## 2026-12-29 - Consume cold inference admission from the public adapter
+
+- [Verified native source](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52498883662) for automatic setup. Preserve rank-local plan sizes, selection cost, inference growth and build identity in a scheduled result. Match local depth logging when automatic calibration reporting is enabled.
+
+## 2026-12-29 - Price an uncalibrated eager model using the real dispatcher
+
+- Within disposable admission, execute just the score path on an actual root for every selected lane. Use the measured device delta plus allocator blocks returned since the high water. Credit the already charged reserve once. Preserve the explicit reserve ABI, measured adapter profiles and standalone benchmark.
+- Learn the first feasible full batch before sizing a wide automatic frontier and preserve fixed K through allocation retries. Route Torch allocation errors to the existing all-rank vote outside the model. Empty only the disposable allocator after teardown.
+- [Capacity and compilation check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52498466053) ran the C++ selection and peak-accounting cases with a rejected first batch and a graph-limited ceiling, then compiled the CUDA runner and LibTorch launcher. Device execution is separate.
+
 ## 2026-12-29 - Join one scheduler-owned beam through CayleyPy
 
 - Add an explicit shared directory to native options. Agree on input, participant placement and common inference selection, then prepare a local binary and submit it through the existing cluster supervisor. Preserve local execution and reject independent rank fallback.
