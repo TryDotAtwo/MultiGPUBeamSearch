@@ -51,6 +51,27 @@
         "31"
       ],
       "continue": true
+    },
+    {
+      "sequence": 4,
+      "environment": "2e3b987bb2609a36cdb0c1e4b45815e8d2c4eb41570ec318e2d100b68191834e",
+      "source_sha": "49d5dfc2519ef5b507a0688c3f5b34af418947f5",
+      "work_seconds": 407,
+      "args": [
+        "--session-case",
+        "ordinal-fast",
+        "--graph",
+        "lrx",
+        "--depth",
+        "31",
+        "--width",
+        "37481794",
+        "--shards",
+        "3",
+        "--sort-slots",
+        "2"
+      ],
+      "continue": true
     }
   ]
 }
