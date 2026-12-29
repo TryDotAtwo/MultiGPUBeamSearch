@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -646,6 +647,17 @@ struct FinalLayoutShape {
     std::uint32_t parent_groups = 0;
 };
 
+// ceil(sqrt(n / d)). The products here contain one uint32 capacity,
+// at most 128 ranks and the state stride. Correct for square boundaries
+// using integers and never rely on the floating approximation to fit.
+std::uint64_t root_ceiling(std::uint64_t n, std::uint64_t d) {
+    const auto value = n / d + (n % d != 0);
+    auto root = static_cast<std::uint64_t>(std::sqrt(static_cast<double>(value)));
+    while (root * root < value) ++root;
+    while (root && (root - 1) * (root - 1) >= value) --root;
+    return root;
+}
+
 constexpr std::size_t single_frontier_post_depth_bytes = 128U * 1024U;
 
 FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const DerivedConfig& derived) {
@@ -681,10 +693,22 @@ FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const Deri
     shape.selected_capacity = std::min<std::uint64_t>(derived.global_beam_width_effective, shape.survivors);
     shape.survivor_blocks = (shape.survivors + 255ULL) / 256ULL;
     if (config.single_frontier) {
-        // A common parent chunk size is required even when ranks tune their
-        // inference and exchange batches independently.
-        shape.parent_chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(shape.frontier, 32768U));
-        const auto chunks = (shape.frontier + shape.parent_chunk - 1ULL) / shape.parent_chunk;
+        // For C parents the continuous snapshot + bucket footprint is
+        // sizeof(State)*C + scale*frontier/C. Start at its minimum and
+        // allow a whole donor strip per credit round, even after rounding
+        // on narrow rank matchings. A group must count all generated moves.
+        const std::uint64_t scale = 2ULL * sizeof(std::uint32_t) * config.world_size;
+        const auto balanced = root_ceiling(scale * shape.frontier, sizeof(State128));
+        const auto strip = shape.final_chunk + 2ULL * (config.world_size - 1U);
+        const std::uint64_t max_group = UINT32_MAX / MOVE_COUNT;
+        shape.parent_chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            {shape.frontier, max_group, std::max<std::uint64_t>(strip, balanced)}));
+        // Birth placement agrees on the smallest C across ranks. The
+        // reciprocal square root is a monotone upper bound on the number
+        // of chunks at that size, even across different exchange batches.
+        const auto chunks = std::min(shape.frontier, std::max(
+            root_ceiling(shape.frontier * sizeof(State128), scale),
+            (shape.frontier + max_group - 1U) / max_group));
         const auto groups = chunks * config.world_size;
         if (groups > std::numeric_limits<std::uint32_t>::max() / 2U) {
             throw std::invalid_argument("single frontier has too many parent chunks");

@@ -5356,15 +5356,19 @@ FinalizeDepthState finalize_depth_single_gpu(
                 std::cout << '\n';
             }
 
-            const std::array<std::uint32_t, 2> local_caps{chunk_capacity, exchange_capacity};
-            std::vector<std::uint32_t> caps(world_size * 2U);
+            const std::array<std::uint32_t, 3> local_caps{
+                chunk_capacity, exchange_capacity, plan.frontier_parent_chunk};
+            std::vector<std::uint32_t> caps(world_size * local_caps.size());
             upload_control(local_caps.data(), local_caps.size());
             gather_control(local_caps.size(), caps.data());
             std::vector<std::uint32_t> exchange_caps(world_size);
             std::uint32_t stripe_capacity = std::numeric_limits<std::uint32_t>::max();
+            auto common_chunk = plan.frontier_parent_chunk;
             for (std::uint32_t rank = 0; rank < world_size; ++rank) {
-                exchange_caps[rank] = caps[2U * rank + 1U];
-                stripe_capacity = std::min({stripe_capacity, caps[2U * rank], exchange_caps[rank]});
+                const auto base = local_caps.size() * rank;
+                exchange_caps[rank] = caps[base + 1U];
+                stripe_capacity = std::min({stripe_capacity, caps[base], exchange_caps[rank]});
+                common_chunk = std::min(common_chunk, caps[base + 2U]);
             }
             if (stripe_capacity == 0U) throw std::runtime_error("final placement has a zero slot capacity");
 
@@ -5523,7 +5527,7 @@ FinalizeDepthState finalize_depth_single_gpu(
                     local_target_count, streams.stream3, [&](std::uint32_t* data, std::size_t size) {
                         check_nccl_dispatcher(ncclAllReduce(data, data, size, ncclUint32, ncclSum,
                             collective->comm, streams.stream3), "ncclAllReduce frontier reuse groups");
-                    });
+                    }, common_chunk);
                 reused.emplace(plan, memory, old_count, streams.stream3);
                 std::vector<std::vector<FrontierParentChunk>> orders(world_size);
                 std::vector<bool> exports(world_size);
