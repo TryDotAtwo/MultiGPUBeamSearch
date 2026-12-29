@@ -108,21 +108,26 @@ def orbit_bound(contract):
     return bound, [len(group) for group in groups]
 
 
-def parallel_plan(plans):
+def parallel_plan(plans, *, control=None):
     """Compare real concurrency before/after admission, on every rank.
 
     A group contains sequential submissions per lane, but also defines
     the size of the threshold grid. Preserve one resident wave where
     useful work permits. A larger cold packet is not a hardware minimum.
     """
-    for plan in plans:
-        keys=('preferred_sort_slots','preferred_ring_count','resident_staging_slots',
-              'STREAM4_ACTIVE_SORT_SLOTS','RING_COUNT','STREAM3_RING_SLOTS','STREAM1_CONCURRENCY')
-        if any(type(plan.get(k)) is not int or plan[k]<=0 for k in keys):
+    if control is None:
+        control = plans
+    if not plans or len(plans) != len(control):
+        raise ValueError('missing scheduler rank cohort')
+    for plan, before in zip(plans, control):
+        targets=('preferred_sort_slots','preferred_ring_count','resident_staging_slots')
+        live=('STREAM4_ACTIVE_SORT_SLOTS','RING_COUNT','STREAM3_RING_SLOTS','STREAM1_CONCURRENCY')
+        if any(type(row.get(k)) is not int or row[k]<=0
+               for row, keys in ((before, targets), (plan, live)) for k in keys):
             raise ValueError('native scheduler must report pre-admission concurrency')
-        if (plan['STREAM4_ACTIVE_SORT_SLOTS'] < plan['preferred_sort_slots'] or
-                plan['RING_COUNT'] < plan['preferred_ring_count'] or
-                plan['STREAM3_RING_SLOTS'] < max(plan['STREAM1_CONCURRENCY'],plan['resident_staging_slots'])):
+        if (plan['STREAM4_ACTIVE_SORT_SLOTS'] < before['preferred_sort_slots'] or
+                plan['RING_COUNT'] < before['preferred_ring_count'] or
+                plan['STREAM3_RING_SLOTS'] < max(plan['STREAM1_CONCURRENCY'],before['resident_staging_slots'])):
             return False
     return True
 

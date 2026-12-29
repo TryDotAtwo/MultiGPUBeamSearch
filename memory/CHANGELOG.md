@@ -1,3 +1,8 @@
+## 2026-12-29 - Admit the final execution layout and keep distributed progress independent
+
+- Check changes to graph count, ring depth, suffix and pipeline settings against real startup. Retain the already admitted layout for the same K after a capacity failure. Identical layouts reuse the admission. [Sixteen controller cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52424176979) passed.
+- Distributed progress counts completed owner work over both shard banks. The explicit single-rank cadence does not change distributed scheduling. Updated the architecture contract and selection audit.
+
 ## 2026-12-29 - Expose producer overlap and verify the deployed execution geometry
 
 - Keep the physical queue separate from staging and shard capacity. Start with one ring per useful stage, cap it at real rounds and preserve any caller limit. The new protocol lets timed profiles request deeper queues. Match native and Python arithmetic and hand off only supported controls. [Installed adapter tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52422630699).

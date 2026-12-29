@@ -267,8 +267,8 @@ std::uint32_t requested_ring_depth() {
 void set_threshold_period(RuntimeConfig& config) {
     const auto sweep = checked_u32(static_cast<std::uint64_t>(config.shard_count) *
                                    config.shard_buffer_count, "threshold bank count");
-    config.global_threshold_update_period_shards =
-        env_u32("BEAM_GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS", sweep);
+    config.global_threshold_update_period_shards = config.world_size > 1U
+        ? sweep : env_u32("BEAM_GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS", sweep);
 }
 
 void set_shard_capacity_from_logical_shard(RuntimeConfig& config) {
