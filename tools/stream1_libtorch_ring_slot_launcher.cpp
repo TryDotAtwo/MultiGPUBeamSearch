@@ -9,6 +9,7 @@
 #include "../src/config.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/util/Exception.h>
@@ -180,7 +181,7 @@ struct RingSlotLauncher::Impl {
         static_cast<Impl*>(user)->launch(context);
     }
 
-    void launch(const DispatcherRingSlotLaunchContext& context) {
+    void launch(const DispatcherRingSlotLaunchContext& context, bool scoring_only = false) {
         if (context.lane >= config.inference_parallelism) {
             throw std::invalid_argument("LibTorch Stream1 launcher lane exceeds inference_parallelism");
         }
@@ -268,6 +269,7 @@ struct RingSlotLauncher::Impl {
         score_out.copy_(keys, true);
         }
 
+        if (scoring_only) return;
         BEAM_CUDA_CHECK(cudaEventRecord(score_ready[context.lane], context.stream1_lane));
         BEAM_CUDA_CHECK(cudaStreamWaitEvent(context.stream2_lane, score_ready[context.lane], 0));
         stream2_hash_goal_cuda(
@@ -310,6 +312,44 @@ RingSlotLauncher::RingSlotLauncher(RingSlotLauncherConfig config)
 RingSlotLauncher::~RingSlotLauncher() = default;
 RingSlotLauncher::RingSlotLauncher(RingSlotLauncher&&) noexcept = default;
 RingSlotLauncher& RingSlotLauncher::operator=(RingSlotLauncher&&) noexcept = default;
+
+void RingSlotLauncher::begin_observation(int device) {
+    auto* pool = c10::cuda::CUDACachingAllocator::get();
+    if (pool->initialized()) pool->resetPeakStats(device);
+}
+
+void RingSlotLauncher::release_observation() {
+    // The next arena uses raw CUDA allocations and new streams, so idle
+    // blocks from the discarded launcher cannot serve as a reservation.
+    auto* pool = c10::cuda::CUDACachingAllocator::get();
+    if (pool->initialized()) pool->emptyCache();
+}
+
+std::uint64_t RingSlotLauncher::observe_forward(
+    const DispatcherStreams& streams, std::uint32_t parents) try {
+    const auto& cfg = impl_->config;
+    if (!parents || parents > cfg.b_micro || streams.stream1_lanes.size() < cfg.inference_parallelism)
+        throw std::logic_error("invalid cold inference shape");
+    // Share read-only parents. Each lane has a private score slot, gather
+    // slice and allocator stream, just as in an actual dispatcher wave.
+    // No goal, hash, history or collective may run during this local vote.
+    for (std::uint32_t lane = 0; lane < cfg.inference_parallelism; ++lane) {
+        DispatcherRingSlotLaunchContext ctx{};
+        ctx.lane = lane;
+        ctx.b_micro = cfg.b_micro;
+        ctx.count = parents;
+        ctx.candidate_offset = static_cast<std::uint64_t>(lane) * cfg.b_micro * MOVE_COUNT;
+        ctx.stream1_lane = streams.stream1_lanes[lane];
+        impl_->launch(ctx, true);
+    }
+    BEAM_CUDA_CHECK(cudaDeviceSynchronize());
+    const auto pool = c10::cuda::CUDACachingAllocator::getDeviceStats(cfg.device_index).reserved_bytes[0];
+    if (pool.current < 0 || pool.peak < pool.current)
+        throw std::runtime_error("invalid inference allocator high water");
+    return static_cast<std::uint64_t>(pool.peak - pool.current);
+} catch (const c10::OutOfMemoryError& error) {
+    throw DeviceCapacityError(error.what());
+}
 
 std::string RingSlotLauncher::scorer_identity() const {
     if (!impl_ || !impl_->config.identify_scorer)

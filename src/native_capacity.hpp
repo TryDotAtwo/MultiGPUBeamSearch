@@ -312,7 +312,7 @@ inline std::uint64_t local_quota(std::uint64_t width, std::uint32_t world) {
 template<class Probe>
 Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial_batch,
                  bool automatic_width, bool automatic_batch, bool graph_limited,
-                 std::uint64_t reserved, Probe&& probe) {
+                 std::uint64_t reserved, Probe&& probe, bool unpriced_inference = false) {
     if (!world || !upper || !initial_batch ||
         local_quota(upper, world) > std::numeric_limits<std::uint32_t>::max())
         throw std::invalid_argument("invalid native search capacity domain");
@@ -336,6 +336,18 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
                 out.headroom = status.setup_bytes;
             }
         };
+        // For a cold eager scorer, pricing at the arithmetic VRAM edge can
+        // leave no space even to observe the forward peak. Try the smallest
+        // equal quota carrying one full batch first. If infeasible, recover
+        // batch before trading away K. The width still needs its own vote.
+        const auto wave = std::min(upper, static_cast<std::uint64_t>(world) * scale);
+        const bool cold_wave = unpriced_inference && automatic_width && automatic_batch && scale > 1;
+        if (cold_wave && !fits(wave, true)) {
+            // The measured charge belonged to the discarded batch.
+            out.headroom = reserved;
+            scale = scale / 2 + scale % 2;
+            continue;
+        }
         if (!automatic_width) {
             if (fits(upper, true)) {
                 out.width = upper;
@@ -343,7 +355,7 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
                 return out;
             }
         } else {
-            std::uint64_t lo = 0, hi = upper + 1;
+            std::uint64_t lo = cold_wave ? wave : 0, hi = upper + 1;
             bool ceiling_first = graph_limited, physical = false;
             std::uint64_t confirmed_floor = 0;
             while (hi - lo > 1) {
@@ -369,9 +381,14 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
                     // at startup need not have been part of the byte model.
                     // When the new measured floor alone explains the
                     // failure, arithmetic can locate the next boundary.
-                    physical = fits(lo, false);
                     hi = lo;
-                    lo = 0;
+                    if (cold_wave && lo == wave) {
+                        lo = 0;
+                        break;
+                    }
+                    physical = fits(lo, false);
+                    lo = cold_wave && fits(wave, true) ? wave : 0;
+                    if (cold_wave && !lo) break;
                 }
             }
             if (lo) {
@@ -385,6 +402,7 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
             throw std::runtime_error("no native control admitted on every rank");
         // Feasibility recovery only. Keep a numerical width fixed and
         // cover the larger half of an odd dispatch down to one parent.
+        if (unpriced_inference) out.headroom = reserved;
         scale = scale / 2 + scale % 2;
     }
 }
