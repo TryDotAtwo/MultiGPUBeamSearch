@@ -5,6 +5,7 @@ import math
 
 from .bayesian_selector import FullStepSelector
 from .inference_admission import measured_candidates
+from .inference_replay import ReplayModel
 
 
 def _jobs(parents, batch):
@@ -12,7 +13,7 @@ def _jobs(parents, batch):
 
 
 def comparison_forecast(data, pair):
-    """Project equal-work observations onto ceil(K/world) for a fixed graph.
+    """Apply each rank's quota to its observed repetitions before taking maxima.
 
     CUDA graph replay pays for the captured rows even on a short tail.
     Preserve the original cohort and report this projection separately.
@@ -31,11 +32,18 @@ def comparison_forecast(data, pair):
     projected = {}
     for b in pair:
         probe_jobs, rank_jobs = _jobs(p, b), _jobs(n, b)
-        # Estimates use seconds per global parent in the measured cohort.
-        scale = p * world * (rank_jobs / probe_jobs if graph else 1.)
-        row = {k+'_seconds': estimates[b][k] * scale for k in ('low', 'high', 'median')}
-        projected[str(b)] = dict(row, probe_replays=probe_jobs, rank_replays=rank_jobs)
-    return dict(kind='native_cuda_graph_largest_rank_replay_forecast' if graph else 'measured_cohort',
+        if graph:
+            model = ReplayModel(data, b)
+            row = model.project(width, b)
+            counts = model.counts(width, b)
+        else:
+            row = {k: estimates[b][k] * p * world for k in ('low', 'high', 'median')}
+            counts = None
+        result = {k + '_seconds': v for k, v in row.items()}
+        projected[str(b)] = dict(result, probe_replays=probe_jobs, rank_replays=rank_jobs)
+        if counts is not None:
+            projected[str(b)]['rank_replays_by_rank'] = counts
+    return dict(kind='native_cuda_graph_rank_replay_forecast' if graph else 'measured_cohort',
                 width=width, world=world, parents_per_rank=p, largest_rank_parents=n, by_batch=projected)
 
 
@@ -46,6 +54,32 @@ def measured_winner(data, pair):
         return pair[0], forecast
     a, b = map(str, pair)
     return (pair[1] if rows[b]['high_seconds'] < rows[a]['low_seconds'] else pair[0]), forecast
+
+
+def reprice_legacy_pair(data, pair):
+    """Use a complete prior pair without carrying over its old rank model."""
+    if (data.get('comparison_status') != 'keys_equal'
+            or data['signature'].get('paired_batches') != list(pair)
+            or any(r.get('executor') != 'native_cuda_graph' for r in data['records'])):
+        return None
+    samples = {r['parent_batch']: r for r in measured_candidates(data)}
+    if set(samples) != set(pair):
+        return None
+    sig = data['signature']
+    n = _jobs(sig['requested_beam_width'], sig['world_size'])
+    p = sig['probe_parents']
+    def old_time(b, side):
+        scale = p * sig['world_size'] * (_jobs(n, b) / _jobs(p, b))
+        return samples[b]['estimate'][side] * scale
+    promoted = old_time(pair[1], 'high') < old_time(pair[0], 'low')
+    if (data['parent_batch'] != pair[int(promoted)] or
+            data.get('comparison_promoted', promoted) is not promoted):
+        return None
+    selected, forecast = measured_winner(data, pair)
+    if 'by_batch' not in forecast:
+        return None
+    return dict(data, **samples[selected], comparison_promoted=selected == pair[1],
+                comparison_forecast=forecast, repriced_from=data['comparison_forecast']['kind'])
 
 
 def _left_edges(local, b, legal):
@@ -117,7 +151,15 @@ def alternatives(control, width, *, prefix=(), include_full=True):
     if rows and all(r.get('executor') == 'native_cuda_graph' for r in rows):
         # A shape dominated at full K may remove padding on shorter levels.
         # A fixed capture can be priced at every peak, including partials.
+        # An extra job can disappear on the shorter quota while the
+        # peak stays unchanged. Either class can contain the slowest rank.
+        world = signature['world_size']
+        peaks.update(n // world for n, _, _, _ in prefix if n >= world)
+        # Keep the full-width edges as proposals even when no full
+        # layer was visited. Only observed work contributes to their price.
         peaks.add(local)
+        if width >= world:
+            peaks.add(width // world)
         return tuple(sorted({
             t for n in peaks for t in _left_edges(n, b, legal)
             if _jobs(n, t) < _jobs(n, b) or _jobs(n, t) * t < _jobs(n, b) * b
@@ -140,7 +182,7 @@ def _exposure_error(selector, previous, world):
             or not (selector.expected or prefix)):
         return 'no_completed_exposure_or_cost'
     if (any(not (type(n) is int and type(peak) is int and type(visits) is int
-                 and 0 < peak <= min(n, local) and peak * world >= n
+                 and 0 < peak <= min(n, local) and peak == _jobs(n, world)
                  and n < selector.width and visits > 0 and _positive(seconds))
             for n, peak, visits, seconds in prefix)
             or sum(row[2] for row in prefix) + selector.history.full_layers
@@ -171,10 +213,10 @@ def workload_forecast(data, pair, moves, depth, history, previous, *, admission_
     if issue:
         return dict(out, reason=issue)
     prefix = previous.get('prefix', ())
-    layers = [(peak, visits / selector.history.completed, seconds / visits)
-              for _, peak, visits, seconds in prefix]
+    layers = [(n, peak, visits / selector.history.completed, seconds / visits)
+              for n, peak, visits, seconds in prefix]
     if selector.expected:
-        layers.append((_jobs(width, world), selector.expected, previous['full_step_seconds']))
+        layers.append((width, _jobs(width, world), selector.expected, previous['full_step_seconds']))
     graph = all(r.get('executor') == 'native_cuda_graph' for r in data['records'])
     estimates = {r['parent_batch']: r['estimate'] for r in measured_candidates(data)}
     admission = previous['admission_seconds'] if admission_due else 0.
@@ -184,33 +226,35 @@ def workload_forecast(data, pair, moves, depth, history, previous, *, admission_
     # Fixed graph tails run the captured shape. Eager can tile a measured
     # cohort only at a boundary common to both shapes. Identical residual
     # launches cancel. A different unmeasured tail cannot justify a switch.
-    units = {x: p * world / (_jobs(p, x) if graph else 1) for x in pair}
+    models = {x: ReplayModel(data, x) for x in pair} if graph else {}
     counts = {x: [] for x in pair}
+    values = {x: {k: [] for k in ('low', 'median', 'high')} for x in pair}
     savings = []
-    for peak, frequency, elapsed in layers:
+    for n, peak, frequency, elapsed in layers:
         if graph:
             launches = {x: _jobs(peak, x) for x in pair}
+            times = {x: models[x].project(n, x) for x in pair}
         else:
             groups = _eager_groups(peak, *pair)
             if groups is None:
                 return dict(out, reason='unmeasured_eager_tail')
             launches = {x: groups for x in pair}
+            times = {x: {k: estimates[x][k] * p * world * groups for k in values[x]} for x in pair}
         for x in pair:
             counts[x].append(frequency * launches[x])
-        lower = estimates[b]['low'] * units[b] * launches[b]
-        upper = estimates[t]['high'] * units[t] * launches[t]
+            for k in values[x]:
+                values[x][k].append(frequency * times[x][k])
+        lower = times[b]['low']
+        upper = times[t]['high']
         delta = lower - upper
-        # Credit the fractional gain only on exposed time. Keep the full
-        # downside when a different layer needs more replays.
+        # Credit only actual exposed time. Preserve a potential regression.
         if delta > 0:
             delta *= min(1., elapsed / lower)
         savings.append(frequency * delta)
     rows = {}
     for x in pair:
-        groups = math.fsum(counts[x])
-        row = {k + '_seconds': estimates[x][k] * units[x] * groups
-               for k in ('low', 'median', 'high')}
-        rows[str(x)] = dict(row, expected_groups=groups)
+        row = {k + '_seconds': math.fsum(v) for k, v in values[x].items()}
+        rows[str(x)] = dict(row, expected_groups=math.fsum(counts[x]))
     benefit = math.fsum(savings)
     out.update(by_batch=rows, saving_seconds=benefit, net_seconds=benefit - admission)
     if rows[str(t)]['low_seconds'] > rows[str(b)]['high_seconds']:
@@ -256,7 +300,8 @@ def _comparison_cost(control, target):
 
 
 def price(control, width, moves, depth, history, previous, remaining, target, *,
-          trial_limit=None, outcomes=(), observed_prices=(), evidence=None, admission_due=True):
+          trial_limit=None, outcomes=(), observed_prices=(), evidence=None, admission_due=True,
+          replay_model=None):
     b = control['parent_batch']
     p = control['signature']['probe_parents']
     world = control['signature']['world_size']
@@ -290,8 +335,9 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     avoided = old_jobs - new_jobs
     graph = all(r.get('executor') == 'native_cuda_graph'
                 for r in control['records'] if r['batch'] == b)
-    replay = ref['low'] * p * world / _jobs(p, b) if graph else None
-    exposed = min(step, replay * old_jobs if graph else ref['low'] * width)
+    if graph and replay_model is None:
+        replay_model = ReplayModel(control, b)
+    exposed = min(step, replay_model.project(width, b)['low'] if graph else ref['low'] * width)
     spread = max(0., (ref['high'] - ref['low']) / ref['median'])
     # Economic scenarios only. When the mechanism dominates, service
     # scales with dispatches (or the fixed graph's padded rows). In
@@ -322,19 +368,33 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     # Average the *sum* of exposed costs per completed call (including
     # zero-visit calls), the posterior mean under the Bayesian bootstrap.
     # Do not add these observations to the distribution of full steps.
-    prefix_totals = []
-    for n, peak, visits, seconds in prefix:
+    def gain(n, peak, visits, seconds):
         before, after = _jobs(peak, b), _jobs(peak, target)
-        service = min(seconds, visits * (replay * before if graph else ref['low'] * n))
+        if graph:
+            # Preserve the actual service bottleneck even when changing
+            # the capture shape moves that bottleneck to another GPU.
+            base = replay_model.project(n, b)
+            cost = visits * base['low']
+            service = min(seconds, cost)
+            if (mechanism == 'measured_one_vs_two' and
+                    before == _jobs(n // world, b) and after == _jobs(n // world, target)):
+                return min(service, visits * (before - after) * dispatch)
+            predicted = replay_model.project(n, target)
+            delta = cost - visits * predicted['high'] * min(1., target / b)
+            if delta > 0:
+                return delta * (service / cost)
+            # Noise alone is not a predicted slowdown. A smaller graph
+            # can require extra padded work on another layer.
+            return min(0., cost - visits * predicted['low'] * min(1., target / b))
+        service = min(seconds, visits * ref['low'] * n)
         if mechanism == 'measured_one_vs_two':
-            value = min(service, visits * (before - after) * dispatch)
-        elif target < b:
-            # Include the possible regression from extra padded replays.
-            value = service * (1 - after * target / (before * b) - spread)
-        else:
-            value = service * max(0., (before - after) / before - spread)
-        prefix_totals.append(value)
-    partial = math.fsum(prefix_totals) / selector.history.completed
+            return min(service, visits * (before - after) * dispatch)
+        return service * max(0., (before - after) / before - spread)
+
+    if graph:
+        aligned = gain(width, local, 1, step)
+        out['replay_scope'] = 'rank_quotas_per_repeat'
+    partial = math.fsum(gain(*row) for row in prefix) / selector.history.completed
     saved = selector.weights[2] * aligned
     gross = selector.weights[2] * max(0., selector.expected * aligned + partial)
     out.update(prior_partial_steps=sum(item[2] for item in prefix),

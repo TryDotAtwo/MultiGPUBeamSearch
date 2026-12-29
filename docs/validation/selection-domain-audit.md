@@ -903,3 +903,30 @@ on its own, a difference in the target is insufficient for suppression.
 A changed input, unreadable or incomplete output, or an expired deadline
 does not create an exclusion. Other candidates and later controls remain
 available.
+
+## Solution capture is a page, not an exclusion
+
+In a unique permutation frontier each invertible move has at most one
+preimage of the target. A list of M slots covers every direct hit of M
+moves. A backwards neighborhood, suffixes or a repeated input can have
+more hits. The earlier default list of 1,024 entries was not a proof of
+a bound. The first-mode host minimum could miss a better row. Collection
+aborted on overflow.
+
+The [page reader](../../tools/solution_pages.cuh) consumes a complete
+list directly. On overflow the issued prefix of parents remains live.
+After drain and before publication, run the same Stream 2 predicate on
+the active logical map. Use the retired Stream 3 partition and hash ring.
+Each invocation covers at most floor(min(partition rows, ring rows) / M)
+parents. One candidate gives at most one hit. Saturate the capture count
+instead of wrapping its index, then count the recovered rows in 64 bits.
+The original stop flag and initial capture remain unchanged. An early
+stop still covers only parents issued up to that point.
+
+First mode takes the same minimum over the pages. Collection keeps the
+next ordered page past its CPU cursor. Any record omitted from a local
+next-K has at least K smaller eligible records ahead of it globally.
+Ranks finish reading scratch before the same bytes carry the maximum
+rank-local result count and the exchange. Only the actual maximum needs
+padding. Multiple passes may be required for a large output or repeated
+paths. The public output limit and replay still apply.
