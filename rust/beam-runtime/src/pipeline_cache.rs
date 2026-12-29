@@ -127,6 +127,9 @@ pub fn same_geometry(left: &[Value], right: &[Value]) -> bool {
         "STREAM3_RING_SLOTS",
         "RING_COUNT",
         "ring_depth_tuning",
+        "single_frontier_binding",
+        "single_frontier",
+        "final_birth_placement",
         "STREAM4_ACTIVE_SORT_SLOTS",
         "STREAM4_BATCH_CANDIDATES",
         "STREAM4_BATCH_ALIGNMENT",
@@ -392,6 +395,18 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
     };
     if !public_rank_plans_valid(plans) || plans.len() as u64 != world {
         return false;
+    }
+    match crate::planning::frontier::binding(plans) {
+        Err(_) => return false,
+        Ok(Some(value)) => {
+            if identity.get("policy_environment")
+                .and_then(|env| env.get(crate::planning::frontier::SINGLE))
+                .is_some_and(|s| s.as_str() != Some(value.to_string().as_str()))
+            {
+                return false;
+            }
+        }
+        Ok(None) => {}
     }
     // Older public receipts can omit a pin. A supplied pin and any
     // recorded baseline must agree with the selected native plan.

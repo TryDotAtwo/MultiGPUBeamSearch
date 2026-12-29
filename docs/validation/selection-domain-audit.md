@@ -1075,3 +1075,30 @@ score evidence before a speed comparison. Different rounding of a bias
 can change a key. No timing winner is inferred from the route name.
 The device-dependent row count is an initial proposal. The calibrated
 slot, admission and memory evidence remain authoritative.
+
+## Constructing inference proposals
+
+A paid comparison and a cache promotion both require the incumbent's
+completed work and observed cost. With these observations check indexed
+pairs first, even when there is no budget for a fresh measurement.
+
+For batch t against b, the shared work is max(b,t). Up to b the work
+stays b and ceil(b/t) decreases. Above b the work grows with t and
+ceil(t/b) increases. The base charge for process startup, warmup and
+timed work therefore has interval sublevel sets. Observed costs and
+additional eager shapes can only increase it. All exposed time at
+probability one bounds the quote, using posterior expected full steps
+and mean measured prefix per completed call. This is a bound on the
+model's estimate.
+
+Intersect that interval with time left after readmission and the caller's
+budget before ranking actions. Start replay enumeration at the predecessor
+to avoid creating a new plateau edge. Eager comparisons start above b.
+Only fixed captures can save padding by reducing the batch.
+
+The [installed check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471212144)
+used logical width 3,000,000,001 and scripted timings. A 1.625 s allowance
+gave [256,768] for b=512 with 435 structural candidates. Cold and
+insufficiently exposed calls skipped enumeration. No such GPU frontier
+was allocated. The eager stopping reason was corrected and
+[checked separately](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471817747).
