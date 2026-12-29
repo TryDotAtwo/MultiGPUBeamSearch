@@ -1,3 +1,7 @@
+## 2026-12-29 - Check the narrow layout arithmetic and archive
+
+- [Host contract and source verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52458114585) passed the packet-size checks for one, two and 128 ranks. The public source archive matched both the complete and CMake digests. The additional allocation test for a simulated 128-rank plan is separate from physical cluster validation.
+
 ## 2026-12-29 - Protect distributed reconstruction at narrow local widths
 
 - Size the device workspace by the actual all-gather packet, query and response as well as the local frontier. Reserve packet capacity for tracked solutions independently of the stored link stride. Keep the larger search arena unchanged when the control messages already fit.
