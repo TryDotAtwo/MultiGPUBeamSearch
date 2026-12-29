@@ -29,6 +29,21 @@
         "--depth",
         "3"
       ],
+      "continue": true
+    },
+    {
+      "sequence": 3,
+      "environment": "2e3b987bb2609a36cdb0c1e4b45815e8d2c4eb41570ec318e2d100b68191834e",
+      "source_sha": "4930ec6747126b6d69123bdbabb79dc77491e4a4",
+      "work_seconds": 407,
+      "args": [
+        "--session-case",
+        "collect",
+        "--graph",
+        "lrx",
+        "--depth",
+        "3"
+      ],
       "continue": false
     }
   ]
