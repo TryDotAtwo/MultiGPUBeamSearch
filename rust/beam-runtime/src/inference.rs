@@ -121,6 +121,8 @@ impl InferencePool {
         }
         fs::create_dir(&config.directory)?;
         config.environment.remove("BEAM_ENSEMBLE_INFERENCE_MICRO");
+        // Only a requested comparison may enable per-shape key dumps.
+        config.environment.remove("MGB_INFERENCE_COMPARE_COUNTS");
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| Error::Message("inference deadline overflow".into()))?;
@@ -160,6 +162,22 @@ impl InferencePool {
     pub fn capacity(&self) -> u64 {
         self.config.capacity
     }
+    pub(crate) fn prepare_comparison(
+        &mut self,
+        config: &crate::inference_tuning::TuneConfig,
+    ) -> Result<Option<crate::inference_comparison::Capture>> {
+        let Some(capture) = crate::inference_comparison::Capture::prepare(&self.config.inputs, config)
+        else {
+            return Ok(None);
+        };
+        // A process retained from a direct measure() lacks the capture request.
+        self.clear()?;
+        self.config.environment.insert(
+            "MGB_INFERENCE_COMPARE_COUNTS".into(),
+            serde_json::to_string(&capture.counts)?,
+        );
+        Ok(Some(capture))
+    }
     pub(crate) fn resident(&self) -> bool {
         self.config.protocol == Protocol::Session
     }
@@ -172,7 +190,7 @@ impl InferencePool {
     pub(crate) fn log_directory(&self) -> &std::path::Path {
         &self.config.directory
     }
-    fn remaining(&self, deadline: Instant) -> Result<Duration> {
+    pub(crate) fn remaining(&self, deadline: Instant) -> Result<Duration> {
         if self.closed || self.cancel.load(Ordering::Acquire) {
             return Err(Error::Message(
                 "inference calibration cancelled or closed".into(),
@@ -182,7 +200,7 @@ impl InferencePool {
             .min(self.deadline)
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
-            .ok_or_else(|| Error::Message("inference calibration timed out".into()))
+            .ok_or(Error::ProbeTimeout("inference calibration"))
     }
     fn clear(&mut self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -281,6 +299,7 @@ impl InferencePool {
                         ))
                     }
                     Ok(None) => {}
+                    Err(error @ Error::ProbeTimeout(_)) => return Err(error),
                     Err(error) => {
                         let text = fs::read_to_string(&process.log).unwrap_or_default();
                         if !cuda_capacity_rejection(&text) {
@@ -340,6 +359,7 @@ impl InferencePool {
             .checked_add(timeout)
             .ok_or_else(|| Error::Message("inference deadline overflow".into()))?
             .min(self.deadline);
+        let mut failures = Vec::new();
         let result = (|| {
             self.remaining(deadline)?;
             if self.workspace_limited
@@ -362,7 +382,6 @@ impl InferencePool {
                     }
                 }
             }
-            let mut failures = Vec::new();
             let mut rows = Vec::new();
             let mut pending = Vec::new();
             for rank in 0..self.ranks.len() {
@@ -397,7 +416,12 @@ impl InferencePool {
                             if self.config.protocol == Protocol::Oneshot {
                                 let remaining = deadline.saturating_duration_since(Instant::now());
                                 if let Err(error) = process.session.finish(remaining) {
-                                    accepted = Err(error);
+                                    if accepted.is_ok() {
+                                        if matches!(error, Error::ProbeTimeout(_)) {
+                                            return Err(error);
+                                        }
+                                        accepted = Err(error);
+                                    }
                                 }
                             } else if process.session.exit_code()?.is_some_and(|code| code != 0) {
                                 accepted = Err(Error::Message(
@@ -413,6 +437,7 @@ impl InferencePool {
                             complete.push(*rank);
                         }
                         Ok(None) => {}
+                        Err(error @ Error::ProbeTimeout(_)) => return Err(error),
                         Err(error) => {
                             failures.push(self.failed_rank(*rank, error, true));
                             complete.push(*rank);
@@ -428,9 +453,19 @@ impl InferencePool {
             if self.config.protocol == Protocol::Oneshot {
                 self.clear()?;
             }
-            Ok(Batch { rows, failures })
+            Ok(Batch {
+                rows,
+                failures: std::mem::take(&mut failures),
+            })
         })();
-        if result.is_err() {
+        if matches!(result, Err(Error::ProbeTimeout(_))) {
+            self.clear()?;
+            // A slow peer cannot turn another rank's quality or process
+            // failure into a recoverable end of optional calibration.
+            if let Some(failure) = failures.iter().find(|f| !f.capacity) {
+                return Err(Error::Message(format!("rank {}: {}", failure.rank, failure.error)));
+            }
+        } else if result.is_err() {
             let _ = self.clear();
         }
         result

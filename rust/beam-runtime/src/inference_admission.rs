@@ -27,6 +27,14 @@ pub fn measured_candidates(data: &Value, max_batch: u64) -> Result<Vec<Candidate
         .iter()
         .filter_map(|r| r["batch"].as_u64())
         .filter(|n| *n > 0 && *n <= cap)
+        // Diagnostic rows are evidence, not a second way to promote an
+        // unverified or non-separated challenger after memory rejection.
+        .filter(|&n| {
+            !data["probe_pair"].is_array()
+                || Some(n) == data["probe_pair"][0].as_u64()
+                || (data["comparison_status"] == "keys_equal"
+                    && Some(n) == data["parent_batch"].as_u64())
+        })
         .collect();
     let mut candidates = Vec::new();
     for batch in batches {

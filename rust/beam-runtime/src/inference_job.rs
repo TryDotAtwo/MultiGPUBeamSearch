@@ -3,7 +3,8 @@ use crate::{
     artifacts::{self, Artifact},
     calibration::Environment,
     inference::{InferencePool, PoolConfig, Protocol},
-    inference_tuning::{ProbeScope, TuneConfig},
+    inference_comparison::{counts, valid_pair},
+    inference_tuning::{ProbeScope, TuneConfig, INFERENCE_TRIAL_POLICY},
     profile_cache, telemetry, Error, Result,
 };
 use beam_core::{config::NativeOptions, search::PermutationGraph};
@@ -19,7 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-pub const POLICY: &str = "rust-calibration-owner-v5";
+pub const POLICY: &str = "rust-calibration-owner-v7";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -33,6 +34,10 @@ pub struct Request {
     pub beam_width: u64,
     pub protocol: Protocol,
     pub capacity_bootstrap: bool,
+    #[serde(default)]
+    pub probe_pair: Option<[u64; 2]>,
+    #[serde(default)]
+    pub probe_start: Option<Vec<u8>>,
     pub run_dir: PathBuf,
     pub environment: Environment,
     pub shared_profile: Option<Value>,
@@ -140,7 +145,10 @@ pub fn proposal_limit(request: &Request) -> Result<u64> {
         limit = limit.min(work);
     }
     if request.capacity_bootstrap {
-        limit = limit.min(32);
+        // Explicit readiness-only requests are bounded to one CUDA warp
+        // of parent positions. The regular search uses the full domain.
+        const WARP_PARENT_POSITIONS: u64 = 32;
+        limit = limit.min(WARP_PARENT_POSITIONS);
     }
     if limit == 0 {
         return Err(Error::Message("no representable inference batch".into()));
@@ -178,12 +186,33 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
     // The common comparison workload is a complete largest proposal.
     // Allocating a larger dummy workload distorts short or explicit probes.
     let parents = capacity;
-    let samples = graph_samples(&request.graph);
+    let mut samples = graph_samples(&request.graph);
     let mut signature = request.signature.clone();
     let fields = signature.as_object_mut().unwrap();
+    fields.remove("paired_batches");
+    fields.remove("paired_counts");
+    if let Some(pair) = request.probe_pair {
+        if request.capacity_bootstrap || !valid_pair(pair, cap) {
+            return Err(Error::Message("invalid requested inference comparison".into()));
+        }
+        if let Some(root) = &request.probe_start {
+            request.graph.validate_start(root)?;
+            // The root must actually be scored at count one. Both batch
+            // sizes must contain every state used in the repeated period.
+            samples.insert(0, root.clone());
+            samples.truncate(pair[0].min(pair[1]) as usize);
+        }
+        fields.insert("paired_batches".into(), json!(pair));
+        fields.insert(
+            "paired_counts".into(),
+            json!(counts(pair, request.beam_width, world, parents)),
+        );
+    }
     for (key, value) in [
+        ("trial_policy", json!(INFERENCE_TRIAL_POLICY)),
         ("schema", json!(10)),
         ("search_policy", json!(POLICY)),
+        ("batch_policy", json!(beam_core::inference::INFERENCE_BATCH_POLICY)),
         ("max_batch", json!(maximum)),
         ("capacity_bootstrap_only", json!(request.capacity_bootstrap)),
         ("probe_capacity", json!(capacity)),
@@ -193,7 +222,14 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
         ("probe_protocol", json!(request.protocol)),
         ("artifact_files", json!(request.artifacts)),
         ("probe_manifest", request.probe_manifest.clone()),
-        ("sample_policy", json!("center-splitmix64-128x16-v1")),
+        (
+            "sample_policy",
+            json!(if request.probe_pair.is_some() && request.probe_start.is_some() {
+                "root-prefix-center-splitmix64-128x16-v1"
+            } else {
+                "center-splitmix64-128x16-v1"
+            }),
+        ),
         (
             "graph_contract_sha256",
             json!(profile_cache::cache_key(&json!(request.graph))?),
@@ -210,7 +246,7 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
         .shared_profile
         .as_ref()
         .and_then(|v| v["inference"]["parent_batch"].as_u64())
-        .filter(|n| !request.capacity_bootstrap && *n > 0 && *n <= cap);
+        .filter(|n| request.probe_pair.is_none() && !request.capacity_bootstrap && *n > 0 && *n <= cap);
     Ok(Prepared {
         signature,
         key,
@@ -333,9 +369,11 @@ pub(crate) fn run_prepared(
         .cache_dir
         .join("profiles")
         .join(format!("{}.json", prepared.key));
-    // A recovery point is evidence for this admission only. It cannot
-    // consume or replace the original sweep's profile.
-    let free = if recovery.is_some() {
+    // A recovery point and a purchased pair both belong to this decision.
+    // Only a verified control is reusable. Neither a refused comparison nor
+    // a previous trial can satisfy a new explicit purchase.
+    let control = recovery.is_none() && request.probe_pair.is_none();
+    let free = if !control {
         None
     } else {
         let free = telemetry::free_memory(&prepared.uuids);
@@ -353,7 +391,7 @@ pub(crate) fn run_prepared(
     let directory = request.run_dir.join("calibration");
     fs::create_dir(&directory)?;
     if let Some(data) = live
-        .filter(|_| prepared.shared_batch.is_none())
+        .filter(|_| control && prepared.shared_batch.is_none())
         .and_then(|old| bind_live_probe(old, &prepared.signature))
     {
         check_cancel()?;
@@ -382,12 +420,8 @@ pub(crate) fn run_prepared(
         &manifest,
     )?;
     let started = Instant::now();
-    let budget = Duration::try_from_secs_f64(if request.capacity_bootstrap {
-        request.options.calibration_seconds.min(30.)
-    } else {
-        request.options.calibration_seconds
-    })
-    .map_err(|_| Error::Message("invalid calibration budget".into()))?;
+    let budget = Duration::try_from_secs_f64(request.options.calibration_seconds)
+        .map_err(|_| Error::Message("invalid calibration budget".into()))?;
     let (budget, scope) = if let Some(r) = &recovery {
         check_cancel()?;
         (budget.min(r.deadline.saturating_duration_since(started)), ProbeScope::Recovery)
@@ -416,6 +450,9 @@ pub(crate) fn run_prepared(
             world: prepared.world,
             capacity_bootstrap: request.capacity_bootstrap,
             shared_batch: prepared.shared_batch,
+            probe_pair: if recovery.is_none() { request.probe_pair } else { None },
+            probe_start: request.probe_start.clone(),
+            probe_width: Some(request.beam_width),
             device_indices: prepared.devices,
             gpu_uuids: prepared.uuids,
         },
@@ -437,7 +474,7 @@ pub(crate) fn run_prepared(
     } else {
         Value::Null
     };
-    if recovery.is_none() {
+    if control {
         profile_cache::write_inference(
             &cache,
             &data,

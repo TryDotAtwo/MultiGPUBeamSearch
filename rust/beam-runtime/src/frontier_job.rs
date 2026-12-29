@@ -110,6 +110,10 @@ fn validated(request: &Request) -> Result<Cow<'_, Request>> {
         || execution.gpu_memory_bytes.len() != prepared.world as usize
         || execution.gpu_memory_bytes.contains(&0)
         || execution.frontier_ceiling == Some(0)
+        // A purchased pair must not follow a provisional width through
+        // maximum discovery or be silently replayed at a different K.
+        || (request.inference.probe_pair.is_some()
+            && request.beam_width != BeamWidth::Exact(request.inference.beam_width))
         || (request.beam_width == BeamWidth::Maximum
             && (request.inference.options.calibration_full_frontier
                 || request.inference.options.maximum_objective == MaximumObjective::Working)
