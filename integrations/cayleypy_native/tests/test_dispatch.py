@@ -156,9 +156,29 @@ def test_native_result_replays_and_is_upstream_compatible(tmp_path, monkeypatch)
     assert result.backend == "native"
     assert result.path == [2] and result.get_path_as_string() == "X"
     assert result.native_metadata["replay_valid"] is True
+    assert result.native_metadata["state_identity"] == "hash128_unproven"
     assert result.native_metadata["requested_beam_width"] == 123
     assert result.native_metadata["effective_beam_width"] == 1024
     assert calls[0][1:] == (123, 4, (0,))
+
+
+def test_state_identity_requires_one_consistent_record_per_rank(tmp_path):
+    from multigpubeamsearch.runtime_report import state_identity
+
+    def identity(*lines):
+        (tmp_path / "native.log").write_text("\n".join(lines), encoding="utf-8")
+        return state_identity(tmp_path, 2)
+
+    a, b = (f"state_identity rank={rank} status=affine_injective" for rank in range(2))
+    assert identity("[launcher]", "[rank 1 stdout.log]", b, "state_identity_rank=100",
+                    "state_identity_images=202", "state_identity_seconds=0.0004",
+                    "[rank 0 stdout.log]", a) == "affine_injective"
+    for records in (
+        (), (a,), (a, a), (a, b, a), (a, b.replace("rank=1", "rank=2")),
+        (a, b.replace("affine_injective", "hash128_unproven")),
+        ("[rank 0]", a, b), (a, "[rank 1 stderr.log]", b), (a, b, "state_identity=affine_injective"),
+    ):
+        assert identity(*records) == "hash128_unproven"
 
 
 def test_auto_max_beam_width_is_preserved_by_public_dispatch(tmp_path, monkeypatch):
@@ -318,8 +338,9 @@ def test_prepared_session_reuses_worker_then_rejects_changed_nccl(tmp_path, monk
 
         def submit(self, start, directory, timeout):
             self.sequence += 1
+            proof = "[rank 0]\nstate_identity rank=0 status=affine_injective\n" if self.sequence == 1 else ""
             (directory / "native.log").write_text(
-                "GLOBAL_BEAM_WIDTH_EFFECTIVE=64\n"
+                proof + "GLOBAL_BEAM_WIDTH_EFFECTIVE=64\n"
                 "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m2\n")
             return 0.1
 
@@ -335,7 +356,7 @@ def test_prepared_session_reuses_worker_then_rejects_changed_nccl(tmp_path, monk
         resolved = 64 if beam_width == "max" else beam_width
         return NativeOutcome((2,), elapsed, resolved, run_dir,
                              {"requested_beam_width": beam_width, "effective_beam_width": resolved,
-                              "profile": {}, "terminal_records": 1})
+                              "profile": {}, "terminal_records": 1, "state_identity": "affine_injective"})
 
     monkeypatch.setattr(backend, "_run_native_once", execute)
     options = NativeOptions(cache_dir=tmp_path / "cache", runner_path=runner, inference_backend="cutlass")
@@ -351,6 +372,8 @@ def test_prepared_session_reuses_worker_then_rejects_changed_nccl(tmp_path, monk
         assert second.native_metadata["effective_beam_width"] == resolved_width
         assert len(workers) == 1 and workers[0].sequence == 2
         assert second.native_metadata["persistent_session"]["reused"]
+        assert first.native_metadata["state_identity"] == "affine_injective"
+        assert second.native_metadata["state_identity"] == "hash128_unproven"
         library.write_bytes(b"modified nccl")
         with pytest.raises(NativeBackendError, match="NCCL.*changed"):
             dispatch.beam_search(g, **args)
