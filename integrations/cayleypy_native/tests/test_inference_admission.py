@@ -142,3 +142,33 @@ def test_batch_must_fit_the_actual_probe_workspace():
     data = fixture()
     data["signature"].update(probe_parents=8192, probe_capacity=2048)
     assert [row["parent_batch"] for row in measured_candidates(data)] == [2048, 256]
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_only_selected_max_lends_its_tie_partition_to_recovery(tmp_path, monkeypatch, automatic):
+    from types import SimpleNamespace
+    from multigpubeamsearch import plan_session, models, inference_admission
+    from multigpubeamsearch.options import NativeOptions
+    attempts = []
+    class Session:
+        def __init__(self, runner, env, world, path, deadline):
+            self.fixed = env.get("BEAM_SHARD_COUNT")
+        def admit(self, beam, request):
+            assert self.fixed == request.get("BEAM_SHARD_COUNT")
+            attempts.append(self.fixed)
+            if len(attempts)==1:
+                raise CapacityRejected("no room")
+            return [dict(SHARD_COUNT=int(self.fixed or 2), preferred_ring_count=2,
+                         resident_staging_slots=1, preferred_sort_slots=1, RING_COUNT=2,
+                         STREAM3_RING_SLOTS=1, STREAM4_ACTIVE_SORT_SLOTS=1, STREAM1_CONCURRENCY=1)]*2
+        def close(self): pass
+    monkeypatch.setattr(plan_session, "NativePlanSession", Session)
+    monkeypatch.setattr(models, "verify_prepared_model", lambda *args: None)
+    env = {}
+    capacity = dict(effective_beam=1048576 if automatic else 2097152,
+                    plans=[dict(SHARD_COUNT=4)]*2)
+    inference_admission.admit_inference(None,SimpleNamespace(backend='ensemble'),None,
+        NativeOptions(),(0,1),1048576,tmp_path,env,None,fixture(),
+        preserve_parallel=automatic,capacity=capacity)
+    assert attempts == (["4", "4"] if automatic else [None, None])
+    assert env["BEAM_SHARD_COUNT"] == ("4" if automatic else "2")

@@ -683,7 +683,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         # configure the search runner, not the measured inference executable.
         probe_environment=dict(env)
         calibration=tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,
-                                   probe_environment,domain=envelope)
+                                   probe_environment,domain=envelope,forward_depth_limit=forward_depth_limit,
+                                   unresolved_width_ceiling=domain['upper_bound'] if maximum_requested else None)
         # Native admission may reject this microbatch under the current beam
         # footprint. Never silently shrink the winner or the requested beam.
         rows_per_parent = _stream1_rows_per_parent(contract, model)
@@ -768,7 +769,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             directory=run_dir/f'maximum-inference-{index}';directory.mkdir()
             bounded = replace(options, calibration_seconds=min(options.calibration_seconds, pipeline_left()))
             chosen=tune_inference(contract,model,runtime,bounded,devices,width,directory,
-                                  probe_environment,live_probe=live_probe,domain=envelope)
+                                  probe_environment,live_probe=live_probe,domain=envelope,
+                                  forward_depth_limit=forward_depth_limit)
             # A maximum frontier must shrink to accommodate the inference
             # winner. Fixed-width admission would instead downgrade its batch.
             return chosen
@@ -825,7 +827,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         # both integer and automatically resolved widths.
         challenger = None
         trace = []
-        if (options.calibration_max_batch is None and objective != 'working'
+        if (objective != 'working'
                 and 'inference_domain' in calibration.get('signature', {})):
             from .inference_extension import explore
 
@@ -846,7 +848,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
 
             def compare(pair, scope, seconds):
                 end = min(pipeline_deadline, time.monotonic() + seconds)
-                directory = run_dir / f'inference-comparison-{pair[1]}'
+                directory = run_dir / f'inference-comparison-{pair[0]}-{pair[1]}'
                 directory.mkdir()
                 bounded = replace(options, calibration_seconds=min(options.calibration_seconds, seconds))
                 return tune_inference(contract, model, runtime, bounded, devices, beam_width,
@@ -868,6 +870,15 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                                   recovery_batch=batch, recovery_base=signature,
                                   trial_deadline=pipeline_deadline)
 
+        reused = bool(calibration.get('cache_hit') or calibration.get('probe_reuse'))
+        control_receipt = dict(batch=calibration['parent_batch'],
+            cache_hit=bool(calibration.get('cache_hit')), live_reuse='probe_reuse' in calibration,
+            process_starts=0 if reused else calibration.get('probe_process_starts'),
+            measurement_seconds=0. if reused else calibration.get('calibration_wall_seconds'),
+            timings={} if reused else calibration.get('probe_times', {}),
+            warmups_by_rank={} if reused else {
+                str(row['device']): row.get('graph_warmups')
+                for row in calibration.get('records', ()) if row['batch'] == calibration['parent_batch']})
         admission_started = time.monotonic()
         sized = maximum_requested or getattr(options, 'calibration_discover_capacity', False)
         calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
@@ -875,7 +886,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             deadline=pipeline_deadline,challenger=challenger, recovery_probe=recovery_probe,
             capacity=capacity if sized else None, preserve_parallel=maximum_requested)
         admission_seconds = time.monotonic() - admission_started
-        runtime.profile['inference_exploration'] = dict(decisions=trace,
+        runtime.profile['inference_exploration'] = dict(decisions=trace, control=control_receipt,
             elapsed_admission_seconds=admission_seconds,
             deployed_batch=calibration['parent_batch'])
         try:

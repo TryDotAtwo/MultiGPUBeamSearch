@@ -16,6 +16,8 @@ mod frontier_native;
 pub mod history;
 pub mod inference;
 pub mod inference_admission;
+mod inference_comparison;
+mod inference_cost;
 pub mod inference_job;
 mod inference_recovery;
 pub mod inference_tuning;
@@ -37,6 +39,8 @@ pub use worker::run_native_worker;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("{0} timed out")]
+    ProbeTimeout(&'static str),
     #[error("capacity rejected: {0}")]
     CapacityRejected(String),
     #[error("{0}")]

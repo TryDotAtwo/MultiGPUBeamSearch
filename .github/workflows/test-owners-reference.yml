@@ -1,4 +1,4 @@
-name: Run the selected natural layer after the verified history pair
+name: Verify real inference reuse and corrected placement in one dual GPU lease
 on:
   push:
     branches: [codex/owner-terminal-history-20261228]
@@ -29,7 +29,7 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 jobs:
   acceptance:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '1636576a94b98b6ee6a6f0b8fa48c2cfb830c618'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '3127b8c3390a775b8ff87ce42b5a35688d4497d8'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -81,7 +81,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   watchdog:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '1636576a94b98b6ee6a6f0b8fa48c2cfb830c618'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '3127b8c3390a775b8ff87ce42b5a35688d4497d8'
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:

@@ -46,6 +46,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     world=len(devices);storage=runtime.build_metadata['shape']['storage_len']
     micro=inference['parent_batch']
     baseline={'BEAM_B_MICRO':str(micro),'BEAM_ENSEMBLE_INFERENCE_MICRO':str(micro)}
+    if 'BEAM_SHARD_COUNT' in environment:
+        baseline['BEAM_SHARD_COUNT'] = environment['BEAM_SHARD_COUNT']
     native_single=model.backend=='mlp' if model is not None else False
     if native_single:
         baseline['BEAM_B_MICRO']=str(micro*(contract.move_count if model.manifest['output_dim']==1 else 1))

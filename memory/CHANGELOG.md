@@ -1,3 +1,30 @@
+## 2026-12-29 - Isolate control setup, warm reuse and stripe coverage on one build
+
+- [Installed control checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52430776304) passed 76 Python and 19 Rust cases including the real control path with stubbed GPU workers, actual workload history and repeated use of a verified pair.
+- [CUDA compilation and archived source check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431097668) accepted the revised dispatcher and pinned native f8a03ce. The optional physical check uses a single runner and helper build. The ordinary requests run independently of the fixed-geometry boundary test.
+
+## 2026-12-29 - Require the same paid comparison boundary in native adapters
+
+- [Host and source verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52430416991) accepted the stripe regression and 43 inference checks. A cold control is an observation, not a permanent cutoff on future comparisons.
+- The Rust job accepts one explicit ordered control and alternative with the actual root. Missing, inconsistent or late comparison keys cannot change the selected schedule. Keep old wheel fallbacks on the ordinary adapter path.
+- Exercise the normal native owner three times with controlled worker responses and the real SQLite workload history to distinguish cache reuse from a frozen decision.
+
+## 2026-12-29 - Bind optional inference work to a completed workload and conserve stripe counts
+
+- Stop at the first verified control. Price a matched comparison after K is resolved and on cache hits using observed full-layer exposure and the measured startup, warmup, repetitions and admission. Keep exact cohort key checks before any switch.
+- The [second physical attempt](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786) cost $0.051 and the lease was released. Total charged through this attempt is $2.383. [Rank diagnostics](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52429513164) show a placement stripe coverage error. Carry a checked suffix of the donor histogram and avoid recounting a complete stripe via temporary sort keys.
+- No full-layer throughput or feasibility at 79,405,056 has yet been established.
+
+## 2026-12-29 - Publish history transport measurements and pin the tested native inputs
+
+- Resolve the verified GitHub archive for c9a7d30, including the real setup protocol, constrained flush transitions and direct history transfer. [Archive and 54 adapter checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426995126) passed. The existing remote history contains the local owner implementation. No source checkout or results were transferred through the user's computer.
+- Record the [fixed-width comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813) separately from the later incomplete width measurement. Include both tables in the existing Hub publisher.
+
+## 2026-12-29 - Price short cold searches before another inference helper call
+
+- Record comparable host and worker costs. The measured host overhead alone can rule out another cold inference trial when even replacing every remaining inference by zero service would not repay it under the observed model. An upper bound cannot authorize a trial. Limit partial cache reuse to requests covered by the decision.
+- Retain the logical cutoff partition on retries at an automatically resolved width. A diagnostic capacity probe at explicit K cannot pin it. Updated the remote operations rule for CLI, SSH and migration of pre-existing files.
+
 ## 2026-12-29 - Own the NVML observer lifetime and isolate the remaining natural layer
 
 - [History pair](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813) passed the ordered backpointer and replay comparison and measured the selected startup. Its later VRAM sampler requested NVML handles without initialization. No saturated capacity time was recorded there.

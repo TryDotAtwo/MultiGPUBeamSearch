@@ -19,7 +19,7 @@ const MAX_LINE: usize = 1 << 20;
 type Row = std::result::Result<Value, String>;
 fn until(duration: Duration) -> Result<Instant> {
     if duration.is_zero() {
-        return Err(Error::Message("probe timed out".into()));
+        return Err(Error::ProbeTimeout("probe"));
     }
     Instant::now()
         .checked_add(duration)
@@ -191,7 +191,7 @@ impl ProbeSession {
             }
             Err(TryRecvError::Empty) => {
                 if Instant::now() >= self.deadline {
-                    return Err(Error::Message("probe timed out".into()));
+                    return Err(Error::ProbeTimeout("probe"));
                 }
                 Ok(None)
             }
@@ -204,7 +204,7 @@ impl ProbeSession {
                 return Ok(value);
             }
             if Instant::now() >= deadline {
-                return Err(Error::Message("probe timed out".into()));
+                return Err(Error::ProbeTimeout("probe"));
             }
             thread::sleep(Duration::from_millis(5));
         })();
@@ -266,7 +266,7 @@ impl ProbeSession {
                     };
                 }
                 if Instant::now() >= deadline {
-                    return Err(Error::Message("probe timed out".into()));
+                    return Err(Error::ProbeTimeout("probe"));
                 }
                 thread::sleep(Duration::from_millis(5));
             }

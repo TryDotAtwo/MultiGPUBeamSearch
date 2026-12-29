@@ -427,7 +427,7 @@ python -m pip install --disable-pip-version-check --no-index --find-links "$PWD/
   torch==2.7.1+cu128 cayleypy==0.2.0 nvidia-ml-py==12.575.51
 rm -rf wheelhouse cuda-debs
 run_trial() {
-  python -u source/tools/benchmark_history_transfer.py "$PWD" --boundary-only --beam-width 2097152 --graph "$3" --depth "$4" --search-timeout "$5"
+  python -u source/tools/benchmark_history_transfer.py "$PWD" --boundary-only --observe-auto --beam-width 2097152 --graph "$3" --depth "$4" --search-timeout "$5"
 }
 run_trial "$@"
 """

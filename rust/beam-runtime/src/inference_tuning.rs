@@ -1,12 +1,14 @@
 //! Inference calibration control, process lifetime, telemetry and selection.
 use crate::{
     inference::{validate_receipt, Batch, InferencePool},
+    inference_comparison::{valid_pair, Capture},
+    inference_cost::ProbeCosts,
     telemetry::{Receipt, Telemetry},
     Error, Result,
 };
 use beam_core::{
     calibration::{estimate, Estimate, Measurement},
-    inference::{coarse_batches, refinement_batches, select_inference},
+    inference::{coarse_batches, select_inference},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,9 +17,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const INFERENCE_TRIAL_POLICY: &str = "requested-pair-v1";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TuneConfig {
+    /// One explicit decision by the caller. Absent means control only.
+    #[serde(default)]
+    pub probe_pair: Option<[u64; 2]>,
+    #[serde(default)]
+    pub probe_start: Option<Vec<u8>>,
+    #[serde(default)]
+    pub probe_width: Option<u64>,
     pub cap: u64,
     pub parents: u64,
     pub world: u32,
@@ -38,10 +49,17 @@ pub trait InferenceEvaluator {
     fn resident(&self) -> bool {
         false
     }
+    fn prepare_comparison(&mut self, _config: &TuneConfig) -> Result<()> {
+        Ok(())
+    }
+    fn keys_agree(&self, _deadline: Instant) -> Result<bool> {
+        Ok(false)
+    }
     fn close(&mut self) -> Result<()>;
 }
 struct PoolEvaluator<'a> {
     pool: &'a mut InferencePool,
+    capture: Option<Capture>,
 }
 impl InferenceEvaluator for PoolEvaluator<'_> {
     fn measure(&mut self, batch: u64, parents: u64, timeout: Duration) -> Result<ProbeResult> {
@@ -70,6 +88,16 @@ impl InferenceEvaluator for PoolEvaluator<'_> {
     fn resident(&self) -> bool {
         self.pool.resident()
     }
+    fn prepare_comparison(&mut self, config: &TuneConfig) -> Result<()> {
+        self.capture = self.pool.prepare_comparison(config)?;
+        Ok(())
+    }
+    fn keys_agree(&self, deadline: Instant) -> Result<bool> {
+        match &self.capture {
+            Some(capture) => capture.keys_agree(|| self.pool.remaining(deadline).map(drop)),
+            None => Ok(false),
+        }
+    }
     fn close(&mut self) -> Result<()> {
         self.pool.close()
     }
@@ -90,7 +118,8 @@ impl InferencePool {
                 "tuning workload does not match its inference pool".into(),
             ));
         }
-        let mut selection = tune_owned(&mut PoolEvaluator { pool: self }, config, timeout, scope)?;
+        let mut evaluator = PoolEvaluator { pool: self, capture: None };
+        let mut selection = tune_owned(&mut evaluator, config, timeout, scope)?;
         selection.capacity_limited_search |= self.workspace_limited;
         crate::atomic_json(
             &self.log_directory().join("inference-selection.json"),
@@ -102,6 +131,12 @@ impl InferencePool {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Selection {
     pub search_policy: String,
+    #[serde(default)]
+    pub trial_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_pair: Option<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_status: Option<String>,
     pub phase: String,
     pub parent_batch: u64,
     pub reserve_bytes: u64,
@@ -120,17 +155,6 @@ pub struct Selection {
     pub measured_candidates: Vec<u64>,
     pub pipeline_verified: bool,
     pub cache_hit: bool,
-}
-// Follow-up times include the complete transaction and telemetry.
-fn reserve_refinement(
-    remaining: f64,
-    allowance: f64,
-    marginal: Option<f64>,
-    neighbors: usize,
-) -> bool {
-    marginal.is_some_and(|cost| {
-        neighbors > 0 && remaining < allowance.max(cost) + neighbors as f64 * cost
-    })
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ProbeScope {
@@ -189,40 +213,37 @@ fn tune(
             "invalid inference tuning bounds/workload/devices".into(),
         ));
     }
+    let pair = config.probe_pair;
+    if pair.is_some_and(|p| {
+        recovery || config.capacity_bootstrap || !valid_pair(p, config.cap)
+    }) || config.probe_width == Some(0)
+    {
+        return Err(Error::Message("invalid requested inference comparison".into()));
+    }
     let started = Instant::now();
-    let budget = if config.capacity_bootstrap {
-        timeout.min(Duration::from_secs(30))
-    } else {
-        timeout
-    };
     let deadline = started
-        .checked_add(budget)
+        .checked_add(timeout)
         .ok_or_else(|| Error::Message("inference deadline overflow".into()))?;
-    let mut marginal: Option<f64> = None;
-    let mut followups = 0;
-    let mut admission = 0.;
+    let mut costs = ProbeCosts::default();
     let mut usable = false;
-    let mut candidates = if recovery {
+    let shared = config.shared_batch.filter(|b| {
+        pair.is_none() && !recovery && !config.capacity_bootstrap && *b > 0 && *b <= config.cap
+    });
+    let baseline = pair.map_or(config.cap, |p| p[0]).to_string();
+    let mut proposals = if let Some(batches) = pair {
+        evaluator.prepare_comparison(config)?;
+        batches.to_vec()
+    } else if recovery {
         vec![config.cap]
-    } else if config.capacity_bootstrap {
-        std::iter::once(config.cap)
-            .chain([16, 8, 4, 2, 1].into_iter().filter(|v| *v < config.cap))
-            .collect()
     } else {
+        // These are fallbacks for an unusable control, not paid challengers.
         coarse_batches(config.cap)?
     };
-    let baseline = candidates[0].to_string();
-    let shared = config
-        .shared_batch
-        .filter(|b| !recovery && !config.capacity_bootstrap && *b > 0 && *b <= config.cap);
     if let Some(batch) = shared {
-        candidates.retain(|v| *v != batch);
-        candidates.insert(0, batch);
+        proposals.retain(|v| *v != batch);
+        proposals.insert(0, batch);
     }
-    let mut coarse = candidates.clone();
-    let mut refined = Vec::new();
-    let mut refinement_queued = recovery || config.capacity_bootstrap;
-    let mut index = 0;
+    let mut coarse = Vec::new();
     let mut samples = Vec::new();
     let mut records = Vec::new();
     let mut rejected = BTreeMap::new();
@@ -230,14 +251,19 @@ fn tune(
     let mut telemetry_records = BTreeMap::new();
     let mut capacity_limited = false;
     let mut shared_used = false;
-    while index < candidates.len() {
-        let batch = candidates[index];
-        let current = index;
-        index += 1;
+    for (current, batch) in proposals.into_iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || (usable && remaining.as_secs_f64() < admission) {
+        let launches = config.parents.div_ceil(batch);
+        if remaining.is_zero()
+            || (usable && costs.predict(launches).is_some_and(|t| t > remaining.as_secs_f64()))
+        {
+            if !usable {
+                return Err(Error::ProbeTimeout("inference calibration"));
+            }
+            rejected.insert(batch.to_string(), "insufficient comparison time".into());
             break;
         }
+        coarse.push(batch);
         if batch > evaluator.capacity() {
             rejected.insert(
                 batch.to_string(),
@@ -246,8 +272,16 @@ fn tune(
             capacity_limited = true;
             continue;
         }
+        let starts = evaluator.starts();
         let probe_started = Instant::now();
-        let probe = evaluator.measure(batch, config.parents, remaining)?;
+        let probe = match evaluator.measure(batch, config.parents, remaining) {
+            Ok(result) => result,
+            Err(error @ Error::ProbeTimeout(_)) if usable => {
+                rejected.insert(batch.to_string(), error.to_string());
+                break;
+            }
+            Err(error) => return Err(error),
+        };
         let name = batch.to_string();
         for row in &probe.batch.rows {
             let rank = row["device"]
@@ -282,10 +316,13 @@ fn tune(
             .verified(&config.gpu_uuids, &config.device_indices);
         telemetry_records.insert(name.clone(), probe.telemetry);
         let complete = probe.batch.rows.len() == config.world as usize && failures.is_empty();
-        if recovery && !complete {
-            let detail = rejected.remove(&name).unwrap_or_else(|| {
-                format!("incomplete inference recovery cohort at batch {batch}")
+        if (recovery || pair.is_some()) && !complete {
+            let detail = rejected.get(&name).cloned().unwrap_or_else(|| {
+                format!("incomplete inference cohort at batch {batch}")
             });
+            if usable && !failures.is_empty() && failures.iter().all(|f| f.capacity) {
+                break;
+            }
             return Err(if !failures.is_empty() && failures.iter().all(|f| f.capacity) {
                 Error::CapacityRejected(detail)
             } else {
@@ -298,32 +335,7 @@ fn tune(
             ));
         }
         if complete {
-            if verified {
-                let elapsed = probe_started.elapsed().as_secs_f64();
-                if current > 0 {
-                    followups += 1;
-                    let previous = marginal.unwrap_or(elapsed);
-                    admission = previous + (elapsed - previous) / f64::from(followups);
-                    marginal = Some(admission);
-                } else if evaluator.resident() {
-                    // Do not charge process setup a second time.
-                    admission = probe
-                        .batch
-                        .rows
-                        .iter()
-                        .map(|r| {
-                            r["seconds"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .filter_map(Value::as_f64)
-                                .sum::<f64>()
-                        })
-                        .fold(0., f64::max);
-                } else {
-                    admission = elapsed;
-                }
-            } else {
+            if !verified {
                 rejected.insert(
                     name.clone(),
                     "GPU telemetry missing, incomplete or throttled".into(),
@@ -359,72 +371,57 @@ fn tune(
                     .ok_or_else(|| Error::Message("invalid inference memory observation".into())))
                 .try_fold(0u64, |peak, row| row.map(|value| peak.max(value)))?;
             reserves.insert(name.clone(), peak);
-        } else if !failures.is_empty() && failures.iter().all(|f| f.capacity) {
-            if !usable {
-                // Workspace size may depend on the implementation for this
-                // particular shape. Preserve larger alternatives for later.
-                let (mut small, rest): (Vec<_>, Vec<_>) =
-                    candidates.drain(index..).partition(|v| *v < batch);
-                small.sort_unstable_by(|a, b| b.cmp(a));
-                let smallest = *candidates.iter().min().unwrap();
-                if small.is_empty() && smallest > 1 {
-                    small.push(smallest / 2);
-                }
-                candidates.extend(small);
-                candidates.extend(rest);
-                coarse = candidates.clone();
-            }
-        } else if name == baseline && !(current == 0 && shared.is_some()) {
-            return Err(Error::Message(
-                "baseline inference calibration failed; inspect rank logs".into(),
-            ));
+        } else if failures.is_empty() || failures.iter().any(|f| !f.capacity) {
+            // Only an identified capacity rejection authorizes descent.
+            // Retrying a smaller shape cannot repair a broken rank.
+            return Err(Error::Message(format!(
+                "inference control failed at batch {batch}, inspect rank logs"
+            )));
         }
         records.extend(probe.batch.rows);
         if complete && estimate(&name, &samples).is_ok() {
             usable = true;
-            if current == 0 && shared == Some(batch) {
-                shared_used = true;
+            // Count complete transactions including validation and telemetry.
+            // Session setup and restarts do not recur on a warm pool.
+            if !evaluator.resident() || evaluator.starts() == starts {
+                costs.observe(launches, probe_started.elapsed().as_secs_f64());
+            }
+            shared_used = current == 0 && shared == Some(batch);
+            if pair.is_none() {
+                // The caller must price and issue any additional comparison.
                 break;
             }
-            if config.capacity_bootstrap {
-                break;
-            }
-        }
-        if refinement_queued || Instant::now() >= deadline {
-            continue;
-        }
-        if index < coarse.len() && marginal.is_none() {
-            continue;
-        }
-        let Ok((winner, _)) = select_inference(&samples, &baseline) else {
-            // No valid center yet. The final selection below remains strict.
-            continue;
-        };
-        let neighbors = refinement_batches(
-            winner
-                .profile
-                .parse()
-                .map_err(|_| Error::Message("invalid selected inference batch".into()))?,
-            config.cap,
-            &candidates.iter().copied().collect(),
-        )?;
-        if index == coarse.len()
-            || reserve_refinement(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs_f64(),
-                admission,
-                marginal,
-                neighbors.len(),
-            )
-        {
-            refined = neighbors;
-            // Preserve the unstarted coarse tail if budget remains.
-            candidates.splice(index..index, refined.iter().copied());
-            refinement_queued = true;
+        } else if complete && !usable {
+            return Err(Error::Message(format!(
+                "inference control at batch {batch} did not pass telemetry and timing checks"
+            )));
         }
     }
-    let (estimate, stat_rejected) = select_inference(&samples, &baseline)?;
+    let (mut winner, stat_rejected) = select_inference(&samples, &baseline)?;
+    let mut comparison_status = None;
+    if let Some([_, challenger]) = pair {
+        let control = estimate(&baseline, &samples)?;
+        let candidate = estimate(&challenger.to_string(), &samples);
+        let status = if candidate.is_err() {
+            "incomplete"
+        } else if config.probe_start.is_none() || config.probe_width.is_none() {
+            "different_or_missing_keys"
+        } else {
+            match evaluator.keys_agree(deadline) {
+                Ok(true) if Instant::now() < deadline => "keys_equal",
+                Ok(true) | Err(Error::ProbeTimeout(_)) => "comparison_timeout",
+                Ok(false) => "different_or_missing_keys",
+                Err(error) => return Err(error),
+            }
+        };
+        // Retain the control for missing keys, incomplete cohorts and
+        // overlapping timing intervals, even if a median looks faster.
+        if status != "keys_equal" || !candidate.is_ok_and(|other| other.high < control.low) {
+            winner = control;
+        }
+        comparison_status = Some(status.to_owned());
+    }
+    let estimate = winner;
     let parent_batch = estimate
         .profile
         .parse()
@@ -437,7 +434,10 @@ fn tune(
         .into_iter()
         .collect();
     Ok(Selection {
-        search_policy: "rust-inference-v3-measured-workspace".into(),
+        search_policy: beam_core::inference::INFERENCE_BATCH_POLICY.into(),
+        trial_policy: INFERENCE_TRIAL_POLICY.into(),
+        probe_pair: pair,
+        comparison_status,
         phase: "inference_verified".into(),
         parent_batch,
         reserve_bytes,
@@ -448,7 +448,7 @@ fn tune(
         stat_rejected,
         gpu_telemetry: telemetry_records,
         coarse_candidates: coarse,
-        refinement_candidates: refined,
+        refinement_candidates: Vec::new(),
         calibration_wall_seconds: started.elapsed().as_secs_f64(),
         probe_process_starts: 0,
         capacity_limited_search: capacity_limited,
@@ -462,19 +462,3 @@ fn tune(
 #[cfg(test)]
 #[path = "inference_recovery_tests.rs"]
 mod recovery_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::reserve_refinement;
-
-    #[test]
-    fn handoff_prices_the_next_start_and_each_pending_neighbor() {
-        // One more broad probe and three local starts at the new price.
-        assert!(!reserve_refinement(26., 12., None, 3));
-        assert!(!reserve_refinement(26., 12., Some(3.), 3));
-        assert!(reserve_refinement(26., 12., Some(8.), 3));
-        assert!(!reserve_refinement(36., 12., Some(8.), 3));
-        assert!(!reserve_refinement(26., 12., Some(8.), 0));
-        assert!(reserve_refinement(30., 12., Some(16.), 1));
-    }
-}
