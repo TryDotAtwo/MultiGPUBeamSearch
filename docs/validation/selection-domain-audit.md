@@ -193,34 +193,41 @@ admission contributes to the estimated price of another admission.
 
 ### Crossing the initial inference scale
 
-Ordinary Python searches can price a [paired measurement](../../integrations/cayleypy_native/multigpubeamsearch/inference_extension.py)
-after observing a terminal call. A first observation of P parents per
-rank gives a one-call versus two-call timing gap for the same work, if
-both cohorts exist and their intervals separate. The proposed workload
-is at most 2P, the next whole group, bounded by the maximum real quota and
-the legal domain. The local model multiplies the observed interval gap
-in seconds per dispatch by the reduction in dispatch count at that quota.
-It subtracts any service already saved by the incumbent, caps exposed
-time at the observed step and the incumbent service, and prices aligned,
-hidden and reversed responses with the categorical reference prior above.
-This is a cost model. A different shape may change memory traffic, device
-utilization and overlap. The data do not establish linear scaling.
+The normal adapter asks for one verified control. Start at a complete
+dispatch over the actual probe envelope, or a compatible shared proposal
+when one exists. After an allocator rejection, halve the number of parents
+rounding up to cover the larger half. These are feasibility fallbacks.
+A timed comparison never inherits a position in that sequence. The
+[installed wheel and Rust checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52430776304)
+exercise this separation and the ordinary cold, warm and reuse calls.
 
-The price includes the previous cold sweep scaled by the workload ratio
-and observed admission cost. The implementation uses the existing binary.
-It cannot charge saved time at the maximum depth as though it had occurred.
-Both the inference allowance and remaining pipeline deadline apply. After
-a probe the actual time is recorded, including comparison, outside the
-native event interval. Promotion requires a separated inference improvement,
-same integer score keys for each tested rank, shape and tail, and admission
-at the same K with ordinary concurrency. The sampled sizes include the
-one-parent root, the timed control remainder and the possible tails of a
-full rank quota. Intermediate partially filled frontiers can have different
-remainders and content. Replay of a cached comparison validates its workload,
-telemetry, rank measurements and input projection before fresh admission.
-A rejected larger batch leaves earlier observed winners available.
-A faster isolated inference pass
-can still lose on a complete step. The first call has no prior duration.
+After K is resolved, [acquisition](../../integrations/cayleypy_native/multigpubeamsearch/inference_purchase.py)
+uses the history of an executed plan, even on control cache hits. The
+one-versus-two dispatch experiment can move to a larger scale. A fixed
+CUDA graph can also shed padded rows at the same number of dispatches.
+Price the available experiments before choosing the highest positive
+expected saving after cost. Missing duration or cost does not grant a trial.
+
+A paired observation at the same workload supplies a measured interval
+gap and one categorical observation. Without one, the aligned scenario
+assumes service proportional to dispatches, or to padded rows. It subtracts
+the observed spread. Hidden and reversed responses retain the current
+plan. The reference prior on these three directions is a modelling choice.
+A single timing cannot establish a hardware response curve. The service
+forecast is capped by observed full-layer duration. One startup is shared
+by both members, each requires its own warmup and timed repetitions.
+The comparison reuses the same executable and leases the same ranks.
+Charge wall time for execution, collection and re-admission.
+
+The [controller](../../integrations/cayleypy_native/multigpubeamsearch/inference_extension.py)
+reconsiders the remaining experiments using observed costs and responses.
+A faster challenger must separate from the incumbent, agree on all sampled
+integer keys for the root, common workload and tested tails, keep the
+incumbent projection and pass fresh memory admission at K. Earlier winners
+remain available on capacity failure. Both native interfaces accept one
+ordered pair per request. A cached measurement never transfers the
+economic decision. These checks neither prove identical neural keys for
+unobserved states nor guarantee a faster complete layer.
 
 ## Measurements and decisions
 
@@ -471,7 +478,7 @@ without treating an older snapshot as the current contract.
 
 | Choice | Current basis and limitation |
 | --- | --- |
-| Inference proposals | The former 8,192 default and 65,536 API cutoff no longer delimit public calibration. The adapter computes model rows per parent and an initial device-dependent observation. Doubling scales, the 256 seed, warp-scale proposals and local refinement still form a search policy. Some interior optima may be missed. Workspace pressure can admit smaller batches below that scale. |
+| Inference proposals | The former 8,192 default and 65,536 API cutoff no longer delimit public calibration. The adapter computes model rows per parent and an initial device-dependent observation. The initial candidate covers the observed cohort. New comparisons target dispatch changes or fixed-graph padding. Interior optima and nonmonotone capacity islands can be missed. |
 | Timing quality | Online selection uses every complete repeat's slowest rank. A timing improvement must survive any reweighting of the observed cohort. This can retain a slow reference after an outlier. The observed range is descriptive and cannot cover unseen operating conditions. Five repeats are the existing reader contract. The MLP helper emits seven. |
 | Default concurrency | Native Stream 4 uses loaded-kernel residency, concurrency support, physical shard rows and job bounds. The initial ring count covers feeding and draining within real transactions. Extra rings require evidence and a feasible deployed shape. |
 | Buffer policy | The Torch total floor is a runner contract. Remaining admission uses measured peak, external growth and production setup. Shards charge writable credits. Pressure may cut the exact global set before the usual sweep of both banks. Multi-rank progress follows completed work. |

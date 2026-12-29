@@ -1,6 +1,8 @@
 //! The helper writes raw int32 scores in (parent, move) order after timing.
 //! An explicitly requested comparison is diagnostic until every rank agrees.
-use crate::{inference_tuning::TuneConfig, Result};
+use crate::{inference_tuning::TuneConfig, Error, Result};
+use beam_core::calibration::Measurement;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,8 +13,118 @@ use std::{
 
 pub(crate) type Counts = BTreeMap<String, BTreeSet<u64>>;
 
-pub(crate) fn valid_pair([control, candidate]: [u64; 2], cap: u64) -> bool {
-    control != candidate && (1..=cap).contains(&control) && (1..=cap).contains(&candidate)
+pub(crate) fn valid_pair(
+    [control, candidate]: [u64; 2],
+    cap: u64,
+    width: Option<u64>,
+    world: u32,
+) -> bool {
+    // Direct pools can have a larger workspace than this request. Neither
+    // proposal may exceed the actual largest quota or the local index ABI.
+    let limit = match width {
+        Some(width) => {
+            let n = width.div_ceil(u64::from(world));
+            if n > u64::from(u32::MAX) {
+                return false;
+            }
+            cap.min(n)
+        }
+        None => cap, // Diagnostic only. No shape or key-based promotion.
+    };
+    control != candidate && (1..=limit).contains(&control) && (1..=limit).contains(&candidate)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReplayInterval {
+    pub probe_replays: u64,
+    pub rank_replays: u64,
+    pub low_seconds: f64,
+    pub median_seconds: f64,
+    pub high_seconds: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReplayForecast {
+    pub kind: String,
+    pub width: u64,
+    pub world: u32,
+    pub parents_per_rank: u64,
+    pub largest_rank_parents: u64,
+    pub by_batch: BTreeMap<u64, ReplayInterval>,
+}
+
+pub(crate) enum PairTiming {
+    Incompatible,
+    Measured,
+    Forecast(ReplayForecast),
+}
+
+/// The native CUDA graph is captured for the full batch. Updating the
+/// valid row count on a tail still replays that graph. Eager execution
+/// can instead narrow the forward itself and has no such extrapolation.
+pub(crate) fn pair_timing(
+    config: &TuneConfig,
+    pair: [u64; 2],
+    width: u64,
+    records: &[Value],
+    samples: &[Measurement],
+) -> Result<PairTiming> {
+    // tune() already verified the complete, distinct rank receipts and
+    // accepted both timing cohorts. A missing tag is the ensemble protocol.
+    let executor = records.first().and_then(|r| r.get("executor"));
+    if records.len() != 2 * config.world as usize
+        || records.iter().any(|row| row.get("executor") != executor)
+        || executor.is_some_and(|tag| tag.as_str().unwrap_or_default().is_empty())
+    {
+        return Ok(PairTiming::Incompatible);
+    }
+    if executor.and_then(Value::as_str) != Some("native_cuda_graph") {
+        return Ok(PairTiming::Measured);
+    }
+    let largest_rank_parents = width.div_ceil(u64::from(config.world));
+    let mut by_batch = BTreeMap::new();
+    for batch in pair {
+        let name = batch.to_string();
+        let probe_replays = config.parents.div_ceil(batch);
+        let rank_replays = largest_rank_parents.div_ceil(batch);
+        let mut times = Vec::new();
+        for row in samples.iter().filter(|s| s.profile == name) {
+            // Estimate the longest rank for each synchronized repeat.
+            // Keep the measured rows and their per-parent estimate intact.
+            let slowest = row.seconds_by_rank.iter().copied().fold(0., f64::max);
+            let seconds = slowest * rank_replays as f64 / probe_replays as f64;
+            if !seconds.is_finite() || seconds <= 0. {
+                return Err(Error::Message("invalid CUDA graph replay forecast".into()));
+            }
+            times.push(seconds);
+        }
+        times.sort_by(f64::total_cmp);
+        let len = times.len();
+        if len == 0 {
+            return Err(Error::Message("empty CUDA graph timing cohort".into()));
+        }
+        let mid = len / 2;
+        let median_seconds = if len % 2 == 0 {
+            times[mid - 1] * 0.5 + times[mid] * 0.5
+        } else {
+            times[mid]
+        };
+        by_batch.insert(batch, ReplayInterval {
+            probe_replays,
+            rank_replays,
+            low_seconds: times[0],
+            median_seconds,
+            high_seconds: times[len - 1],
+        });
+    }
+    Ok(PairTiming::Forecast(ReplayForecast {
+        kind: "native_cuda_graph_largest_rank_replay_forecast".into(),
+        width,
+        world: config.world,
+        parents_per_rank: config.parents,
+        largest_rank_parents,
+        by_batch,
+    }))
 }
 
 pub(crate) fn counts(pair: [u64; 2], width: u64, world: u32, parents: u64) -> Counts {

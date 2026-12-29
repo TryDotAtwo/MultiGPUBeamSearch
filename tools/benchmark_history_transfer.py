@@ -54,16 +54,26 @@ def prepare(exp, args, report):
             phases[name] = time.monotonic() - started
 
     with patch.object(exp.backend, "run_process", timed):
-        if args.runner is None:
+        if args.observe_auto:
+            # One build for both the normal autotuned calls and the forced
+            # fixed-profile boundary reproduction. Only the former use the helper.
+            options = exp.beam.NativeOptions(
+                source_dir=exp.root / "source", cutlass_dir=exp.root / "cutlass",
+                cache_dir=exp.root / "cache-release", devices=RANKS, autotune=True,
+                inference_backend="cutlass", build_jobs=args.build_jobs,
+                timeout_seconds=args.search_timeout, build_timeout_seconds=1800)
+            prepared = exp.beam.prepare_native(exp.graph, predictor=exp.predictor, native_options=options)
+        elif args.runner is None:
             prepared = exp.prepare(False)
         else:
             options = exp.beam.NativeOptions(runner_path=args.runner, cache_dir=exp.root / "cache-release",
                 devices=RANKS, inference_backend="cutlass", autotune=False, timeout_seconds=args.search_timeout)
             prepared = exp.beam.prepare_native(exp.graph, predictor=None, native_options=options)
     build = json.loads((prepared.options.runner_path.parent / "native-build.json").read_text())
-    if (build["target"] != "production_runner" or build.get("calibration_binary_name")
-            or prepared.options.autotune or prepared.options.inference_backend != "cutlass"):
-        raise ValueError("Expected the ordinary CUTLASS runner without a calibration helper")
+    helper = "stream1_native_mlp_benchmark" if args.observe_auto else None
+    if (build["target"] != "production_runner" or build.get("calibration_binary_name") != helper
+            or prepared.options.autotune != args.observe_auto or prepared.options.inference_backend != "cutlass"):
+        raise ValueError("Unexpected CUTLASS runner or calibration helper")
     report.update(prepare_seconds=prepared.preparation_seconds, binary_sha256=prepared.runner_sha256,
                   build_source="prebuilt" if args.runner else "compiled" if phases else "cache",
                   shape=build["shape"], build_key=build["build_key"], cuda_architectures=build["cuda_architectures"])
@@ -138,6 +148,52 @@ def worker(output, rank, mode):
     return data
 
 
+def observe_auto(exp, prepared, report, path):
+    """Two real calls. The warm decision sees only the completed first search."""
+    width, depth = exp.args.beam_width, exp.args.depth
+    calls = report["ordinary_calls"] = []
+    for name in ("cold", "warm"):
+        started = time.monotonic()
+        result = exp.beam.beam_search(
+            exp.graph, native_options=prepared.options, start_state=exp.start,
+            predictor=prepared.model, beam_width=width, max_steps=depth,
+            beam_mode="simple", use_child_scores=True, return_path=True)
+        wall = time.monotonic() - started
+        meta = result.native_metadata
+        profile = meta["profile"]
+        inf = profile["inference_calibration"]
+        flow = profile["inference_exploration"]
+        control = flow["control"]
+        plans = inf["inference_admission"]["plans"]
+        ranks = sorted(p["LOCAL_RANK"] for p in plans)
+        if (ranks != list(RANKS) or meta["devices"] != list(RANKS)
+                or not meta["worker_logs_complete"] or meta["effective_beam_width"] != width
+                or meta["build"]["binary_sha256"] != prepared.runner_sha256
+                or any(p["GLOBAL_BEAM_WIDTH_EFFECTIVE"] != width for p in plans)):
+            raise ValueError("The deployed inference cohort or requested width changed")
+        if result.path_found:
+            from multigpubeamsearch.results import resolve_move_path
+            moves = list(resolve_move_path(exp.graph, result.path))
+            if not replay(list(map(int, exp.start)), list(exp.contract.center), exp.contract.generators, moves):
+                raise ValueError("Invalid ordinary result path")
+        call = dict(invocation=name, width=width, depth=depth, ranks=ranks, wall_seconds=wall,
+                    status=meta["status"], batch=inf["parent_batch"], control=control,
+                    calibration_seconds=profile["calibration_total_wall_seconds"],
+                    admission_seconds=flow["elapsed_admission_seconds"],
+                    decisions=flow["decisions"], full_layers=len(profile.get("observed_saturated_depths", [])),
+                    pipeline=profile["pipeline_calibration"].get("phase"),
+                    shards=[p["SHARD_COUNT"] for p in plans])
+        calls.append(call)
+        write_json(path, report)
+        print("ORDINARY_AUTO", name, json.dumps(call), flush=True)
+    if (calls[0]["control"]["cache_hit"] or not calls[0]["control"]["process_starts"]
+            or not calls[1]["control"]["cache_hit"] or calls[1]["control"]["process_starts"]):
+        raise ValueError("Did not observe cold and reused controls")
+    if not any(d.get("previous_calls", 0) or d["reason"] in ("reuse", "no_remaining_work_change")
+               for d in calls[1]["decisions"]):
+        raise ValueError("The warm decision did not see the preceding search")
+
+
 def run_boundary(exp, prepared, contract, invocation, report, path):
     """Use the deployed planner and a real grown layer on the same binary."""
     from benchmark_capacity import full_step
@@ -186,7 +242,7 @@ def search(exp, prepared, contract, case, mode, depth, invocation):
     from multigpubeamsearch.models import prepare_model
 
     width = exp.args.beam_width
-    options = replace(prepared.options, stream3_owner_tiled=True, stream5_shared_slot=True,
+    options = replace(prepared.options, autotune=False, stream3_owner_tiled=True, stream5_shared_slot=True,
                       stream5_compact_wire=True, single_frontier=True, final_birth_placement=True,
                       solution_mode="collect" if case == "replay" else "first", collect_extra_depths=0)
     exp.fixed = dict(BEAM_COMPACT_HISTORY="1", BEAM_PROFILE_HISTORY_COPY="1", BEAM_DIRECT_HISTORY=str(mode))
@@ -373,12 +429,16 @@ def main():
     parser.add_argument("--graph", choices=("cube", "lrx"), default="cube")
     parser.add_argument("--beam-width", type=int, required=True)
     parser.add_argument("--depth", type=int, required=True)
+    parser.add_argument("--observe-auto", action="store_true",
+                        help="Use the same build to observe an ordinary cold and warm search.")
     parser.add_argument("--boundary-only", action="store_true",
                         help="Initialize the adapter on one layer and measure just the chosen large layer.")
     parser.add_argument("--search-timeout", type=int, required=True)
     parser.add_argument("--build-jobs", type=int, default=NativeOptions.build_jobs)
     args = parser.parse_args()
     args.hamming = True
+    if args.observe_auto and (not args.boundary_only or args.runner is not None):
+        parser.error("--observe-auto needs --boundary-only and a fresh build")
     if args.depth <= 0 or args.search_timeout <= 0 or args.beam_width <= 0:
         parser.error("Require positive --depth, --beam-width and --search-timeout")
     exp = Experiment(args.root.resolve(), args)
@@ -401,12 +461,23 @@ def main():
             report.update(timing="Adapter initialization, capacity discovery and one saturated natural layer",
                           order="No paired history comparison in this invocation",
                           traffic="No paired transfer claim", depth=1)
+            auto_error = None
+            if args.observe_auto:
+                try:
+                    observe_auto(exp, prepared, report, path)
+                except Exception as exc:
+                    auto_error = exc
+                    report["ordinary_failure"] = type(exc).__name__
+                    print("ORDINARY_AUTO_FAILURE", type(exc).__name__, flush=True)
+                    write_json(path, report)
             # Exercise real setup and capture the deployed runner environment.
             # The single seed step is outside the saturated layer timing.
             seed, _ = search(exp, prepared, primary, "performance", 1, 1, invocation)
             report["seed"] = {"elapsed_seconds": seed["elapsed_seconds"],
                               "geometry": seed["execution_parameters"]}
             run_boundary(exp, prepared, primary, invocation, report, path)
+            if auto_error is not None:
+                raise auto_error
             report["status"] = "passed"
             return
         for case, contract, depth in (("replay", short, 3), ("performance", primary, args.depth)):

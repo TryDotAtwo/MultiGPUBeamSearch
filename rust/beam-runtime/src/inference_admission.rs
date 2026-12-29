@@ -33,6 +33,8 @@ pub fn measured_candidates(data: &Value, max_batch: u64) -> Result<Vec<Candidate
             !data["probe_pair"].is_array()
                 || Some(n) == data["probe_pair"][0].as_u64()
                 || (data["comparison_status"] == "keys_equal"
+                    && data["comparison_promoted"] == true
+                    && Some(n) == data["probe_pair"][1].as_u64()
                     && Some(n) == data["parent_batch"].as_u64())
         })
         .collect();

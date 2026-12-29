@@ -236,7 +236,19 @@ def _probe_inputs(base, contract, domain, beam_width, world, capacity_bootstrap,
 
 def _profile_file(options, signature):
     key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
-    return options.cache_dir/'profiles'/f'{key}.json'
+    pair = signature.get('paired_batches')
+    prefix = f'pair-{pair[0]}-{pair[1]}-' if pair else ''
+    return options.cache_dir/'profiles'/f'{prefix}{key}.json'
+
+
+def cached_targets(options, batch):
+    """Names are hints only. The actual read must pass the complete signature."""
+    try:
+        prefix = f'pair-{batch}-'
+        return {int(p.name.split('-')[2]) for p in (options.cache_dir/'profiles').glob(prefix+'*.json')
+                if p.name.split('-')[2].isdigit()}
+    except (ValueError, OSError):
+        return set()
 
 
 def _cached(cache, signature, pair):
@@ -545,6 +557,16 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     if pair is not None:
         data['comparison_status'] = ('keys_equal' if keys_agree(
             probe_dir, devices, pair, contract.move_count, len(states), counts, deadline=deadline) else 'different_or_missing_keys')
+        from .inference_purchase import measured_winner
+        selected, forecast = measured_winner(data, pair)
+        data['comparison_forecast'] = forecast
+        if 'by_batch' not in forecast:
+            data['comparison_status'] = forecast['kind']
+            return data
+        if selected != data['parent_batch']:
+            data.update(parent_batch=selected, reserve_bytes=reserves[str(selected)],
+                        estimate=estimate(str(selected), samples).__dict__)
+        data['comparison_promoted'] = selected == pair[1]
         data['calibration_wall_seconds'] = time.monotonic() - started
         if time.monotonic() >= deadline:
             raise TimeoutError('comparison exceeded its allowance')
@@ -556,17 +578,14 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
 def valid_comparison(data, pair):
     if data.get('comparison_status') != 'keys_equal':
         return False
-    from .inference_admission import measured_candidates
+    from .inference_purchase import measured_winner
     try:
         if data['signature']['paired_batches'] != list(pair):
             return False
-        estimates = {r['parent_batch']: r['estimate'] for r in measured_candidates(data)}
-        if set(estimates) != set(pair):
+        selected, forecast = measured_winner(data, pair)
+        if 'by_batch' not in forecast or data['parent_batch'] != selected:
             return False
-        if data['parent_batch'] == pair[0]:
-            return True
-        return (data['parent_batch'] == pair[1] and
-                estimates[pair[1]]['high'] < estimates[pair[0]]['low'])
+        return data.get('comparison_promoted', selected == pair[1]) is (selected == pair[1])
     except (TypeError, KeyError, ValueError):
         return False
 
