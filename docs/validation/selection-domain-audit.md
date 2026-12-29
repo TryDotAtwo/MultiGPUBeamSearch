@@ -545,3 +545,179 @@ radix sort. The byte model had only 768 bytes left on each rank. The
 earlier failure in [run 52426466786](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
 was a stripe coverage check. No completed large layer time is inferred
 from either failure. Both rentals were released.
+
+## Shared host memory and projection validity
+
+The old preflight reserved (local ranks + 2) GiB before it knew the
+capacity, history layout or cgroup sharing. This entered with the
+[ensemble runner](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/cf07b57f4f0f6307098c0240b98a6472f67e9562)
+and [subsequently used local ranks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/e2f75771ed79de59cf87ff16b801980d5e1461fe).
+With three slots and 39,702,528 rows per GPU, two ranks need 2,006,384,640
+bytes for 8-byte disk copies and staging. With 32-byte copies this rises
+to 7,723,548,672 bytes. The same 4 GiB check could reject an affordable
+plan or admit an unaffordable plan.
+
+For capacity F and S slots, charge S pinned copies in the actual transfer
+format and S staging chunks of min(F, writer chunk) decoded entries. A
+hybrid arena uses the remaining explicit budget after logical slots and
+staging. Page registration padding is extra. Count a cgroup's outstanding
+requests together and a private limit against its members only. Unknown
+sharing uses the largest plausible co-resident requests. Check again
+before allocating history slots, including on each resident activation.
+Explicit caps and host headroom remain binding. These payload figures
+exclude driver, file-cache and allocator overhead. A RAM-only search
+emits conditional growth and pruning bounds without assuming that every
+possible future layer will run. A concurrent process can still change
+the live limit. See [host admission](../../tools/history/host_admission.hpp).
+
+A cached comparison also requires the control's actual per-rank executors
+and folded projection. Filter before ranking, including the second read
+inside tuning. A changed control during measurement supplies no evidence
+about the proposed alternative and cannot replace the previous profile.
+
+## Large layer and native control
+
+[Run 52438556236](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52438556236)
+used one host with two 12 GiB RTX 3060 devices. It paid $0.072 including
+staging and teardown. The benchmark took 513.540 s of the 1,644.26 s lease.
+Release preparation took 269.863 s once. All scores below use untrained
+Hamming. Newer commits with host RAM checks, CUDA group discovery and the
+projection-cache correction have separate hosted checks.
+
+| Cube555, input 1020 | Cold | Second call |
+| --- | ---: | ---: |
+| K, depth, saturated layers | 2,097,152 / 9 / 4 | 2,097,152 / 9 / 4 |
+| Batch in parents | 1434 | 1434 |
+| Inference worker starts | 2 | 0 |
+| Warmups per rank | 1 | 0 |
+| Calibration, s | 3.232 | 1.613 |
+| Complete call, s | 11.478 | 9.845 |
+
+Both calls exhausted the depth budget. The cold call lacked prior work
+history. On reuse the projected net gains for the inference and component
+probes were −3.127 and −1.022 s. Both kept the admitted control. One
+ordered pair demonstrates reuse, without separating cache effects from
+run-to-run timing variation. See `inference_reuse.jsonl`.
+
+The separate diagnostic in `layer_admission.jsonl` held batch 273, six
+staging slots, two rings, five logical shards and one active sort slot.
+Twenty physical observations and 54 queries took 15.812 s. Including the
+measured setup charge of 10,847,730 bytes, both ranks admitted 79,337,512.
+The arithmetic model rejected the next integer for this geometry.
+Each rank expanded 39,668,756 parents and received 39,668,756 survivors
+at depth 6. The slower rank took 156.437 s. The worker took 186.532 s
+including growth. Sampled peaks were 12,882,411,520 and 12,883,197,952
+bytes, sampled every 20 ms. This is one completed layer near a fixed
+schedule's memory limit, with no claim of a global width optimum or
+complete solution at that width.
+
+A second graph used the 30 positive odd shifts modulo 62 except −1, with
+initial offset +1. Each run replayed all 30 solutions of length three.
+The observed total parents per depth were 1, 30 and 31. Numeric K was
+preserved even with fewer reachable states. See `native_admission.jsonl`.
+
+| Ranks | Request | K | Batch | Solutions by rank | Launch wall, s |
+| ---: | --- | ---: | ---: | --- | ---: |
+| 1 | max | 31 | 31 | 30 | 0.606 |
+| 2 | max | 31 | 16 | 15 + 15 | 1.404 |
+| 2 | 62 | 62 | 16 | 15 + 15 | 1.204 |
+
+These are short native correctness checks on a single physical node.
+They do not measure multi-node performance or fix a tie order across
+different communicator sizes.
+
+## Synchronized positions at the publication and inference depths
+
+Start by coloring each position with its label in the actual root. Refine
+each color by the tuple of colors it sees under every allowed gather until
+the partition stops splitting. Each move then induces a well-defined
+surjection of finitely many classes and hence a permutation. By induction
+every reachable state is constant on each class. Projection has the inverse
+that repeats the class label on its positions. It preserves the number of
+different reachable states at each exact length.
+
+Keep the original word and block bounds and intersect them with the
+quotient bounds. The relative group is generated by differences and their
+conjugates. Projection commutes with products and inverses, so the relative
+group on classes is a homomorphic image and its order divides the original
+one. Only this image needs a group order computation. Apply word bounds to
+the actual parent depth as well. GPU inputs, legal moves, costs, scorer
+positions and the tie order remain unchanged. Distinct actions that project
+to the same permutation still have their original search ordinals.
+
+[Native and Python checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52443479801)
+exercise eight identical 15-column tracks with one marker each and common
+adjacent swaps. A single marker can reach any column at depth 14, with
+surplus steps spent exchanging equal labels. The former product bound
+was 15^8. The projected bound is 15. Adding an independent swap on one
+track raises the long-depth bound to 225. These examples are tests of
+the invariant. The algorithm has no track or dimension special case.
+
+## Recover parallel work before reducing width
+
+Stream 3 cannot launch the next owner exchange until the previous one
+has been collected. Stream 1 inference can still fill independent rings.
+For two ranks only one peer can send up to a transaction. Larger cohorts
+already drain source-ordered waves. A shared Stream 5 slot therefore has
+the same progress dependencies. This is a statement about available
+overlap, without claiming identical time.
+
+Keep the private layout if its staging, rings and sort slots meet their
+pre-budget targets. Before accepting reduced overlap try the shared
+workspace at the same K and inference batch. Preserve a previously chosen
+logical shard count. Shared storage must recover the whole schedule to
+replace an admitted fallback. When no private layout exists, only a
+numerical K may also accept reduced parallelism. Explicit private and
+shared settings take precedence.
+
+Device library scratch can differ despite common free memory. The
+[runner](../../tools/production_runner.cu) compares automatic layouts
+before upload. A mixed vote retries on every rank with shared storage and
+an already agreed logical partition. A second disagreement fails admission.
+Startup, cache, optional proposals and execution retain the chosen protocol.
+An automatically selected mode on one batch does not pin a different
+inference batch.
+
+[Native checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445290686)
+exercised mixed votes and compiled the CUDA entry point and memory test.
+[Installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445634439)
+passed 56 tests for admission, startup, profiles and cache. The real CUB
+workspace boundary and steady-state performance require a physical GPU.
+
+## State identity, certified per root
+
+The donor's Stream 3 groups by the full Hash128 key before any owner
+exchange. A valid replay of the chosen paths alone cannot prove that
+grouping preserved every distinct state. The ordinary permutation
+[runner](../../tools/production_runner.cu) now asks a sufficient question
+about the actual table and current start, including a changed resident
+task. It publishes the answer as `native_metadata["state_identity"]`.
+
+Write v(x) for the one-hot indicator at every (position, label) of x
+over GF(2). Each gather is linear on these coordinates. The XOR of
+the table entries is the linear map H to the two words of Hash128,
+with zero padding. Begin with root r and keep witnesses x_i whose
+H(v(x_i) + v(r)) are independent. For every generator applied to r or
+a witness, eliminate its projected difference. If a new pivot appears,
+add that child as a witness. For a dependent difference, verify its
+relation in every original one-hot coordinate. Parity of label bytes
+would be insufficient. At most 128 independent differences can enter,
+so there are at most 129 times the number of moves to check.
+
+If all relations hold, the affine hull through r and the witnesses is
+closed under every generator. Induction places every reachable state in
+this hull. Independence of the projected basis makes H injective there.
+Only then can the runner emit `affine_injective`. This says nothing
+about an unrelated external frontier, target membership outside the
+orbit, scoring quality or solution optimality. An injected frontier,
+failed relation or incomplete cohort gives `hash128_unproven`. The
+selection contract is unchanged in that case. A relation can fail
+without an observed pair of colliding states.
+
+[The production table test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52446871951)
+proved identity for the permutations of eleven positions with rank 100
+and 202 images. The full 150-position action declined after 227 images.
+A zero table on distinct reachable states also declined. An independent
+fixture with four distinct keys but a dependent affine projection did
+likewise. [The installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52446963755)
+requires one consistent result per communicator rank in the current log.

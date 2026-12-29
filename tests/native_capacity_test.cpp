@@ -9,6 +9,22 @@ using namespace beam::native_capacity;
 using Count = std::uint64_t;
 
 int main() {
+    {
+        const auto p = fields(PlanState::admitted, 0, 7, 3, 2, 400, 6);
+        const auto s = fields(PlanState::admitted, 1, 7, 3, 2, 400, 6);
+        const auto other = fields(PlanState::admitted, 1, 8, 3, 2, 400, 6);
+        const auto oom = fields(PlanState::capacity, 0, 0, 0, 0, 0, 0);
+        const auto fatal = fields(PlanState::failure, 0, 0, 0, 0, 0, 0);
+        assert(agree_layout({p, p}, true).action == LayoutAction::accept);
+        const auto mixed = agree_layout({p, s, p}, true);
+        assert(mixed.action == LayoutAction::share && mixed.shards == 7);
+        assert(agree_layout({p, other}, true).shards == 0);
+        assert(agree_layout({s, s}, false).action == LayoutAction::accept);
+        assert(agree_layout({s, other}, false).action == LayoutAction::reject);
+        assert(agree_layout({s, p}, false).action == LayoutAction::reject);
+        assert(agree_layout({s, oom}, true).action == LayoutAction::reject);
+        assert(agree_layout({oom, fatal}, true).action == LayoutAction::fail);
+    }
     // Exercise both a non-divisible packet and empty remote destinations.
     for (const unsigned q : {1U, 11U}) {
         std::vector<beam::component_probe::PeerPlan> plans;

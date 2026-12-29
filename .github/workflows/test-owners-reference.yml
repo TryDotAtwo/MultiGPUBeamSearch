@@ -1,4 +1,4 @@
-name: Check bound finalization and scheduler execution on one dual GPU host
+name: One bounded worker across related beam revisions
 on:
   push:
     branches: [codex/owner-terminal-history-20261228]
@@ -7,12 +7,21 @@ permissions:
   actions: read
   contents: read
 env:
+  PROJECT_BUDGET_USD: '30'
+  PROJECT_COMMITTED_USD: '2.506'
   BUDGET_USD: '2'
+  SESSION_REGIME: 'compatible-dual-release-revisions'
+  SESSION_CONTINUE: '1'
+  SESSION_ARGUMENTS: '["--session-case","max","--graph","lrx","--depth","31"]'
+  COMPATIBLE_RECEIPTS: '["READY_HISTORY_ID","READY_STRIPE_ID","READY_STARTUP_ID","READY_NATIVE_ID"]'
+  READY_STRIPE_ID: '18105424773'
+  READY_STARTUP_ID: '18108920066'
+  READY_NATIVE_ID: '18111627034'
   MAX_HOURLY_USD: '0.30'
   LEASE_MINUTES: '95'
-  BENCH: cube
-  WIDTH_GRAPH: cube
-  DEPTH: '9'
+  BENCH: hamming
+  WIDTH_GRAPH: lrx
+  DEPTH: '31'
   SEARCH_TIMEOUT_SECONDS: '2200'
   FRONTIER_CUDA_ARTIFACT_ID: '18096308917'
   PREVIOUS_ACCESS: '17929663911'
@@ -29,7 +38,7 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 jobs:
   acceptance:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'bf06ff853f1df91aa728050a35b388df243e1d04'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'fab403aefe9f58d76c90927f6cf6ef88ee327fac'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -57,6 +66,17 @@ jobs:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -u tools/owner_vast.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: first-observation
+          path: ${{ runner.temp }}/owner
+          retention-days: 30
+          if-no-files-found: error
+      - name: Reuse the existing worker for compatible project revisions
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u tools/owner_vast.py --hold
       - name: Verify release
         if: always()
         env:
@@ -72,6 +92,11 @@ jobs:
           tail -100 remote.log || true
           if [ -s report.json ] && [ "$BENCH" != partition ]; then head -c 55000 report.json; fi
           echo
+          for item in */report.json; do
+            if [[ -f "$item" ]]; then echo; echo "LINKED_OBSERVATION"; head -c 30000 "$item"; fi
+          done
+          echo
+          python3 -c 'import json; d=json.load(open("lease.json")); print("SERIES",json.dumps({k:d.get(k) for k in ("source_sha","run_id","cleanup","status","actual_hourly_usd","observed_billed_usd","session_seconds","elapsed_seconds_to_cleanup","workspace_setup_seconds","reserved_with_links_usd","linked","decisions")}))' || true
           echo "::$mark::"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -81,7 +106,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   watchdog:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'bf06ff853f1df91aa728050a35b388df243e1d04'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'fab403aefe9f58d76c90927f6cf6ef88ee327fac'
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:

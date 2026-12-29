@@ -131,13 +131,18 @@ def expansion_domain(domain, contract, world, forward_depth, *, published=None):
     ceiling = domain['legal'] * world
     if d == 0:
         parents = 1
-    elif published is None:
+    elif published is None or published.get('depth_limit') != forward_depth:
+        # A receipt for another horizon may miss projected word counts,
+        # or even be too small if it came from a shorter search.
         parents = layer_domain(contract, ceiling=ceiling, depth=d)['upper_bound']
     else:
-        # The block and relative-group bounds are independent of depth.
-        # Only the reduced-word count needs a shorter horizon here.
+        # Arrangement and group bounds carry over. Both original and
+        # induced words can tighten again one step before publication.
         letters = tuple(dict.fromkeys(bytes(g) for g in contract.generators))
-        parents = _word_bound(letters, d, min(ceiling, published['upper_bound']))
+        cap = min(ceiling, published['upper_bound'])
+        if 'position_quotient' in published:
+            cap = min(cap, published['position_quotient']['parent_word_ceiling'])
+        parents = _word_bound(letters, d, cap)
     local = (parents + world - 1) // world
     if local >= domain['legal']:
         return domain

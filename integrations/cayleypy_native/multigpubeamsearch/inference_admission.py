@@ -151,6 +151,7 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
                     recovery_probe=None, capacity=None, preserve_parallel=False):
     """Fresh native memory snapshots use each batch's own calibrated reserve."""
     from .plan_session import NativePlanSession
+    from .pipeline_profiles import shared_slot
     from .inference_recovery import (
         check_deadline, check_recovery_plans, recovery_candidates, resident_parents,
     )
@@ -169,6 +170,15 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
     # Only an actually selected maximum can bind the search. A diagnostic
     # capacity probe for an explicit K cannot supply its tie order.
     fixed_shards = environment.get("BEAM_SHARD_COUNT")
+    slot_key = "BEAM_STREAM5_SHARED_SLOT"
+    original_slot = environment.get(slot_key)
+    # A previous automatic control is evidence for that batch. It must not
+    # become a user pin when an optional challenger requires readmission.
+    if calibration.get("inference_admission", {}).get("automatic_slot"):
+        original_slot = None
+    if getattr(options, "stream5_shared_slot", None) is not None and len(devices) > 1:
+        original_slot = str(int(options.stream5_shared_slot))
+    sized_slot = None
     if preserve_parallel and capacity and capacity.get("plans"):
         sized = capacity["plans"]
         if (capacity.get("effective_beam") != beam or len(sized) != len(devices)
@@ -178,6 +188,7 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         if fixed_shards is not None and fixed_shards != selected_shards:
             raise ValueError("capacity changed the configured logical partition")
         fixed_shards = selected_shards
+        sized_slot = shared_slot(sized, original_slot)
 
     def recover(trials, attempts):
         nonlocal recovery_started
@@ -192,6 +203,13 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
                 resident=resident, probe=recovery_probe):
             bind_folded_input(recovered_binding, evidence, len(devices))
             yield evidence, candidate
+
+    def slot_for(candidate):
+        if original_slot is not None:
+            return original_slot
+        if not candidate.get("extended_trial") and candidate["parent_batch"] == calibration["parent_batch"]:
+            return sized_slot
+        return None
 
     def try_layout(candidate, shared):
         check_deadline(deadline)
@@ -211,8 +229,11 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             if candidate.get('extended_trial'):
                 source = next(e for e in reversed(trials) if e['parent_batch'] == candidate['parent_batch'])
             bind_folded_input(env, dict(source, parent_batch=candidate["parent_batch"]), len(devices))
-        if shared:
-            env["BEAM_STREAM5_SHARED_SLOT"]="1"
+        selected = "1" if shared else slot_for(candidate)
+        if selected is None:
+            env.pop(slot_key, None)
+        else:
+            env[slot_key] = selected
         setup = (capacity or {}).get("startup")
         reuse = (setup and setup.get("profile") and setup.get("beam") == beam and
                  all(env.get(k) == v for k, v in setup["profile"].items()))
@@ -231,6 +252,11 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             plans=session.admit(beam, request)
             if hasattr(session, "confirm_startup"):
                 plans=session.confirm_startup(beam, request, plans)
+            received = shared_slot(plans, env.get(slot_key))
+            if hasattr(session, "bind_exchange"):
+                session.bind_exchange(plans)
+            if received is not None and len(devices) > 1:
+                candidate["shared_receive_admitted"] = received == "1"
             if fixed_shards is not None and any(str(p["SHARD_COUNT"]) != fixed_shards for p in plans):
                 raise ValueError("fixed-width admission changed the cutoff tie order")
             if candidate.get("recovered"):
@@ -260,8 +286,8 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             if isinstance(error.__cause__, TimeoutError):
                 raise error.__cause__
             check_deadline(deadline)
-            if (len(devices)<2 or getattr(options,"stream5_shared_slot",False) is not None
-                    or environment.get("BEAM_STREAM5_SHARED_SLOT")=="1"):
+            if (len(devices) < 2 or original_slot is not None or slot_for(candidate) == "1"
+                    or candidate.get("shared_receive_admitted")):
                 raise
         # An actual rejection justifies trying the smaller layout before
         # changing an empirically selected inference batch. Reopen the plan
@@ -284,8 +310,12 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         chosen["inference_admission"]["preserve_parallel"]=preserve_parallel
         if verified_startup:
             chosen["inference_admission"]["startup"] = verified_startup
-        if chosen["inference_admission"]["attempts"][-1].get("shared_receive_admitted"):
-            environment["BEAM_STREAM5_SHARED_SLOT"]="1"
+        actual = shared_slot(plans, original_slot)
+        if len(devices) > 1 and actual is not None:
+            environment[slot_key] = actual
+            chosen["inference_admission"]["automatic_slot"] = original_slot is None
+        elif chosen["inference_admission"]["attempts"][-1].get("shared_receive_admitted"):
+            environment[slot_key] = "1"
         calibration.clear();calibration.update(chosen)
         environment.update(BEAM_B_MICRO=str(chosen["parent_batch"]*multiplier),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(chosen["parent_batch"]),

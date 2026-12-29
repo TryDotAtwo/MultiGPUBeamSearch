@@ -66,7 +66,7 @@ def capacity_plan(experiment, prepared, invocation, runtime, mode, directory, *,
 
     reuse = experiment.args.frontier_only
     requested = replace(prepared.options, stream3_owner_tiled=False,
-                        stream5_shared_slot=None if (mode or reuse) else False,
+                        stream5_shared_slot=bool(mode or reuse),
                         stream5_compact_wire=True if reuse else None,
                         final_birth_placement=True if reuse else None,
                         single_frontier=bool(mode) if reuse else None)

@@ -48,6 +48,50 @@ inline Perm compose(const Perm& a, const Perm& b) {
     return result;
 }
 
+// Refine equal initial labels by their images under every gather. A
+// fixed partition is forward-invariant. Each gather is onto, so the
+// induced map on finitely many classes is itself a permutation. Thus
+// projecting a reachable state and expanding it again is the identity.
+// Only analysis sees the quotient. GPU rows and move ordinals are intact.
+struct Quotient {
+    Perm labels;
+    Moves actions;
+};
+
+inline Quotient synchronized_positions(const Byte* start, const Moves& moves) {
+    const auto n = moves.begin()->size();
+    Perm classes(start, start + n);
+    std::size_t count = std::set<Byte>(classes.begin(), classes.end()).size();
+    while (count < n) {
+        std::map<Perm, Byte> keys;
+        Perm next(n);
+        Perm signature(moves.size() + 1);
+        std::vector<std::size_t> representatives;
+        for (std::size_t i = 0; i < n; ++i) {
+            signature[0] = classes[i];
+            std::size_t j = 1;
+            for (const auto& g : moves) signature[j++] = classes[g[i]];
+            const auto result = keys.emplace(signature, static_cast<Byte>(keys.size()));
+            if (result.second) representatives.push_back(i);
+            next[i] = result.first->second;
+        }
+        classes.swap(next);
+        if (keys.size() != count) {
+            count = keys.size();
+            continue;
+        }
+        Quotient out;
+        for (const auto i : representatives) out.labels.push_back(start[i]);
+        for (const auto& g : moves) {
+            Perm induced;
+            for (const auto i : representatives) induced.push_back(classes[g[i]]);
+            out.actions.insert(std::move(induced));
+        }
+        return out;
+    }
+    return {}; // discrete partition
+}
+
 inline Count arrangements(const Byte* start, const Moves& moves, Count cap) {
     // Join g(i) to a(i) and propagate joins under a. This makes a, and
     // hence every g, induce the same permutation of the resulting blocks.
@@ -216,6 +260,14 @@ inline std::uint64_t layer_ceiling(const std::uint8_t* start, std::size_t n,
     ceiling = detail::arrangements(start, moves, ceiling);
     if (ceiling == 1) return 1;
     ceiling = detail::words(moves, depth, ceiling);
-    return ceiling == 1 ? 1 : detail::relative_order(moves, ceiling);
+    if (ceiling == 1) return 1;
+    const auto quotient = detail::synchronized_positions(start, moves);
+    if (quotient.labels.empty()) return detail::relative_order(moves, ceiling);
+    if (quotient.actions.size() == 1) return 1;
+    ceiling = detail::arrangements(quotient.labels.data(), quotient.actions, ceiling);
+    ceiling = detail::words(quotient.actions, depth, ceiling);
+    // Relative differences g h^-1 and conjugation commute with this
+    // homomorphism. The image group cannot exceed the original group.
+    return ceiling == 1 ? 1 : detail::relative_order(quotient.actions, ceiling);
 }
 }  // namespace beam::native_domain

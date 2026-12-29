@@ -12,7 +12,7 @@ import uuid
 
 from .calibration_stats import Measurement
 from .pipeline_profiles import (validate_forward_batches, validate_rank_plans, rank_frontier_counts,
-                                supports_ring_depth, validate_ring_depth)
+                                shared_slot, supports_ring_depth, validate_ring_depth)
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
 
@@ -247,6 +247,8 @@ class NativePipelineProbe:
         plans = (self.planning_session.admit(self.beam, environment) if self.planning_session is not None else
                  [parse_plan(text) for text in self._run(environment, planning=True)])
         validate_rank_plans(plans)
+        key = "BEAM_STREAM5_SHARED_SLOT"
+        shared_slot(plans, environment.get(key, self.environment.get(key)))
         actual = plans[0]["SHARD_COUNT"]
         if ((requested is not None and int(requested) != actual) or
                 (fixed is not None and fixed != actual)):
