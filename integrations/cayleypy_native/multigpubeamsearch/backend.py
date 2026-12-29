@@ -962,7 +962,10 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         runtime.profile.update(autotuned=selected,pipeline_autotuned=selected,
             pipeline_calibration=downstream,calibration_total_wall_seconds=time.monotonic()-calibration_started)
         if maximum_requested:
-            if applied:capacity['execution_profile']=dict(downstream['environment'])
+            if applied:
+                capacity['execution_profile'] = dict(downstream['environment'])
+                if 'BEAM_STREAM5_SHARED_SLOT' in env:
+                    capacity['execution_profile']['BEAM_STREAM5_SHARED_SLOT'] = env['BEAM_STREAM5_SHARED_SLOT']
             capacity.update(full_step_verified=False, full_step_source=None,
                 capacity_scope='native memory admission only', working_capacity=None)
             (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))

@@ -248,9 +248,13 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
             arm()
         data=size_regular(upper,admit=session.admit,deadline=deadline,try_ceiling=upper<physical,
                           confirm=getattr(session, 'confirm_startup', None))
+        from .pipeline_profiles import shared_slot
+        slot = shared_slot(data['plans'], environment.get('BEAM_STREAM5_SHARED_SLOT'))
+        if slot is not None and world > 1:
+            data['profile']['BEAM_STREAM5_SHARED_SLOT'] = slot
         if getattr(session, 'startup', None) is not None:
             data['startup'] = dict(session.startup, profile={
-                k: environment.get(k) for k in (
+                k: data['profile'].get(k, environment.get(k)) for k in (
                     'BEAM_B_MICRO', 'BEAM_ENSEMBLE_INFERENCE_MICRO', 'BEAM_ENSEMBLE_RESERVE_BYTES',
                     'BEAM_STREAM1_FOLDED_PROFILE', 'BEAM_STREAM5_SHARED_SLOT', 'BEAM_COMPACT_HISTORY')
             })

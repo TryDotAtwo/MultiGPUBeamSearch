@@ -25,6 +25,10 @@ def owner_environment(options, world_size: int) -> dict[str, str]:
         env["BEAM_FINAL_BIRTH_PLACEMENT"] = "1"
     env.update({"BEAM_" + name.upper(): "1" for name in _OWNER_FLAGS
                 if getattr(options, name, False)})
+    # Missing lets the planner share the slot under memory pressure.
+    # An explicit False is a private allocation request, including on max.
+    if getattr(options, "stream5_shared_slot", None) is False:
+        env["BEAM_STREAM5_SHARED_SLOT"] = "0"
     compact = getattr(options, "stream5_compact_wire", None)
     if compact is not None:
         env["BEAM_STREAM5_COMPACT_WIRE"] = str(int(compact))
