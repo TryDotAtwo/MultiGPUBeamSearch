@@ -1,4 +1,4 @@
-name: Check imported inference pairs, admission and setup recovery
+name: Distinguish a paid comparison from a workload too short to fund it
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
@@ -15,5 +15,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Apply the same scorer and pair at measurement, load and recovery
-        run: cargo test --locked -p beam-runtime --lib --test inference_tuning --test profile_cache --test frontier_policy --test inference_job
+      - name: Check the live rejection and replay of the paid pair
+        working-directory: integrations/cayleypy_native
+        run: |
+          python -m pip install -q pytest
+          python -m pytest -q tests/test_inference_extension.py -k current_exposure_reprices
