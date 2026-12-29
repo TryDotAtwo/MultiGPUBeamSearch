@@ -1,3 +1,8 @@
+## 2026-12-29 - Prepare a measured scheduler deployment with the tested wheel
+
+- Delegate the NCCL ID timeout to the remaining group deadline. Use a unique Slurm step identity if the elastic run ID is a placeholder. When a prebuilt runner still needs a model exporter, discover its checked sources independently of CUDA installation.
+- [Installed CPython 3.12 wheel](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52499856546) exercised the real Rust plan and supervisor with three CPU subprocesses. The release benchmark now drives trained fixed and automatic requests under one torchrun group. The harness separates preparation, source compilation, native admission, rank traces, sampled device memory and replay. Physical observations follow separately.
+
 ## 2026-12-29 - Consume cold inference admission from the public adapter
 
 - [Verified native source](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52498883662) for automatic setup. Preserve rank-local plan sizes, selection cost, inference growth and build identity in a scheduled result. Match local depth logging when automatic calibration reporting is enabled.

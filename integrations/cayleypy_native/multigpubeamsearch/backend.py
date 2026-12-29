@@ -855,7 +855,10 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             capacity['maximum_objective']=objective
             if objective=='working':
                 from .working_capacity import verification_cost
-                half=verification_cost(beam_width//2,calibration,pipeline_left(),include_reference=False)
+                from .pipeline_probe import full_step_repeats, natural_growth
+                grow = natural_growth(runtime.build_metadata, forward_depth_limit)
+                half=verification_cost(beam_width//2,calibration,pipeline_left(),
+                                       repeats=full_step_repeats(grow),include_reference=False)
                 capacity['working_reference_forecast']=half
                 reference_reserve=half['predicted_inference_seconds']
         # First establish the control's logical shard partition. A faster

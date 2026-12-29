@@ -1,4 +1,4 @@
-name: Build scheduled deployment wheel on its target Python and test the installed rank path
+name: Installed full step cost and complete versioned natural timing cohorts
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
@@ -14,21 +14,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'
       - working-directory: integrations/cayleypy_native/tests
         run: |
           python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip wheel -q --no-deps .. --wheel-dir "$RUNNER_TEMP/wheels"
-          python -m pip install -q --no-deps "$RUNNER_TEMP"/wheels/*.whl
-          cp test_scheduled_search.py "$RUNNER_TEMP/"
+          python -m pip install -q --no-deps ..
+          cp ../../../tests/native_range_rank.cpp ../../../src/calibration_range.hpp test_range_trial.py test_wire_evidence.py test_owner_calibration.py test_pipeline_autotune.py test_working_capacity.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
           python -I -c 'from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)'
-          python -I -m pytest -q test_scheduled_search.py
+          python -I -m pytest -q test_range_trial.py test_wire_evidence.py test_owner_calibration.py test_pipeline_autotune.py test_working_capacity.py
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: installed-beam-wheel
-          path: ${{ runner.temp }}/wheels/*.whl
-          retention-days: 3
-          compression-level: 0
-          if-no-files-found: error

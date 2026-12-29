@@ -82,7 +82,11 @@ def _pair_path(identity, root, plans, contract, grow, width, repeats):
 
 
 def _validate(rows, wall, name, width, world, count):
-    group = [Measurement(**r) for r in rows]
+    from .calibration_stats import FullStepRange
+    from .component_observations import RANGE_MINIMUM
+    # count is derived from the expected identity, never from the rows.
+    sample = FullStepRange if count == RANGE_MINIMUM else Measurement
+    group = [sample(**r) for r in rows]
     if (len(group) != count or type(wall) not in (int, float) or not math.isfinite(wall)
             or any(r.profile != name or r.parents != width or len(r.seconds_by_rank) != world
                    or r.correctness_passed is not True or r.memory_admitted is not True
@@ -137,7 +141,7 @@ def _publish(path, data, width, world, count):
 def apply_pair(data, contract, model, runtime, options, devices, width, environment,
                inference, depth, deadline):
     """Use the freshly admitted layout. Never request a new benchmark here."""
-    from .pipeline_probe import natural_growth, FULL_STEP_REPEATS
+    from .pipeline_probe import natural_growth, full_step_repeats, FULL_STEP_REPEATS
     from .pipeline_cache import cache_identity
     from .forward_work import workload
     from .bayesian_selector import FullStepSelector
@@ -161,10 +165,20 @@ def apply_pair(data, contract, model, runtime, options, devices, width, environm
             return
         identity = cache_identity(inference, environment, beam=width, world=len(plans),
                                   full_frontier=True)
-        path = _pair_path(identity, options.cache_dir, plans, contract, grow, width, FULL_STEP_REPEATS)
+        repeats = full_step_repeats(grow)
+        if full and data.get("fixture") != grow.receipt(width, repeats):
+            # Previously released trials have five real readings.
+            # Their key is distinct even with the same model and geometry.
+            repeats = FULL_STEP_REPEATS
+        path = _pair_path(identity, options.cache_dir, plans, contract, grow, width, repeats)
         if path is None:
             return
-        count = FULL_STEP_REPEATS - 1
+        if not full and repeats != FULL_STEP_REPEATS and not path.exists():
+            repeats = FULL_STEP_REPEATS
+            path = _pair_path(identity, options.cache_dir, plans, contract, grow, width, repeats)
+            if path is None:
+                return
+        count = repeats - 1
         if full:
             _publish(path, data, width, len(plans), count)
             return
