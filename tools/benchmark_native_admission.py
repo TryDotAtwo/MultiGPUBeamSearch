@@ -138,7 +138,7 @@ def launch_search(exp, runner, work, env, world, run_id, depth, request):
         return list(pool.map(launch, range(world)))
 
 
-def run_native_admission(exp, prepared, report, path):
+def run_native_admission(exp, prepared, report, path, *, placed=False):
     """Use the already built release runner and fresh inputs at the same ABI."""
     from benchmark_history_transfer import RANKS, replay_contract
 
@@ -157,6 +157,10 @@ def run_native_admission(exp, prepared, report, path):
         calls.append(row)
         run_id = uuid.uuid4().hex
         env = environment(devices)
+        if placed and world > 1:
+            # Cover both readers of placed donor stripes, including the
+            # history-only route followed by in-place materialization.
+            env.update(BEAM_FINAL_BIRTH_PLACEMENT="1", BEAM_SINGLE_FRONTIER=str(int(request == "max")))
         env.update(BEAM_SOLVE_BUCKET_MODE="1", BEAM_SOLVE_BUCKET_EXTRA_DEPTHS="0",
                    BEAM_SOLVE_BUCKET_MAX_SOLUTIONS="0", BEAM_SOLVE_BUCKET_RESULT_TSV="collected-solutions.tsv")
 
@@ -169,5 +173,16 @@ def run_native_admission(exp, prepared, report, path):
                     row["launch_wall_seconds"] = time.monotonic() - start
             row["status"] = "validation_failed"
             _check(exp, contract, logs, request, row)
+            if placed:
+                for rank, log in enumerate(logs):
+                    fields = dict(re.findall(r"^(\w+)=(\d+)$", log.read_text(errors="replace"), re.M))
+                    layout = {k: int(fields[k]) for k in ("FINAL_DONOR_ENTRY_BYTES",
+                              "FINAL_HISTORY_STORAGE_BYTES", "single_frontier", "final_birth_placement")}
+                    row["ranks"][rank]["storage"] = layout
+                    if (layout["FINAL_DONOR_ENTRY_BYTES"] != (4 if world > 1 else 0)
+                            or layout["FINAL_HISTORY_STORAGE_BYTES"] != 4
+                            or layout["single_frontier"] != int(world > 1 and request == "max")
+                            or layout["final_birth_placement"] != int(world > 1)):
+                        raise ValueError("Placement or packed history did not reach the worker")
         finally:
             write_json(path, report)

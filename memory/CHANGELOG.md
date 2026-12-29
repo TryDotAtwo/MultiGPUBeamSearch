@@ -1,3 +1,8 @@
+## 2026-12-29 - Queue matched revisions during setup and compare their ordered links
+
+- Permit several already prepared requests in a single series message. Preserve the owner, original deadline, and per-request price and source checks. Explicit one-off finish commands still end the series.
+- Cover single-rank packed history, both sides of the 128-rank word boundary and real paired sort lanes. Emit decoded rank/depth digests from the two isolated releases and separate cold build, live search and observed memory.
+
 ## 2026-12-29 - Share the retired hash sort storage with score histograms
 
 - Address each Stream4 lane independently in the graph and the component launcher. Use the retired hash arrays for score keys and counts, including both publications of the final A/B union. Keep pressure work after the drain. Move the experimental dirty indices’ counters into unused space after both index arrays.
