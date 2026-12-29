@@ -15,8 +15,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Check the live rejection and replay of the paid pair
+      - name: Restore CayleyPy and run the installed deployment comparison
         working-directory: integrations/cayleypy_native
         run: |
-          python -m pip install -q pytest
-          python -m pytest -q tests/test_inference_extension.py -k current_exposure_reprices
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          python -m pip install -q --no-deps .
+          cp tests/test_inference_extension.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -I -m pytest -q test_inference_extension.py -k current_exposure_reprices
