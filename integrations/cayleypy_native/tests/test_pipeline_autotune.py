@@ -321,3 +321,52 @@ def test_ordinary_search_prices_the_first_component_and_its_followup(
     else:
         assert result["selection"] == "coarse-wider"
         assert receipt["service_to_wall_scale"] == pytest.approx(.52 / .826)
+
+
+def test_native_growth_uses_the_callers_horizon_or_isolated_copy_slots(tmp_path):
+    """Drive the installed launcher past both old caps on a slow cyclic action."""
+    import os
+    import time
+    import sys
+    from multigpubeamsearch.pipeline_probe import (
+        NativePipelineProbe, natural_growth, parse_depths, FULL_STEP_REPEATS)
+    runner = tmp_path / 'cyclic'
+    runner.write_text(f'#!{sys.executable}\n' + """
+import os, sys
+_, depth, beam, _, rank = map(int, sys.argv[1:])
+goal = int(os.environ['BEAM_BENCHMARK_GROW_STEPS'])
+slots = 'BEAM_BENCHMARK_GROW_DEPTH_V2' in os.environ
+if slots:
+    assert not any(k in os.environ for k in (
+        'BEAM_SESSION_DIR', 'BEAM_RANK_STATUS_DIR', 'BEAM_CALIBRATION_PLAN_SESSION'))
+    print('calibration_history=copy_slots')
+print(f'depth_limit={depth}')
+states, count = {0}, 0
+for d in range(depth):
+    children = sorted({(x + move) % 151 for x in states for move in (-1, 1)})[:beam]
+    if len(states) == beam:
+        print(f'calibration_depth={count} rank={rank} parents={beam} depth_sec=1 search_depth={d} next_frontier_size={len(children)}')
+        count += 1
+        if count == goal:
+            break
+    states = children
+print(f'calibration_saturated_steps={count}')
+""")
+    runner.chmod(0o700)
+    metadata = dict(frontier_calibration_protocol='natural-growth-v1',
+                    growth_depth_protocol='caller-or-copy-slots-v2')
+    for horizon in (74, None):
+        grow = natural_growth(metadata, horizon)
+        env = dict(os.environ, BEAM_BENCHMARK_GROW_DEPTH_V2='stale',
+                   BEAM_SESSION_DIR='stale', BEAM_RANK_STATUS_DIR='stale',
+                   BEAM_CALIBRATION_PLAN_SESSION='stale')
+        probe = NativePipelineProbe(runner, env, 75, 1, tmp_path / str(horizon),
+            [tmp_path / 'unused'], 16, deadline=time.monotonic()+30, verify=lambda *_:True, grow=grow)
+        text, = probe._run({}, planning=False)
+        assert len(parse_depths(text, 75, FULL_STEP_REPEATS)) == FULL_STEP_REPEATS
+        assert 'search_depth=74 ' in text
+        assert ('calibration_history=copy_slots' in text) == (horizon is None)
+        expected = 2**32-1 if horizon is None else horizon + FULL_STEP_REPEATS
+        assert f'depth_limit={expected}' in text.splitlines()
+    legacy = natural_growth(dict(frontier_calibration_protocol='natural-growth-v1'), 74)
+    assert legacy.depth(FULL_STEP_REPEATS) == 64 and not legacy.copy_slots

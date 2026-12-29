@@ -30,6 +30,13 @@ passed. Runner preparation after the first build took 1.19 to 1.27 s,
 including a new Python revision with a 44,588-byte source delta. The
 original workflow retained responsibility for teardown and the bill.
 
+[The next six tasks](../../test_results/owner-ordinal-20261229/README.md)
+needed a single provision, a 103,077-byte delta and two native builds.
+Four binary reuses cost under two seconds each. The controller retained
+the worker across three idle decisions and then released it when none
+of the forecast holding periods had positive joint value. Observed
+billing for the full series was $0.084.
+
 ## Operation
 
 The [controller and inert template](https://github.com/TryDotAtwo/MultiGPUBeamSearch/tree/fab403aefe9f58d76c90927f6cf6ef88ee327fac/tools)

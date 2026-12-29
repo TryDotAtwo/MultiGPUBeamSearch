@@ -1669,7 +1669,7 @@ struct TrackedSolutionPrefix {
     bool stop_after_path = false;
     std::uint32_t missing_stop_extra_depths = UINT32_MAX;
     bool has_first_missing_depth = false;
-    std::uint32_t first_missing_depth = UINT32_MAX;
+    std::uint64_t first_missing_depth = UINT32_MAX;
     std::uint32_t last_match_count = 0;
     std::uint64_t last_first_index = 0;
     std::uint64_t last_best_index = 0;
@@ -2262,7 +2262,7 @@ struct SolvedSnapshot {
 struct SolveBucketRecord {
     std::uint32_t owner_rank = 0;
     std::uint32_t found_depth = 0;
-    std::uint32_t total_depth = 0;
+    std::uint64_t total_depth = 0;
     CandidateMeta meta{};
     std::uint32_t suffix_id = 0;
     std::string path;
@@ -2286,7 +2286,9 @@ struct SolveBucketRecordBatch {
     bool may_have_more = false;
 };
 
-std::uint32_t solved_total_depth(
+// The prefix fits the CLI depth field. Appending a goal suffix can
+// cross UINT32_MAX even when the last legal expansion still fits.
+std::uint64_t solved_total_depth(
     const SolvedNeighborhoodRuntime& solved_neighborhood,
     const Stream2SuffixRuntime& stream2_suffix,
     const CandidateMeta& meta,
@@ -2295,7 +2297,7 @@ std::uint32_t solved_total_depth(
     const std::uint32_t stream2_suffix_depth =
         static_cast<std::uint32_t>(stream2_suffix.suffix_len(suffix_id));
     const PackedSuffix suffix = solved_neighborhood.suffix_for(meta.hash);
-    return prefix_depth + stream2_suffix_depth + static_cast<std::uint32_t>(suffix.len);
+    return static_cast<std::uint64_t>(prefix_depth) + stream2_suffix_depth + suffix.len;
 }
 
 SolvedSnapshot select_best_solved_snapshot(
@@ -2308,7 +2310,7 @@ SolvedSnapshot select_best_solved_snapshot(
     std::uint32_t best = 0;
     const std::uint32_t first_suffix_id =
         snapshot.suffix.empty() ? 0U : snapshot.suffix[0];
-    std::uint32_t best_total_depth =
+    auto best_total_depth =
         solved_total_depth(
             solved_neighborhood,
             stream2_suffix,
@@ -2318,7 +2320,7 @@ SolvedSnapshot select_best_solved_snapshot(
     for (std::uint32_t i = 1U; i < snapshot.meta.size() && i < snapshot.depth.size(); ++i) {
         const std::uint32_t suffix_id =
             i < snapshot.suffix.size() ? snapshot.suffix[i] : 0U;
-        const std::uint32_t total_depth =
+        const auto total_depth =
             solved_total_depth(
                 solved_neighborhood,
                 stream2_suffix,
@@ -2744,7 +2746,7 @@ DistributedReconstructionResult reconstruct_solution_distributed(
 
     DistributedReconstructionResult result;
     bool best_found = false;
-    std::uint32_t best_total_depth = 0;
+    std::uint64_t best_total_depth = 0;
     std::uint32_t best_owner = 0;
     for (std::uint32_t peer = 0; peer < world_size; ++peer) {
         const std::uint64_t* packet = packets.data() + static_cast<std::uint64_t>(peer) * packet_words;
@@ -2758,7 +2760,7 @@ DistributedReconstructionResult reconstruct_solution_distributed(
         candidate.score_key = GOAL_SCORE_KEY;
         const std::uint32_t candidate_depth = static_cast<std::uint32_t>(packet[2]);
         const std::uint32_t candidate_suffix_id = static_cast<std::uint32_t>(packet[7]);
-        const std::uint32_t candidate_total_depth =
+        const auto candidate_total_depth =
             solved_total_depth(
                 solved_neighborhood,
                 stream2_suffix,
@@ -3635,6 +3637,14 @@ int run_production_runner(int argc, char** argv) {
         throw std::runtime_error("bound session cannot use repair mode");
     const bool solve_bucket_mode = env_bool("BEAM_SOLVE_BUCKET_MODE", false);
     const bool publish_rank_status = env_present("BEAM_RANK_STATUS_DIR");
+    const auto benchmark_grow_steps = env_u32("BEAM_BENCHMARK_GROW_STEPS", 0);
+    const auto grow_protocol = env_u32("BEAM_BENCHMARK_GROW_DEPTH_V2", 0);
+    const bool grow_copy_only = grow_protocol == 1U;
+    if (grow_protocol > 1U || (grow_copy_only &&
+        (!benchmark_grow_steps || publish_rank_status || env_present("BEAM_SESSION_DIR") ||
+         env_bool("BEAM_CALIBRATION_PLAN_SESSION", false) || env_bool("BEAM_BENCHMARK_PLAN_ONLY", false) ||
+         env_bool("BEAM_CALIBRATION_COMPONENT_ONLY", false))))
+        throw std::invalid_argument("BEAM_BENCHMARK_GROW_DEPTH_V2=1 requires an isolated natural calibration");
     if (publish_rank_status && (repair_resident_mode || solve_bucket_mode)) {
         throw std::invalid_argument("rank status currently supports single-puzzle first-solution mode only");
     }
@@ -3755,7 +3765,7 @@ int run_production_runner(int argc, char** argv) {
         !env_bool("BEAM_BENCHMARK_PLAN_ONLY", false) &&
         !env_bool("BEAM_CALIBRATION_COMPONENT_ONLY", false) &&
         !env_present("BEAM_BENCHMARK_FRONTIER_FILE") &&
-        !env_u32("BEAM_BENCHMARK_GROW_STEPS", 0U);
+        !benchmark_grow_steps;
     const bool automatic_batch = regular_root && !env_present("BEAM_B_MICRO") &&
         (automatic_width || env_bool("BEAM_CLUSTER_LAUNCH", false) || !env_present("BEAM_RUNTIME_CONFIG_MODE"));
     // A direct fixed-K/fixed-B call can still need physical arena recovery.
@@ -3877,7 +3887,7 @@ int run_production_runner(int argc, char** argv) {
         const auto request = native_capacity::fields(automatic_width, beam, automatic_batch,
             regular_root, cli_depth_limit, cli_puzzle_id, requested_rows, requested_charge, manual_layout,
             env_present("BEAM_STREAM5_SHARED_SLOT"), env_u32("BEAM_STREAM5_SHARED_SLOT", 0),
-            env_present("BEAM_SINGLE_FRONTIER"), selecting,
+            env_present("BEAM_SINGLE_FRONTIER"), selecting, benchmark_grow_steps, grow_copy_only,
             env_bool("BEAM_CALIBRATION_PLAN_SESSION", false), env_u32("BEAM_STREAM1_CONCURRENCY", 1),
             env_u32("BEAM_STREAM1_TRANSFORMER_MICRO", 0), env_u32("BEAM_ENSEMBLE_INFERENCE_MICRO", 0),
             stream1_model.backend, stream1_model.output_dim, stream1_model.num_classes,
@@ -3973,11 +3983,13 @@ int run_production_runner(int argc, char** argv) {
     beam::native::ScopeExit neighborhood_owner([&] { solved_neighborhood.destroy(); });
     Stream2SuffixRuntime stream2_suffix = build_stream2_suffix_runtime(host_generators);
     beam::native::ScopeExit suffix_owner([&] { stream2_suffix.destroy(); });
-    const auto history_mode = parse_history_mode();
+    const auto configured_history = parse_history_mode();
+    const auto history_mode = grow_copy_only ? CandidateHistoryMode::CopySlots : configured_history;
     const auto history_slot_count = env_u32("BEAM_HISTORY_SLOT_COUNT", 3);
     if (!history_slot_count) throw std::invalid_argument("empty history slot ring");
     using HostMode = history_host::Mode;
-    const auto host_mode = history_mode == CandidateHistoryMode::StaticHybrid ? HostMode::StaticHybrid :
+    const auto host_mode = grow_copy_only ? HostMode::CopySlots :
+                           history_mode == CandidateHistoryMode::StaticHybrid ? HostMode::StaticHybrid :
                            history_mode == CandidateHistoryMode::Disk ? HostMode::Disk : HostMode::Ram;
     const auto host_snapshot = host_inputs.snapshot();
     const auto cohort = host_memory::HistoryCohort::agree(placement,
@@ -4129,7 +4141,6 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "cluster_plan_admitted=1 planning_free_bytes=" << planning_free
                   << " global_beam=" << plan.derived.global_beam_width_effective << '\n';
     }
-    const auto benchmark_grow_steps=env_u32("BEAM_BENCHMARK_GROW_STEPS",0);
     if (BEAM_ENABLE_DEBUG_LOGS || benchmark_grow_steps || env_bool("BEAM_BENCHMARK_PLAN_ONLY", false)) {
         std::cout << "ring_depth_tuning=1\n";
         std::cout << "puzzle_id=" << cli_puzzle_id << "\n";
@@ -4196,8 +4207,9 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "benchmark_plan_only=1 admitted_global_beam=" << plan.derived.global_beam_width_effective << "\n";
         return 0;
     }
-    if(benchmark_grow_steps && (benchmark_grow_steps>16 || cli_depth_limit>64 || cli_depth_limit<benchmark_grow_steps || !benchmark_frontier.empty() || repair_resident_mode || solve_bucket_mode))
-        throw std::runtime_error("natural calibration requires bounded ordinary search without fixture/repair/collection");
+    if (benchmark_grow_steps && (cli_depth_limit < benchmark_grow_steps ||
+        !benchmark_frontier.empty() || repair_resident_mode || solve_bucket_mode))
+        throw std::invalid_argument("natural calibration requires depth >= steps without fixture/repair/collection");
     const auto benchmark_repeats=env_u32("BEAM_BENCHMARK_FRONTIER_REPEATS",1);
     if(!benchmark_frontier.empty() && (benchmark_repeats==0 || benchmark_repeats>16 || cli_depth_limit!=benchmark_repeats || repair_resident_mode || solve_bucket_mode))
         throw std::runtime_error("benchmark frontier requires bounded repeats without repair/solution collection");
@@ -4798,7 +4810,7 @@ int run_production_runner(int argc, char** argv) {
             ? std::filesystem::path{}
             : env_path("BEAM_HISTORY_DISK_PATH", "");
     const std::uint32_t depth_log_every = env_u32("BEAM_DEPTH_LOG_EVERY", 1);
-    history.dir = make_history_dir(puzzle_id, depth_limit, beam, rank, world_size);
+    if (!grow_copy_only) history.dir = make_history_dir(puzzle_id, depth_limit, beam, rank, world_size);
     const std::filesystem::path history_disk_path =
         history_disk_root.empty()
             ? std::filesystem::path{}
@@ -4913,15 +4925,17 @@ int run_production_runner(int argc, char** argv) {
     }
     [[maybe_unused]] std::uint64_t last_final_frontier_size = frontier_size;
     [[maybe_unused]] std::uint32_t last_final_threshold = UINT32_THRESHOLD_MAX;
-    std::uint32_t total_threshold_updates = 0;
+    std::uint64_t total_threshold_updates = 0;
     std::uint32_t completed_depths = 0;
     std::uint32_t calibration_saturated_steps = 0;
+    bool calibration_goal_hit = false;
+    if (grow_copy_only) std::cout << "calibration_history=copy_slots" << std::endl;
     bool calibration_global_full = plan.derived.global_beam_width_effective == 1ULL;
     bool solution_found = false;
     std::string task_solution_path;
     std::int64_t task_solution_length = -1;
     std::uint64_t solve_bucket_record_count = 0ULL;
-    std::map<std::uint32_t, std::uint64_t> solve_bucket_counts_by_length;
+    std::map<std::uint64_t, std::uint64_t> solve_bucket_counts_by_length;
     std::set<std::string> solve_bucket_unique_paths;
     bool solve_bucket_found_any = false;
     std::uint32_t solve_bucket_first_found_depth_index = 0;
@@ -5036,6 +5050,13 @@ int run_production_runner(int argc, char** argv) {
         const std::uint32_t global_solved_value = solve_bucket_mode
             ? propagate_solved_flag(memory, streams, nccl_runtime.comm, world_size)
             : global_stop_value;
+        // This isolated probe records a stop signal, never a solution.
+        // All ranks have observed the same flag. No parent archive exists
+        // from which to reconstruct or replay a path.
+        if (grow_copy_only && global_stop_value != 0U) {
+            calibration_goal_hit = true;
+            break;
+        }
         const SolvedPages solved_pages{
             global_solved_value != 0U ? read_solved_snapshot_header(memory) : SolvedSnapshotHeader{},
             solved, plan, memory, tables, streams.stream5, state.frontier_cursor, rank, current_solution_depth};
@@ -5147,7 +5168,7 @@ int run_production_runner(int argc, char** argv) {
                                     "solve bucket CPU solution validation failed");
                             }
                             record.path = moves_to_path_text(solution.moves, host_move_names);
-                            record.total_depth = static_cast<std::uint32_t>(solution.moves.size());
+                            record.total_depth = solution.moves.size();
                             const std::int64_t delta =
                                 solve_bucket_known_length == 0U
                                     ? 0
@@ -5730,6 +5751,10 @@ int run_production_runner(int argc, char** argv) {
     const auto end = std::chrono::steady_clock::now();
     const double elapsed_sec = std::chrono::duration<double>(end - start).count();
     const auto history_flush_start = std::chrono::steady_clock::now();
+    // The Python verifier also consumes these fields from release builds.
+    if (BEAM_ENABLE_DEBUG_LOGS || benchmark_grow_steps || !benchmark_frontier.empty())
+        std::cout << "completed_depths=" << completed_depths
+                  << "\nlast_final_frontier_size=" << last_final_frontier_size << std::endl;
     if(benchmark_grow_steps)
         std::cout << "calibration_saturated_steps=" << calibration_saturated_steps << std::endl;
     history.finish_all();
@@ -5739,8 +5764,7 @@ int run_production_runner(int argc, char** argv) {
 #if BEAM_ENABLE_DEBUG_LOGS
     std::cout << "elapsed_sec=" << elapsed_sec << "\n";
     std::cout << "avg_depth_sec=" << avg_depth_sec << "\n";
-    std::cout << "completed_depths=" << completed_depths << "\n";
-    std::cout << "last_final_frontier_size=" << last_final_frontier_size << "\n";
+
     std::cout << "last_final_threshold=" << last_final_threshold << "\n";
     std::cout << "threshold_updates=" << total_threshold_updates << "\n";
     std::cout << "solution_found=" << (solution_found ? 1 : 0) << "\n";
@@ -5753,6 +5777,14 @@ int run_production_runner(int argc, char** argv) {
     std::cout << "history_bytes_pruned=" << history.bytes_pruned << "\n";
     std::cout << "history_flush_sec=" << history_flush_sec << "\n";
 #endif
+    if (grow_copy_only) {
+        history.destroy();
+        std::cout << "calibration_goal_hit=" << static_cast<unsigned>(calibration_goal_hit)
+                  << "\ncalibration_completed_depths=" << completed_depths
+                  << "\ncalibration_copy_bytes_overflow=" << static_cast<unsigned>(history.copy_bytes_overflow)
+                  << std::endl;
+        return 0;
+    }
     if (solve_bucket_mode) solution_found = solve_bucket_found_any;
     if (solve_bucket_mode && rank == 0U) {
         std::cout << "solve_bucket_summary=1"

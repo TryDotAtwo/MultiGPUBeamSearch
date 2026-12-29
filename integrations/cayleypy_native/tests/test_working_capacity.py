@@ -192,7 +192,8 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
             row.update(phase="component_calibrated",pipeline_verified=False)
         return row
     monkeypatch.setattr(pipeline_autotune, "tune_downstream", tune)
-    def reference(*args, deadline):
+    def reference(*args, deadline, forward_depth_limit):
+        assert forward_depth_limit == backend.native_depth_budget(6, options.touch_bfs_radius)[0]
         assert objective == 'working', "Width request should not buy a half-width trial"
         deadlines.append(deadline)
         clock[0] += 1.

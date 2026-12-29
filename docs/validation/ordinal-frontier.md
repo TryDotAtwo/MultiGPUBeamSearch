@@ -108,3 +108,38 @@ experiment in `tools/benchmark_ordinal.py` compares decoded ordered
 ancestry at every depth and records full times, traffic, finalization,
 history copies and sampled device memory. The public max case verifies
 the selected layout in the actual worker logs.
+
+### Direct ordinal packets
+
+A single arena, direct history and a packed donor representation on
+every rank permit a shorter exchange. The selected prefix of strict
+winners and the selected prefix of ties already use the history word
+layout. Their global ordinal intervals are disjoint and exhaustive.
+Send each intersection to its final offset, then reuse the donor storage
+for read counts. Keep the staged path when these premises do not hold.
+
+A response occupies at least the size and alignment of a request.
+Pack requests into the outgoing response slab. Once the exchange has
+finished, the same stream builds the responses there. Reading and
+retiring the incoming requests finishes before the reverse exchange
+overwrites them. Only the target indices survive across both exchanges.
+The response has a logical destination even when several donors have
+the same source rank.
+
+At most K children are selected and each local parent has at most as
+many uses as there are moves. The packet ceiling is the smaller of
+these bounds and the unsigned count range. The automatic plan starts
+with one transaction for each existing final slot, capped by this bound.
+No multiplication by communicator size is needed for this packet.
+The exact aligned byte cursor increases monotonically with the number
+of responses, with no request-sort workspace. Enlarge the packet only
+up to the allocation already required by the other phases, including
+the explicitly reusable suffix of retired records. The common minimum
+of all physical packet sizes controls the schedule. This changes neither
+ring depth nor sort concurrency. Explicit exchange scaling keeps the
+requested nominal slots subject to the useful packet ceiling.
+
+In staged modes compute exchange counts with a wide type first. A CUB
+request sort has a signed item limit. An oversized candidate can be
+rejected independently of other geometries, including the unsorted
+direct path. Explicit invalid sizes cannot wrap into a small allocation.
