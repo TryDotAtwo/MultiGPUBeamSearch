@@ -1,13 +1,13 @@
-name: Exercise installed live sizing and forward-depth propagation
+name: Negotiate a common geometry after conflicting local fit estimates
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  installed:
+  nvcc:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -15,21 +15,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
+      - name: Prepare CUDA 12.8 compiler and NCCL headers
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip install -q --no-deps ..
-          g++ -std=c++17 -I../../.. -I../../../src -I../../../tools -I../../../third_party ../../../tests/native_capacity_test.cpp -o "$RUNNER_TEMP/size"
-          "$RUNNER_TEMP/size"
-          cp test_startup_measurement.py test_working_capacity.py "$RUNNER_TEMP/"
+          set -euo pipefail
           cd "$RUNNER_TEMP"
-          python -I -c 'from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)'
-          python -I -m pytest -q test_startup_measurement.py::test_interior_setup_can_explain_an_earlier_oom test_startup_measurement.py::test_final_width_must_fit_real_setup_on_both_ranks test_working_capacity.py::test_observed_exposure_uses_published_width_after_maximum_reduction
-  rust:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Run the two-rank planner transaction
-        run: cargo test --locked -p beam-runtime --lib startup_discovery_retains_the_cohort_charge_only_for_its_profile
+          curl --retry 2 -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends -y cuda-nvcc-12-8 cuda-cccl-12-8 cuda-cudart-dev-12-8 cuda-nvtx-12-8
+          python -m pip install --no-deps -q nvidia-nccl-cu12==2.26.2
+      - name: Invoke the actual C++ planner on two heterogeneous rank processes
+        run: |
+          set -euo pipefail
+          root=/usr/local/cuda-12.8
+          args=(-std=c++17 -Isrc -Icuda -Itools -Ithird_party -I. -Inative -I"$root/include"
+                -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16
+                -DBEAM_ENABLE_DEBUG=0 -DBEAM_MOVE_COUNT=3 -DBEAM_HAS_LIBTORCH_STREAM1=0 -DBEAM_HAS_CUTLASS=0)
+          g++ "${args[@]}" src/config.cpp cuda/runtime_config.cpp tests/native_schedule_intersection.cpp -o "$RUNNER_TEMP/planner"
+          timeout 30 "$RUNNER_TEMP/planner"
+          g++ "${args[@]}" tests/native_capacity_test.cpp -o "$RUNNER_TEMP/admit"
+          "$RUNNER_TEMP/admit"
+          site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          "$root/bin/nvcc" "${args[@]}" -I"$site/nvidia/nccl/include" --expt-relaxed-constexpr -arch=sm_86 -c tools/production_runner.cu -o "$RUNNER_TEMP/runner.o"

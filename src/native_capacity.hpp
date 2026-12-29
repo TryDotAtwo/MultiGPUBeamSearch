@@ -88,13 +88,62 @@ inline bool capacity_error(const std::runtime_error& error) {
     return std::string(error.what()).rfind("no runtime config fits GPU/final-layout budget:", 0) == 0;
 }
 
+// A disagreement between local winners is not a capacity failure. Seek
+// the first common member of finite, rank-local ordered schedule sets.
+// Reuse the existing layout packet for the ordered keys. No candidate
+// list or per-candidate collective is needed on the consensus path.
+struct ScheduleCursor {
+    PlanVote lower{};
+    PlanVote selected{};
+};
+
+template<class Build>
+using ScheduleSearch = std::function<Build(bool, std::uint32_t, const FrontierFloor*, ScheduleCursor&)>;
+
+template<class Build, class Next>
+std::optional<Build> common_schedule(const PlanGather& gather, Next&& next) {
+    ScheduleCursor cursor;
+    std::optional<Build> local;
+    for (;;) {
+        std::exception_ptr failure;
+        if (!local || cursor.selected < cursor.lower) {
+            local.reset();
+            try {
+                local = next(cursor);
+                if (cursor.selected[0] != static_cast<std::uint64_t>(PlanState::admitted)
+                    || cursor.selected < cursor.lower)
+                    throw std::logic_error("invalid ordered schedule response");
+            } catch (const std::runtime_error& error) {
+                if (!capacity_error(error)) failure = std::current_exception();
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (!local || failure)
+                cursor.selected[0] = static_cast<std::uint64_t>(failure ? PlanState::failure : PlanState::capacity);
+        }
+        const auto rows = gather(cursor.selected);
+        if (rows.empty()) throw std::logic_error("empty ordered schedule cohort");
+        const auto ends = std::minmax_element(rows.begin(), rows.end());
+        const auto& high = *ends.second;
+        if (failure) std::rethrow_exception(failure);
+        if (high[0] == static_cast<std::uint64_t>(PlanState::failure))
+            throw std::runtime_error("peer failed common schedule planning");
+        if (high[0] == static_cast<std::uint64_t>(PlanState::capacity)) return {};
+        if (*ends.first == high) return local;
+        // No common key can be below the largest local successor. At
+        // least one rank must advance, including on disjoint sets.
+        if (high <= cursor.lower) throw std::logic_error("ordered schedule did not advance");
+        cursor.lower = high;
+    }
+}
+
 // The same state machine runs for a standalone arithmetic query, a planner
 // session and direct execution. An unpinned slot gets its usual rescue first.
 // The second arena policy is only tried under actual pressure. No process
 // environment is changed, so the next width starts from the original policy.
 template<class Build, class Make>
 Build admit_layout(bool may_share, bool may_reuse, Make&& make, const PlanGather& gather,
-                   const Build* failed = nullptr) {
+                   const Build* failed = nullptr, const ScheduleSearch<Build>& search = {}) {
     if (failed && (!may_reuse || failed->config.single_frontier))
         throw std::invalid_argument("cannot retry a pinned or already single frontier");
     bool single = failed != nullptr;
@@ -117,8 +166,8 @@ Build admit_layout(bool may_share, bool may_reuse, Make&& make, const PlanGather
         }
         if (!candidate)
             local[0] = static_cast<std::uint64_t>(failure ? PlanState::failure : PlanState::capacity);
-        const auto vote = agree_layout(gather ? gather(local) : std::vector<PlanVote>{local},
-                                       may_share && !shared && !failed);
+        const auto rows = gather ? gather(local) : std::vector<PlanVote>{local};
+        auto vote = agree_layout(rows, may_share && !shared && !failed);
         if (vote.action == LayoutAction::fail) {
             if (failure) std::rethrow_exception(failure);
             throw std::runtime_error("peer failed native layout planning");
@@ -128,6 +177,26 @@ Build admit_layout(bool may_share, bool may_reuse, Make&& make, const PlanGather
             if (!single && vote.floor.shards) floor = vote.floor;
             if (vote.floor.shards) shards = vote.floor.shards;
             continue;
+        }
+        // A capacity miss on any rank has no local set to intersect.
+        // Resolve only genuine disagreements within the same arena pass.
+        if (vote.action == LayoutAction::reject && gather && search &&
+            std::all_of(rows.begin(), rows.end(), [&](const auto& row) {
+                return row[0] == static_cast<std::uint64_t>(PlanState::admitted)
+                    && row[7] == rows.front()[7] && row[11] == rows.front()[11]
+                    && row[12] == rows.front()[12];
+            })) {
+            const auto fixed = shards ? shards : vote.floor.shards;
+            auto common = common_schedule<Build>(gather, [&](ScheduleCursor& cursor) {
+                return search(shared, fixed, single ? &floor : nullptr, cursor);
+            });
+            if (common) {
+                // Confirm the actual rank ABI including the original targets.
+                vote = agree_layout(gather(proposal(*common)), false);
+                if (vote.action != LayoutAction::accept)
+                    throw std::runtime_error("ordered schedules disagree on the native protocol");
+                candidate = std::move(common);
+            }
         }
         if (vote.action == LayoutAction::accept) {
             if (single || !may_reuse || !vote.shortfall) return std::move(*candidate);

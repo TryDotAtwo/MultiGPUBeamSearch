@@ -1158,3 +1158,52 @@ a pair of equal labels broke the dependence and restored the ceiling of 24
 without changing the color multiplicities. The C++ check exercised both
 outcomes directly. These bounds concern the unrestricted action, with
 no claim of having physically executed a frontier of that size.
+
+## Recovery after a failed startup
+
+The two [physical sizing traces](../../test_results/owner-ordinal-20261229/ordinal_sizing.jsonl)
+each recorded 24 successful observations, including the first setup.
+The failed K was still predicted to fit. The first implementation then
+loaded every admissible interior proposal until the bracket closed.
+The recorded final high-water mark does not say which upload established it.
+
+During recovery a successful interior upload may raise a rank's high-water
+mark. Revisit the refused width at the new charge. If arithmetic now
+rejects that width or reduces required concurrency, use arithmetic for
+the rest of the bracket, confirming the proposed deployment on all ranks.
+When the refusal remains unexplained, keep the physical checks. The
+planner never treats another K as evidence of a successful setup.
+An invalid peer reply is an error in both branches.
+
+[The installed adapter and native checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670)
+exercise both cases. The Python fixture starts at 45, observes an OOM at
+60, measures a new maximum at 30, and next uploads 50. Rust checks two
+child processes and the C++ test checks the native selector. This is a
+change in allocation count under known conditions, with no measured GPU
+speedup yet.
+
+## Horizon of an explicit full-frontier trial
+
+A caller with H forward expansions can first publish K at expansion H.
+Use H plus the requested number of complete measurements, capped at the
+uint32 runner ABI. Keep normal history and early termination. The extra
+work belongs to the requested comparison only. It cannot change the search
+depth or projected exposure used to price an optional trial.
+
+An isolated calibration without H can use the caller's time budget,
+requested saturated step count and the full uint32 depth range when the
+runner advertises `caller-or-copy-slots-v2`. The protocol keeps pinned
+D2H slots and stream events, skips the replay archive and reports
+`calibration_history=copy_slots`. A stop signal ends the measurement.
+This mode cannot publish a search result. Its timings exclude the CPU
+archive writer. Legacy runners retain their actual depth limit of 64,
+and the original fixed-fixture reader retains its 16-repeat ABI.
+
+[Release compilation and the installed launch test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52483502003)
+exercised an odd cycle with moves +1 and −1. The 75th distinct position
+at a single depth first appears after 74 expansions. The test calls
+the native launcher with a CPU executable implementing that action.
+The three other checks in that run hit an outdated test double. The
+[updated fixture](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670)
+verifies the actual forward horizon at both inference and the explicit
+working reference. No CUDA history timing was inferred from the CPU run.
