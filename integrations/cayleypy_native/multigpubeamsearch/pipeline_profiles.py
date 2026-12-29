@@ -159,8 +159,8 @@ def rank_frontier_counts(plans):
     if native is not None:
         return native
     width=plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'];world=len(plans)
-    return [((rank+1)*width+world-1)//world-(rank*width+world-1)//world
-            for rank in range(world)]
+    from .inference_replay import quota
+    return [quota(width, world, rank) for rank in range(world)]
 
 
 def _native_validate_rank_plans(plans):

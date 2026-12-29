@@ -49,7 +49,13 @@ def verification_cost(beam,inference,seconds,*,repeats=6,include_reference=True)
     per_parent=float(inference['estimate']['low'])
     if not math.isfinite(per_parent) or per_parent<=0 or seconds<=0:
         raise ValueError('invalid verification budget or inference estimate')
-    predicted=per_parent*(beam+(beam//2 if include_reference else 0))*repeats
+    from .inference_replay import selected_model
+    model = selected_model(inference)
+    def seconds_at(width):
+        if model and width:
+            return model.project(width, inference['parent_batch'])['low']
+        return per_parent * width
+    predicted = (seconds_at(beam) + (seconds_at(beam // 2) if include_reference else 0)) * repeats
     return dict(predicted_inference_seconds=predicted,budget_seconds=seconds,
         repeats=repeats,fits=predicted<=seconds,
         scope='optimistic inference-only planning estimate; not a measured full step')

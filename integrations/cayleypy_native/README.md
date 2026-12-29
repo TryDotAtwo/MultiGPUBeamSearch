@@ -799,9 +799,12 @@ The context does not activate the CayleyPy backend: call `enable_native` first,
 or use the standalone `multigpubeamsearch.beam_search` function inside it.
 
 Graph/model artifacts, native binary, selected devices, beam, depth or options
-changes close the old worker group before preparing another search. Changing
-only the initial state preserves the group. A session owns one sequential group;
-concurrent searches and nested sessions are rejected. `session.close()` explicitly
+changes close the old worker group before preparing another search. A new root
+keeps the group when it preserves the usable automatic width and parent
+domain. A different root cannot inherit a numerical batch switch justified
+by sampled keys on its predecessor. The session checks this scope before
+submitting work to either owner. A session owns one sequential group.
+Concurrent searches and nested sessions are rejected. `session.close()` explicitly
 releases resources; context exit also closes on exceptions. A timeout, failed rank
 or invalid result destroys the entire group. Metadata `persistent_session` records
 worker PIDs, request count and whether resources were reused. This is a local

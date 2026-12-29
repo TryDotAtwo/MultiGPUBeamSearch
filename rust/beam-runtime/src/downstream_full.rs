@@ -105,6 +105,7 @@ pub fn run(
     let timeout = deadline
         .checked_duration_since(Instant::now())
         .ok_or_else(|| Error::Message("full-step budget expired".into()))?;
+    let repeats = 6;
     let mut owner = PipelineProbe::launch_cancellable(
         Config {
             runner: request.runner.path.clone(),
@@ -115,7 +116,7 @@ pub fn run(
             directory: directory.join("full-steps"),
             fixtures: request.fixtures.iter().map(|a| a.path.clone()).collect(),
             physical_bytes: request.physical_bytes,
-            repeats: 6,
+            repeats,
             puzzle_id: request.puzzle_id,
             grow: request.grow,
             gpu_uuids: prepared.tuning.gpu_uuids.clone(),
@@ -163,10 +164,16 @@ pub fn run(
         (record, true, Some(plans))
     } else {
         let profiles = shortlist(components, prepared)?;
+        let forecast =
+            crate::inference_comparison::selected_replay(&request.inference, request.beam_width)?;
+        let seconds = match forecast {
+            Some(interval) => interval.median_seconds,
+            None => prepared.tuning.inference_seconds * request.beam_width as f64,
+        };
+        let predicted = seconds * repeats as f64;
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .as_secs_f64();
-        let predicted = prepared.tuning.inference_seconds * request.beam_width as f64 * 6.;
         artifacts::atomic_json(
             &directory.join("verification-budget.json"),
             &json!({"parents":request.beam_width,

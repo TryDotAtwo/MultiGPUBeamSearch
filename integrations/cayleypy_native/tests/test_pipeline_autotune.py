@@ -302,7 +302,9 @@ def test_ordinary_search_prices_the_first_component_and_its_followup(
         calibration_full_frontier=False, solution_mode="first", collect_extra_depths=0,
         max_collected_solutions=1, touch_bfs_radius=0, touch_bfs_max_entries=1)
     inference = dict(parent_batch=8, estimate=dict(median=.01), cache_hit=True,
-        signature=dict(probe_parents=16), records=[dict(batch=8, executor="native_cuda_graph")]*2)
+        signature=dict(probe_parents=16, world_size=2),
+        records=[dict(batch=8, device=rank, parents=16, seconds=[.32]*7, executor="native_cuda_graph")
+                 for rank in (1, 0)])
     args = (contract, model, runtime, options, [0, 1], 33)
     work = forward_work.workload(*args, 104, {}, signature=inference["signature"])
     assert work.record(layers, 100, layer_seconds=(step,)*layers, admission_seconds=.2)

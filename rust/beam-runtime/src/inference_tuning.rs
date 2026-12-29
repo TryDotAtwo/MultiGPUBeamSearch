@@ -346,9 +346,11 @@ fn tune(
                     "GPU telemetry missing, incomplete or throttled".into(),
                 );
             }
-            let repeats = probe
-                .batch
-                .rows
+            // Raw receipts retain arrival order. Public measurements
+            // always index the rank-local times by communicator rank.
+            let mut ordered: Vec<_> = probe.batch.rows.iter().collect();
+            ordered.sort_unstable_by_key(|r| r["device"].as_u64());
+            let repeats = ordered
                 .iter()
                 .map(|r| r["seconds"].as_array().unwrap().len())
                 .min()
@@ -357,9 +359,7 @@ fn tune(
                 samples.push(Measurement {
                     profile: name.clone(),
                     parents: config.parents * config.world as u64,
-                    seconds_by_rank: probe
-                        .batch
-                        .rows
+                    seconds_by_rank: ordered
                         .iter()
                         .map(|r| r["seconds"][repeat].as_f64().unwrap())
                         .collect(),
@@ -412,9 +412,11 @@ fn tune(
         let status = if candidate.is_err() {
             "incomplete"
         } else if let (Some(_), Some(width)) = (&config.probe_start, config.probe_width) {
-            let timing = pair_timing(config, batches, width, &records, &samples)?;
+            let timing = pair_timing(batches, width, config.world, config.parents, &records)?;
             if matches!(timing, PairTiming::Incompatible) {
                 "executor_mismatch"
+            } else if matches!(timing, PairTiming::MissingEagerTiming) {
+                "missing_eager_timing"
             } else {
                 if let PairTiming::Forecast(forecast) = timing {
                     comparison_forecast = Some(forecast);
@@ -440,6 +442,9 @@ fn tune(
             (candidate?, BTreeMap::new())
         } else {
             let reason = match status {
+                "keys_equal" if comparison_forecast.as_ref()
+                    .is_some_and(|f| f.kind == crate::inference_comparison::EAGER_KIND) =>
+                    "no separated eager dispatch forecast gain",
                 "keys_equal" if comparison_forecast.is_some() => "no separated replay forecast gain",
                 "keys_equal" => "no separated measured gain",
                 _ => status,

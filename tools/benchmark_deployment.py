@@ -116,7 +116,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation"], required=True)
+    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation", "collect"], required=True)
     parser.add_argument("--width", type=int)
     parser.add_argument("--shards", type=int)
     parser.add_argument("--sort-slots", type=int)
@@ -141,6 +141,9 @@ def main():
         elif args.session_case == "pages":
             from benchmark_solution_pages import run_solution_pages
             run_solution_pages(exp, prepared, report, path)
+        elif args.session_case == "collect":
+            from benchmark_solution_pages import run_public_collection
+            run_public_collection(exp, prepared, report)
         elif args.session_case == "allocation":
             from benchmark_final_storage import check_arena
             check_arena(exp, prepared, report, path)

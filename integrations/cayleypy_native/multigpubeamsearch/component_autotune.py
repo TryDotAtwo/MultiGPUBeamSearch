@@ -5,7 +5,7 @@ import statistics
 import time
 
 
-def service_envelope(rows, plan, *, moves, inference_seconds, parent_batch):
+def service_envelope(rows, plan, *, moves, inference_seconds, parent_batch, inference=None):
     """Conservative scheduling proxy, NOT a measured complete depth.
 
     Sort cost is measured at actual C with actual concurrent lanes. Transport
@@ -15,8 +15,12 @@ def service_envelope(rows, plan, *, moves, inference_seconds, parent_batch):
     n=plan['frontier_state_capacity'];gross=n*moves
     q=rows[0]['outer_candidates'];c=rows[0]['shard_capacity']
     def slow(name):return max(statistics.median(r[name]) for r in rows)
-    # Inference estimate is slowest-rank seconds / GLOBAL parent count.
-    t1=n*plan['WORLD_SIZE']*inference_seconds
+    from .inference_replay import selected_model
+    model = selected_model(inference, plan['WORLD_SIZE']) if inference is not None else None
+    # The fallback is the per-global-parent service proxy. Fixed graphs
+    # pay for the actual logical quota on each device, including padding.
+    t1 = (model.project(plan['GLOBAL_BEAM_WIDTH_EFFECTIVE'], parent_batch)['median']
+          if model else n * plan['WORLD_SIZE'] * inference_seconds)
     t3=math.ceil(gross/q)*slow('stream3_seconds')
     jobs=rows[0]['sort_jobs_concurrent']
     trigger=min(plan['STREAM4_BATCH_CANDIDATES'],c)
@@ -70,7 +74,7 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
         if time.monotonic()>=probe.deadline:break
         try:
             rows=probe.measure_components(env,target,move_count=moves)
-            estimate=service_envelope(rows,target[0],moves=moves,
+            estimate=service_envelope(rows,target[0],moves=moves,inference=inference,
                 inference_seconds=inference['estimate']['median'],parent_batch=inference['parent_batch'])
             tested.append({'name':name,'environment':env,'plans':target,
                            'rank_measurements':rows,'estimate':estimate})

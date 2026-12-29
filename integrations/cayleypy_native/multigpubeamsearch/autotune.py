@@ -239,13 +239,14 @@ def _probe_inputs(base, contract, domain, beam_width, world, capacity_bootstrap,
     if signature.get('world_size') != world or signature.get(
             'requested_beam_width', beam_width) != beam_width:
         raise ValueError('incompatible inference request')
-    for key in ('paired_batches', 'paired_counts'):
+    for key in ('paired_batches', 'paired_counts', 'eager_dispatch_counts'):
         signature.pop(key, None)
     signature['inference_domain']=dict(domain)
     # The helper chooses its own projection while measuring. Check it
     # against the caller's current control on each read, including caches
     # written before this binding was carried through the proposal.
     signature['inference_domain'].pop('paired_reference', None)
+    quotas = signature['inference_domain'].pop('eager_quotas', None)
     max_batch=domain['probe_cap']
     signature['max_batch']=max_batch
     signature['capacity_bootstrap_only']=capacity_bootstrap
@@ -260,7 +261,13 @@ def _probe_inputs(base, contract, domain, beam_width, world, capacity_bootstrap,
             raise ValueError('invalid common inference comparison')
         # Compare only rows that both batch sizes can represent.
         sample_capacity = min(pair)
-        counts = comparison_counts(beam_width, world, pair)
+        if quotas is not None:
+            from .inference_eager import PROTOCOL, missing_counts
+            if (signature.get('eager_dispatch_protocol') != PROTOCOL
+                    or any(type(n) is not int or not 0 < n <= (beam_width+world-1)//world for n in quotas)):
+                raise ValueError('invalid eager quota request')
+            signature['eager_dispatch_counts'] = missing_counts(quotas, pair)
+        counts = comparison_counts(beam_width, world, pair, quotas=quotas or ())
         signature['paired_batches'] = list(pair)
         signature['paired_counts'] = counts
     states = graph_samples(contract, sample_capacity)
@@ -294,8 +301,19 @@ def cached_targets(options, batch):
 def _cached(cache, signature, pair, *, reference=None):
     try:
         data = json.loads(cache.read_text())
-        if (isinstance(data, dict) and valid_cached_profile(data, signature, signature['max_batch'])
-                and (pair is None or valid_comparison(data, pair, reference=reference))):
+        if not isinstance(data, dict) or not valid_cached_profile(data, signature, signature['max_batch']):
+            return None
+        old = data.get('comparison_forecast')
+        if (pair is not None and isinstance(old, dict)
+                and old.get('kind') == 'native_cuda_graph_largest_rank_replay_forecast'):
+            # Preserve the signed raw measurements. The older derived
+            # winner charged the largest quota to every rank, including
+            # slower devices with fewer jobs. Reprice only in memory.
+            from .inference_purchase import reprice_legacy_pair
+            data = reprice_legacy_pair(data, pair)
+            if data is None:
+                return None
+        if pair is None or valid_comparison(data, pair, reference=reference):
             # A paired decision must be complete at both sizes. A partial
             # pressure-limited sweep cannot provide that evidence offline.
             if pair is not None and data.get('capacity_limited_search'):
@@ -380,6 +398,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     base = recovery_base if recovering else pair_base
     if base is None:
         base = calibration_signature(contract, model, runtime, devices, beam_width)
+        if runtime.build_metadata.get('eager_dispatch_protocol'):
+            base['eager_dispatch_protocol'] = runtime.build_metadata['eager_dispatch_protocol']
     if domain is None:
         domain=probe_domain(contract,model,runtime,options,devices,bootstrap=capacity_bootstrap)
     signature, states = _probe_inputs(base, contract, domain, beam_width, len(devices), capacity_bootstrap, pair)
@@ -411,6 +431,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         manifest['models']=[dict(entry,weights_dir=str(model.weights_dir/entry['weights_dir'])) for entry in manifest['models']]
     else:
         manifest={'weights_dir':str(model.weights_dir)}
+    if pair is not None and 'eager_dispatch_counts' in signature:
+        manifest['eager_dispatch_counts'] = signature['eager_dispatch_counts']
     manifest['calibration_states']=states
     manifest['generators']=[list(x) for x in contract.generators]
     (probe_dir/('ensemble.json' if model.backend=='ensemble' else 'calibration.json')).write_text(json.dumps(manifest))

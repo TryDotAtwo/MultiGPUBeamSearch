@@ -14,6 +14,34 @@ def test_width_resolution_preserves_exact_options_and_ownership():
     assert experiment.calibration_full_frontier and owner_environment(experiment, 2) == {}
 
 
+def test_rank_replay_price_reaches_component_and_full_step_planning():
+    from multigpubeamsearch.component_autotune import service_envelope
+    from multigpubeamsearch.component_purchase import component_budget
+    from multigpubeamsearch.working_capacity import verification_cost
+
+    rank_times = (.001, .002)
+    per_parent = max(rank_times) / 16
+    inference = dict(parent_batch=8, signature=dict(world_size=2, probe_parents=8),
+        estimate=dict(low=per_parent, median=per_parent),
+        records=[dict(batch=8, parents=8, device=r, seconds=[rank_times[r]] * 7,
+                      executor='native_cuda_graph') for r in (1, 0)])
+    fee = verification_cost(33, inference, 1.)
+    # Full width has (3, 2) jobs, the reference (1, 1).
+    assert fee['predicted_inference_seconds'] == pytest.approx((.004 + .002) * fee['repeats'])
+    quote = component_budget(SimpleNamespace(width=33, expected=1), inference, 2,
+        dict(full_step_seconds=.005, admission_seconds=.01), None, 0., 1.)
+    assert quote['frozen_forecast_seconds'] == pytest.approx(.004)
+    assert quote['projected_downstream_seconds'] == pytest.approx(.001)
+    plan = dict(frontier_state_capacity=17, WORLD_SIZE=2, GLOBAL_BEAM_WIDTH_EFFECTIVE=33,
+                SHARD_COUNT=1, STREAM4_BATCH_CANDIDATES=8)
+    row = dict(outer_candidates=8, shard_capacity=32, sort_jobs_concurrent=1,
+               transport=[], stream3_seconds=[.001], stream4_group_seconds=[.001],
+               union_seconds=[.001])
+    estimated = service_envelope([row, row], plan, moves=3, inference=inference,
+                                 inference_seconds=per_parent, parent_batch=8)
+    assert estimated['inference_seconds'] == pytest.approx(.004)
+
+
 def test_large_frontier_verification_is_budgeted_before_full_benchmark():
     from multigpubeamsearch.working_capacity import verification_cost
     model={'estimate':{'low':8.46e-5}}

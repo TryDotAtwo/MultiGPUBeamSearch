@@ -1,3 +1,29 @@
+## 2026-12-29 - Price the actual eager dispatches before transferring a timing
+
+- Count full launches and tails separately on each active communicator rank. Key checks now also cover relevant prefix tails. Charge extra dispatches on a paid comparison and use the warm capture as the first run of each new shape. Keep the original P measurements and the actual per-rank series. Each helper reuses its CUDA events. The legacy model requires both quota sizes to tile and bounds changes in the bottleneck.
+- [Both LibTorch translation units](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467503775) compiled with CUDA headers. [Installed Python](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467601564) passed 29 checks including opposite outcomes at 1023 + 1024 parents and cached choices. The [explicit Rust comparison and admission](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467835396) passed five. Integrate helper b4c120f6e84dd703c8fff2cf5f9ec7051a6cc948 and Rust f79cd449824146950a74b1a3fb4f40eff70948fa. Scripted durations are independent of hardware latency.
+
+## 2026-12-29 - Bind the resident choice to usable width, parent work and paired keys
+
+- Preserve the typed resource identity across starts. Before reusing it, check whether the new input changes the admitted geometry. Use label-bijection invariance, then recompute just the layer and expansion bounds if needed. An accepted score-key comparison with a different first row cannot justify the next request. Release incompatible GPU allocations before the next admission.
+- The [installed public dispatch](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52466250953) passed with both Python and the compiled Rust preparation owner. The cyclic test requested max across roots with widths 2, 2, 4, 4, 2 and kept explicit K = 8 while the parent horizon changed. This covers session decisions with a simulated worker. [Public owner CPU checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52466250947) also passed.
+
+## 2026-12-29 - Recover seven ordered public paths and execute the two CUDA arena tests
+
+- [One host and four queued tasks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52462440652) completed in 997.86 s for $0.050. The three cache hits reused the same runner, including the last revision. Confirmed release after the series. All eight native comparisons passed. The ordinary two-device CayleyPy call collected five plus two paths at K = 4. The K = 2 call replayed one from each device.
+- Run both static_memory_cuda_tests and union_memory_cuda_tests on the release build tree. The simulated 128-rank case checks arithmetic and addressing only. Record [the comparison and timings](../test_results/owner-solutions-20261229/README.md) separately from the previous activation.
+
+## 2026-12-29 - Price graph replays on the actual communicator rank
+
+- Keep the synchronized repeat and logical device identity. Apply each rank's actual number of graph launches before taking a maximum. Use the same rank quotas for partial and full work, candidate proposals, headroom for optional component probes, and full-width checks. Reuse complete older Python pairs by recomputing their derived choice without changing the recorded timings. Respect explicit eager dispatch and physical GPU order.
+- At N=33, two ranks hold 17 and 16. The scripted timings change the prediction for an eight-parent graph from 6 to 4 ms while a six-parent graph stays at 5.4 ms. This reverses the decision. [Installed Python and cached cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52463838621) passed 31 checks. [The linked Rust consumer](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52464077092) passed four including noncontiguous active ranks. [Installed downstream quotes](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52464356874) passed five checks. These are scheduling fixtures and carry no hardware speedup claim.
+- Incorporate Rust integration 143749b4041ad1041033a2d9a0b87402f07080a0. Rank counts from Rust are also used by the installed Python adapter. The production [ring path](../cuda/dispatcher.cu#L3169) skips every empty slot and replays a captured graph on a partial nonempty slot. Overlap can still change elapsed time.
+
+## 2026-12-29 - Pin the recovery runner and exercise ordinary collected solutions
+
+- [The public archive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52462042393) matched the release inputs at 77b8a9bf044d744a9cd5bbc0e05e5efd363a0231 with digest f92e73a5791fe0d7172edc93a6cc01e0d20cebd34eab43d430be7f8675d6252f. Use it in the explicit source resolver.
+- Check seven independent three-move paths through public CayleyPy with two devices and the automatic three-slot list. This exercises the configured depth budget, rank logs and returned collection together on the current activation.
+
 ## 2026-12-29 - Recover solutions from the dispatched parent prefix on capture overflow
 
 - Use the existing Stream 2 predicate after drain, with disjoint borrowed Stream 3 arrays, a saturated initial count, a 64-bit recovered total and the original first/collect orders. Bound multi-rank exchange by actual results. Derive the direct default from invertibility and move count.
