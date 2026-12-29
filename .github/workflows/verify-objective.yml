@@ -1,84 +1,32 @@
-name: Verify native archive and remaining-work admission
+name: Inspect the first failed native rank from retained evidence
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
+  actions: read
 jobs:
-  archive:
+  diagnostics:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Verify setup_sources against the immutable native revision
-        env:
-          REV: c9a7d30f0cc77a8726e59b170726f2607b88ef6b
-          PYTHONPATH: integrations/cayleypy_native
+      - env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          curl --retry 2 -fsSL "https://codeload.github.com/TryDotAtwo/MultiGPUBeamSearch/tar.gz/$REV" -o "$RUNNER_TEMP/release.tar.gz"
-          sha256sum "$RUNNER_TEMP/release.tar.gz" | cut -d' ' -f1
-          stat -c '%s bytes' "$RUNNER_TEMP/release.tar.gz"
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18105424773/zip" > "$RUNNER_TEMP/evidence.zip"
           python - <<'PY'
-          import os
-          from dataclasses import replace
+          import os,zipfile,tarfile,io,re
           from pathlib import Path
-          from multigpubeamsearch import sources
-          from multigpubeamsearch.build import source_digest
-          root=Path(os.environ["RUNNER_TEMP"])
-          rev=os.environ["REV"]
-          archive=root/"release.tar.gz"
-          if archive.stat().st_size>sources._MAX_DOWNLOAD: raise ValueError("archive exceeds the download contract")
-          src=replace(sources.NATIVE_SOURCE,revision=rev,root="MultiGPUBeamSearch-"+rev,sha256=sources._sha256(archive))
-          cache=root/"inputs"
-          folder=cache/"sources"/("native-"+rev)
-          folder.mkdir(parents=True)
-          archive.rename(folder/"source.tar.gz")
-          sources._extract(folder/"source.tar.gz",folder/"tree",src)
-          sources.NATIVE_SOURCE=src
-          assert (folder/"tree"/"tools"/"export_stream1_mlp.py").is_file()
-          cutlass=root/"cutlass"
-          (cutlass/"include/cutlass").mkdir(parents=True)
-          (cutlass/"include/cutlass/cutlass.h").touch()
-          opts=sources.setup_sources(cache_dir=cache,cutlass_dir=cutlass,offline=True)
-          assert opts.source_dir==folder/"tree"
-          assert source_digest(opts.source_dir)==source_digest(Path.cwd())
-          print("VERIFIED_PUBLIC_SOURCE",rev,src.sha256)
+          with zipfile.ZipFile(Path(os.environ['RUNNER_TEMP'])/'evidence.zip') as z:
+              for n in z.namelist():
+                  if not n.endswith('tar.gz'): continue
+                  with tarfile.open(fileobj=io.BytesIO(z.read(n))) as f:
+                      for m in f:
+                          if not m.isfile() or not m.name.endswith(('.log','.txt')): continue
+                          if 'capacity-check' not in m.name and 'diagnostic' not in m.name: continue
+                          data=f.extractfile(m).read().decode(errors='replace').splitlines()
+                          out=[x for x in data if re.search('fatal|fail|exception|bad.alloc|error|out of memory|OOM|require|invalid',x,re.I)]
+                          print('LOG',Path(m.name).name,len(data),'matches',len(out))
+                          for line in (out[-5:] or data[-2:]):
+                              if re.search('token|password|key=|secret|auth|https?:',line,re.I): continue
+                              print('DIAGNOSTIC',re.sub(r'/[^ ]+/', '<dir>/',line[:550]))
           PY
-          cd integrations/cayleypy_native/tests
-          PYTHONPATH=.. python -m pytest -q test_inference_purchase.py test_inference_admission.py test_inference_recovery.py test_maximum_inference_seed.py test_pipeline_autotune.py test_inference_domain.py test_inference_extension.py
-  previous:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: c9a7d30f0cc77a8726e59b170726f2607b88ef6b
-          fetch-depth: 137
-          filter: blob:none
-      - name: Locate published revisions of the original owner sources and identify current candidate consumers
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import subprocess
-          raw = subprocess.check_output(["git", "log", "--raw", "--no-renames", "--no-abbrev", "--format=REV %H", "bfb8653cc7fdb395e8080bb667cd1f35f061e36d..HEAD"]).decode()
-          fingerprints = {"CMakeLists.txt":"ff4971ee04e3830f1c5aef01352d1813d2507274","cuda/dispatcher.cu":"14e31ae00954544576a7ec644b20a7a16ddc690c","cuda/runtime_config.cpp":"059e260c009ede04aaa21bdd70131402cfb91da2","cuda/static_memory.cu":"22bd89843a210e8b04df93586dbf57c3755f3b41","cuda/stream1.cu":"d36a615353bb28dc1a6fbe576afb04e75e838ffa","cuda/stream3.cu":"2ace8e6d932109e1daded3b7a7a8404f988ea5ae","cuda/stream3.hpp":"b87bb8302f66383d6cfc8a3995ff94aabb181584","cuda/stream4.cu":"1c67079d5b1fc73bc1f7895d6d2b890a2739a04d","integrations/cayleypy_native/README.md":"6512269ed2eeb754b63daa29f89b2a27b27a0fdd","integrations/cayleypy_native/multigpubeamsearch/adaptive_profiles.py":"c1648ff20f8bcf715e23ca9572a7dbe36293058f","integrations/cayleypy_native/multigpubeamsearch/backend.py":"ad6eb957978fc0f335690b3f1acba2d0ca6302b5","integrations/cayleypy_native/multigpubeamsearch/beam_geometry.py":"0a519dfe067cac5bc4cabe5e30188df32a71e18a","integrations/cayleypy_native/multigpubeamsearch/options.py":"7114ee0fb07ad8ed5a6a00ac058cf2863df9d6b4","integrations/cayleypy_native/multigpubeamsearch/pipeline_autotune.py":"e19aeb518c99f2c291ff58881b2df687561ed357","integrations/cayleypy_native/multigpubeamsearch/rust_control.py":"fce6efb77e5eb300df541853fd3f381df226528d","integrations/cayleypy_native/multigpubeamsearch/rust_resident.py":"3fb2b3d949af60c833d909fb2ab928ebc5786c2d","integrations/cayleypy_native/multigpubeamsearch/shared_profiles.py":"002076a936a162b3f76cef9660d709f17fcd4f6e","integrations/cayleypy_native/tests/test_backend.py":"5f0519b1b53d2914f7d6e3cd4bafd49b2d992674","integrations/cayleypy_native/tests/test_pipeline_cache.py":"84c571731b0efdf18a10ed0f53d0add51da5acda","integrations/cayleypy_native/tests/test_ring_pool_geometry.py":"d3eb597aed1fed071eeba0ceb4c15539e5e8756e","memory/CHANGELOG.md":"4520e4430ea9b98cbe3df1f023ff15dbe8fb4ad5","memory/PROMPTS.md":"2c6ea497ff76dd8e1cea90ac8bb7d4d067ff2b5c","src/config.hpp":"fa29ff217650d55fdbf6189f516f527a85fb5fb8","tools/production_runner.cu":"2ba9f40fcb388c0295b0b4b6b16e8ff193e5dc9f","docs/validation/beam-pipeline-audit.md":"5f89b61b3cb46656d746a691f55b055ca9867ac3","integrations/cayleypy_native/multigpubeamsearch/bayesian_selector.py":"55140df971b12561156fbc7183423654ecca5250","integrations/cayleypy_native/tests/test_bayesian_selector.py":"a3a9597c863ebeff9f7b037ed79238444c6bcc04","src/owner_exchange.hpp":"1f51f83a38efac3aba7f6ad40375d809c19b3729","tests/owner_cuda_ab.cu":"536bbbb1cccde817cd1bb6cef77b91f5b7713066","tests/owner_exchange_tests.cpp":"18622b22df4c62e54e41fde2b1e5fba533a00719","tools/benchmark_owner.py":"8906148281794a17e3f088172edad66a0653898c","tools/owner_evidence.py":"619a584cf74df0c40fc95be6af7564d49757b843"}
-          matched = {}
-          for line in raw.splitlines():
-              if line.startswith("REV "):
-                  rev = line.split()[1]
-              if line.startswith(":"):
-                  prefix, fn = line.split("\t",1)
-                  if fingerprints.get(fn) == prefix.split()[3]:
-                      matched[fn]=rev
-          from collections import Counter
-          print("MATCHED",len(matched),dict(Counter(matched.values())))
-          for p in fingerprints.keys()-matched.keys(): print("ABSENT",p)
-          PY
-          git grep -l -E 'coarse_batches|refinement_batches|probe_(domain|capacity)|workload\(|tune_inference\(' -- integrations/cayleypy_native/tests rust | sed 's|integrations/cayleypy_native/tests/||' | sed 's|^|CONSUMER |'
