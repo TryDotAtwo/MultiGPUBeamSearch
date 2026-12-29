@@ -4,10 +4,11 @@ use crate::{
     calibration::{self, Profile, ProfileEvaluator},
     component_tuning::{self, Selection},
     downstream_job::{Prepared, Request},
+    full_steps::FullSteps,
     pipeline::{Config, PipelineProbe},
     pipeline_cache, profile_cache, Error, Result,
 };
-use beam_core::{calibration::select_separated, components::estimate_component};
+use beam_core::components::estimate_component;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -55,9 +56,24 @@ fn shortlist(components: &Selection, prepared: &Prepared) -> Result<Vec<Profile>
     }));
     Ok(selected)
 }
-fn valid_record(record: &Record, prepared: &Prepared, components: &Selection) -> Result<()> {
+// A changed full-step cohort must not invalidate independent component evidence.
+fn full_identity(prepared: &Prepared, steps: FullSteps) -> Value {
+    let mut identity = prepared.identity.clone();
+    steps.annotate(&mut identity);
+    identity
+}
+
+fn valid_record(
+    record: &Record,
+    prepared: &Prepared,
+    components: &Selection,
+    steps: FullSteps,
+) -> Result<()> {
+    let (protocol, repeats) = steps.metadata();
     if record.schema != 1
-        || record.identity != prepared.identity
+        || record.identity != full_identity(prepared, steps)
+        || record.selection.full_step_sample_protocol != protocol
+        || record.selection.full_step_repeats != repeats
         || !record.full_grid_complete
         || record.component_trials_hash != profile_cache::cache_key(&json!(components.tested))?
         || record.selection.effective_beam != prepared.tuning.beam
@@ -70,7 +86,25 @@ fn valid_record(record: &Record, prepared: &Prepared, components: &Selection) ->
     let names: BTreeSet<_> = rows.iter().map(|m| m.profile.clone()).collect();
     let profiles = shortlist(components, prepared)?;
     let expected: BTreeSet<_> = profiles.iter().map(|r| r.name.clone()).collect();
-    if names != expected
+    let excluded = &record.selection.range_excluded;
+    let mut resolved = names.clone();
+    if !excluded.is_empty() {
+        let baseline: Vec<_> = rows.iter().filter(|r| r.profile == "baseline").cloned().collect();
+        let bound = steps.control(&baseline)?;
+        for (profile, prefix) in excluded {
+            if !resolved.insert(profile.clone()) || prefix.iter().any(|row| {
+                &row.profile != profile || row.parents != prepared.tuning.beam
+                    || row.seconds_by_rank.len() != prepared.tuning.device_indices.len()
+            }) {
+                return Err(Error::Message("invalid cached range exclusion".into()));
+            }
+            steps.verify_loss(prefix, bound)?;
+        }
+    }
+    if resolved != expected
+        || names.iter().any(|name| {
+            !steps.complete(rows.iter().filter(|row| &row.profile == name).count())
+        })
         || record.full_tested.iter().cloned().collect::<BTreeSet<_>>() != names
         || record.full_tested.len() != names.len()
         || rows.iter().any(|r| {
@@ -80,7 +114,7 @@ fn valid_record(record: &Record, prepared: &Prepared, components: &Selection) ->
     {
         return Err(Error::Message("incomplete full-step cache cohort".into()));
     }
-    let (winner, _) = select_separated(rows, "baseline")?;
+    let (winner, _) = steps.protocol.select(rows)?;
     let selected = profiles
         .iter()
         .find(|r| r.name == winner.profile)
@@ -105,8 +139,10 @@ pub fn run(
     let timeout = deadline
         .checked_duration_since(Instant::now())
         .ok_or_else(|| Error::Message("full-step budget expired".into()))?;
-    let repeats = 6;
-    let mut owner = PipelineProbe::launch_cancellable(
+    let steps = FullSteps::from_signature(request.grow, &request.inference["signature"]);
+    let identity = full_identity(prepared, steps);
+    let key = profile_cache::cache_key(&identity)?;
+    let mut owner = PipelineProbe::launch_bound(
         Config {
             runner: request.runner.path.clone(),
             environment: prepared.environment.clone(),
@@ -116,7 +152,7 @@ pub fn run(
             directory: directory.join("full-steps"),
             fixtures: request.fixtures.iter().map(|a| a.path.clone()).collect(),
             physical_bytes: request.physical_bytes,
-            repeats,
+            repeats: steps.repeats,
             puzzle_id: request.puzzle_id,
             grow: request.grow,
             gpu_uuids: prepared.tuning.gpu_uuids.clone(),
@@ -124,14 +160,14 @@ pub fn run(
         },
         timeout,
         cancel,
+        steps,
     )?;
-    owner.bind_standalone_growth(&request.inference["signature"]);
     let history = owner.history_scope();
     let path = request
         .options
         .cache_dir
         .join("pipeline-profiles")
-        .join(format!("{}-full.json", prepared.key));
+        .join(format!("{key}-full.json"));
     let read = (|| -> Result<Record> {
         let file = File::open(&path)?;
         if file.metadata()?.len() > 64 << 20 {
@@ -140,7 +176,7 @@ pub fn run(
         let mut bytes = Vec::new();
         file.take((64 << 20) + 1).read_to_end(&mut bytes)?;
         let record: Record = serde_json::from_slice(&bytes)?;
-        valid_record(&record, prepared, components)?;
+        valid_record(&record, prepared, components, steps)?;
         Ok(record)
     })();
     let mut hit = None;
@@ -172,15 +208,14 @@ pub fn run(
             Some(interval) => interval.median_seconds,
             None => prepared.tuning.inference_seconds * request.beam_width as f64,
         };
-        let predicted = seconds * repeats as f64;
+        let predicted = seconds * steps.repeats as f64;
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .as_secs_f64();
-        artifacts::atomic_json(
-            &directory.join("verification-budget.json"),
-            &json!({"parents":request.beam_width,
-            "predicted_baseline_inference_seconds":predicted,"remaining_seconds":remaining,"fits":predicted<remaining}),
-        )?;
+        let mut budget = json!({"parents":request.beam_width,
+            "predicted_baseline_inference_seconds":predicted,"remaining_seconds":remaining,"fits":predicted<remaining});
+        steps.annotate(&mut budget);
+        artifacts::atomic_json(&directory.join("verification-budget.json"), &budget)?;
         if !predicted.is_finite() || predicted >= remaining {
             return Err(Error::Message(
                 "exact full-frontier baseline exceeds calibration time budget; width unchanged"
@@ -197,12 +232,14 @@ pub fn run(
             .map(|m| m.profile.clone())
             .collect();
         let complete = components.search_complete
-            && tested.len() == profiles.len()
-            && profiles.iter().all(|p| tested.contains(&p.name));
+            && tested.len() + selection.range_excluded.len() == profiles.len()
+            && profiles.iter().all(|p| {
+                tested.contains(&p.name) || selection.range_excluded.contains_key(&p.name)
+            });
         (
             Record {
                 schema: 1,
-                identity: prepared.identity.clone(),
+                identity,
                 component_trials_hash: profile_cache::cache_key(&json!(components.tested))?,
                 selection,
                 full_tested: tested.into_iter().collect(),
@@ -217,10 +254,15 @@ pub fn run(
     artifacts::verify_all(&request.artifacts)?;
     artifacts::verify_all(&request.fixtures)?;
     if record.full_grid_complete && !cache_hit {
-        valid_record(&record, prepared, components)?;
+        valid_record(&record, prepared, components, steps)?;
         artifacts::atomic_json(&path, &record)?;
     }
     let mut data = serde_json::to_value(components)?;
+    steps.annotate(&mut data);
+    data["cache_identity"] = record.identity;
+    if !record.selection.range_excluded.is_empty() {
+        data["range_excluded"] = json!(record.selection.range_excluded);
+    }
     let winner = &record.selection.estimate;
     for (key, value) in [
         ("phase", json!("pipeline_measured")),

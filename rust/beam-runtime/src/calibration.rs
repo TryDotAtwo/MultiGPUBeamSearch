@@ -1,7 +1,7 @@
 //! Bounded control loops for exact native admission and complete-step selection.
-use crate::{Error, Result};
+use crate::{full_steps::FullSteps, Error, Result};
 use beam_core::{
-    calibration::{select_separated, Estimate, Measurement},
+    calibration::{Estimate, Measurement},
     planning::{preserves_forward_batches, scheduling_key, validate_rank_plans, RankPlan, SHARD_COUNT},
 };
 use serde::{Deserialize, Serialize};
@@ -123,7 +123,23 @@ pub struct Profile {
     pub name: String,
     pub environment: Environment,
 }
+pub enum FullTrial {
+    Complete(Vec<Measurement>),
+    RangeExcluded(Vec<Measurement>),
+}
+
 pub trait ProfileEvaluator {
+    fn full_steps(&self) -> FullSteps {
+        FullSteps::for_runner(false, None)
+    }
+    fn measure_trial(
+        &mut self,
+        environment: &Environment,
+        plans: &[Value],
+        _beat_seconds: Option<f64>,
+    ) -> Result<FullTrial> {
+        self.measure(environment, plans).map(FullTrial::Complete)
+    }
     fn admit(&mut self, environment: &Environment) -> Result<Vec<Value>>;
     fn finish_planning(&mut self) -> Result<()>;
     fn measure(&mut self, environment: &Environment, plans: &[Value]) -> Result<Vec<Measurement>>;
@@ -137,6 +153,12 @@ pub struct Selection {
     pub workload_parents: u64,
     pub world_size: usize,
     pub measurements: Vec<Measurement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_step_sample_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_step_repeats: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub range_excluded: BTreeMap<String, Vec<Measurement>>,
     pub planning_scope: String,
     pub search_policy: String,
 }
@@ -219,14 +241,20 @@ pub fn tune_profiles(
     admission?;
     cleanup?;
     let world = admitted[0].1.len();
+    let steps = evaluator.full_steps();
     let mut measurements = Vec::new();
+    let mut range_excluded = BTreeMap::new();
+    let mut beat_seconds = None;
     for (profile, plans) in &admitted {
         if profile.name != "baseline" && Instant::now() >= deadline {
             break;
         }
         let result = evaluator
-            .measure(&profile.environment, plans)
-            .and_then(|mut rows| {
+            .measure_trial(&profile.environment, plans, beat_seconds)
+            .and_then(|mut trial| {
+                let rows = match &mut trial {
+                    FullTrial::Complete(rows) | FullTrial::RangeExcluded(rows) => rows,
+                };
                 if rows.is_empty()
                     || rows
                         .iter()
@@ -237,13 +265,31 @@ pub fn tune_profiles(
                     )
                     .into());
                 }
-                for row in &mut rows {
+                for row in rows {
                     row.profile = profile.name.clone();
                 }
-                Ok(rows)
+                Ok(trial)
             });
         match result {
-            Ok(rows) => measurements.extend(rows),
+            Ok(FullTrial::Complete(rows)) => {
+                if steps.copy_slots() {
+                    if !steps.complete(rows.len()) {
+                        return Err(Error::Message("incomplete full-step comparison".into()));
+                    }
+                    if profile.name == "baseline" {
+                        beat_seconds = Some(steps.control(&rows)?);
+                    }
+                }
+                measurements.extend(rows);
+            }
+            Ok(FullTrial::RangeExcluded(rows)) => {
+                let bound = beat_seconds.ok_or_else(|| {
+                    Error::Message("full-step exclusion without a complete baseline".into())
+                })?;
+                steps.verify_loss(&rows, bound)?;
+                rejected.insert(profile.name.clone(), "timing reached the control lower bound".into());
+                range_excluded.insert(profile.name.clone(), rows);
+            }
             Err(error @ (Error::CapacityRejected(_) | Error::Contract(_)))
                 if profile.name != "baseline" =>
             {
@@ -252,7 +298,8 @@ pub fn tune_profiles(
             Err(error) => return Err(error),
         }
     }
-    let (estimate, statistics) = select_separated(&measurements, "baseline")?;
+    let (estimate, statistics) = steps.protocol.select(&measurements)?;
+    let (full_step_sample_protocol, full_step_repeats) = steps.metadata();
     rejected.extend(statistics);
     let environment = admitted
         .iter()
@@ -269,6 +316,9 @@ pub fn tune_profiles(
         workload_parents: beam,
         world_size: world,
         measurements,
+        full_step_sample_protocol,
+        full_step_repeats,
+        range_excluded,
         planning_scope: "exact_requested_frontier".into(),
         search_policy: "rust-full-step-shortlist-v2".into(),
     })

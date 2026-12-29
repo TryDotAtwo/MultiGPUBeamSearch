@@ -172,3 +172,91 @@ fn rust_owns_admit_release_measure_select_sequence_and_freezes_microbatch() {
     )
     .is_err());
 }
+
+#[test]
+fn full_depth_range_keeps_prefixes_out_of_selection_and_old_receipts() {
+    use beam_runtime::{
+        calibration::{Environment, FullTrial},
+        full_steps::FullSteps,
+        working_capacity::require_full_step,
+    };
+
+    struct Growth(f64);
+    impl ProfileEvaluator for Growth {
+        fn full_steps(&self) -> FullSteps {
+            FullSteps::for_runner(true, Some("caller-or-copy-slots-v2"))
+        }
+        fn admit(&mut self, _: &Environment) -> Result<Vec<Value>> {
+            Ok(plans(100))
+        }
+        fn finish_planning(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn measure(&mut self, _: &Environment, _: &[Value]) -> Result<Vec<Measurement>> {
+            unreachable!()
+        }
+        fn measure_trial(
+            &mut self, env: &Environment, _: &[Value], bound: Option<f64>,
+        ) -> Result<FullTrial> {
+            let sample = |a, b| Measurement {
+                profile: String::new(),
+                parents: 100,
+                seconds_by_rank: vec![a, b],
+                correctness_passed: true,
+                memory_admitted: true,
+                throttled: false,
+            };
+            if bound.is_none() {
+                return Ok(FullTrial::Complete(vec![sample(2., 8.), sample(10., 4.)]));
+            }
+            assert_eq!(bound, Some(8.));
+            if env["BEAM_B_MICRO"] == "128" {
+                Ok(FullTrial::RangeExcluded(vec![sample(1., self.0)]))
+            } else {
+                Ok(FullTrial::Complete(vec![sample(6., 5.), sample(5., 7.)]))
+            }
+        }
+    }
+
+    let profiles = [("baseline", "64"), ("tie", "128"), ("gain", "96")].map(|(name, outer)| Profile {
+        name: name.into(),
+        environment: Environment::from([
+            ("BEAM_B_MICRO".into(), outer.into()),
+            ("BEAM_ENSEMBLE_INFERENCE_MICRO".into(), "32".into()),
+        ]),
+    });
+    let tune = |last| {
+        tune_profiles(
+            &mut Growth(last),
+            &profiles,
+            100,
+            32,
+            Instant::now() + Duration::from_secs(10),
+        )
+    };
+    assert!(tune(7.).is_err(), "a prefix faster than the bound proves no loss");
+    let result = tune(8.).unwrap();
+    assert_eq!(result.estimate.profile, "gain");
+    assert_eq!(result.measurements.len(), 4);
+    assert_eq!(result.range_excluded["tie"].len(), 1);
+    assert_eq!(result.full_step_sample_protocol.as_deref(), Some("observed-range-v1"));
+    assert_eq!(result.full_step_repeats, Some(3));
+    let mut receipt = json!({
+        "phase":"pipeline_measured", "pipeline_verified":true,
+        "measurement_scope":"full_requested_frontier", "requested_beam_effective":100,
+        "calibration_history":"copy_slots", "selection":"gain", "estimate":result.estimate,
+        "measurements": &result.measurements[2..],
+    });
+    assert!(require_full_step(100, 2, &receipt).is_err());
+    receipt["full_step_sample_protocol"] = json!(result.full_step_sample_protocol);
+    receipt["full_step_repeats"] = json!(result.full_step_repeats);
+    assert_eq!(require_full_step(100, 2, &receipt).unwrap().repeats, 2);
+    receipt["full_step_repeats"] = json!(4);
+    assert!(require_full_step(100, 2, &receipt).is_err());
+    receipt["full_step_repeats"] = json!(3);
+    receipt["measurements"][1]["correctness_passed"] = json!(false);
+    assert!(require_full_step(100, 2, &receipt).is_err());
+    assert!(FullSteps::for_runner(true, None).requested(3).is_err());
+    assert!(FullSteps::for_runner(false, Some("caller-or-copy-slots-v2")).requested(3).is_err());
+    assert!(Growth(8.).full_steps().requested(17).is_ok());
+}

@@ -1,6 +1,7 @@
 //! Coarse native pipeline calibration. Complete steps are the timing unit.
 use crate::{
-    calibration::{bind_shards, tune_profiles, Environment, Profile, ProfileEvaluator, Selection},
+    calibration::{bind_shards, tune_profiles, Environment, FullTrial, Profile, ProfileEvaluator, Selection},
+    full_steps::{FullSteps, WARMUP},
     planning::{frontier, PlanningSession},
     probes::ProbeCohort,
     telemetry::Telemetry,
@@ -47,7 +48,7 @@ pub struct PipelineProbe {
     deadline: Instant,
     counter: u64,
     fastest: Option<Duration>,
-    copy_slots: bool,
+    steps: FullSteps,
     closed: bool,
 }
 impl PipelineProbe {
@@ -55,15 +56,26 @@ impl PipelineProbe {
         Self::launch_cancellable(config, timeout, Arc::new(AtomicBool::new(false)))
     }
     pub fn launch_cancellable(
-        mut config: Config,
+        config: Config,
         timeout: Duration,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self> {
+        Self::launch_bound(config, timeout, cancel, FullSteps::for_runner(false, None))
+    }
+
+    pub fn launch_bound(
+        mut config: Config,
+        timeout: Duration,
+        cancel: Arc<AtomicBool>,
+        steps: FullSteps,
+    ) -> Result<Self> {
+        let steps = steps.requested(config.repeats)?;
+        // Never inherit a comparison threshold in the planning owner or
+        // baseline. Only the tuner may derive one from a complete control.
+        config.environment.remove("BEAM_BENCHMARK_BEAT_SECONDS");
         if config.beam == 0
             || !(1..=65535).contains(&config.world)
-            || config.repeats < 6
-            || (!config.grow && config.repeats > 16)
-            || u32::try_from(config.repeats).is_err()
+            || (!config.grow && steps.copy_slots())
             || config.physical_bytes == 0
             || config.device_indices.len() != config.world as usize
             || (!config.grow && config.fixtures.len() != config.world as usize)
@@ -109,19 +121,12 @@ impl PipelineProbe {
             deadline,
             counter: 0,
             fastest: None,
-            copy_slots: false,
+            steps,
             closed: false,
         })
     }
-    // A standalone job has a wall deadline but no search-depth contract.
-    // Opt in only when the bound runner advertises bounded D2H storage.
-    pub(crate) fn bind_standalone_growth(&mut self, signature: &Value) {
-        self.copy_slots = self.config.grow
-            && signature.get("growth_depth_protocol").and_then(Value::as_str)
-                == Some("caller-or-copy-slots-v2");
-    }
     pub(crate) fn history_scope(&self) -> &'static str {
-        if self.copy_slots { "copy_slots" } else { "search" }
+        if self.steps.copy_slots() { "copy_slots" } else { "search" }
     }
     pub fn cancellation(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
@@ -145,7 +150,11 @@ impl PipelineProbe {
         self.closed = true;
         self.finish_planning()
     }
-    fn run(&mut self, environment: &Environment) -> Result<(Vec<String>, PathBuf, Duration, bool)> {
+    fn run(
+        &mut self,
+        environment: &Environment,
+        beat_seconds: Option<f64>,
+    ) -> Result<(Vec<String>, PathBuf, Duration, bool)> {
         let remaining = self.remaining()?;
         let allowance = self
             .fastest
@@ -166,6 +175,7 @@ impl PipelineProbe {
             "BEAM_BENCHMARK_FRONTIER_FILE",
             "BEAM_BENCHMARK_GROW_STEPS",
             "BEAM_BENCHMARK_GROW_DEPTH_V2",
+            "BEAM_BENCHMARK_BEAT_SECONDS",
             "BEAM_RANK_STATUS_DIR",
             "BEAM_CALIBRATION_COMPONENT_ONLY",
             "BEAM_CALIBRATION_PLAN_SESSION",
@@ -205,7 +215,13 @@ impl PipelineProbe {
         }
         let mut commands = Vec::new();
         let mut environments = Vec::new();
-        let depth = if self.copy_slots {
+        if let Some(bound) = beat_seconds {
+            if !self.steps.copy_slots() || !bound.is_finite() || bound <= 0. {
+                return Err(Error::Message("invalid natural trial control".into()));
+            }
+            env.insert("BEAM_BENCHMARK_BEAT_SECONDS".into(), bound.to_string());
+        }
+        let depth = if self.steps.copy_slots() {
             env.insert("BEAM_BENCHMARK_GROW_DEPTH_V2".into(), "1".into());
             u32::MAX as usize
         } else if self.config.grow {
@@ -213,9 +229,6 @@ impl PipelineProbe {
         } else {
             self.config.repeats
         };
-        if depth < self.config.repeats || (!self.copy_slots && self.config.repeats > 16) {
-            return Err(Error::Message("growth cohort exceeds runner depth ABI".into()));
-        }
         for rank in 0..self.config.world {
             let mut rank_env = env.clone();
             for (key, value) in [
@@ -282,6 +295,9 @@ impl PipelineProbe {
     }
 }
 impl ProfileEvaluator for PipelineProbe {
+    fn full_steps(&self) -> FullSteps {
+        self.steps
+    }
     fn admit(&mut self, environment: &Environment) -> Result<Vec<Value>> {
         self.remaining()?;
         self.planner
@@ -296,6 +312,17 @@ impl ProfileEvaluator for PipelineProbe {
         Ok(())
     }
     fn measure(&mut self, environment: &Environment, plans: &[Value]) -> Result<Vec<Measurement>> {
+        match self.measure_trial(environment, plans, None)? {
+            FullTrial::Complete(rows) => Ok(rows),
+            FullTrial::RangeExcluded(_) => Err(Error::Message("unexpected range exclusion".into())),
+        }
+    }
+    fn measure_trial(
+        &mut self,
+        environment: &Environment,
+        plans: &[Value],
+        beat_seconds: Option<f64>,
+    ) -> Result<FullTrial> {
         if self.planner.is_some() {
             return Err(Error::Message(
                 "release planning owner before full-step measurement".into(),
@@ -365,10 +392,12 @@ impl ProfileEvaluator for PipelineProbe {
         {
             return Err(beam_core::ContractError::Invalid("configured logical shard count").into());
         }
-        let (texts, directory, wall, telemetry_verified) = self.run(&bound)?;
+        let (texts, directory, wall, telemetry_verified) = self.run(&bound, beat_seconds)?;
+        let completed = completed_steps(&texts, self.steps, beat_seconds)?;
+        let excluded = completed < self.steps.repeats;
         let mut seconds = Vec::new();
         for (rank, (text, count)) in texts.iter().zip(&counts).enumerate() {
-            if self.copy_slots && !text.lines().any(|l| l == "calibration_history=copy_slots") {
+            if self.steps.copy_slots() && !text.lines().any(|l| l == "calibration_history=copy_slots") {
                 return Err(Error::Message("natural calibration history mode mismatch".into()));
             }
             let fields = parse_plan(text)?;
@@ -386,7 +415,7 @@ impl ProfileEvaluator for PipelineProbe {
                 return Err(Error::Message("full-step runner changed single_frontier".into()));
             }
             if self.config.grow
-                && fields.get("calibration_saturated_steps") != Some(&(self.config.repeats as u64))
+                && fields.get("calibration_saturated_steps") != Some(&(completed as u64))
             {
                 return Err(Error::Message(
                     "natural search did not complete saturated frontier cohort".into(),
@@ -408,10 +437,9 @@ impl ProfileEvaluator for PipelineProbe {
                     ));
                 }
             }
-            seconds.push(parse_depths(text, *count, self.config.repeats)?);
+            seconds.push(parse_depths(text, *count, completed)?);
         }
-        self.fastest = Some(self.fastest.map_or(wall, |old| old.min(wall)));
-        let rows: Vec<_> = (1..self.config.repeats)
+        let rows: Vec<_> = (WARMUP..completed)
             .map(|i| Measurement {
                 profile: String::new(),
                 parents: self.config.beam,
@@ -421,13 +449,73 @@ impl ProfileEvaluator for PipelineProbe {
                 throttled: !telemetry_verified,
             })
             .collect();
+        if excluded {
+            // Do not price subsequent complete trials from a shortened run.
+            let control = beat_seconds
+                .ok_or_else(|| Error::Message("missing full-step control".into()))?;
+            self.steps.verify_loss(&rows, control)?;
+            fs::write(
+                directory.join("range-excluded.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "control_seconds": control, "measured_prefix": rows
+                }))?,
+            )?;
+            return Ok(FullTrial::RangeExcluded(rows));
+        }
+        self.fastest = Some(self.fastest.map_or(wall, |old| old.min(wall)));
         fs::write(
             directory.join("measurements.json"),
             serde_json::to_vec_pretty(&rows)?,
         )?;
-        Ok(rows)
+        Ok(FullTrial::Complete(rows))
     }
 }
+
+fn completed_steps(texts: &[String], steps: FullSteps, bound: Option<f64>) -> Result<usize> {
+    const MARKER: &str = "calibration_range_excluded=";
+    if !texts.iter().any(|text| text.lines().any(|line| line.starts_with(MARKER))) {
+        return Ok(steps.repeats);
+    }
+    let completed = texts[0].lines().filter(|l| l.starts_with("calibration_depth=")).count();
+    let saturated = format!("calibration_saturated_steps={completed}");
+    if bound.is_none() || !steps.copy_slots() || !(WARMUP + 1..steps.repeats).contains(&completed)
+        || texts.iter().any(|text| {
+            !text.lines().filter(|line| line.starts_with(MARKER))
+                .eq(["calibration_range_excluded=1"])
+                || !text.lines().filter(|l| l.starts_with("calibration_saturated_steps="))
+                    .eq([saturated.as_str()])
+        })
+    {
+        return Err(Error::Message("unexpected or incomplete native range exclusion".into()));
+    }
+    Ok(completed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_prefix_requires_every_rank_and_a_real_control() {
+        let steps = FullSteps::for_runner(true, Some("caller-or-copy-slots-v2"));
+        let full = "calibration_depth=0\ncalibration_depth=1\ncalibration_saturated_steps=2\n";
+        let marked = format!("{full}calibration_range_excluded=1\n");
+        let logs = vec![marked.clone(), marked.clone()];
+        assert_eq!(completed_steps(&logs, steps, Some(1.)).unwrap(), 2);
+        assert!(completed_steps(&logs, steps, None).is_err());
+        for other in [
+            full.into(),
+            marked.replace("steps=2", "steps=1"),
+            marked.replace("excluded=1", "excluded=0"),
+            format!("{marked}calibration_range_excluded=1\n"),
+        ] {
+            assert!(completed_steps(&[marked.clone(), other], steps, Some(1.)).is_err());
+        }
+        // No marker: a truncated run still owes the whole cohort.
+        assert_eq!(completed_steps(&[full.into()], steps, Some(1.)).unwrap(), 3);
+    }
+}
+
 impl Drop for PipelineProbe {
     fn drop(&mut self) {
         let _ = self.close();

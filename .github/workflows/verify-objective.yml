@@ -1,4 +1,4 @@
-name: Installed full step cost and complete versioned natural timing cohorts
+name: Rust full-step measurement, cache and direct PyO3 controls
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
@@ -15,12 +15,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
+      - name: Exercise native calibration, receipt handling and PyO3
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip install -q --no-deps ..
-          cp ../../../tests/native_range_rank.cpp ../../../src/calibration_range.hpp test_range_trial.py test_wire_evidence.py test_owner_calibration.py test_pipeline_autotune.py test_working_capacity.py "$RUNNER_TEMP/"
-          cd "$RUNNER_TEMP"
-          python -I -c 'from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)'
-          python -I -m pytest -q test_range_trial.py test_wire_evidence.py test_owner_calibration.py test_pipeline_autotune.py test_working_capacity.py
-
+          set -euo pipefail
+          cargo test --locked -p beam-runtime --lib --test calibration --test pipeline --test frontier_policy --test downstream_job
+          cargo build --locked -p beam-python
+          python - <<'PY'
+          import json, importlib.util
+          spec = importlib.util.spec_from_file_location("_beam_runtime","target/debug/lib_beam_runtime.so")
+          runtime = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(runtime)
+          config = dict(runner="/bin/false", cwd=".", directory="probe", beam=4, world=0,
+                       environment={}, fixtures=[], physical_bytes=16, repeats=3,
+                       puzzle_id=0, grow=True, gpu_uuids=[], device_indices=[])
+          for tag, expected in [(None, "invalid native full-step count"),
+                  ("caller-or-copy-slots-v2","invalid pipeline calibration geometry")]:
+              if tag: config.update(growth_depth_protocol=tag)
+              try: runtime.PipelineProbe(json.dumps(config), 1.)
+              except Exception as e: assert expected in str(e), e
+              else: raise AssertionError("world zero should fail before launch")
+          print("PyO3 protocol opt-in reaches geometry for short trials only when supported")
+          PY
