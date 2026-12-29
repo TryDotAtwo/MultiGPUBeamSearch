@@ -1,4 +1,4 @@
-name: Price changing the worker group on a real resident request
+name: Check permutation invariants before GPU preparation
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
@@ -19,7 +19,7 @@ jobs:
         run: |
           python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
           python -m pip install -q --no-deps ..
-          cp test_inference_extension.py "$RUNNER_TEMP/"
+          cp test_goal_depths.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
           python -I -c 'from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)'
-          python -I -m pytest -q test_inference_extension.py::test_renewal_prices_the_next_request_before_releasing_workers test_inference_extension.py::test_quote_never_probes_and_only_transfers_cost_between_roots
+          python -I -m pytest -q test_goal_depths.py

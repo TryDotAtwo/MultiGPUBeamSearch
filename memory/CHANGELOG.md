@@ -1,3 +1,13 @@
+## 2026-12-29 - Distribute the verified resident-owner source
+
+- [Public archive preparation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52488012888) reproduced the complete native and CMake input identities at 878dd44c. The owner's shutdown grace is an installed runtime property. The change does not require recompiling unchanged CUDA inputs.
+
+## 2026-12-29 - Review a prepared group against one more requested search
+
+- Use the normal inference purchase and matched-pair logic before submitting a compatible resident job. Bound savings by observed work, price replacement from the resident owners, remove identifiable previous optional charges and keep same-allocation admission refusals visible.
+- Keep completed work specific to each root, allow only the common admission price to transfer, recheck live admission on a replacement and record quote versus actual deployment separately from the Rust-owned terminal.
+- [Installed wheel](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52487583493) passed three decision checks with scripted rank processes, real Rust session identities and the file-backed comparison cache. [Owner suite](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52487583509) passed 97 with four skips. No new paid run.
+
 ## 2026-12-29 - Ship heterogeneous schedule intersection through the public adapter
 
 - [The immutable release archive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52486082644) reproduces the native and CMake inputs including the two-process admission fixture.

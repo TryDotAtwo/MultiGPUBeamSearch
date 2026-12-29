@@ -38,7 +38,9 @@ class NativeSession:
     """Keep compatible native workers alive inside ``with NativeSession():``.
 
     Graph/model/runner/topology/beam/depth/options changes release the old
-    worker group before recalibration. Concurrent or nested use is rejected.
+    worker group before recalibration. On a compatible request, reprice
+    optional batch changes against the full cost of replacing the group.
+    Concurrent or nested use is rejected.
     The default selects the Rust owner when its matching runtime and worker
     are installed; otherwise it retains the Python owner. Pass
     ``engine="python"`` to force the compatibility owner or
