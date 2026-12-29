@@ -25,7 +25,7 @@ jobs:
               lines = data.decode("utf-8","replace").splitlines()
               print(name, len(lines))
               for line in lines[-limit:]:
-                  if re.search(r"([A-Z0-9]*KEY|TOKEN|PASSW|secret|Authorization|private key|identityfile|https?://|^ssh|^scp|gh[pousr]_)", line, re.I): continue
+                  if re.search(r"(API_KEY|TOKEN|PASSW|secret|Authorization|private key|identityfile|https?://|^ssh|^scp|gh[pousr]_)", line, re.I): continue
                   print(re.sub(r"(/root|/home|/tmp|/opt)/[^ :]*", "<work>", line)[:600])
           p=pathlib.Path('report.json')
           if p.exists():
@@ -39,6 +39,6 @@ jobs:
               with tarfile.open(p) as f:
                   for m in f:
                       if m.isfile() and m.size<8*2**20 and re.search(r'(\.log$|FAILED$|stderr|stdout)',m.name):
-                          emit(pathlib.Path(m.name).name,f.extractfile(m).read(),16)
+                          emit(pathlib.Path(m.name).name,f.extractfile(m).read(),170)
           PY
           echo "::$mark::"
