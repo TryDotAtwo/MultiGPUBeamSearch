@@ -1,21 +1,25 @@
-name: Exercise ordinal occupancy bounds, capacity recovery and the runtime binding
+name: Check installed frontier binding across planning, recovery and probes
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  rust:
+  installed:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check the C++ scheduler and the one-arena admission rules
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - working-directory: integrations/cayleypy_native/tests
         run: |
-          for test in ordinal_exchange native_capacity; do
-            g++ -std=c++17 -O2 -UNDEBUG -Isrc "tests/${test}_test.cpp" -o "$RUNNER_TEMP/$test"
-            "$RUNNER_TEMP/$test"
-          done
-      - name: Bind resolved layouts and retry on a synchronized OOM
-        run: cargo test --locked -p beam-runtime --lib startup
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          python -m pip install -q --no-deps ..
+          cp test_{ring_pool_geometry,pipeline_cache,rust_control,startup_measurement,inference_admission}.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -I -c 'from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)'
+          python -I -m pytest -q test_{ring_pool_geometry,pipeline_cache,rust_control,startup_measurement,inference_admission}.py
