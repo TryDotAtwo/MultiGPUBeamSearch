@@ -683,7 +683,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         # configure the search runner, not the measured inference executable.
         probe_environment=dict(env)
         calibration=tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,
-                                   probe_environment,domain=envelope)
+                                   probe_environment,domain=envelope,forward_depth_limit=forward_depth_limit,
+                                   unresolved_width_ceiling=domain['upper_bound'] if maximum_requested else None)
         # Native admission may reject this microbatch under the current beam
         # footprint. Never silently shrink the winner or the requested beam.
         rows_per_parent = _stream1_rows_per_parent(contract, model)
@@ -768,7 +769,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             directory=run_dir/f'maximum-inference-{index}';directory.mkdir()
             bounded = replace(options, calibration_seconds=min(options.calibration_seconds, pipeline_left()))
             chosen=tune_inference(contract,model,runtime,bounded,devices,width,directory,
-                                  probe_environment,live_probe=live_probe,domain=envelope)
+                                  probe_environment,live_probe=live_probe,domain=envelope,
+                                  forward_depth_limit=forward_depth_limit)
             # A maximum frontier must shrink to accommodate the inference
             # winner. Fixed-width admission would instead downgrade its batch.
             return chosen

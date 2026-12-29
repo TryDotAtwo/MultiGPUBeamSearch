@@ -166,6 +166,18 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
     recovered_binding = {}
     verified_startup = {}
     recovery_started = None
+    # Only an actually selected maximum can bind the search. A diagnostic
+    # capacity probe for an explicit K cannot supply its tie order.
+    fixed_shards = environment.get("BEAM_SHARD_COUNT")
+    if preserve_parallel and capacity and capacity.get("plans"):
+        sized = capacity["plans"]
+        if (capacity.get("effective_beam") != beam or len(sized) != len(devices)
+                or any(p["SHARD_COUNT"] != sized[0]["SHARD_COUNT"] for p in sized)):
+            raise ValueError("inconsistent selected maximum partition")
+        selected_shards = str(sized[0]["SHARD_COUNT"])
+        if fixed_shards is not None and fixed_shards != selected_shards:
+            raise ValueError("capacity changed the configured logical partition")
+        fixed_shards = selected_shards
 
     def recover(trials, attempts):
         nonlocal recovery_started
@@ -186,6 +198,8 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         env=dict(environment,BEAM_B_MICRO=str(candidate["parent_batch"]*multiplier),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(candidate["parent_batch"]),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(candidate["reserve_bytes"]))
+        if fixed_shards is not None:
+            env["BEAM_SHARD_COUNT"] = fixed_shards
         if candidate.get("recovered"):
             env.pop("BEAM_STREAM1_FOLDED_PROFILE", None)
             env.update(recovered_binding)
@@ -212,9 +226,13 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             if arm is not None:
                 arm()
             request = {k: env[k] for k in ("BEAM_B_MICRO", "BEAM_ENSEMBLE_INFERENCE_MICRO")}
+            if fixed_shards is not None:
+                request["BEAM_SHARD_COUNT"] = fixed_shards
             plans=session.admit(beam, request)
             if hasattr(session, "confirm_startup"):
                 plans=session.confirm_startup(beam, request, plans)
+            if fixed_shards is not None and any(str(p["SHARD_COUNT"]) != fixed_shards for p in plans):
+                raise ValueError("fixed-width admission changed the cutoff tie order")
             if candidate.get("recovered"):
                 check_recovery_plans(plans, beam, candidate["parent_batch"],
                                      len(devices), preserve_parallel)
@@ -261,6 +279,8 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             chosen["inference_admission"]["recovery"] = recovery_note
         chosen["inference_admission"]["requested_beam"]=beam
         chosen["inference_admission"]["plans"]=plans
+        if "SHARD_COUNT" in plans[0]:
+            environment["BEAM_SHARD_COUNT"] = str(plans[0]["SHARD_COUNT"])
         chosen["inference_admission"]["preserve_parallel"]=preserve_parallel
         if verified_startup:
             chosen["inference_admission"]["startup"] = verified_startup

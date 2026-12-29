@@ -181,7 +181,7 @@ def _reserve_refinement(remaining, allowance, marginal, neighbors):
                 remaining < max(allowance, marginal) + neighbors * marginal)
 
 
-def _bind_same_probe(prior, signature, candidates, parents):
+def _bind_same_probe(prior, signature, candidates, parents, purchase=None):
     """Reuse one live inference sweep only when K changes no helper input.
 
     The caller keeps the graph, model, executable and environment fixed during
@@ -199,8 +199,16 @@ def _bind_same_probe(prior, signature, candidates, parents):
             or not valid_cached_profile(prior, old, signature['max_batch'])):
         return None
     visited = set(prior.get('measured_candidates', ()))
-    if (visited != set(candidates).union(prior.get('refinement_candidates', ()))
-            or any(row.get('parents') != parents for row in prior['records'])):
+    planned = set(candidates).union(prior.get('refinement_candidates', ()))
+    if 'probe_refusal' in prior:
+        # A larger upper scenario already ruled out the unmeasured tail.
+        # Only this live session can transfer that evidence to a narrower K.
+        if (purchase is None or not purchase.covers(prior['probe_refusal'])
+                or not visited < planned or prior['parent_batch'] not in visited):
+            return None
+    elif visited != planned:
+        return None
+    if any(row.get('parents') != parents for row in prior['records']):
         return None
     return dict(prior, signature=signature, probe_reuse={
         'source_requested_beam': old['requested_beam_width'],
@@ -270,7 +278,8 @@ def cached_comparison(base, contract, options, beam_width, devices, pair, domain
 
 def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,
                    capacity_bootstrap=False, live_probe=None, domain=None, pair=None,
-                   pair_base=None, trial_deadline=None, recovery_batch=None, recovery_base=None):
+                   pair_base=None, trial_deadline=None, recovery_batch=None, recovery_base=None,
+                   forward_depth_limit=None, unresolved_width_ceiling=None):
     """Use the actual ensemble executable, all selected GPUs, and graph states.
 
     Cache hits retain complete source-bound measurement evidence. The native
@@ -298,6 +307,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     signature, states = _probe_inputs(base, contract, domain, beam_width, len(devices), capacity_bootstrap, pair)
     max_batch = signature['max_batch']
     parents = workspace_capacity = signature['probe_parents']
+    purchase = refusal = None
     if recovering:
         # Shrink the allocator workspace alone. Preserve the input states,
         # helper, device order and the timed parent workload of this search.
@@ -312,6 +322,17 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         hit = _cached(cache, signature, pair)
         if hit is not None:
             return hit
+        if not capacity_bootstrap and pair is None and forward_depth_limit is not None:
+            from .inference_purchase import ProbePurchase
+            # A pending max request uses beam_width only to size the helper.
+            ceiling = beam_width if unresolved_width_ceiling is None else unresolved_width_ceiling
+            purchase = ProbePurchase.ordinary(
+                options, signature, contract.move_count, forward_depth_limit, ceiling)
+            if purchase is not None:
+                scoped = _profile_file(options, dict(signature, purchase_scope=purchase.scope))
+                hit = _cached(scoped, signature, pair)
+                if hit is not None and purchase.covers(hit.get('probe_refusal')):
+                    return hit
     if pair is not None:
         from .inference_extension import keys_agree
         counts = signature['paired_counts']
@@ -356,17 +377,19 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         if recovering:
             # Admission evidence belongs to this run, never the ordinary sweep cache.
             return data
-        cache.parent.mkdir(parents=True,exist_ok=True)
-        temporary=cache.with_suffix('.'+uuid4().hex+'.tmp')
+        # A sweep shortened for one horizon cannot cap a later, longer search.
+        target = scoped if 'probe_refusal' in data else cache
+        target.parent.mkdir(parents=True,exist_ok=True)
+        temporary=target.with_suffix('.'+uuid4().hex+'.tmp')
         try:
             temporary.write_text(payload)
-            temporary.replace(cache)
+            temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
         return data
 
     if live_probe is not None and shared is None:
-        same=_bind_same_probe(live_probe,signature,coarse_candidates,parents)
+        same=_bind_same_probe(live_probe,signature,coarse_candidates,parents,purchase)
         if same is not None:
             return publish(same)
     deadline = started + (min(30., options.calibration_seconds) if capacity_bootstrap
@@ -396,13 +419,23 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         runtime.build_metadata.get('calibration_protocol')=='json-session-v1') else None
     try:
         for index,batch in enumerate(candidates):
+            if (purchase is not None and purchase.prices and usable and not rejected
+                    and not capacity_limited and not getattr(pool, 'workspace_limited', False)):
+                admission = purchase.mean_wall()
+                incumbent, _ = select_inference(samples, baseline=str(baseline))
+                refusal = purchase.refusal(incumbent, batch)
+                if refusal is not None:
+                    break
             probe_start=time.monotonic()
             remaining=deadline-probe_start
             if remaining<=0 or (usable and admission is not None and remaining<admission):break
             candidate_deadline=deadline
             processes=[];rows=[];capacity_failures=[]
+            starts = getattr(pool, 'starts', None)
             telemetry=CalibrationTelemetry()
             telemetry.__enter__()
+            if purchase is not None:
+                worker_start = time.monotonic()
             try:
                 if pool is not None:
                     rows,failures=pool.measure(batch,parents,candidate_deadline)
@@ -462,6 +495,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                 for _,process,log,_ in processes:
                     if process.poll() is None:_stop_process_tree(process)
                     log.close()
+                if purchase is not None:
+                    worker = time.monotonic() - worker_start
                 telemetry.__exit__()
                 telemetry_records[str(batch)]=telemetry.receipt()
             (directory/f'batch-{batch}-receipt.json').write_text(json.dumps({
@@ -506,6 +541,10 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                     pass
                 else:
                     usable=True
+                    # A first resident call or a restarted rank includes setup
+                    # which the next in-session request will not repeat.
+                    if purchase is not None and (pool is None or (index and pool.starts == starts)):
+                        purchase.observe(time.monotonic() - probe_start, worker)
                     if shared is not None and index==0 and batch==shared_batch:
                         shared_used=True
                         break
@@ -567,6 +606,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
           'capacity_limited_search':capacity_limited,'initial_free_memory_mib':initial_free_memory,
           'probe_protocol':runtime.build_metadata.get('calibration_protocol','oneshot'),
           'pipeline_verified':False,'cache_hit':False,'measured_candidates':sorted({int(s.profile) for s in samples})}
+    if refusal is not None:
+        data['probe_refusal'] = refusal
     if pair is not None:
         data['comparison_status'] = ('keys_equal' if keys_agree(
             probe_dir, devices, pair, contract.move_count, len(states), counts, deadline=deadline) else 'different_or_missing_keys')
