@@ -72,10 +72,8 @@ def capacity_plan(experiment, prepared, invocation, runtime, mode, directory, *,
                         single_frontier=bool(mode) if reuse else None)
     options = maximum_options(requested)
     env = dict(invocation["env"], **owner_environment(options, 2))
-    # Bound physical graph instances using the existing eager ring pool.
-    # Both arms still process all logical rings and use the same parent count.
-    env.update(BEAM_RING_COUNT_LIMIT="16",
-               BEAM_SOLVED_NEIGHBORHOOD_RADIUS="0", BEAM_STREAM2_SUFFIX_RADIUS="0",
+    # Preserve the production physical queue and any caller-specified limit.
+    env.update(BEAM_SOLVED_NEIGHBORHOOD_RADIUS="0", BEAM_STREAM2_SUFFIX_RADIUS="0",
                BEAM_SOLVE_BUCKET_MODE="0")
     if retired is not None:
         env["BEAM_REUSE_RETIRED_SURVIVORS"] = str(retired)

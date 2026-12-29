@@ -29,6 +29,10 @@ struct RingSlotLauncherConfig {
     const State128* central_state = nullptr;
     const Hash128* zobrist = nullptr;
     Stream2SolvedBuffers solved{};
+
+    // Required for mapped frontiers. The caller owns inference_parallelism * b_micro
+    // device states and keeps them alive until all Stream1 lanes have finished.
+    State128* frontier_gather_scratch = nullptr;
 };
 
 class RingSlotLauncher {
