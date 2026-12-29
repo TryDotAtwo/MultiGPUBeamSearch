@@ -1,3 +1,7 @@
+## 2026-12-29 - Observe the ordinary public max request on the retained release
+
+- Expose the applied batch, rings, shard partition, slots and flush on release jobs. Compare them to the public request on both actual workers, with per-depth work and peer bytes. Keep fixed-layout controls separate and request their explicit slot settings.
+
 ## 2026-12-29 - Certify exact Hash128 identity where the reachable action permits it
 
 - Compute an invariant affine basis from the actual root, generators and XOR table without enumerating the graph. Keep the donor order and public hash semantics if the proof is unavailable.

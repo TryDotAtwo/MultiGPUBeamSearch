@@ -4080,6 +4080,15 @@ int run_production_runner(int argc, char** argv) {
     const StaticMemoryPlan plan = config_build.plan;
     const auto owner_record_bytes = config.stream5_compact_wire
         ? sizeof(owner_wire::Record) : sizeof(CandidateMeta);
+    std::cout << "B_MICRO=" << config.b_micro << "\n";
+    std::cout << "STREAM1_CONCURRENCY=" << config.inference_parallelism << "\n";
+    std::cout << "STREAM3_RING_SLOTS=" << config_build.stream3_ring_slots << "\n";
+    std::cout << "STREAM4_BATCH_CANDIDATES=" << config.stream4_batch_candidates << "\n";
+    std::cout << "STREAM4_ACTIVE_SORT_SLOTS=" << config.stream4_active_sort_slots << "\n";
+    std::cout << "STREAM3_OWNER_TILED=" << static_cast<unsigned>(config.stream3_owner_tiled) << "\n";
+    std::cout << "STREAM5_SLOT_COUNT=" << plan.stream5_slot_count << "\n";
+    std::cout << "WORLD_SIZE=" << config.world_size << "\n";
+    std::cout << "LOCAL_RANK=" << config.local_rank << "\n";
     std::cout << "STREAM5_SHARED_SLOT=" << static_cast<unsigned>(config.stream5_shared_slot) << "\n";
     std::cout << "FINAL_HISTORY_STORAGE_BYTES=" << plan.final_history_entry_bytes << "\n";
     std::cout << "STREAM5_COMPACT_WIRE=" << static_cast<unsigned>(config.stream5_compact_wire)
@@ -4118,22 +4127,15 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "depth_limit=" << cli_depth_limit << "\n";
         std::cout << "RUNTIME_CONFIG_MODE=" << (config_build.manual_config ? "manual" : "auto") << "\n";
         std::cout << "USER_GLOBAL_BEAM_WIDTH=" << beam << "\n";
-        std::cout << "WORLD_SIZE=" << config.world_size << "\n";
-        std::cout << "LOCAL_RANK=" << config.local_rank << "\n";
         std::cout << "CUDA_DEVICE_LOCAL_RANK=" << device_local_rank << "\n";
-        std::cout << "B_MICRO=" << config.b_micro << "\n";
         std::cout << "STREAM1_ROWS_PER_JOB=" << stream1_inference_rows(config.b_micro, stream1_model) << "\n";
-        std::cout << "STREAM1_CONCURRENCY=" << config.inference_parallelism << "\n";
-        std::cout << "STREAM3_RING_SLOTS=" << config_build.stream3_ring_slots << "\n";
         std::cout << "RING_SLOT_COUNT=" << plan.derived.ring_slot_count << "\n";
         std::cout << "STREAM3_BATCH_CANDIDATES=" << config.stream3_batch_candidates << "\n";
         std::cout << "STREAM5_BATCH_CANDIDATES=" << config.stream3_batch_candidates << "\n";
         std::cout << "SHARD_BUFFER_COUNT=" << config.shard_buffer_count << "\n";
         std::cout << "STORAGE_SHARD_COUNT=" << plan.storage_shard_count << "\n";
-        std::cout << "STREAM4_BATCH_CANDIDATES=" << config.stream4_batch_candidates << "\n";
         std::cout << "STREAM4_TRIGGER_CANDIDATES=" << config.stream4_trigger_candidates << "\n";
         std::cout << "STREAM4_BATCH_ALIGNMENT=" << config.stream4_batch_alignment << "\n";
-        std::cout << "STREAM4_ACTIVE_SORT_SLOTS=" << config.stream4_active_sort_slots << "\n";
         std::cout << "SHARD_CAPACITY_CANDIDATES=" << config.shard_capacity_candidates << "\n";
         std::cout << "SHARD_CAPACITY_SCALE_PPM=" << config.shard_capacity_scale_ppm << "\n";
         std::cout << "GLOBAL_SPILL_CAPACITY=" << config.global_spill_capacity << "\n";
@@ -4141,8 +4143,6 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "STREAM5_RECV_CAPACITY_SCALE_PPM=" << config.stream5_recv_capacity_scale_ppm << "\n";
         std::cout << "FINAL_MATERIALIZE_CHUNK_CANDIDATES=" << config.final_materialize_chunk_candidates << "\n";
         std::cout << "FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM=" << config.final_materialize_exchange_scale_ppm << "\n";
-        std::cout << "STREAM5_SLOT_COUNT=" << plan.stream5_slot_count << "\n";
-        std::cout << "STREAM3_OWNER_TILED=" << static_cast<unsigned>(config.stream3_owner_tiled) << "\n";
         std::cout << "STREAM5_SEND_SLOT_CANDIDATES=" << plan.stream5_send_slot_capacity << "\n";
         std::cout << "STREAM5_RECV_SLOT_CANDIDATES=" << plan.stream5_recv_slot_capacity << "\n";
         std::cout << "FINAL_MATERIALIZE_EXCHANGE_CANDIDATES=" << plan.final_materialize_exchange_capacity << "\n";
