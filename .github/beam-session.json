@@ -1,0 +1,35 @@
+{
+  "owner": "52462440652",
+  "requests": [
+    {
+      "sequence": 1,
+      "environment": "2e3b987bb2609a36cdb0c1e4b45815e8d2c4eb41570ec318e2d100b68191834e",
+      "source_sha": "8237281c5fcf40ea4aefee1831da05fbe2ae82b3",
+      "work_seconds": 407,
+      "args": [
+        "--session-case",
+        "allocation",
+        "--graph",
+        "lrx",
+        "--depth",
+        "3"
+      ],
+      "continue": true
+    },
+    {
+      "sequence": 2,
+      "environment": "2e3b987bb2609a36cdb0c1e4b45815e8d2c4eb41570ec318e2d100b68191834e",
+      "source_sha": "8237281c5fcf40ea4aefee1831da05fbe2ae82b3",
+      "work_seconds": 407,
+      "args": [
+        "--session-case",
+        "narrow",
+        "--graph",
+        "lrx",
+        "--depth",
+        "3"
+      ],
+      "continue": false
+    }
+  ]
+}
