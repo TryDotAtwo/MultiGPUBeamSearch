@@ -1,4 +1,4 @@
-name: Bind solution packet sizes and verify narrow frontier release
+name: Publish paged solution source and check the configuration bounds
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -22,7 +22,7 @@ jobs:
           "$RUNNER_TEMP/limits"
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: b221015470e368e92790eebdbb0b4a2fec2e1924
+          REV: 77b8a9bf044d744a9cd5bbc0e05e5efd363a0231
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail

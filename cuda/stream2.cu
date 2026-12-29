@@ -140,7 +140,14 @@ __device__ __forceinline__ void stream2_finish_candidate(
     }
 
     if (found && solved.solved_count != nullptr) {
-        const std::uint32_t idx = atomicAdd(solved.solved_count, 1U);
+        // More than 2^32 hits must not wrap around and overwrite live
+        // records. The overflow reader recovers the full 64-bit total.
+        std::uint32_t idx = atomicAdd(solved.solved_count, 0U);
+        while (idx != UINT32_MAX) {
+            const auto old = atomicCAS(solved.solved_count, idx, idx + 1U);
+            if (old == idx) break;
+            idx = old;
+        }
         if (idx < solved.solved_result_capacity) {
             const std::uint32_t solved_depth =
                 solved.current_depth == nullptr ? depth : *solved.current_depth;

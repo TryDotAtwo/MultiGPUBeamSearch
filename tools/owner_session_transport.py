@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from urllib.parse import quote
 
-from owner_session import Lease, serve, state_change
+from owner_session import AdmissionClosed, Lease, serve, state_change
 from owner_retention import Cost
 
 # Source already delivered by the initial git archive. Each later checkout
@@ -20,12 +20,12 @@ PATHS = ("CMakeLists.txt", "cmake", "third_party", "src", "cuda", "tests",
          "tools", "integrations", "native", "rust", "Cargo.toml", "Cargo.lock")
 
 
-def delta(previous, next_revision):
+def delta(previous, next_revision, *, timeout=None):
     for rev in (previous, next_revision):
         if not re.fullmatch("[a-f0-9]{40}", rev):
             raise ValueError("Need immutable source revisions")
     return subprocess.check_output(["git", "diff", "--binary", "--full-index", "--no-renames",
-                                   previous, next_revision, "--", *PATHS])
+                                   previous, next_revision, "--", *PATHS], timeout=timeout)
 
 
 # Keep the previous checkout for comparison and recovery. Never modify the
@@ -41,9 +41,7 @@ if [ "$3" != 0 ]; then git apply --binary --whitespace=nowarn -; fi
 """
 
 
-def deploy(ssh, previous, checkout, source, dest, timeout, allow):
-    patch = delta(previous, source)
-    allow(len(patch))
+def deploy(ssh, checkout, dest, patch, timeout):
     if not patch:
         return checkout, 0
     command = shlex.join(["bash", "-c", APPLY, "--", checkout, dest, str(len(patch))])
@@ -124,6 +122,7 @@ def plan_for(record, history, source_seconds, setup_seconds):
                         cold=dict(setup_seconds=measured.seconds, setup_usd=measured.usd,
                                   build_seconds=build, build_usd=build * rate / 3600)))
     return dict(**scope, attach=dict(seconds=attach.seconds, usd=attach.usd),
+                transfer_seconds=source_seconds, transfer_usd=record["source_transfer_usd"],
                 work_seconds=record["next_work_seconds"], finished=not record["continuation"],
                 stopped_hourly=record.get("stopped_hourly"), restore=record.get("restore"))
 
@@ -242,6 +241,24 @@ def evidence_from_owner(ctrl, record):
     return previous_gaps(rows, record)
 
 
+def _owner_lease(record, exit_seconds):
+    """Keep both the controller's quote contingency and its teardown window."""
+    base = record["noncompute_allowance_usd"]
+    rate = max(record["actual_hourly_usd"], record.get("stopped_hourly") or 0)
+    end = record["session_deadline_unix"]
+    start = record["create_unix"]
+    # The controller's quote binds (term + contingency) at the offer
+    # rate. Preserve that extra time at the live rate without copying
+    # its policy constant. Older clocks may have no separate quote.
+    if record.get("hourly_usd") and "quoted_bound_usd" in record:
+        quoted = (record["quoted_bound_usd"] - base) * 3600 / record["hourly_usd"]
+        contingency = max(0, quoted - record.get("session_seconds", end - start))
+    else:
+        contingency = 0
+    return Lease(start, end - exit_seconds, record["budget_usd"], base, rate,
+                 exit_seconds=exit_seconds + contingency, evidence_usd=record["transfer_up_per_gb"])
+
+
 def run_series(ctrl, record):
     """The original runner remains alive and owns cleanup through all CI jobs."""
     if not record.get("session_ready") or str(record["run_id"]) != ctrl.RUN:
@@ -254,11 +271,10 @@ def run_series(ctrl, record):
     idle = record["idle_since"]
     history = record.pop("prior_exposures", []) + record["exposures"]
     offset = len(history) - len(record["exposures"])
-    lease = Lease(record["create_unix"], record["session_deadline_unix"] - ctrl.EXIT_SECONDS,
-                  record["budget_usd"], record["noncompute_allowance_usd"],
-                  max(record["actual_hourly_usd"], record.get("stopped_hourly") or 0))
+    lease = _owner_lease(record, ctrl.EXIT_SECONDS)
     plan = record["plan"]
     last = 0
+    restarting = False
 
     def current():
         rows = ctrl.owned()
@@ -272,8 +288,10 @@ def run_series(ctrl, record):
         print("OWNER_DISPOSITION", json.dumps(row), flush=True)
 
     def change(state):
+        nonlocal restarting
         row = current()
         state_change(ctrl.api, row["id"], state)
+        restarting = state == "running"
 
     def poll():
         nonlocal last
@@ -297,64 +315,76 @@ def run_series(ctrl, record):
         return packet, None, spacing
 
     def execute(request, seconds):
-        nonlocal revision, working, plan
+        nonlocal revision, working, plan, restarting
         # The linked source must be the current project preview or delivery
         # head. Neither GitHub credentials nor the Git database go to Vast.
         source = request["source_sha"]
         if not re.fullmatch("[a-f0-9]{40}", source):
             raise ValueError("invalid source SHA")
+        work = request["work_seconds"]
+
+        def window(fee=0, transfer=0):
+            left = lease.setup_window(time.time(), work, transfer_usd=fee) - transfer
+            if left <= 0:
+                raise AdmissionClosed("no preparation window before the reserved work and exit")
+            return left
+
+        patch = b""
         if source != revision:
             repo = f"https://github.com/{ctrl.REPOSITORY}.git"
             refs = subprocess.check_output(["git", "ls-remote", repo,
                         "refs/heads/codex/owner-chunk-preview", "refs/heads/codex/stable-owner-bounded-exchange"],
-                        text=True, timeout=ctrl.API_SECONDS).splitlines()
+                        text=True, timeout=min(ctrl.API_SECONDS, window())).splitlines()
             if not any(line.split()[0] == source for line in refs):
                 raise ValueError("unexpected source revision")
             subprocess.run(["git", "fetch", "--no-tags", "--depth=1", repo, source],
-                           timeout=ctrl.API_SECONDS, check=True)
+                           timeout=min(ctrl.API_SECONDS, window()), check=True)
+            patch = delta(revision, source, timeout=window())
         name = f"{ctrl.RUN}-{last}"
-        now = time.time()
-        end = min(lease.end, now + lease.remaining(now))
-        connection_window = end - now - request["work_seconds"]
-        if connection_window <= 0:
-            raise TimeoutError("no queue time left")
-        if record.get("restore"):
-            queue_limits = [entry["seconds"] for readings in record["restore"].values()
-                            for entry in readings]
-            if queue_limits:
-                connection_window = min(connection_window, max(queue_limits))
-        ssh, _ = ctrl.connect(record["instance_id"], time.monotonic() + connection_window,
-                              lease.reserved, attached=True)
-        def allow(n):
-            # The quote covers the first evidence archive. Account for
-            # another complete evidence allowance before each extra call.
-            extra = n * record["transfer_down_per_gb"] / 1e9 + record["transfer_up_per_gb"]
-            if lease.remaining(time.time()) - 3600 * extra / lease.rate < request["work_seconds"]:
-                raise RuntimeError("delta exceeds remaining allocation")
-            lease.reserved += extra
-            record["reserved_with_links_usd"] = lease.reserved
+        # Price actual bytes before connecting. An unchanged checkout
+        # does not require a copy, even after a large previous transfer.
+        fee = len(patch) * record["transfer_down_per_gb"] / 1e9
+        transfer = plan.get("transfer_seconds", plan["attach"]["seconds"]) if patch else 0
+        connection_window = window(fee, transfer)
+        started = time.monotonic()
+        # connect rechecks the *original full term* quote. Additional
+        # charges shorten the live budget clock above, not that quote.
+        ssh, rate = ctrl.connect(record["instance_id"], started + connection_window,
+                                 record["noncompute_allowance_usd"], attached=True)
+        if rate > lease.rate:
+            raise AdmissionClosed("live rate exceeds the original lease")
+        connected = time.monotonic() - started
+        # A restart queue is not a measurement of ordinary attachment.
+        connection = plan.get("connection_seconds", 0) if restarting else connected
+        restarting = False
+        timeout = window(fee) if patch else 0
+        lease.reserved += lease.evidence_usd + fee
+        record["reserved_with_links_usd"] = lease.reserved
         t = time.monotonic()
-        working, n = deploy(ssh, revision, working, source, root + "/checkout-" + name,
-                            lease.remaining(time.time()), allow)
-        elapsed = time.monotonic() - t
+        working, n = deploy(ssh, working, root + "/checkout-" + name, patch, timeout)
+        elapsed = time.monotonic() - t if patch else 0
         revision = source
         now = time.time()
+        remaining = lease.remaining(now)
+        if remaining < work:
+            raise AdmissionClosed("staging exhausted the work window")
         report = observe(ctrl, ssh, root, working, ctrl.OUT / name, name, source, request["args"],
-                         now + lease.remaining(now) + ctrl.EXIT_SECONDS)
+                         now + remaining + ctrl.EXIT_SECONDS)
         key, build = observed_build(ctrl.OUT / name / "report.json")
         if key and build > 0:
             record.update(build_key=key, build_seconds=build)
             sample = dict(build_seconds=build, build_usd=build * record["actual_hourly_usd"] / 3600)
             history.append(dict(environment=record["environment"], regime=record["regime"],
                                 build_key=key, build=sample))
-        report.update(delta_bytes=n, delta_seconds=elapsed)
+        report.update(delta_bytes=n, delta_seconds=elapsed, connection_seconds=connected)
         record.setdefault("linked", []).append(report)
         ctrl.save(record)
         plan = dict(plan, finished=not request.get("continue", False), resident_build=None,
-                    work_seconds=report["wall_seconds"],
+                    work_seconds=report["wall_seconds"], connection_seconds=connection,
+                    transfer_seconds=elapsed, transfer_usd=fee,
                     attach=vars(Cost.activation(queue=0, transfer=elapsed,
-                        setup=0, build=0, warmup=0, hourly=lease.rate,
-                        transfer_usd=n * record["transfer_down_per_gb"] / 1e9)))
+                        setup=connection, build=0, warmup=0, hourly=lease.rate,
+                        transfer_usd=fee)))
         return plan
 
     def release():

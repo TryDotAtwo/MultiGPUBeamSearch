@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import time
 
+from benchmark_owner import native_test_build
+
 
 def compare_process_lifetime(exp, prepared, args, report):
     from multigpubeamsearch.autotune import tune_inference
@@ -14,8 +16,7 @@ def compare_process_lifetime(exp, prepared, args, report):
 
     root = exp.root / "lifetime"
     root.mkdir()
-    build = prepared.options.runner_path.parent
-    meta = json.loads((build / "native-build.json").read_text())
+    meta = json.loads((prepared.options.runner_path.parent / "native-build.json").read_text())
     if meta["calibration_protocol"] != "json-session-v1":
         raise RuntimeError("New build did not expose persistent inference")
     live = []
@@ -78,6 +79,7 @@ def compare_process_lifetime(exp, prepared, args, report):
     # The independent eager implementation shares the session protocol.
     # Reuse the same CMake configuration. Exercise growth then shrinkage
     # to expose stale state and high-water measurements between requests.
+    build = native_test_build(prepared)
     helper = build / "stream1_libtorch_mlp_benchmark"
     t=time.monotonic()
     subprocess.run(["cmake","--build",str(build),"--target",helper.name,

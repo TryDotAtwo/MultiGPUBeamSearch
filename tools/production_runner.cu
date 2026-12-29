@@ -2251,7 +2251,7 @@ struct SolvedSnapshotHeader {
 
 struct SolvedSnapshot {
     bool found = false;
-    std::uint32_t count = 0;
+    std::uint64_t count = 0;
     std::uint32_t overflow = 0;
     std::vector<CandidateMeta> meta;
     std::vector<std::uint32_t> depth;
@@ -2394,37 +2394,24 @@ SolvedSnapshotHeader read_solved_snapshot_header(const StaticDeviceMemory& memor
     return header;
 }
 
-SolvedSnapshot read_solved_snapshot(const StaticDeviceMemory& memory, std::uint32_t capacity) {
-    const SolvedSnapshotHeader header = read_solved_snapshot_header(memory);
-    SolvedSnapshot snapshot;
-    snapshot.found = header.found;
-    snapshot.count = header.count;
-    snapshot.overflow = header.overflow;
-    if (!snapshot.found) {
-        return snapshot;
-    }
-    const std::uint32_t stored = std::min(snapshot.count, capacity);
-    snapshot.meta.resize(stored);
-    snapshot.depth.resize(stored);
-    snapshot.suffix.resize(stored);
-    if (stored != 0U) {
-        BEAM_CUDA_CHECK(cudaMemcpy(
-            snapshot.meta.data(),
-            memory.solved_meta_list,
-            static_cast<std::uint64_t>(stored) * sizeof(CandidateMeta),
-            cudaMemcpyDeviceToHost));
-        BEAM_CUDA_CHECK(cudaMemcpy(
-            snapshot.depth.data(),
-            memory.solved_depth_list,
-            static_cast<std::uint64_t>(stored) * sizeof(std::uint32_t),
-            cudaMemcpyDeviceToHost));
-        BEAM_CUDA_CHECK(cudaMemcpy(
-            snapshot.suffix.data(),
-            memory.solved_suffix_list,
-            static_cast<std::uint64_t>(stored) * sizeof(std::uint32_t),
-            cudaMemcpyDeviceToHost));
-    }
-    return snapshot;
+#include "solution_pages.cuh"
+
+SolvedSnapshot select_from_pages(
+    const SolvedPages& pages,
+    const SolvedNeighborhoodRuntime& neighborhood,
+    const Stream2SuffixRuntime& suffix) {
+    SolvedSnapshot best;
+    const auto count = pages.visit([&](SolvedSnapshot& page) {
+        if (best.found) {
+            page.meta.push_back(best.meta.front());
+            page.depth.push_back(best.depth.front());
+            page.suffix.push_back(best.suffix.front());
+        }
+        best = select_best_solved_snapshot(page, neighborhood, suffix);
+    });
+    best.count = count;
+    best.overflow = pages.header.overflow;
+    return best;
 }
 
 void reset_solved_buffers(const StaticDeviceMemory& memory) {
@@ -2451,7 +2438,7 @@ std::uint64_t solve_bucket_gather_records_per_chunk(
 }
 
 SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
-    const SolvedSnapshotHeader& local_solved_header,
+    const SolvedPages& pages,
     const SolvedNeighborhoodRuntime& solved_neighborhood,
     const Stream2SuffixRuntime& stream2_suffix,
     const StaticMemoryPlan& plan,
@@ -2460,14 +2447,11 @@ SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
     ncclComm_t comm,
     std::uint32_t world_size,
     std::uint32_t rank,
-    std::uint32_t capacity,
     const SolveBucketRecord* cursor,
     std::size_t batch_limit) {
     constexpr std::uint64_t packet_words = SOLVE_GATHER_WORDS_PER_RECORD;
-    constexpr std::size_t max_selection_batch_records = 65'536ULL;
-    constexpr std::uint64_t max_host_records_per_chunk = SOLVE_GATHER_MAX_RECORDS;
-    if (batch_limit == 0ULL || batch_limit > max_selection_batch_records) {
-        throw std::invalid_argument("solve bucket selection batch limit must be in [1,65536]");
+    if (batch_limit == 0ULL || batch_limit > SOLVE_GATHER_MAX_RECORDS) {
+        throw std::invalid_argument("invalid solution selection page size");
     }
     if (memory.final.post_depth_scratch == nullptr) {
         throw std::runtime_error("solve bucket distributed gather scratch buffer is unavailable");
@@ -2476,46 +2460,19 @@ SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
         plan.post_depth_scratch_bytes / sizeof(std::uint64_t);
     const std::uint64_t exchange_records_per_chunk =
         solve_bucket_gather_records_per_chunk(scratch_words, world_size);
-    if (exchange_records_per_chunk == 0ULL) {
+    if (world_size > 1U && exchange_records_per_chunk == 0ULL) {
         throw std::runtime_error("solve bucket distributed gather scratch cannot fit one record chunk");
     }
 
     const SolveBucketRecordLess less;
-    const std::uint32_t stored = std::min(local_solved_header.count, capacity);
     std::set<SolveBucketRecord, SolveBucketRecordLess> local_selected_records;
-    for (std::uint64_t base = 0ULL; base < stored; base += max_host_records_per_chunk) {
-        const std::uint64_t local_chunk_records = std::min<std::uint64_t>(
-            max_host_records_per_chunk,
-            static_cast<std::uint64_t>(stored) - base);
-        std::vector<CandidateMeta> local_meta(static_cast<std::size_t>(local_chunk_records));
-        std::vector<std::uint32_t> local_depth(static_cast<std::size_t>(local_chunk_records));
-        std::vector<std::uint32_t> local_suffix(static_cast<std::size_t>(local_chunk_records));
-        BEAM_CUDA_CHECK(cudaMemcpyAsync(
-            local_meta.data(),
-            memory.solved_meta_list + base,
-            local_chunk_records * sizeof(CandidateMeta),
-            cudaMemcpyDeviceToHost,
-            streams.stream5));
-        BEAM_CUDA_CHECK(cudaMemcpyAsync(
-            local_depth.data(),
-            memory.solved_depth_list + base,
-            local_chunk_records * sizeof(std::uint32_t),
-            cudaMemcpyDeviceToHost,
-            streams.stream5));
-        BEAM_CUDA_CHECK(cudaMemcpyAsync(
-            local_suffix.data(),
-            memory.solved_suffix_list + base,
-            local_chunk_records * sizeof(std::uint32_t),
-            cudaMemcpyDeviceToHost,
-            streams.stream5));
-        BEAM_CUDA_CHECK(cudaStreamSynchronize(streams.stream5));
-
-        for (std::uint64_t offset = 0ULL; offset < local_chunk_records; ++offset) {
+    pages.visit([&](const SolvedSnapshot& page) {
+        for (std::size_t offset = 0; offset < page.meta.size(); ++offset) {
             SolveBucketRecord record;
             record.owner_rank = rank;
-            record.found_depth = local_depth[static_cast<std::size_t>(offset)];
-            record.meta = local_meta[static_cast<std::size_t>(offset)];
-            record.suffix_id = local_suffix[static_cast<std::size_t>(offset)];
+            record.found_depth = page.depth[offset];
+            record.meta = page.meta[offset];
+            record.suffix_id = page.suffix[offset];
             record.total_depth = solved_total_depth(
                 solved_neighborhood,
                 stream2_suffix,
@@ -2530,7 +2487,7 @@ SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
                 local_selected_records.erase(std::prev(local_selected_records.end()));
             }
         }
-    }
+    });
     std::vector<SolveBucketRecord> local_selected_vector(
         local_selected_records.begin(), local_selected_records.end());
 
@@ -2541,10 +2498,20 @@ SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
         selected_records = local_selected_records;
     } else {
         std::uint64_t* scratch = memory.final.post_depth_scratch;
-        for (std::uint64_t base = 0ULL; base < batch_limit; base += exchange_records_per_chunk) {
-            const std::uint64_t chunk_records = std::min<std::uint64_t>(
-                exchange_records_per_chunk,
-                static_cast<std::uint64_t>(batch_limit) - base);
+        // All local records have left the temporary view. The old
+        // overflow collective is no longer needed. Never pad a sparse
+        // result to the requested output limit.
+        std::uint64_t span = local_selected_vector.size();
+        BEAM_CUDA_CHECK(cudaMemcpyAsync(scratch, &span, sizeof(span),
+            cudaMemcpyHostToDevice, streams.stream5));
+        require_nccl(ncclAllReduce(scratch, scratch + 1, 1, ncclUint64, ncclMax, comm,
+            streams.stream5), "ncclAllReduce solutions per rank");
+        BEAM_CUDA_CHECK(cudaMemcpyAsync(&span, scratch + 1, sizeof(span),
+            cudaMemcpyDeviceToHost, streams.stream5));
+        BEAM_CUDA_CHECK(cudaStreamSynchronize(streams.stream5));
+        for (std::uint64_t base = 0; base < span; base += exchange_records_per_chunk) {
+            const std::uint64_t chunk_records =
+                std::min<std::uint64_t>(exchange_records_per_chunk, span - base);
             const std::uint64_t send_words = chunk_records * packet_words;
             const std::uint64_t recv_words = send_words * static_cast<std::uint64_t>(world_size);
             if (send_words + recv_words > scratch_words) {
@@ -5039,30 +5006,14 @@ int run_production_runner(int argc, char** argv) {
         const std::uint32_t global_solved_value = solve_bucket_mode
             ? propagate_solved_flag(memory, streams, nccl_runtime.comm, world_size)
             : global_stop_value;
-        const SolvedSnapshotHeader solved_header =
-            solve_bucket_mode && global_solved_value != 0U
-                ? read_solved_snapshot_header(memory)
-                : SolvedSnapshotHeader{};
-        const SolvedSnapshot solved_snapshot =
-            !solve_bucket_mode && global_solved_value != 0U
-                ? read_solved_snapshot(memory, config.solved_result_capacity)
-                : SolvedSnapshot{};
+        const SolvedPages solved_pages{
+            global_solved_value != 0U ? read_solved_snapshot_header(memory) : SolvedSnapshotHeader{},
+            solved, plan, memory, tables, streams.stream5, state.frontier_cursor, rank, current_solution_depth};
         const SolvedSnapshot selected_solved_snapshot =
-            solve_bucket_mode
-                ? SolvedSnapshot{}
-                : select_best_solved_snapshot(solved_snapshot, solved_neighborhood, stream2_suffix);
+            !solve_bucket_mode && global_solved_value != 0U
+                ? select_from_pages(solved_pages, solved_neighborhood, stream2_suffix)
+                : SolvedSnapshot{};
         if (solve_bucket_mode) {
-            const std::uint32_t global_solved_overflow = propagate_host_stop_value(
-                solved_header.overflow != 0U ? 1U : 0U,
-                memory,
-                streams,
-                nccl_runtime.comm,
-                world_size);
-            if (global_solved_overflow != 0U) {
-                throw std::runtime_error(
-                    "solve bucket overflow: increase BEAM_SOLVED_RESULT_CAPACITY for this run");
-            }
-
             if (global_solved_value != 0U) {
                 history.finish_all();
             }
@@ -5082,7 +5033,7 @@ int run_production_runner(int argc, char** argv) {
                      synchronized_accepted_count >= solve_bucket_max_solutions)) {
                     break;
                 }
-                constexpr std::uint64_t max_selection_batch_records = 65'536ULL;
+                constexpr std::uint64_t max_selection_batch_records = SOLVE_GATHER_MAX_RECORDS;
                 const std::uint64_t remaining = solve_bucket_max_solutions == 0ULL
                     ? max_selection_batch_records
                     : solve_bucket_max_solutions - synchronized_accepted_count;
@@ -5090,7 +5041,7 @@ int run_production_runner(int argc, char** argv) {
                     std::min<std::uint64_t>(remaining, max_selection_batch_records));
                 const SolveBucketRecordBatch batch =
                     gather_solve_bucket_record_batch_distributed(
-                        solved_header,
+                        solved_pages,
                         solved_neighborhood,
                         stream2_suffix,
                         plan,
@@ -5099,7 +5050,6 @@ int run_production_runner(int argc, char** argv) {
                         nccl_runtime.comm,
                         world_size,
                         rank,
-                        config.solved_result_capacity,
                         scan_cursor ? &*scan_cursor : nullptr,
                         batch_limit);
                 if (batch.records.empty()) {
@@ -5313,7 +5263,7 @@ int run_production_runner(int argc, char** argv) {
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 SolvedSnapshot global_solved = selected_solved_snapshot;
                 global_solved.found = true;
-                global_solved.count = std::max<std::uint32_t>(global_solved.count, 1U);
+                global_solved.count = std::max<std::uint64_t>(global_solved.count, 1U);
                 if (global_solved.meta.empty()) {
                     global_solved.meta.push_back(distributed_solution.solved_meta);
                 }

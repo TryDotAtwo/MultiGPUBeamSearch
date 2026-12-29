@@ -1,3 +1,28 @@
+## 2026-12-29 - Recover solutions from the dispatched parent prefix on capture overflow
+
+- Use the existing Stream 2 predicate after drain, with disjoint borrowed Stream 3 arrays, a saturated initial count, a 64-bit recovered total and the original first/collect orders. Bound multi-rank exchange by actual results. Derive the direct default from invertibility and move count.
+- [Hosted CUDA translation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52461667862) compiled the changed runner, configurations, Stream 2 and static arena test. The rotation comparison incorporates d51e5dc4bedab57fa0c68c5e3a4e4fb9ee9555c8 plus single-frontier and multiple-page cases. This compile supplies no physical result.
+
+## 2026-12-29 - Condition the running worker on silence and retain exact comparison counterexamples
+
+- Model the original predictive distribution once and price the actual decision after a missed return. Separate connection and transfer time, work, tariff, exit and price contingency. Keep the original budget and controller lifetime across jobs. Integrates 93293d3ac5021e92d56f3a27d74ce465aa3fae78 with the forecast and import adjustment.
+- Use the complete per-rank differing key witness from c360074933f24300ee159173d2b27632124bd9ed in the ordinary installed path before reclaiming a live planner. [Hosted checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52460564203) passed 12 controller and 14 installed tests. No additional rental.
+- Public anonymous byte comparison for the seven tables and report succeeded in [52459856870](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52459856870) at Hugging Face ca818dcf5119ec89d5195be8e7986ac0c70c68fc.
+
+## 2026-12-29 - Report the dual-GPU storage pair, maximum and narrow replay
+
+- [Five jobs on one host](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453841653) consumed a single dependency transfer. Three jobs used the same binary. At identical geometry, the two storage runs agreed on all 215,000,638 ordered links and reduced sampled device usage by 638 MiB per rank. Include traffic differences, full costs, historical retention forecasts and the auxiliary build failure. No attribution of speedup from one pair.
+- Publish the independent call at K = 90,594,610 and the K = 2 replay, together with the comparison, through the scoped dataset publisher.
+
+## 2026-12-29 - Launch auxiliary targets from the registered CMake project
+
+- [One of five observations](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453841653) finished three replay calls and failed to build independent CUDA tests from an activation copy. Preserve the search outcome before the build. Resolve the build key for the memory, projection, hash, kernel and eager auxiliary targets. Reject a missing key-specific cache even if another one exists.
+- [The hosted consumer test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52459291534) built and ran two small C witnesses in a shared cache with a decoy. It tests activation routing only. The two physical CUDA unit tests remain outstanding.
+
+## 2026-12-29 - Check the narrow layout arithmetic and archive
+
+- [Host contract and source verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52458114585) passed the packet-size checks for one, two and 128 ranks. The public source archive matched both the complete and CMake digests. The additional allocation test for a simulated 128-rank plan is separate from physical cluster validation.
+
 ## 2026-12-29 - Protect distributed reconstruction at narrow local widths
 
 - Size the device workspace by the actual all-gather packet, query and response as well as the local frontier. Reserve packet capacity for tracked solutions independently of the stored link stride. Keep the larger search arena unchanged when the control messages already fit.

@@ -10,6 +10,7 @@ import argparse
 from dataclasses import replace
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import threading
@@ -23,6 +24,20 @@ from owner_evidence import (
 
 def write_json(path, record):
     path.write_text(json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def native_test_build(prepared):
+    """Return the CMake tree for this activation, even on a shared worker."""
+    # Preparation copies the executables and sidecar to prepared/<id>/bin.
+    # This directory has no generator. Multiple builds can coexist on a host.
+    sidecar = prepared.options.runner_path.parent / "native-build.json"
+    key = json.loads(sidecar.read_text(encoding="utf-8"))["build_key"]
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+        raise ValueError("Expected a native build key")
+    directory = prepared.options.cache_dir / "builds" / key
+    if not (directory / "CMakeCache.txt").is_file():
+        raise FileNotFoundError(f"No CMake build tree for prepared runner {key}")
+    return directory
 
 
 class VramSampler:
@@ -360,19 +375,19 @@ def main():
         if args.delta_hash:
             import subprocess
 
-            build, = (trace.options.cache_dir / "builds").glob("*/CMakeCache.txt")
+            build = native_test_build(trace)
             target = "stream2_cuda_tests"
-            subprocess.run(["cmake", "--build", str(build.parent), "--target", target], check=True)
+            subprocess.run(["cmake", "--build", str(build), "--target", target], check=True)
             for flags in ([], ["--changes"]):
-                subprocess.run([str(build.parent / target), *flags], check=True)
+                subprocess.run([str(build / target), *flags], check=True)
             report["hash_checks"] = ["full", "delta"]
         if args.folded_rows:
             import subprocess
 
-            build, = (trace.options.cache_dir / "builds").glob("*/CMakeCache.txt")
+            build = native_test_build(trace)
             target = "stream1_folded_rows_cuda_tests"
-            subprocess.run(["cmake", "--build", str(build.parent), "--target", target], check=True)
-            oracle = subprocess.check_output([str(build.parent / target)], text=True)
+            subprocess.run(["cmake", "--build", str(build), "--target", target], check=True)
+            oracle = subprocess.check_output([str(build / target)], text=True)
             report["projection_cases"] = [list(map(int, line.split()[1:]))
                 for line in oracle.splitlines() if line.startswith("FOLD_CASE ")]
             print(oracle, flush=True)

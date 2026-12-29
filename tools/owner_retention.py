@@ -91,28 +91,39 @@ def _support(history, regime, elapsed, horizon, ready, earliest):
         if gap.regime != regime:
             continue
         if gap.next_seconds is None:
-            censored.append(gap.observed_until - elapsed)
+            censored.append(gap.observed_until)
         else:
-            # A pending dependency delays even a historically early return.
-            # Until it clears, silence has not ruled out those short gaps.
-            delay = max(earliest, gap.next_seconds - elapsed)
-            if delay > 0:
-                arrivals.append(delay)
+            arrivals.append(gap.next_seconds)
     arrivals.sort()
     censored.sort()
-    previous = event = paid = 0.0
-    for deadline in sorted(set(arrivals)):
+
+    # Fit one CDF on the original gap clock. Later known arrivals are
+    # misses. A censored observation is a miss only through its exposure.
+    # The numerator increases and the denominator cannot increase.
+    # If a dependency is pending, max(T, dependency) moves all early
+    # arrivals to its completion. Their absence until then is uninformative.
+    ruled_out = 0.0
+    forecast = {}
+    for when in sorted(set(arrivals)):
+        deadline = max(earliest, when - elapsed)
         if deadline > horizon:
             break
-        # E[min(T, d)] is the integral of survival. The probability at d
-        # only reduces rent AFTER d. A dependency costs the entire wait.
+        yes = bisect_right(arrivals, when)
+        missed = len(arrivals) - yes + len(censored) - bisect_left(censored, when)
+        cdf = _event(yes, missed)
+        if deadline <= 0:
+            ruled_out = cdf
+        else:
+            forecast[deadline] = cdf
+
+    previous = event = paid = 0.0
+    for deadline, cdf in forecast.items():
+        # Condition exactly once on no request by the current review.
+        # Re-fitting a fresh prior on the truncated sample would invent
+        # another chance of a return each time the controller woke up.
         paid += (deadline - previous) * (1 - event)
         previous = deadline
-        # A later return proves absence at this deadline. An incomplete
-        # exposure does so only if observed through this particular d.
-        yes = bisect_right(arrivals, deadline)
-        missed = len(arrivals) - yes + len(censored) - bisect_left(censored, deadline)
-        event = _event(yes, missed)
+        event = (cdf - ruled_out) / (1 - ruled_out)
         yield deadline, event, paid
 
 
@@ -127,6 +138,77 @@ def _row(action, seconds, hourly, event, paid, cold, resume, budget):
                 affordable=seconds * hourly / 3600 <= budget,
                 break_even_if_due_at_deadline=(seconds * hourly / 3600 /
                     (cold.usd - resume.usd) if cold.usd > resume.usd else None))
+
+
+def _review_policy(support, options, cold, budget):
+    """Price what we will actually do when the next predicted return is missed.
+
+    A run can later stop or release. A stopped host can only wait for a
+    request or release. The budget must cover the entire no-return path.
+    Use the same joint improvement criterion at each future review.
+    """
+    def choose(*rows):
+        eligible = (r for r in rows if r and r["affordable"]
+                    and r["expected_saved_usd"] >= 0 and r["expected_saved_seconds"] >= 0
+                    and (r["expected_saved_seconds"] or r["expected_saved_usd"]))
+        return max(eligible, key=lambda r: (r["expected_saved_seconds"],
+                    r["expected_saved_usd"], -r["through_seconds"]), default=None)
+
+    # Values are conditional on reaching the start of this interval.
+    def extend(action, i, future, available):
+        hourly, resume = options[action]
+        end, event, _ = support[i]
+        start, prior = support[i-1][:2] if i else (0.0, 0.0)
+        chance = (event - prior) / (1 - prior)
+        row = _row(action, end - start, hourly, chance, end - start,
+                   cold, resume, available)
+        if future:
+            for key in ("return_probability", "expected_holding_seconds",
+                        "expected_holding_usd", "expected_saved_usd", "expected_saved_seconds"):
+                row[key] += (1 - chance) * future[key]
+            row["no_return_cost_usd"] += future["no_return_cost_usd"]
+            row["through_seconds"] += future["through_seconds"]
+            row["affordable"] = row["no_return_cost_usd"] <= available
+            if action != future["action"]:
+                row["stop_after"] = end - start
+            elif "stop_after" in future:
+                row["stop_after"] = end - start + future["stop_after"]
+            # For a return at the deadline, pay the final mode's activation.
+            delta = cold.usd - options["stop" if "stop_after" in row else action][1].usd
+            row["break_even_if_due_at_deadline"] = (
+                row["no_return_cost_usd"] / delta if delta > 0 else None)
+        return row
+
+    times = [s[0] for s in support]
+    active = options.get("run")
+    # A switch after a longer running prefix may leave room for less disk
+    # time. Group equal last fundable indices. In the live controller the
+    # hard horizon already accounts for the larger tariff, giving one group.
+    stopped = {}
+    best = None
+    for i in reversed(range(len(times))):
+        start = times[i-1] if i else 0.0
+        available = budget - start * active[0] / 3600 if active else budget
+        if available < 0:
+            best = None
+            continue
+        run = extend("run", i, best, available) if active else None
+        hold = None
+        if "stop" in options:
+            rate = options["stop"][0]
+            limit = start + available * 3600 / rate if rate else times[-1]
+            last = bisect_right(times, limit) - 1
+            if last >= i:
+                # Once stopped, choose from the same shorter suffix
+                # regardless of when the transition was originally made.
+                j, hold = stopped.get(last, (last + 1, None))
+                for step in reversed(range(i, j)):
+                    hold = choose(extend("stop", step, hold, math.inf))
+                stopped[last] = i, hold
+                if hold and hold["no_return_cost_usd"] > available:
+                    hold = None
+        best = choose(run, hold)
+    return best
 
 
 def decide(*, regime: str, history: tuple[Gap, ...], cold: Cost, attach: Cost,
@@ -187,18 +269,12 @@ def decide(*, regime: str, history: tuple[Gap, ...], cold: Cost, attach: Cost,
         for deadline, probability, paid in support:
             response["comparisons"].append(_row(
                 action, deadline, hourly, probability, paid, cold, cost, remaining_usd))
-    # Minimize expected latency while covering the hold out of displaced
-    # future spend. No arbitrary exchange rate between money and time.
-    # Absence at the next predicted arrival is new information, even
-    # when the provisional winner initially covered a longer interval.
+    # Comparisons describe fixed deadlines. The actual return may be
+    # preceded by one or more reviews, each able to release the host.
     response["review_after"] = support[0][0]
-    eligible = [r for r in response["comparisons"] if r["affordable"]
-                and r["expected_saved_usd"] >= 0 and r["expected_saved_seconds"] >= 0
-                and (r["expected_saved_seconds"] or r["expected_saved_usd"])]
-    if not eligible:
+    winner = _review_policy(support, options, cold, remaining_usd)
+    if not winner:
         return dict(response, reason="no affordable joint improvement")
-    winner = max(eligible, key=lambda r: (r["expected_saved_seconds"],
-                                         r["expected_saved_usd"], -r["through_seconds"]))
     return dict(response, action=winner["action"], through_seconds=winner["through_seconds"],
                 selected=winner, reason="ready" if ready else "positive forecast")
 
@@ -219,8 +295,14 @@ def transition(evidence, *, now, original_deadline, started, budget, reserved,
     disk = evidence.get("stopped_hourly")
     rate = max(_number(disk), hourly) if disk is not None else hourly
     remaining = budget - reserved - rate * (now - started) / 3600
-    work = _number(evidence["remaining_work_seconds"])
+    connection = _number(evidence.get("connection_seconds", 0.0))
+    work = _number(evidence["remaining_work_seconds"]) + connection
     horizon = min(original_deadline - now, remaining * 3600 / rate) - work
+    # Opening a new control connection requires a strictly positive
+    # window even if we do not yet have a duration sample. Use the last
+    # representable time strictly inside the boundary, not a fixed margin.
+    if not connection and horizon > 0:
+        horizon = math.nextafter(horizon, 0.0)
     if horizon <= 0 or finished:
         return dict(action="release", through_seconds=0, until=now,
                     reason="series finished" if finished else "session bound")
@@ -258,7 +340,7 @@ def forecast(records, *, regime, environment, build=None):
             measured = r.get("build", sample)
             if measured is not None:
                 builds.append(Cost(measured["build_seconds"], measured["build_usd"]))
-        if r.get("observed_until") is not None:
+        if r.get("observed_until") is not None and not r.get("ready_at_first_check"):
             gaps.append(Gap(regime, r.get("next_seconds"), r["observed_until"]))
     if not setups:
         return None, gaps
