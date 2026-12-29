@@ -277,6 +277,11 @@ add_executable(stream1_transformer_cuda_tests tests/stream1_transformer_cuda_tes
 add_executable(device_weight_verification_cuda_tests tests/device_weight_verification_cuda_tests.cu)
 target_include_directories(device_weight_verification_cuda_tests PRIVATE cuda)
 set_target_properties(device_weight_verification_cuda_tests PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${BEAM_CUDA_ARCHITECTURES}")
+add_executable(ordinal_exchange_cuda_test EXCLUDE_FROM_ALL tests/ordinal_exchange_cuda_test.cu)
+target_link_libraries(ordinal_exchange_cuda_test PRIVATE beam_cuda)
+target_compile_options(ordinal_exchange_cuda_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-UNDEBUG>)
+set_target_properties(ordinal_exchange_cuda_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${BEAM_CUDA_ARCHITECTURES}")
+
 add_executable(frontier_native_score_probe EXCLUDE_FROM_ALL tests/frontier_native_score_probe.cu)
 target_link_libraries(frontier_native_score_probe PRIVATE beam_cuda)
 set_target_properties(frontier_native_score_probe PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${BEAM_CUDA_ARCHITECTURES}")
