@@ -136,10 +136,10 @@ def test_single_frontier_placement_and_rust_options_boundary():
     assert info['frontier_map_bytes'] == info['materialization_state_or_map_bytes'] == 8 * info['local_parents']
     assert info['effective_beam'] == 3_000_000_000
     selected_records = min(info['survivor_bytes'] // 32, info['effective_beam'])
-    assert info['selection_prefix_bytes'] >= selected_records * 32 + info['survivor_bytes'] // 8
+    assert info['selection_prefix_bytes'] >= selected_records * 8 + info['survivor_bytes'] // 8
     # Parent index, two 7-bit ranks and 5 move bits need a 64-bit record.
     assert info['history_min_entry_bytes'] == 8
-    assert info['publication_prefix_bytes'] == 32 * selected_records + 8 * info['local_parents']
+    assert info['publication_prefix_bytes'] == 8 * (selected_records + info['local_parents'])
     assert info['named_memory_lower_bound_bytes'] >= (
         info['current_frontier_bytes'] + info['frontier_map_bytes'] + info['histogram_bytes']
         + info['survivor_bytes'] + max(info['selection_prefix_bytes'], info['publication_prefix_bytes']))

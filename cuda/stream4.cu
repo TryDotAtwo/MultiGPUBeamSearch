@@ -485,7 +485,7 @@ void stream4_sort_reduce_indices(
 #if BEAM_EXPERIMENTAL_DIRTY_MERGE
 // Compaction is stable: threshold-filtered clean entries precede every dirty
 // entry. The preceding block scan and compaction have finished on this stream.
-// The output scalars borrow two histogram workspaces until histogram creation.
+// The output scalars live beside the slot's two dirty-merge index ranges.
 __global__ void stream4_count_clean_and_dirty_kernel(
     const std::uint32_t* clean, const std::uint32_t* dirty,
     const std::uint32_t* flags, const std::uint32_t* offsets,
@@ -1001,10 +1001,12 @@ void stream4_shard_job_device_threshold_cuda(
         sort_value,
         capacity);
 #if BEAM_EXPERIMENTAL_DIRTY_MERGE
-    // These scalar borrows end before stream4_write_shard_histogram reuses
-    // either histogram workspace. Each Stream 4 slot has private workspaces.
-    auto* kept_clean = reinterpret_cast<std::uint32_t*>(score_count_a);
-    auto* kept_dirty = score_key_a;
+    // Both counts must survive the hash sort, so they cannot use the score
+    // views of those keys. The dirty path uses value B only as two C-element
+    // uint32 index arrays. Two additional words fit even when C == 1.
+    static_assert(sizeof(CandidateMeta) >= 4 * sizeof(std::uint32_t));
+    auto* kept_clean = reinterpret_cast<std::uint32_t*>(reduce_value) + 2ULL * capacity;
+    auto* kept_dirty = kept_clean + 1;
     stream4_count_clean_and_dirty_kernel<<<1, 1, 0, stream>>>(
         clean_count, dirty_count, keep_flags, block_offsets, scratch_count,
         capacity, kept_clean, kept_dirty);
