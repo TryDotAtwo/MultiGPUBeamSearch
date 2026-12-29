@@ -132,6 +132,13 @@ fn recovery_uses_complete_occupancy_and_skips_rejected_plateaus() -> Result<()> 
     capacity["plans"][1]["cohort_mark_candidates"] = json!(100);
     assert_eq!(resident_parents(&capacity, 2, 2), None);
     let mut data = evidence(32, vec![])?;
+    // The diagnostic challenger was rejected. A fresh third shape keeps
+    // this workload but no longer carries the original pair's key claims.
+    data["probe_pair"] = json!([32, 26]);
+    data["signature"]["paired_batches"] = json!([32, 26]);
+    data["signature"]["paired_counts"] = json!({"32":[1,31,32],"26":[1,5,6,26]});
+    data["comparison_status"] = json!("incomplete");
+    data["comparison_promoted"] = json!(false);
     data["rejected"]["26"] = json!("prior capacity rejection");
     let mut probes = vec![];
     let selected = select(&data, 32, 63, resident, false, |_, c| {
