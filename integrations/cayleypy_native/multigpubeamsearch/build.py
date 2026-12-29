@@ -28,13 +28,21 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def source_digest(source: Path, *, cutlass: bool = False) -> str:
+CMAKE_SCOPE = "cxx-cuda-v1"
+
+
+def source_digest(source: Path, *, cutlass: bool = False, cmake_only: bool = False) -> str:
     """Hash native inputs, including local edits and the bundled headers.
 
     CMake builds the runner, calibration tools and ABI library from native
     sources. Python tools are launchers. Rust sources and Cargo metadata
-    remain part of the shared ABI provenance.
+    remain part of the shared ABI provenance. Only the declared CMake
+    targets can use the narrower key. Keep headers even under rust/.
     """
+    if cmake_only:
+        declaration = f"# BEAM_RUNNER_INPUTS={CMAKE_SCOPE}"
+        if cutlass or declaration not in (source / "CMakeLists.txt").read_text(encoding="utf-8").splitlines():
+            raise NativeBackendError("CMake input scope is not declared")
     roots = [source / "include"] if cutlass else [
         source / p for p in ("src", "cuda", "tools", "cmake", "native", "rust", "third_party")]
     if cutlass:
@@ -45,7 +53,7 @@ def source_digest(source: Path, *, cutlass: bool = False) -> str:
         if (fmha / "kernel_forward.h").is_file():
             roots.append(fmha)
     files = [source / "CMakeLists.txt"] if not cutlass else []
-    if not cutlass:
+    if not cutlass and not cmake_only:
         files.extend(source / name for name in ("Cargo.toml", "Cargo.lock") if (source / name).is_file())
     extensions = {".h", ".hpp", ".cuh", ".inl", ".inc", ".c", ".cpp", ".cu",
                   ".cmake", ".py", ".in", ".rs", ".toml"}
@@ -56,6 +64,9 @@ def source_digest(source: Path, *, cutlass: bool = False) -> str:
                          and not any(part in ("target", "__pycache__", ".pytest_cache") for part in p.relative_to(root).parts))
     digest = hashlib.sha256()
     for path in sorted(set(files)):
+        if (cmake_only and path.is_relative_to(source / "rust")
+                and (path.suffix == ".rs" or path.name == "Cargo.toml")):
+            continue
         if not path.is_file():
             raise NativeUnavailable(f"native source file is missing: {path}")
         digest.update(path.relative_to(source).as_posix().encode())
@@ -285,12 +296,15 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
     if target not in cmake_text or (model.backend == "piece_transformer" and "BEAM_ENABLE_LIBTORCH_STREAM1" not in cmake_text):
         raise NativeUnavailable(f"configured native source does not expose compatible target {target}")
     nccl = discover_nccl() if nccl_digest_cache is None else discover_nccl(digest_cache=nccl_digest_cache)
+    separate = f"# BEAM_RUNNER_INPUTS={CMAKE_SCOPE}" in cmake_text.splitlines()
     specification = {"schema_version": 1, "shape": shape_contract(contract), "backend": model.backend,
-                     "cuda_architectures": list(architectures), "source_digest": source_digest(source),
+                     "cuda_architectures": list(architectures), "source_digest": source_digest(source, cmake_only=separate),
                      "cutlass_digest": source_digest(cutlass, cutlass=True),
                      "toolchain": toolchain_identity(programs), "target": target, "nccl": nccl,
                      "build_mode": "release-debug-logs-v1", "inference_backend": options.inference_backend,
                      'calibration_binary_name': calibration_target}
+    if separate:
+        specification["source_scope"] = CMAKE_SCOPE
     if options.experimental_index_sort:
         # Omission for the default preserves the identity of legacy OFF builds.
         specification['experimental_index_sort'] = True
@@ -343,7 +357,8 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
                                       calibration_target, options.build_jobs)
         run_process(build, cwd=run_dir, env=env,
                     timeout=options.build_timeout_seconds, log_path=run_dir / "cmake-build.log")
-        if specification["source_digest"] != source_digest(source) or specification["cutlass_digest"] != source_digest(cutlass, cutlass=True):
+        if (specification["source_digest"] != source_digest(source, cmake_only=separate)
+                or specification["cutlass_digest"] != source_digest(cutlass, cutlass=True)):
             raise NativeBackendError("source changed during native build; refusing ambiguous binary")
         try:
             current_nccl = _nccl_identity(Path(nccl["include_dir"]), Path(nccl["library"]))
