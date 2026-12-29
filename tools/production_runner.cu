@@ -5,6 +5,7 @@
 #include "../src/startup_footprint.hpp"
 #include "../src/native_layer_domain.hpp"
 #include "../src/native_capacity.hpp"
+#include "../src/cuda_locality.hpp"
 #include "stream1_weight_io.hpp"
 #include "production_score_mode.hpp"
 #include "benchmark_frontier.hpp"
@@ -3381,6 +3382,28 @@ std::uint64_t read_final_node_id() {
     return value;
 }
 
+// Report an empty inventory on an unavailable optional query. Everyone
+// still enters exactly the same agreement before starting the search.
+std::vector<distributed::locality::Device> visible_cuda_devices() {
+    using Device = distributed::locality::Device;
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return {};
+    }
+    std::vector<Device> devices(n);
+    for (int i = 0; i < n; ++i) {
+        cudaDeviceProp properties{};
+        if (cudaGetDeviceProperties(&properties, i) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return {};
+        }
+        static_assert(sizeof(Device) == sizeof(properties.uuid.bytes));
+        std::memcpy(devices[i].data(), properties.uuid.bytes, sizeof(Device));
+    }
+    return devices;
+}
+
 std::uint32_t propagate_stop_flag(
     StaticDeviceMemory& memory,
     DispatcherStreams& streams,
@@ -3750,10 +3773,17 @@ int run_production_runner(int argc, char** argv) {
     if (world_size > 1U) {
         const bool enabled = env_bool("BEAM_FINAL_BIRTH_PLACEMENT", false);
         const bool single_frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U) != 0U;
-        const auto rows = gather_cluster_fields<5>(
+        namespace locality = distributed::locality;
+        const bool discover = enabled && !env_present("BEAM_FINAL_PHYSICAL_NODE_ID");
+        const auto inventory = discover ? visible_cuda_devices() : std::vector<locality::Device>{};
+        const auto device = static_cast<std::size_t>(device_local_rank) < inventory.size()
+                                ? inventory[device_local_rank] : locality::Device{};
+        const auto rows = gather_cluster_fields<10>(
             {static_cast<std::uint64_t>(enabled), enabled ? read_final_node_id() : unknown_final_node,
              static_cast<std::uint64_t>(single_frontier), static_cast<std::uint64_t>(request_compact),
-             static_cast<std::uint64_t>(env_bool("BEAM_DIRECT_HISTORY", true))},
+             static_cast<std::uint64_t>(env_bool("BEAM_DIRECT_HISTORY", true)),
+             static_cast<std::uint64_t>(discover), device[0], device[1],
+             placement.local_world_size, placement.local_rank},
             world_size, nccl_runtime.comm, rank);
         compact_storage = std::all_of(rows.begin(), rows.end(), [](const auto& row){ return row[3] != 0; });
         direct_history = compact_storage &&
@@ -3775,7 +3805,22 @@ int run_production_runner(int argc, char** argv) {
                 for (const auto& row : rows) {
                     collective.final_node_ids.push_back(static_cast<std::uint32_t>(row[1]));
                 }
+            } else if (std::all_of(rows.begin(), rows.end(), [](const auto& row) { return row[5] != 0; })) {
+                // Partial or malformed explicit labels must never be mixed
+                // with guessed labels. All ranks derive the same partition.
+                std::vector<locality::Peer> peers;
+                for (const auto& row : rows)
+                    peers.push_back({{row[6], row[7]}, static_cast<std::uint32_t>(row[8]),
+                                     static_cast<std::uint32_t>(row[9])});
+                const auto masks = gather_cluster_fields(locality::visible_peers(peers, inventory),
+                                                         world_size, nccl_runtime.comm);
+                collective.final_node_ids = locality::groups(peers, masks);
+                collective.final_cuda_groups = !collective.final_node_ids.empty();
             }
+            std::cout << "final_locality=" << (collective.final_cuda_groups ? "cuda_group" :
+                         collective.final_node_ids.empty() ? "unknown" : "explicit_physical");
+            if (collective.final_cuda_groups) std::cout << " group_first_rank=" << collective.final_node_ids[rank];
+            std::cout << '\n';
             std::uint32_t* control = nullptr;
             BEAM_CUDA_CHECK(cudaMalloc(&control, 2ULL * world_size * (world_size + 1ULL)
                                                   * sizeof(std::uint32_t)));

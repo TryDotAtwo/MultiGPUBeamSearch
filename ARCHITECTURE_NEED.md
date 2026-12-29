@@ -3479,11 +3479,18 @@ runs and vary only `single_frontier`. Direct runner flags are
 After selection each rank keeps its existing quota. Allocate winners to
 their parent GPU first, then within the same physical node, then to
 remaining space. With verified node IDs, full states crossing node
-boundaries equal the sum of node surpluses. A direct deployment must
+boundaries equal the sum of node surpluses. To declare physical topology
 supply the same numeric `BEAM_FINAL_PHYSICAL_NODE_ID` to all ranks on a
-physical node and distinct IDs across nodes. Missing topology disables
-node preference. Group and bound metadata, history, and state exchanges
-independently. Birth, selection owner, and publication rank are distinct.
+physical node and distinct IDs across nodes. If all labels are absent,
+match active device UUIDs against the CUDA inventory on each rank. Use
+only mutually identical visibility sets with unique device identities
+and a complete set of local ranks. Minimize moves across those groups
+and report `inter_cuda_group` separately. Masked devices or guests can
+split a physical node into several groups, so `inter_node` stays unknown.
+Partial or malformed labels, asymmetric views and incomplete groups keep
+the GPU-only fallback. Scheduler group numbers alone confer no locality.
+Group and bound metadata, history, and state exchanges independently.
+Birth, selection owner, and publication rank are distinct.
 Changing physical placement changes subsequent rank/slot tie breaks.
 Exact ordered frontier and path comparisons therefore fix the placement
 policy, rank order, score function, batch geometry and logical shard count.

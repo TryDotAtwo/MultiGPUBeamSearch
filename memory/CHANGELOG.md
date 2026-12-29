@@ -1,3 +1,8 @@
+## 2026-12-29 - Discover CUDA groups before placing selected survivors
+
+- Use mutual full UUID visibility and complete rank cohorts when all physical labels are absent. Preserve explicit physical placement, fallback on incomplete evidence and distinguish group crossings from physical movement.
+- Exercise the placement plan with interleaved uneven groups, reversed CUDA ordinals, masked peers, ambiguous identities and the full rank mask. This checks placement logic and does not establish multi-node runtime performance.
+
 ## 2026-12-29 - Distinguish arithmetic re-admission from unexplained allocation failure
 
 - [Earlier startup evidence](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327) contains 18 observations. Re-query the updated byte model after a terminal failure. When the new floor rejects the same width, use arithmetic for the remaining interior. Always confirm the deployed layout. Keep physical recovery for a byte estimate contradicted by the device.
