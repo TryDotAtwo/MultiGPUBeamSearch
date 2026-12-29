@@ -340,7 +340,18 @@ std::uint64_t RingSlotLauncher::observe_forward(
         ctx.count = parents;
         ctx.candidate_offset = static_cast<std::uint64_t>(lane) * cfg.b_micro * MOVE_COUNT;
         ctx.stream1_lane = streams.stream1_lanes[lane];
-        impl_->launch(ctx, true);
+        // TorchScript can wrap a CUDA allocation failure in an ordinary
+        // runtime_error. This rank owns the device allocator throughout
+        // admission. Classify only an OOM observed in this forward. Never
+        // infer capacity from exception text or a previous failed batch.
+        const auto ooms = c10::cuda::CUDACachingAllocator::getDeviceStats(cfg.device_index).num_ooms;
+        try {
+            impl_->launch(ctx, true);
+        } catch (const std::exception& error) {
+            if (c10::cuda::CUDACachingAllocator::getDeviceStats(cfg.device_index).num_ooms > ooms)
+                throw DeviceCapacityError(error.what());
+            throw;
+        }
     }
     BEAM_CUDA_CHECK(cudaDeviceSynchronize());
     const auto pool = c10::cuda::CUDACachingAllocator::getDeviceStats(cfg.device_index).reserved_bytes[0];
