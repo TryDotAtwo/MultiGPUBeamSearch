@@ -1,19 +1,45 @@
-name: Identify existing reverse-ball measurements and consumer contracts
+name: Diagnose scheduler outcome on current remote lease
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
+  actions: read
 jobs:
-  inventory:
+  inspect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Find existing measurements before buying any test
+      - name: Read linked scheduler evidence from Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 52505112946 --repo TryDotAtwo/MultiGPUBeamSearch --name "owner-history-transfer" --dir "$RUNNER_TEMP/c"
+      - name: Print redacted failure and stage
+        working-directory: ${{ runner.temp }}/c
         run: |
-          git ls-files | grep -Ei '(^|[_/.-])(k1|k2|k1k2|neighborhood|suffix|touch.?bfs|reverse.?ball)([_/.-]|$)' || true
-          git grep -nE 'touch_bfs_radius|STREAM2_SUFFIX_RADIUS|native_depth_budget|SOLVED_NEIGHBORHOOD_RADIUS' -- 'integrations/**/*.py' 'rust/**/*.rs' | cut -c1-210 || true
-          git grep -IlE 'K1(=|\+|/|, | and |[ _-]+K2)|K2=|solved_neighborhood|stream2_suffix_radius' -- test_results docs | grep -v -E '(^|/)(Cargo.lock|vendor|third_party)/' || true
+          mark="$(openssl rand -hex 20)"
+          echo "::stop-commands::$mark"
+          python3 - <<'PY'
+          import json, pathlib, re, tarfile
+          def emit(name, data, limit=30):
+              lines = data.decode("utf-8","replace").splitlines()
+              print(name, len(lines))
+              for line in lines[-limit:]:
+                  line = re.sub(r"https?://.*","(url)",line)
+                  if re.search(r"(API_KEY|TOKEN|PASSW|secret|Authorization|private key|identityfile|https?://|^ssh|^scp|gh[pousr]_)", line, re.I): continue
+                  print(re.sub(r"(/root|/home|/tmp|/opt)/[^ :]*", "<work>", line)[:600])
+          p=pathlib.Path('report.json')
+          if p.exists():
+              j=json.loads(p.read_bytes())
+              print('STATUS', j.get('status'),list(j.keys()),list(j.get('completed',{})))
+              emit('reason',str(j.get('error','')).encode())
+          p=pathlib.Path('remote.log')
+          if p.exists():emit('worker',p.read_bytes(),48)
+          for p in sorted(pathlib.Path('.').glob('52505112946-*/remote-evidence.tar.gz')):
+              print('LINKED',p.parent.name)
+              with tarfile.open(p) as f:
+                  for m in f:
+                      if m.isfile() and m.size<8*2**20 and re.search(r'(\.log$|FAILED$|stderr|stdout)',m.name):
+                          emit(pathlib.Path(m.name).name,f.extractfile(m).read(),500)
+          PY
+          echo "::$mark::"
