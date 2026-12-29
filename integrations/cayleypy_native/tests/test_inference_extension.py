@@ -298,7 +298,9 @@ def test_current_exposure_reprices_both_fresh_and_cached_pairs(
     def buy_once(control, width, moves, depth, history, previous, remaining, actions, **kwargs):
         if run.fresh or target not in actions:
             return dict(reason='no_further_trial')
-        return dict(reason='offer', proposal=target, trial_seconds=remaining)
+        return dict(reason='offer', proposal=target, trial_seconds=remaining,
+                    estimated_comparison_seconds=control['calibration_wall_seconds'],
+                    admission_seconds=previous['admission_seconds'])
     monkeypatch.setattr('multigpubeamsearch.inference_extension._best_experiment', buy_once)
     for cached in (False, True):
         winner, trace = run.search(depth=2)
@@ -332,3 +334,24 @@ def test_second_cache_read_and_fresh_reference_change_keep_control(tmp_path, mon
     assert trace[0]['reason'] == 'offer' and trace[0]['result'] == 'reference_projection_changed'
     assert run.fresh[-1]['parent_batch'] == 2 and run.fresh[-1]['comparison_promoted'] is False
     assert before and before == {p: p.read_bytes() for p in tmp_path.glob('cache/profiles/*.json')}
+
+
+def test_ranking_cannot_spend_the_remaining_admission_time(monkeypatch):
+    from multigpubeamsearch import inference_extension as ext
+    from multigpubeamsearch.forward_work import WorkHistory
+    # The quote would fit before ranking. Once ranking is done a fresh
+    # comparison would close the planner and use the readmission window.
+    clock = NS(now=0.)
+    monkeypatch.setattr(ext, 'time', NS(monotonic=lambda: clock.now))
+    def ranked(*args, **kwargs):
+        clock.now += 3.
+        return dict(reason='offer', proposal=1024, trial_seconds=5.,
+                    estimated_comparison_seconds=4., admission_seconds=2.)
+    monkeypatch.setattr(ext, '_best_experiment', ranked)
+    work = NS(read=lambda: WorkHistory(1, 1, 10),
+              observed_cost=lambda **kwargs: dict(admission_seconds=2., full_step_seconds=4.))
+    winner, trace = explore(control(), width=1_000_003, moves=3, depth=80,
+                            work_for=lambda _: work, deadline=8.,
+                            probe=lambda *_: pytest.fail('live admission was evicted'))
+    assert winner is None and trace[0]['selection_seconds'] == 3.
+    assert trace[0]['reason'] == 'insufficient_time_for_trial_and_admission'
