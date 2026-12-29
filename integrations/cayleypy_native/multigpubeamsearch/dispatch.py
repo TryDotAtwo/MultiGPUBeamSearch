@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import threading
+import time
 import uuid
 import warnings
 from dataclasses import replace
@@ -228,13 +229,22 @@ def _search_impl(original, graph, kwargs, options, mode):
     run_dir = None
     model_snapshot_info = None
     try:
+        adapter_started = time.monotonic()
         params = _parameters(kwargs)
         contract = GraphContract.from_graph(graph, params["start_state"])
         trivial = contract.start == contract.center or params["max_steps"] == 0
         devices, model, runtime = (), None, None
+        lengths = None
         if not trivial:
             _, effective_touch_bfs_radius = native_depth_budget(params["max_steps"], options.touch_bfs_radius)
             validate_touch_bfs_contract(contract, effective_touch_bfs_radius, options.touch_bfs_max_entries)
+            from .goal_depths import goal_depths
+            # A returned solution includes any touch-BFS suffix. Excluding
+            # a forward-only horizon could lose a valid complete solution.
+            began = time.monotonic()
+            lengths = goal_depths(contract, params["max_steps"])
+            lengths['analysis_seconds'] = time.monotonic() - began
+        if lengths is not None and not lengths["excluded"]:
             devices = runtime_devices(graph, options)
             from .bootstrap import prepare_sources
             options = prepare_sources(options)
@@ -277,6 +287,9 @@ def _search_impl(original, graph, kwargs, options, mode):
             outcome = NativeOutcome((), 0.0, None, run_dir, {"execution": "already_at_goal"})
         elif params["max_steps"] == 0:
             outcome = NativeOutcome(None, 0.0, None, run_dir, {"execution": "zero_depth_budget"})
+        elif lengths["excluded"]:
+            outcome = NativeOutcome(None, lengths['analysis_seconds'], None, None,
+                                    {"execution": "excluded_by_goal_invariant"})
         else:
             outcome = run_native(contract, model, options, params["beam_width"], params["max_steps"], run_dir, devices,
                                  runtime=runtime)
@@ -299,6 +312,9 @@ def _search_impl(original, graph, kwargs, options, mode):
                          "scoring": "not_evaluated" if model is None else (
                              "scalar_children" if model.manifest["output_dim"] == 1 else "parent_q"),
                          "status": "found" if found else "not_found_within_budget"})
+        if lengths is not None:
+            metadata["goal_depths"] = lengths
+        metadata["adapter_to_result_seconds"] = time.monotonic() - adapter_started
         if run_dir is not None:
             _write_metadata(run_dir / "adapter-result.json", metadata)
         path = list(outcome.path) if found and (params["return_path"] or not outcome.path) else None

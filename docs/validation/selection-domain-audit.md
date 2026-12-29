@@ -1286,3 +1286,43 @@ more full layers through the timing parser. The third reused the recorded
 new one. Both Python and Rust identities took this route. These are
 scripted process receipts and times. They check the decision, its cost
 and cache binding without demonstrating a GPU speedup.
+
+## Necessary solution lengths before device discovery
+
+For each position block B from the relative-action partition every gather
+maps B onto the same successor block σ(B). Thus after d steps the multiset
+at B is exactly the initial multiset at σ^d(B). On each cycle this is a
+rotation of a finite word of multisets. The rotations giving the target
+are empty or one residue class modulo the word's least period. Intersect
+these classes, including shared factors of the periods. A word of length d
+must work on all cycles at once.
+
+The union of blocks on each cycle is invariant under every move. If its
+labels are distinct, the target determines a unique gather on this union
+and hence its sign. Repetition can make either sign possible, so omit
+that component. Write s(g) for the vector of odd-permutation indicators
+over the retained components, and a for any one generator. Composition
+adds signs modulo two. At length d the required sign vector must belong to
+
+    (d mod 2) s(a) + span { s(g) XOR s(a) | g is a move }.
+
+One binary basis handles both parities. Intersect the remaining parity
+condition with the rotation class. Test the positive interval ending at
+the caller's max_steps, including any reverse suffix. The calculation
+depends on positions, generators and label repetitions. It neither
+enumerates states nor loops over the requested horizon.
+
+The [dispatcher](../../integrations/cayleypy_native/multigpubeamsearch/dispatch.py)
+handles zero depth and an already solved root first. An empty intersection
+yields a negative result with the reason in goal_depths and no device
+allocation or predictor call. A nonempty set only passes a necessary test.
+It leaves the search depth, numerical scores, all original move labels,
+the frontier width and replay unchanged. This analysis is for validated
+permutation gathers, independent of the CNOT matrix engine.
+
+The [installed check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52488842245)
+covered a transitive action with incompatible block colors even at the
+uint32 horizon, a two-step solution using a one-step touch suffix at
+fixed K, coupled signs with and without repeated labels, and periods four
+and six. Native launch was scripted. The public dispatcher, constraint
+calculation and original-graph replay came from the installed package.

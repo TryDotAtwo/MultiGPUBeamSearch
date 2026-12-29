@@ -1,3 +1,8 @@
+## 2026-12-29 - Exclude impossible permutation requests before GPU setup
+
+- Intersect required block rotations and joint orbit signs at total solution depth. Every rejection is a necessary-condition proof. A compatible progression never shortens or otherwise changes a search. Include per-request analysis time and wall to the adapter result.
+- [Installed dispatch and replay](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52488842245) passed three checks including noncoprime periods, an ambiguous sign, a huge impossible horizon and a complete path across the touch suffix. [Public owner](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52488842359) passed 97 with four skips. No GPU was required.
+
 ## 2026-12-29 - Distribute the verified resident-owner source
 
 - [Public archive preparation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52488012888) reproduced the complete native and CMake input identities at 878dd44c. The owner's shutdown grace is an installed runtime property. The change does not require recompiling unchanged CUDA inputs.
