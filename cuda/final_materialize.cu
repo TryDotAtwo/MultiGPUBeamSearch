@@ -99,7 +99,7 @@ __device__ std::uint8_t unpack_move_final_device(std::uint32_t route_packed) {
 }
 
 __global__ void final_build_materialize_chunk_kernel(
-    const CandidateMeta* candidates,
+    FinalWinners candidates,
     std::uint32_t chunk_begin,
     std::uint32_t chunk_count,
     std::uint32_t local_less_count,
@@ -116,7 +116,7 @@ __global__ void final_build_materialize_chunk_kernel(
         return;
     }
     const std::uint32_t local_out = chunk_begin + i;
-    const CandidateMeta candidate = candidates[local_out];
+    const auto candidate = candidates.link(local_out);
     const bool less_phase = local_out < local_less_count;
     const std::uint64_t phase_local =
         less_phase ? static_cast<std::uint64_t>(local_out) :
@@ -137,23 +137,19 @@ __global__ void final_build_materialize_chunk_kernel(
     request.return_rank = static_cast<std::uint16_t>(target_rank);
     request.move = unpack_move_final_device(candidate.route_packed);
     requests[i] = request;
-    if (direct_layout.is_compact()) {
-        direct_layout.store(history_records, i, candidate);
-    } else {
-        history_records[i] = FinalHistoryRecord{candidate, target_local_idx, 0U, {0ULL, 0ULL, 0ULL}};
-    }
+    candidates.export_history(local_out, history_records, i, target_local_idx, direct_layout);
 }
 
 // One histogram per CUDA block. A sentinel detects malformed source ranks
 // collectively before any routing kernel reads them.
-__global__ void count_births_kernel(const CandidateMeta* candidates, std::uint32_t count,
+__global__ void count_births_kernel(FinalWinners candidates, std::uint32_t count,
                                     std::uint32_t world, std::uint32_t* counts) {
     __shared__ std::uint32_t histogram[distributed::max_world_size + 1U];
     for (auto source = threadIdx.x; source <= world; source += blockDim.x) histogram[source] = 0U;
     __syncthreads();
     for (std::uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += gridDim.x * blockDim.x) {
-        const std::uint32_t source = unpack_source_rank_final_device(candidates[i].route_packed);
+        const std::uint32_t source = unpack_source_rank_final_device(candidates.link(i).route_packed);
         atomicAdd(histogram + (source < world ? source : world), 1U);
     }
     __syncthreads();
@@ -162,11 +158,11 @@ __global__ void count_births_kernel(const CandidateMeta* candidates, std::uint32
     }
 }
 
-__global__ void index_births_kernel(const CandidateMeta* candidates, std::uint32_t count,
+__global__ void index_births_kernel(FinalWinners candidates, std::uint32_t count,
                                     std::uint32_t* keys, FinalRequest* indices) {
     const auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
-        keys[i] = unpack_source_rank_final_device(candidates[i].route_packed);
+        keys[i] = unpack_source_rank_final_device(candidates.link(i).route_packed);
         // Before materialization these slots carry chunk-local indices.
         indices[i] = FinalRequest{i, 0U, 0U, 0U, 0U};
     }
@@ -190,7 +186,7 @@ __global__ void index_targets_kernel(
 }
 
 __global__ void build_placed_chunk_kernel(
-    const CandidateMeta* candidates, const FinalRequest* birth_order,
+    FinalWinners candidates, const FinalRequest* birth_order,
     const std::uint32_t* sorted_targets, const FinalRequest* target_order,
     const std::uint32_t* target_offsets, const std::uint32_t* target_bases,
     FinalRequest* requests_by_birth, FinalHistoryRecord* history_by_target,
@@ -198,20 +194,19 @@ __global__ void build_placed_chunk_kernel(
     const auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto source_pos = target_order[i].parent_idx;
-    const auto candidate = candidates[birth_order[source_pos].parent_idx];
+    const auto src = birth_order[source_pos].parent_idx;
     if (direct_layout.is_compact()) {
-        // A warp of target-ordered lanes writes one consecutive word each.
-        // Parent reuse later derives all materialization work from these words.
-        direct_layout.store(history_by_target, i, candidate);
+        candidates.export_history(src, history_by_target, i, 0U, direct_layout);
         if (!requests_by_birth) return;
     }
+    const auto candidate = candidates.link(src);
     const auto target = sorted_targets[i];
     const auto target_idx = target_bases[target] + (i - target_offsets[target]);
     requests_by_birth[source_pos] = FinalRequest{
         candidate.parent_idx, target_idx, static_cast<std::uint16_t>(target),
         unpack_move_final_device(candidate.route_packed), 0U};
     if (!direct_layout.is_compact())
-        history_by_target[i] = FinalHistoryRecord{candidate, target_idx, 0U, {0ULL, 0ULL, 0ULL}};
+        candidates.export_history(src, history_by_target, i, target_idx, direct_layout);
 }
 
 __device__ std::uint32_t lower_bound_rank_key_device(
@@ -390,7 +385,7 @@ void final_scatter_responses_cuda(
 }
 
 void final_build_materialize_chunk_cuda(
-    const CandidateMeta* candidates,
+    FinalWinners candidates,
     std::uint32_t chunk_begin,
     std::uint32_t chunk_count,
     std::uint32_t local_less_count,
@@ -405,6 +400,8 @@ void final_build_materialize_chunk_cuda(
     FinalHistoryRecord* history_records,
     cudaStream_t stream, HistoryBackpointerLayout direct_layout) {
     (void)local_rank;
+    if (!candidates.supports_export(direct_layout))
+        throw std::invalid_argument("final donor does not preserve the requested history fields");
     NvtxRange range("Final_build_materialize_chunk_launch");
     const dim3 block(128);
     const dim3 grid((chunk_count + block.x - 1) / block.x);
@@ -426,7 +423,7 @@ void final_build_materialize_chunk_cuda(
 }
 
 void final_count_births_cuda(
-    const CandidateMeta* candidates, std::uint32_t count, std::uint32_t world,
+    FinalWinners candidates, std::uint32_t count, std::uint32_t world,
     std::uint32_t* counts, cudaStream_t stream) {
     const auto status = cudaMemsetAsync(counts, 0, (world + 1U) * sizeof(*counts), stream);
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -439,7 +436,7 @@ void final_count_births_cuda(
 }
 
 void final_index_births_cuda(
-    const CandidateMeta* candidates, std::uint32_t count, std::uint32_t* keys,
+    FinalWinners candidates, std::uint32_t count, std::uint32_t* keys,
     FinalRequest* indices, cudaStream_t stream) {
     if (count != 0U) {
         index_births_kernel<<<1U + (count - 1U) / 128U, 128, 0, stream>>>(
@@ -460,11 +457,13 @@ void final_index_targets_cuda(
 }
 
 void final_build_placed_chunk_cuda(
-    const CandidateMeta* candidates, const FinalRequest* birth_order,
+    FinalWinners candidates, const FinalRequest* birth_order,
     const std::uint32_t* sorted_targets, const FinalRequest* target_order,
     const std::uint32_t* target_offsets, const std::uint32_t* target_bases,
     FinalRequest* requests_by_birth, FinalHistoryRecord* history_by_target,
     std::uint32_t count, cudaStream_t stream, HistoryBackpointerLayout direct_layout) {
+    if (!candidates.supports_export(direct_layout))
+        throw std::invalid_argument("final donor does not preserve the requested history fields");
     if (!requests_by_birth && !direct_layout.is_compact() && count != 0U)
         throw std::invalid_argument("skipping final requests requires a packed history destination");
     if (count != 0U) {

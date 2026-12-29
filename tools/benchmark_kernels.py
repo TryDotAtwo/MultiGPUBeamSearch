@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import median
 
 from benchmark_capacity import configure_graph
-from benchmark_owner import Experiment, write_json
+from benchmark_owner import Experiment, native_test_build, write_json
 from owner_evidence import compare_snapshots, completed_depths, require_matched_pair
 
 
@@ -133,10 +133,10 @@ def main():
     report["order"] = order
     try:
         trace = exp.prepare(True)
-        cache, = (trace.options.cache_dir / "builds").glob("*/CMakeCache.txt")
+        build = native_test_build(trace)
         target = "stream4_logical_union_cuda_tests"
-        subprocess.run(["cmake", "--build", str(cache.parent), "--target", target], check=True)
-        oracle = subprocess.check_output([str(cache.parent / target)], text=True)
+        subprocess.run(["cmake", "--build", str(build), "--target", target], check=True)
+        oracle = subprocess.check_output([str(build / target)], text=True)
         report["device_oracles"] = oracle.count("PRESSURE_ORACLE_PASS")
         print(oracle, flush=True)
         if report["device_oracles"] != 2:

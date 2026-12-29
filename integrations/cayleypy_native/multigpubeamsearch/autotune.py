@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import random
+from collections import deque
 import subprocess
 import time
 
@@ -92,16 +92,47 @@ def refinement_batches(winner,cap,visited):
     native = inference_refinement_batches(winner,cap,visited)
     return _python_refinement_batches(winner,cap,visited) if native is None else native
 
-def graph_samples(contract, count=128):
-    rng=random.Random(20261009)
-    state=contract.start
-    result=[]
-    for _ in range(count):
-        for _ in range(16):
-            move=contract.generators[rng.randrange(contract.move_count)]
-            state=tuple(state[i] for i in move)
-        result.append(list(state))
-    return result
+def graph_samples(contract, count=None):
+    """Cover position/label pairs with reachable rows, starting at the root.
+
+    A gather with g[dst] == src carries the current label at src to dst.
+    Each discovered pair needs only one witness, because carrying that
+    label never depends on the other positions. Every appended row adds
+    a new pair. With a full queue drain this covers all reachable pairs,
+    not all joint inputs to a nonlinear network. With fewer available
+    rows the common dispatch gets a deterministic prefix.
+    """
+    if count is not None and (type(count) is not int or count < 1):
+        raise ValueError("a calibration cohort must contain the root")
+    root = list(map(int, contract.start))
+    rows = [root]
+    if count == 1:
+        return rows
+    outgoing = [[] for _ in root]
+    for gather in contract.generators:
+        move = tuple(map(int, gather))
+        for dst, src in enumerate(move):
+            if src != dst:
+                outgoing[src].append((move, dst))
+    seen = [{label} for label in root]
+    pending = deque((0, pos) for pos in range(len(root)))
+    while pending:
+        row, src = pending.popleft()
+        state = rows[row]
+        label = state[src]
+        for move, dst in outgoing[src]:
+            if label in seen[dst]:
+                continue
+            child = [state[j] for j in move]
+            child_id = len(rows)
+            rows.append(child)
+            if len(rows) == count:
+                return rows
+            for pos, value in enumerate(child):
+                if value not in seen[pos]:
+                    seen[pos].add(value)
+                    pending.append((child_id, pos))
+    return rows
 
 
 def calibration_signature(contract,model,runtime,devices,beam_width):
@@ -220,18 +251,21 @@ def _probe_inputs(base, contract, domain, beam_width, world, capacity_bootstrap,
     signature['capacity_bootstrap_only']=capacity_bootstrap
     workspace_capacity=min(max_batch,max(1,(beam_width+world-1)//world))
     signature['probe_capacity']=workspace_capacity
-    states=graph_samples(contract)
+    sample_capacity = workspace_capacity
     if pair is not None:
         from .inference_extension import comparison_counts
         if not (len(pair) == 2 and min(pair) > 0 and pair[0] != pair[1]
                 and max(pair) == workspace_capacity
                 and not capacity_bootstrap):
             raise ValueError('invalid common inference comparison')
-        # The one-parent replay must score the real root, not a random walk.
-        states = [list(map(int, contract.start)), *states][:min(pair)]
+        # Compare only rows that both batch sizes can represent.
+        sample_capacity = min(pair)
         counts = comparison_counts(beam_width, world, pair)
         signature['paired_batches'] = list(pair)
         signature['paired_counts'] = counts
+    states = graph_samples(contract, sample_capacity)
+    signature['sample_policy'] = 'position-label-witness-v1'
+    signature['sample_rows'] = len(states)
     signature['states_sha256']=hashlib.sha256(json.dumps(states,separators=(',',':')).encode()).hexdigest()
     parents=workspace_capacity
     signature['probe_parents']=parents
@@ -249,7 +283,9 @@ def cached_targets(options, batch):
     """Names are hints only. The actual read must pass the complete signature."""
     try:
         prefix = f'pair-{batch}-'
-        return {int(p.name.split('-')[2]) for p in (options.cache_dir/'profiles').glob(prefix+'*.json')
+        return {int(p.name.split('-')[2])
+                for directory in ('profiles', 'inference-key-mismatches')
+                for p in (options.cache_dir/directory).glob(prefix+'*.json')
                 if p.name.split('-')[2].isdigit()}
     except (ValueError, OSError):
         return set()
@@ -271,11 +307,51 @@ def _cached(cache, signature, pair, *, reference=None):
     return None
 
 
-def cached_comparison(base, contract, options, beam_width, devices, pair, domain):
+def _write_cache(target, payload, *, deadline=None):
+    from uuid import uuid4
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix('.'+uuid4().hex+'.tmp')
+    try:
+        temporary.write_text(payload)
+        if deadline is None or time.monotonic() < deadline:
+            temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _mismatch_file(options, signature, reference):
+    # The timing cache deliberately omits the control projection. A
+    # counterexample is only useful for that exact ordered comparison.
+    path = _profile_file(options, dict(signature, paired_reference=reference))
+    return options.cache_dir/'inference-key-mismatches'/path.name
+
+
+def cached_comparison(base, contract, options, beam_width, devices, pair, domain, *,
+                      include_mismatch=False):
     """Replay exact evidence without GPU setup or a new timing allowance."""
     signature, _ = _probe_inputs(base, contract, domain, beam_width, len(devices), False, pair)
-    return _cached(_profile_file(options, signature), signature, pair,
-                   reference=domain.get('paired_reference'))
+    reference = domain.get('paired_reference')
+    hit = _cached(_profile_file(options, signature), signature, pair, reference=reference)
+    if hit is not None or not include_mismatch or reference is None:
+        return hit
+    from .inference_extension import KeyMismatch
+    try:
+        row = json.loads(_mismatch_file(options, signature, reference).read_text())
+        if (row['signature'] != signature or row['reference'] != reference
+                or row['moves'] != contract.move_count):
+            return None
+        diff = KeyMismatch(**row['witness'])
+        if not diff.valid_for(signature, contract.move_count):
+            return None
+        # The native helper can reselect its folded projection on every
+        # invocation. A different target mask could change the offending
+        # key. Only suppress a fixed target or a conflict in the control.
+        if (row['target']['executors'] == reference['executors']
+                and (diff.batch == pair[0] or row['target']['folded'] is None)):
+            return diff
+    except (KeyError, TypeError, ValueError, OSError):
+        pass
+    return None
 
 
 def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,
@@ -362,21 +438,13 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         # A rebound sweep is also an exact-width result. The original owner
         # paid for it once. Persist the target key with its provenance so a
         # later explicit K does not have to pay again.
-        from uuid import uuid4
         payload=json.dumps(data,indent=2)
         (directory/'inference-selection.json').write_text(payload)
         if recovering:
             # Admission evidence belongs to this run, never the ordinary sweep cache.
             return data
         # Cache measurements. The caller re-prices any remaining alternatives.
-        target = cache
-        target.parent.mkdir(parents=True,exist_ok=True)
-        temporary=target.with_suffix('.'+uuid4().hex+'.tmp')
-        try:
-            temporary.write_text(payload)
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
+        _write_cache(cache, payload)
         return data
 
     if live_probe is not None and shared is None:
@@ -561,6 +629,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                                  'capacity_readiness' if capacity_bootstrap else 'initial_control')
     data['probe_times'] = probe_times
     if pair is not None:
+        witness = {}
         if not matches_reference(data, pair[0], reference):
             # A fresh measurement with a different control has no bearing
             # on this choice. Never publish it over a usable cache entry.
@@ -568,7 +637,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
             selected = pair[0]
         else:
             data['comparison_status'] = ('keys_equal' if keys_agree(
-                probe_dir, devices, pair, contract.move_count, len(states), counts, deadline=deadline)
+                probe_dir, devices, pair, contract.move_count, len(states), counts,
+                deadline=deadline, witness=witness)
                 else 'different_or_missing_keys')
             from .inference_purchase import measured_winner
             selected, forecast = measured_winner(data, pair)
@@ -583,6 +653,16 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         data['calibration_wall_seconds'] = time.monotonic() - started
         if time.monotonic() >= deadline:
             raise TimeoutError('comparison exceeded its allowance')
+        if witness:
+            data['key_mismatch'] = witness
+            if reference is not None and not capacity_limited:
+                from .inference_extension import reference_profile
+                target = reference_profile(data, pair[1])
+                conflict = dict(signature=signature, reference=reference, target=target,
+                                moves=contract.move_count, witness=witness)
+                _write_cache(_mismatch_file(options, signature, reference),
+                             json.dumps(conflict), deadline=deadline)
+            return data
         if not valid_comparison(data, pair):
             return data
     return publish(data)

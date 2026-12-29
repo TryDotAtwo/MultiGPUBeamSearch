@@ -32,8 +32,13 @@ def test_large_frontier_pool_bound_keeps_logical_capacity():
 
 def test_ring_savings_can_be_hidden_by_publication():
     # With two frontiers the publication peak includes the second state slab.
-    # Smaller receive credits let even the unbounded pipeline fit below it.
+    # A state slab large enough to cover the unbounded stream prefix
+    # makes both variants publication-bound, independent of packing.
     shape=Shape(55_050_240,2,64,24,112)
+    probe=geometry(replace(shape,ring_depth_tuning=False),3,2,1,physical_ring_limit=2**32-1)
+    live=probe['named_memory_lower_bound_bytes']-probe['current_frontier_bytes']-probe['histogram_bytes']
+    slab=live-probe['publication_prefix_bytes']
+    shape=replace(shape,state_bytes=16*((slab+16*probe['local_parents']-1)//(16*probe['local_parents'])))
     unbounded=geometry(replace(shape,ring_depth_tuning=False),3,2,1,physical_ring_limit=2**32-1)
     bounded=geometry(shape,3,2,1,physical_ring_limit=16)
     assert unbounded['ring_network_bytes']>bounded['ring_network_bytes']
@@ -131,10 +136,19 @@ def test_single_frontier_placement_and_rust_options_boundary():
     assert info['frontier_map_bytes'] == info['materialization_state_or_map_bytes'] == 8 * info['local_parents']
     assert info['effective_beam'] == 3_000_000_000
     selected_records = min(info['survivor_bytes'] // 32, info['effective_beam'])
-    assert info['selection_prefix_bytes'] >= selected_records * 32 + info['survivor_bytes'] // 8
+    assert info['selection_prefix_bytes'] >= selected_records * 8 + info['survivor_bytes'] // 8
     # Parent index, two 7-bit ranks and 5 move bits need a 64-bit record.
     assert info['history_min_entry_bytes'] == 8
-    assert info['publication_prefix_bytes'] == 32 * selected_records + 8 * info['local_parents']
+    assert info['publication_prefix_bytes'] == 8 * (selected_records + info['local_parents'])
     assert info['named_memory_lower_bound_bytes'] >= (
         info['current_frontier_bytes'] + info['frontier_map_bytes'] + info['histogram_bytes']
         + info['survivor_bytes'] + max(info['selection_prefix_bytes'], info['publication_prefix_bytes']))
+
+
+@pytest.mark.parametrize("world,beam,stride", [(1, 10**6, 4), (2, 10**6, 4), (2, 3*10**9, 8)])
+def test_final_storage_floor_tracks_legal_history_stride(world, beam, stride):
+    row = geometry(Shape(beam, world, 256, 3, 128), 4, 1, 1)
+    local = row["local_parents"]
+    donors = min(beam, row["survivor_bytes"] // 32)
+    selected = (stride + 16) * local if world == 1 else stride * donors
+    assert row["publication_prefix_bytes"] == selected + (stride * local if world > 1 else 0)

@@ -79,6 +79,9 @@ def main():
         required = {"worker_reuse", "direct_projection", "slot_admission",
                     "auto_full_layers", "rotation_replay"}
         tables = {name: name for name in sorted(required)}
+    elif collection == "owner-frontier-20261229":
+        required = {"worker_reuse", "auto_full_layers", "rotation_replay", "frontier_storage", "frontier_ancestry", "frontier_placement", "worker_retention"}
+        tables = {name: name for name in sorted(required)}
     elif collection != FOLDER:
         raise ValueError("unknown public collection")
     for table in tables.values():

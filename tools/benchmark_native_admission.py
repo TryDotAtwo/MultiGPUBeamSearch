@@ -72,7 +72,7 @@ def _check(exp, contract, logs, request, row):
     parents = row["global_parents"] = [sum(layer) for layer in zip(*(r["parents"] for r in ranks))]
     expected = m + 1 if request == "max" else request
     parent_quota = (m + world) // world
-    if (parents != [1, m, m + 1] or any(r["parents"][-1] == 0 for r in ranks)
+    if (parents != [1, min(m, expected), min(m + 1, expected)] or any(r["parents"][-1] == 0 for r in ranks)
             or any(r["width"] != expected or r["width_upper"] != expected for r in ranks)
             or len({r["batch"] for r in ranks}) != 1
             or not 0 < ranks[0]["batch"] <= parent_quota):
@@ -83,7 +83,12 @@ def _check(exp, contract, logs, request, row):
     path, width, meta = exp.backend.parse_terminal(logs[0], contract, max_steps=3)
     solutions = meta["collected_solutions"]
     owners = [s["owner_rank"] for s in solutions]
-    if (width != expected or not path or len(path) != 3 or len(solutions) != m or set(owners) != set(range(world))
+    # All but one penultimate residue have a completing move. With one
+    # parent per rank the retained pair must still contain a solution.
+    narrow = expected == world and expected < m
+    covered = (expected - 1 <= len(solutions) <= expected and set(owners) <= set(range(world))
+               if narrow else len(solutions) == m and set(owners) == set(range(world)))
+    if (width != expected or not path or len(path) != 3 or not covered
             or any(len(s["path"]) != 3 or s["touch_depth"] or
                    not replay(contract.start, list(contract.center), contract.generators, s["path"])
                    for s in solutions)):
@@ -138,7 +143,7 @@ def launch_search(exp, runner, work, env, world, run_id, depth, request):
         return list(pool.map(launch, range(world)))
 
 
-def run_native_admission(exp, prepared, report, path):
+def run_native_admission(exp, prepared, report, path, *, placed=False, narrow=False):
     """Use the already built release runner and fresh inputs at the same ABI."""
     from benchmark_history_transfer import RANKS, replay_contract
 
@@ -149,7 +154,8 @@ def run_native_admission(exp, prepared, report, path):
     # The full rotation period is twice the reachable layer. Numeric K must
     # survive this distinction even though both calls select their own batch.
     period = 2 * (contract.move_count + 1)
-    for devices, request in ((RANKS[:1], "max"), (RANKS, "max"), (RANKS, period)):
+    cases = ((RANKS, len(RANKS)),) if narrow else ((RANKS[:1], "max"), (RANKS, "max"), (RANKS, period))
+    for devices, request in cases:
         world = len(devices)
         row = dict(physical_nodes=1, world_size=world, automatic_width=request == "max", status="launch_failed")
         if request != "max":
@@ -157,6 +163,10 @@ def run_native_admission(exp, prepared, report, path):
         calls.append(row)
         run_id = uuid.uuid4().hex
         env = environment(devices)
+        if placed and world > 1:
+            # Cover both readers of placed donor stripes, including the
+            # history-only route followed by in-place materialization.
+            env.update(BEAM_FINAL_BIRTH_PLACEMENT="1", BEAM_SINGLE_FRONTIER=str(int(request == "max")))
         env.update(BEAM_SOLVE_BUCKET_MODE="1", BEAM_SOLVE_BUCKET_EXTRA_DEPTHS="0",
                    BEAM_SOLVE_BUCKET_MAX_SOLUTIONS="0", BEAM_SOLVE_BUCKET_RESULT_TSV="collected-solutions.tsv")
 
@@ -169,5 +179,16 @@ def run_native_admission(exp, prepared, report, path):
                     row["launch_wall_seconds"] = time.monotonic() - start
             row["status"] = "validation_failed"
             _check(exp, contract, logs, request, row)
+            if placed:
+                for rank, log in enumerate(logs):
+                    fields = dict(re.findall(r"^(\w+)=(\d+)$", log.read_text(errors="replace"), re.M))
+                    layout = {k: int(fields[k]) for k in ("FINAL_DONOR_ENTRY_BYTES",
+                              "FINAL_HISTORY_STORAGE_BYTES", "single_frontier", "final_birth_placement")}
+                    row["ranks"][rank]["storage"] = layout
+                    if (layout["FINAL_DONOR_ENTRY_BYTES"] != (4 if world > 1 else 0)
+                            or layout["FINAL_HISTORY_STORAGE_BYTES"] != 4
+                            or layout["single_frontier"] != int(world > 1 and request == "max")
+                            or layout["final_birth_placement"] != int(world > 1)):
+                        raise ValueError("Placement or packed history did not reach the worker")
         finally:
             write_json(path, report)

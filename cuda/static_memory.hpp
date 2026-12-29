@@ -30,14 +30,21 @@ struct StaticMemoryPlan {
     std::uint64_t final_materialize_chunk_capacity = 0;
     std::uint64_t final_materialize_exchange_capacity = 0;
     std::uint64_t final_selected_candidate_capacity = 0;
-    // Physical receiver stride. The selected donor array stays full width.
+    // The strides can differ when the caller requests a wide donor or legacy wire.
+    std::size_t final_selected_entry_bytes = sizeof(CandidateMeta);
     std::size_t final_history_entry_bytes = sizeof(CandidateMeta);
     std::size_t final_history_buffer_bytes() const {
-        return frontier_states * final_history_entry_bytes;
+        const std::size_t bytes = frontier_states * final_history_entry_bytes;
+        const auto sync = solution_sync_bytes(config.world_size);
+        return bytes < sync ? sync : bytes;
     }
     std::uint32_t frontier_parent_chunk = 0;
     std::uint32_t frontier_group_count = 0;
     std::size_t post_depth_scratch_bytes = 0;
+    std::size_t frontier_workspace_bytes() const {
+        return current_frontier_bytes < post_depth_scratch_bytes
+            ? post_depth_scratch_bytes : current_frontier_bytes;
+    }
     std::uint32_t storage_shard_count = 0;
     std::uint64_t survivor_count = 0;
     std::uint64_t final_state_count = 0;
@@ -59,6 +66,21 @@ struct StaticMemoryPlan {
     std::size_t layout_final_bytes = 0;
     std::size_t scratch_pool_bytes = 0;
     std::size_t total_device_bytes = 0;
+};
+
+// The score sort follows the last hash read on the same stream. Take
+// the hash slice for one slot first, then partition its bytes. This also
+// works for odd capacities and independently scheduled adjacent slots.
+struct HistogramAfterHash {
+    std::uint64_t* counts;
+    std::uint32_t* keys;
+
+    HistogramAfterHash(Hash128* hashes, std::uint64_t items)
+        : counts(reinterpret_cast<std::uint64_t*>(hashes)),
+          keys(reinterpret_cast<std::uint32_t*>(counts + items)) {
+        static_assert(alignof(Hash128) >= alignof(std::uint64_t));
+        static_assert(sizeof(Hash128) >= sizeof(std::uint64_t) + sizeof(std::uint32_t));
+    }
 };
 
 struct LayoutStreamsView {
@@ -119,6 +141,7 @@ struct LayoutStreamsView {
     Hash128* stream4_key_b = nullptr;
     CandidateMeta* stream4_val_a = nullptr;
     CandidateMeta* stream4_val_b = nullptr;
+    // Only the base slot. Slice the hashes before looking up other slots.
     std::uint32_t* stream4_score_key_a = nullptr;
     std::uint32_t* stream4_score_key_b = nullptr;
     std::uint64_t* stream4_score_count_a = nullptr;
@@ -160,7 +183,7 @@ struct LayoutFinalView {
     std::uint32_t* final_keep_flags = nullptr;
     std::uint32_t* final_block_counts = nullptr;
     std::uint32_t* final_block_offsets = nullptr;
-    CandidateMeta* final_selected_buffer = nullptr;
+    void* final_selected_buffer = nullptr;
     // Aligned base only. Packed multi-rank storage has no CandidateMeta stride.
     CandidateMeta* final_candidate_buffer = nullptr;
     std::uint32_t* final_candidate_count = nullptr;

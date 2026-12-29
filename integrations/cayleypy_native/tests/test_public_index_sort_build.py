@@ -37,7 +37,7 @@ def test_cmake_index_sort_is_independent_from_other_experiments(tmp_path):
 def test_managed_builds_separate_index_mode_and_reject_tampered_receipt(tmp_path, monkeypatch):
     source, cutlass = tmp_path / 'source', tmp_path / 'cutlass'
     (source / 'tools').mkdir(parents=True)
-    (source / 'CMakeLists.txt').write_text('production_runner')
+    (source / 'CMakeLists.txt').write_text(f'production_runner\n# BEAM_RUNNER_INPUTS={build.CMAKE_SCOPE}\n')
     (source / 'tools/production_runner.cu').write_text('production runner')
     (cutlass / 'include/cutlass').mkdir(parents=True)
     (cutlass / 'include/cutlass/cutlass.h').write_text('cutlass')
@@ -72,6 +72,19 @@ def test_managed_builds_separate_index_mode_and_reject_tampered_receipt(tmp_path
     assert '-DBEAM_EXPERIMENTAL_INDEX_SORT=OFF' in commands[0]
     assert '-DBEAM_EXPERIMENTAL_INDEX_SORT=ON' in commands[2]
     assert build.ensure_runner(graph, model, on_options, (86,), tmp_path / 'again')[0] == on
+    # Compatible CI revisions can change Cargo inputs without changing any
+    # target in this CMake tree. The separate suite identity still changes.
+    suite = build.source_digest(source)
+    (source / 'rust').mkdir()
+    (source / 'rust/selector.rs').write_text('new controller policy')
+    (source / 'Cargo.lock').write_text('new controller dependencies')
+    assert build.source_digest(source) != suite
+    assert build.ensure_runner(graph, model, on_options, (86,), tmp_path / 'next') == (on, on_meta)
+    assert len(commands) == 4
+    (source / 'tools/production_runner.cu').write_text('different CUDA source')
+    assert build.ensure_runner(graph, model, on_options, (86,), tmp_path / 'kernel')[0] != on
+    assert len(commands) == 6
+    (source / 'tools/production_runner.cu').write_text('production runner')
     sidecar = on.parent / 'native-build.json'
     changed = json.loads(sidecar.read_text())
     changed['experimental_index_sort'] = False

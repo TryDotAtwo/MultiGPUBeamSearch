@@ -8,10 +8,23 @@ import tempfile
 
 from owner_retention import Cost, Gap, Restore, decide, forecast
 from owner_session import Lease, serve, state_change
-from owner_session_transport import APPLY, plan_for, previous_gaps
+from owner_session_transport import APPLY, plan_for, previous_gaps, next_packet
 
 
 class TestSession(unittest.TestCase):
+    def test_ready_revisions_survive_overlapping_submissions(self):
+        first = {"sequence": 3, "continue": True}
+        second = {"sequence": 5, "continue": False}
+        data = {"owner": "a", "requests": [first, second]}
+        self.assertEqual(next_packet(data, 0), first)
+        self.assertEqual(next_packet(data, 3), second)
+        self.assertIsNone(next_packet(data, 5))
+        self.assertIsNone(next_packet(first, 3))
+        self.assertTrue(next_packet({"sequence": 6, "finish": True}, 5)["finish"])
+        for jobs in ([first, first], [second, first], [first, dict(second, owner="b")]):
+            with self.assertRaises(ValueError):
+                next_packet(dict(data, requests=jobs), 0)
+
     def test_return_loss_and_storage_queue(self):
         options = dict(regime="x", history=(Gap("x", 60, 60), Gap("x", 30, 30)),
             cold=Cost(600, 1), attach=Cost(10, 0.01), remaining_usd=1, horizon=600,
@@ -43,7 +56,11 @@ class TestSession(unittest.TestCase):
         base = dict(regime="x", history=history, cold=Cost(140, 140), attach=Cost(0, 0),
                     remaining_usd=1000, horizon=300, running_hourly=3600)
         original = decide(**base)
-        self.assertEqual(original["through_seconds"], 180)
+        # The fixed hold through 180 looks profitable, but on absence
+        # the controller releases at 30. Do not claim the later returns.
+        self.assertGreater(original["comparisons"][-1]["expected_saved_usd"], 0)
+        self.assertEqual(original["through_seconds"], 30)
+        self.assertEqual(original["selected"]["return_probability"], 2.5 / 4)
         self.assertEqual(original["review_after"], 30)
         self.assertEqual(decide(**base, elapsed=30)["action"], "release")
         case = dict(environment="a", regime="b")
@@ -68,6 +85,37 @@ class TestSession(unittest.TestCase):
                                  build=dict(build_seconds=5, build_usd=6)))
         self.assertEqual(forecast(observations, **case, build="key")[0], Cost(55, 8.1))
         self.assertEqual(forecast(observations, **case, build="linked")[0], Cost(40, 14))
+
+    def test_no_new_prior_at_review(self):
+        # F(10)=1/2 and F(80)=5/6. After a miss the conditional mass is
+        # 2/3. A fresh prior would give 3/4 and buy 70 s worth 66 2/3.
+        options = dict(regime="x", history=(Gap("x", 10, 10), Gap("x", 80, 80)),
+                       cold=Cost(100, 100), attach=Cost(0, 0), running_hourly=3600,
+                       remaining_usd=100, horizon=100)
+        choice = decide(**options)
+        self.assertEqual(choice["through_seconds"], 10)
+        self.assertEqual(choice["selected"]["expected_saved_seconds"], 50)
+        after = decide(**options, elapsed=10)
+        self.assertAlmostEqual(after["comparisons"][0]["return_probability"], 2 / 3)
+        self.assertEqual(after["action"], "release")
+        dependent = decide(**options, elapsed=10, earliest=10)
+        self.assertEqual(dependent["comparisons"][0]["return_probability"], 0.5)
+        self.assertEqual(dependent["review_after"], 10)
+        self.assertEqual(dependent["action"], "run")
+
+    def test_cut_over_to_disk_without_charging_both_modes(self):
+        opts = dict(regime="x", history=(Gap("x", 10, 10), Gap("x", 80, 80)),
+                    cold=Cost(100, 100), attach=Cost(0, 0), running_hourly=3600,
+                    remaining_usd=100, horizon=100, stopped_hourly=360,
+                    restore=Restore((Cost(20, 20),), (Cost(10, 10),)))
+        start = decide(**opts)["selected"]
+        self.assertEqual(start["action"], "run")
+        self.assertEqual(start["stop_after"], 10)
+        self.assertEqual(start["through_seconds"], 80)
+        self.assertEqual(start["no_return_cost_usd"], 17)
+        self.assertEqual(start["expected_holding_usd"], 13.5)
+        self.assertAlmostEqual(start["expected_saved_seconds"], 50 + 35 / 3)
+        self.assertEqual(decide(**opts, elapsed=10)["action"], "stop")
 
     def test_price_the_exposure_at_each_possible_deadline(self):
         history = (Gap("x", 10, 10), Gap("x", 30, 30), Gap("x", None, 9))
@@ -146,6 +194,9 @@ class TestSession(unittest.TestCase):
         with self.assertRaises(ZeroDivisionError):
             serve(lease, history, plan, **args)
         self.assertEqual(events, ["closed"])
+        self.assertTrue(history[-1]["ready_at_first_check"])
+        self.assertEqual(forecast(history, regime="beam", environment="cuda"),
+                         forecast(history[:-1], regime="beam", environment="cuda"))
 
     def test_stopped_session_reopens_the_original_contract(self):
         requests = []

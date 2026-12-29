@@ -15,6 +15,20 @@ inline constexpr std::size_t STATE_VALUE_PAD = STATE_LEN > 128 ? 256 : 128;
 inline constexpr std::size_t MOVE_COUNT = BEAM_MOVE_COUNT;
 // Each solved-record gather sends one packet and receives one per rank.
 inline constexpr std::size_t SOLVE_GATHER_WORDS_PER_RECORD = 8;
+// Packets live alongside one query and one response while tracing a path.
+inline constexpr std::uint32_t SOLUTION_PACKET_WORDS = 8;
+inline constexpr std::uint32_t SOLUTION_QUERY_WORDS = 4;
+inline constexpr std::uint32_t SOLUTION_RESPONSE_WORDS = 2;
+constexpr std::size_t solution_sync_bytes(std::uint32_t world) {
+    return world > 1U ? (std::size_t(world) + 1U) * SOLUTION_PACKET_WORDS * sizeof(std::uint64_t) : 0;
+}
+constexpr std::size_t solution_scratch_bytes(std::uint32_t world) {
+    if (world <= 1U) return 0;
+    const auto trace = solution_sync_bytes(world)
+        + (SOLUTION_QUERY_WORDS + SOLUTION_RESPONSE_WORDS) * sizeof(std::uint64_t);
+    const auto gather = (std::size_t(world) + 1U) * SOLVE_GATHER_WORDS_PER_RECORD * sizeof(std::uint64_t);
+    return trace > gather ? trace : gather;
+}
 inline constexpr std::size_t SOLVE_GATHER_MAX_RECORDS = 65'536;
 inline constexpr std::size_t FINAL_RESPONSE_TARGET_LOCAL_IDX_OFFSET = STATE_LEN;
 static_assert(STATE_LEN > 0);
@@ -93,10 +107,14 @@ struct RuntimeConfig {
     bool reuse_retired_survivors = true;
     std::uint64_t user_global_beam_width = 1'000'000;
     std::uint32_t global_threshold_update_period_shards = shard_count * shard_buffer_count;
-    std::uint32_t solved_result_capacity = 1024;
+    // Each invertible move has at most one preimage of the exact goal
+    // in a unique frontier. Larger goal sets use post-drain pages.
+    std::uint32_t solved_result_capacity = static_cast<std::uint32_t>(MOVE_COUNT);
     std::uint64_t solve_bucket_gather_scratch_bytes = 0;
-    // Opt in only when the caller can consume packed multi-rank history.
+    // Opt in only when the final consumer can take compact history.
     bool compact_history_storage = false;
+    // Multi-rank donor packing additionally requires a negotiated direct wire.
+    bool compact_final_selection = false;
 };
 
 // All ranks agree on L in the startup protocol. Every peer sends at

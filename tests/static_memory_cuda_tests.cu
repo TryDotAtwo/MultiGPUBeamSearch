@@ -1,6 +1,7 @@
 #include "cuda_check.hpp"
 #include "../cuda/static_memory.hpp"
 #include "../src/distributed_rank.hpp"
+#include "../src/history_backpointer.hpp"
 
 #include <cuda_runtime.h>
 
@@ -164,12 +165,37 @@ void require_final_layout_preserves_persistent_stream_storage(
 
 void require_packed_receiver(RuntimeConfig config) {
     config.compact_history_storage = true;
-    require(make_static_memory_plan(config).final_history_entry_bytes == sizeof(CandidateMeta),
-            "single rank keeps full history scratch");
+    const auto single = make_static_memory_plan(config);
+    const auto single_stride = HistoryBackpointerLayout::select(single.frontier_states, 1, MOVE_COUNT).entry_bytes();
+    require(single.final_history_entry_bytes == single_stride,
+            "single-rank selection must reserve the negotiated history format");
+    StaticDeviceMemory one;
+    allocate_static_device_memory(single, one);
+    require(addr(one.final.final_request_buffer) - addr(one.final.final_candidate_buffer) ==
+                round_up(single.final_history_buffer_bytes(), alignof(FinalRequest)),
+            "single-rank history prefix disagrees with the request offset");
+    free_static_device_memory(one);
     // Cross the packed parent boundary with one extra logical candidate.
     // The last rank still has the old quota and must use the new common stride.
     config.world_size = distributed::max_world_size;
     config.local_rank = config.world_size - 1;
+    // A single parent per rank can be smaller than an all-gather packet.
+    auto narrow = config;
+    narrow.user_global_beam_width = narrow.world_size;
+    narrow.compact_final_selection = true;
+    narrow.single_frontier = false;
+    for (bool reuse : {false, true}) {
+        narrow.reuse_retired_survivors = reuse;
+        const auto plan = make_static_memory_plan(narrow);
+        require(plan.frontier_states == 1 &&
+                plan.post_depth_scratch_bytes >= solution_scratch_bytes(narrow.world_size) &&
+                plan.final_history_buffer_bytes() >= solution_sync_bytes(narrow.world_size),
+                "one-parent layout lost distributed control space");
+        StaticDeviceMemory memory;
+        allocate_static_device_memory(plan, memory);
+        require_final_layout_preserves_persistent_stream_storage(plan, memory);
+        free_static_device_memory(memory);
+    }
     const auto bits = [](std::uint32_t count) {
         unsigned n = 0;
         for (--count; count; count >>= 1) ++n;
@@ -181,19 +207,29 @@ void require_packed_receiver(RuntimeConfig config) {
         config.single_frontier = extra != 0;
         config.user_global_beam_width = std::uint64_t{capacity} * config.world_size + extra;
         config.compact_history_storage = false;
+        config.compact_final_selection = false;
         const auto wide = make_static_memory_plan(config);
         config.compact_history_storage = true;
+        const auto legacy = make_static_memory_plan(config);
+        config.compact_final_selection = true;
         const auto packed = make_static_memory_plan(config);
         const auto stride = extra ? sizeof(std::uint64_t) : sizeof(std::uint32_t);
         require(wide.final_history_entry_bytes == sizeof(CandidateMeta) &&
                 packed.final_history_entry_bytes == stride && packed.frontier_states == capacity + extra,
                 "incorrect receiver stride for the common rank capacity");
-        require(packed.layout_phase2_select_bytes == wide.layout_phase2_select_bytes &&
-                packed.layout_phase3_materialize_bytes < wide.layout_phase3_materialize_bytes &&
-                packed.total_device_bytes <= wide.total_device_bytes,
-                "packing must preserve exact filtering and only shrink materialization");
+        require(legacy.layout_phase2_select_bytes == wide.layout_phase2_select_bytes &&
+                legacy.layout_phase3_materialize_bytes < wide.layout_phase3_materialize_bytes &&
+                legacy.final_selected_entry_bytes == sizeof(CandidateMeta) &&
+                packed.final_selected_entry_bytes == stride &&
+                packed.layout_phase2_select_bytes < legacy.layout_phase2_select_bytes &&
+                packed.layout_phase3_materialize_bytes < legacy.layout_phase3_materialize_bytes &&
+                packed.total_device_bytes <= legacy.total_device_bytes,
+                "compact donors must shrink both final phases while the old wire retains the full record");
         StaticDeviceMemory memory;
         allocate_static_device_memory(packed, memory);
+        require(addr(memory.final.final_candidate_count) - addr(memory.final.final_selected_buffer) ==
+                    stride * packed.final_selected_candidate_capacity,
+                "donor reservation does not match the selected strides");
         const auto start = addr(memory.final.final_candidate_buffer);
         const auto next = addr(config.single_frontier ? memory.final.frontier_parent_snapshot
                                                       : memory.final.next_frontier_states_tmp);

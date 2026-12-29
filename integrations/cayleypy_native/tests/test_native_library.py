@@ -87,6 +87,45 @@ def test_build_once_reuse_and_detect_library_tampering(tmp_path, monkeypatch):
     assert len(calls) == 2
 
 
+def test_controller_replacement_reuses_library_and_rechecks_abi(tmp_path, monkeypatch):
+    native, graph, model, options, runner, metadata, calls, layout = fixture(tmp_path, monkeypatch)
+    source = options.source_dir
+    (source/'CMakeLists.txt').write_text(f'# BEAM_RUNNER_INPUTS={build.CMAKE_SCOPE}\n')
+    policy = source/'rust/selector.rs'
+    policy.parent.mkdir()
+    policy.write_text('first controller')
+    metadata.update(source_scope=build.CMAKE_SCOPE, source_digest=build.source_digest(source, cmake_only=True))
+    (runner.parent/'native-build.json').write_text(json.dumps(metadata))
+
+    def connect(previous=None):
+        return native.ensure_native_library(graph, model, options, (86,), tmp_path, runner, metadata,
+                                            _previous_inspection=previous)
+    library, first = connect()
+    sidecar = (runner.parent/'native-library-build.json').read_bytes()
+    assert len(calls) == 2
+    policy.write_text('revised controller')
+    # A new suite must trigger inspection even if an old worker is still installed.
+    layout['candidate_alignment'] = 16
+    with pytest.raises(NativeBackendError, match='layout mismatch'):
+        connect(first)
+    layout['candidate_alignment'] = 32
+    _, updated = connect(first)
+    assert updated['specification']['suite_source_digest'] != first['specification']['suite_source_digest']
+    worker = native.worker_executable()
+    worker.write_bytes(b'new worker')
+    layout['candidate_alignment'] = 16
+    with pytest.raises(NativeBackendError, match='layout mismatch'):
+        connect(updated)
+    layout['candidate_alignment'] = 32
+    reused, new = connect(updated)
+    assert reused == library and new['library_sha256'] == first['library_sha256']
+    assert new['specification']['worker_sha256'] == build.file_sha256(worker)
+    assert len(calls) == 2 and (runner.parent/'native-library-build.json').read_bytes() == sidecar
+    (policy.parent/'bridge.h').write_text('changed ABI')
+    with pytest.raises(NativeBackendError, match='source'):
+        connect(new)
+
+
 def test_wrong_abi_layout_or_changed_source_is_rejected(tmp_path, monkeypatch):
     native, graph, model, options, runner, metadata, calls, layout = fixture(tmp_path, monkeypatch)
     layout['candidate_alignment'] = 16

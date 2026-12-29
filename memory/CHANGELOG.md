@@ -1,3 +1,72 @@
+## 2026-12-29 - Recover solutions from the dispatched parent prefix on capture overflow
+
+- Use the existing Stream 2 predicate after drain, with disjoint borrowed Stream 3 arrays, a saturated initial count, a 64-bit recovered total and the original first/collect orders. Bound multi-rank exchange by actual results. Derive the direct default from invertibility and move count.
+- [Hosted CUDA translation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52461667862) compiled the changed runner, configurations, Stream 2 and static arena test. The rotation comparison incorporates d51e5dc4bedab57fa0c68c5e3a4e4fb9ee9555c8 plus single-frontier and multiple-page cases. This compile supplies no physical result.
+
+## 2026-12-29 - Condition the running worker on silence and retain exact comparison counterexamples
+
+- Model the original predictive distribution once and price the actual decision after a missed return. Separate connection and transfer time, work, tariff, exit and price contingency. Keep the original budget and controller lifetime across jobs. Integrates 93293d3ac5021e92d56f3a27d74ce465aa3fae78 with the forecast and import adjustment.
+- Use the complete per-rank differing key witness from c360074933f24300ee159173d2b27632124bd9ed in the ordinary installed path before reclaiming a live planner. [Hosted checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52460564203) passed 12 controller and 14 installed tests. No additional rental.
+- Public anonymous byte comparison for the seven tables and report succeeded in [52459856870](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52459856870) at Hugging Face ca818dcf5119ec89d5195be8e7986ac0c70c68fc.
+
+## 2026-12-29 - Report the dual-GPU storage pair, maximum and narrow replay
+
+- [Five jobs on one host](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453841653) consumed a single dependency transfer. Three jobs used the same binary. At identical geometry, the two storage runs agreed on all 215,000,638 ordered links and reduced sampled device usage by 638 MiB per rank. Include traffic differences, full costs, historical retention forecasts and the auxiliary build failure. No attribution of speedup from one pair.
+- Publish the independent call at K = 90,594,610 and the K = 2 replay, together with the comparison, through the scoped dataset publisher.
+
+## 2026-12-29 - Launch auxiliary targets from the registered CMake project
+
+- [One of five observations](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453841653) finished three replay calls and failed to build independent CUDA tests from an activation copy. Preserve the search outcome before the build. Resolve the build key for the memory, projection, hash, kernel and eager auxiliary targets. Reject a missing key-specific cache even if another one exists.
+- [The hosted consumer test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52459291534) built and ran two small C witnesses in a shared cache with a decoy. It tests activation routing only. The two physical CUDA unit tests remain outstanding.
+
+## 2026-12-29 - Check the narrow layout arithmetic and archive
+
+- [Host contract and source verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52458114585) passed the packet-size checks for one, two and 128 ranks. The public source archive matched both the complete and CMake digests. The additional allocation test for a simulated 128-rank plan is separate from physical cluster validation.
+
+## 2026-12-29 - Protect distributed reconstruction at narrow local widths
+
+- Size the device workspace by the actual all-gather packet, query and response as well as the local frontier. Reserve packet capacity for tracked solutions independently of the stored link stride. Keep the larger search arena unchanged when the control messages already fit.
+- Add a direct two-rank case where each device owns a single state. Both ranks must reach the last layer and all returned paths must replay.
+
+## 2026-12-29 - Check the remaining clock before an optional GPU comparison
+
+- Account for time spent generating, pricing and looking up candidate shapes. Recheck the allowance before closing a live planner and leave the projected re-admission time available. An expired cache scan cannot promote its first result. The reservation covers predicted time, not a worst-case guarantee.
+- [The installed wheel](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52457216485) passed 13 cold, cached, request, shape, comparison and budget checks, including a controlled clock that exhausts the trial window before release of the admitted control.
+
+## 2026-12-29 - Bind the release archive after the native and controller revisions
+
+- [Source setup and managed-build tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52456786946) verified both source digests and ten host-side checks, including actual runner cache lookup with stub builds, changes of Rust controller and ABI layout, CUDA invalidation and NCCL identity.
+
+## 2026-12-29 - Separate CMake compilation inputs from the inspected Rust worker
+
+- The [source and consumer trace](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52456190757) shows the managed runner and shared library build from CMake inputs. Cargo compiles the controller separately. Include C++ ABI headers, CUDA, CMake, toolchain, shape and options in the compiled artifact key. Older trees keep the complete source key. The public source archive still binds the full native suite.
+- Keep the on-disk compiled library record independent of the active controller. Re-inspect the loaded library when the full suite, the worker or the library changes. Keep strict matching for legacy records. Scope remains a compatible worker with the same build locations.
+
+## 2026-12-29 - Use reachable calibration rows and screen eager timing transfers before purchase
+
+- Replace the fixed sample count and walk stride in Python and Rust. Each additional legal row witnesses a new reachable position and label. Bind the cache to the sample policy and actual rows. A paired comparison uses the smaller dispatch as its limit. This is no certificate for unseen joint neural inputs.
+- Enumerate interpretable larger eager groups from actual layer sizes by quotient intervals. Consider compatible cached interior shapes independently of fresh proposals. Continue to charge both process and launch costs, require matched keys and preserve the reference on a failed admission.
+- [Installed Python checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455384923) passed 37 cases. The remaining new test incorrectly excluded an unchanged eight-parent layer. [The corrected test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455774544) compares the dispatch sequences, including that boundary. [Rust inference job](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455446235) passed all three cases.
+
+## 2026-12-29 - Bind the default adapter to the compact selection implementation
+
+- [The uploaded release source](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453691373) round-tripped through setup_sources and matched the build inputs. [Host and CUDA compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52452710344) covered exact winners and charged admission. [The histogram follow-up](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453076729) compiled both sort paths and verified the corrected geometry model.
+
+## 2026-12-29 - Queue matched revisions during setup and compare their ordered links
+
+- Permit several already prepared requests in a single series message. Preserve the owner, original deadline, and per-request price and source checks. Explicit one-off finish commands still end the series.
+- Cover single-rank packed history, both sides of the 128-rank word boundary and real paired sort lanes. Emit decoded rank/depth digests from the two isolated releases and separate cold build, live search and observed memory.
+
+## 2026-12-29 - Share the retired hash sort storage with score histograms
+
+- Address each Stream4 lane independently in the graph and the component launcher. Use the retired hash arrays for score keys and counts, including both publications of the final A/B union. Keep pressure work after the drain. Move the experimental dirty indices’ counters into unused space after both index arrays.
+- Account for 100 simultaneously live named bytes per row before CUB temp and alignment. Keep expansion and final union as alternative peaks. Update the Python lower bound and the 3-billion/128-rank fixture for the compact donor stride.
+
+## 2026-12-29 - Use the negotiated backpointer stride after exact selection
+
+- Write compact donor links only after the global prefix and tie decision. Preserve the rank, owner, move and local parent through both ordinal and locality placements. Wide history exports and diagnostic modes keep the complete record. BEAM_COMPACT_FINAL_SELECTION=0 selects wide donor storage with the same direct wire.
+- Size the single-rank history arena by the same link layout. Accept it in both admission decoders. Use a lower bound that permits compact storage when pruning layouts in Python. The native peak still includes live exchange and sort workspaces.
+
 ## 2026-12-29 - Use history to price changes of batch and machine
 
 - Separate the signed full-K timing comparison from the actual plan. Price fixed-graph replay counts against the observed prefixes, full layers and current plan availability. [Signed pairs and automatic decisions](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450034998). [Reopening the actual planner](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450419084).

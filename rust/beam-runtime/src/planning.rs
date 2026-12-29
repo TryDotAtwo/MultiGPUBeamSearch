@@ -140,11 +140,7 @@ fn decode_admission(
         // physical receiver and the charge actually used for this arithmetic.
         let stride = raw.get("final_history_entry_bytes");
         let headroom = raw.get("gpu_headroom_bytes");
-        let valid_stride = |v: &Value| match v.as_u64() {
-            Some(32) => true, // CandidateMeta storage, including single rank.
-            Some(4 | 8) => rows.len() > 1,
-            _ => false,
-        };
+        let valid_stride = |v: &Value| matches!(v.as_u64(), Some(4 | 8 | 32));
         if stride.is_some_and(|v| !valid_stride(v))
             || headroom.is_some_and(|v| {
                 !v.is_u64() || charged.is_some_and(|n| v.as_u64() != Some(n))
@@ -594,6 +590,14 @@ fn startup_contract_charged_admission_distinguishes_oom_from_broken_replies() {
     }});
     let mut rows = [accepted(0), accepted(1), accepted(2)];
     let read = |rows: &[Value]| decode_admission(rows, 13, false, Some(40));
+    let mut one = accepted(0);
+    one["plan"]["WORLD_SIZE"] = json!(1);
+    for stride in [4, 8, 32] {
+        one["plan"]["final_history_entry_bytes"] = json!(stride);
+        read(std::slice::from_ref(&one)).unwrap();
+    }
+    one["plan"]["final_history_entry_bytes"] = json!(16);
+    assert!(read(&[one]).is_err());
     let (plans, overhead) = read(&rows).unwrap();
     assert_eq!(plans.len(), 3);
     assert!(overhead.is_empty());

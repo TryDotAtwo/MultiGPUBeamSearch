@@ -62,6 +62,38 @@ fn staging_reserves_final_response_before_alignment() {
 }
 
 #[test]
+fn cyclic_witnesses_cover_labels_and_use_the_actual_common_prefix() {
+    let mut job = request();
+    // The old stride of 16 sampled only the root on this 8-cycle.
+    job.graph = PermutationGraph {
+        center: (0..8).collect(),
+        generators: vec![vec![1, 2, 3, 4, 5, 6, 7, 0]],
+    };
+    let full = prepare(&job).unwrap();
+    let mut expected = job.graph.center.clone();
+    assert_eq!(full.samples.len(), expected.len());
+    for row in &full.samples {
+        assert_eq!(row, &expected);
+        expected.rotate_left(1);
+    }
+
+    job.probe_pair = Some([8, 3]);
+    job.probe_start = Some(full.samples[2].clone());
+    let pair = prepare(&job).unwrap();
+    assert_eq!(pair.samples, full.samples[2..5]);
+    assert_ne!(pair.signature["sample_sha256"], full.signature["sample_sha256"]);
+    job.probe_start = None;
+    let diagnostic = prepare(&job).unwrap();
+    job.probe_pair = None;
+    job.beam_width = 6;
+    let small = prepare(&job).unwrap();
+    assert_eq!(small.samples, full.samples[..3]);
+    assert_eq!(diagnostic.samples, small.samples);
+    assert_eq!(diagnostic.signature["sample_sha256"], small.signature["sample_sha256"]);
+    assert_ne!(pair.signature["sample_sha256"], small.signature["sample_sha256"]);
+}
+
+#[test]
 fn request_owns_bounds_cache_identity_and_legal_samples() {
     let request = request();
     let first = prepare(&request).unwrap();
@@ -69,7 +101,13 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
         (first.capacity, first.cap, first.parents, first.world),
         (32, 32, 32, 2)
     );
-    assert_eq!(first.samples.len(), 128);
+    assert_eq!(first.samples[0], request.graph.center);
+    assert_eq!(first.signature["sample_policy"], "position-label-witness-v1");
+    for pos in 0..request.graph.center.len() {
+        for &label in &request.graph.center {
+            assert!(first.samples.iter().any(|row| row[pos] == label));
+        }
+    }
     for state in &first.samples {
         request.graph.validate_start(state).unwrap();
     }
@@ -88,7 +126,7 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
     assert_eq!(pair.shared_batch, None);
     assert_ne!(first.key, pair.key);
     assert_eq!(pair.samples[0], [1, 0, 2]);
-    assert_eq!(pair.samples.len(), 7);
+    assert_eq!(pair.samples.len(), first.samples.len());
     assert_eq!(pair.signature["paired_batches"], json!([7, 13]));
     assert_eq!(pair.signature["paired_counts"]["7"], json!([1, 4, 5, 6, 7]));
     changed.probe_pair = Some([7, 7]);

@@ -1765,6 +1765,8 @@ void instantiate_cuda_graph_job_templates(
             const std::uint64_t graph_idx = static_cast<std::uint64_t>(shard) * stream4_slot_count + slot;
             const std::uint64_t slot_candidate_offset = static_cast<std::uint64_t>(slot) * stream4_capacity;
             const std::uint64_t slot_block_offset = static_cast<std::uint64_t>(slot) * stream4_block_count;
+            const HistogramAfterHash hist_a(memory.streams.stream4_key_a + slot_candidate_offset, stream4_capacity);
+            const HistogramAfterHash hist_b(memory.streams.stream4_key_b + slot_candidate_offset, stream4_capacity);
             auto* slot_cub_temp =
                 static_cast<std::byte*>(memory.streams.stream4_cub_temp) +
                 static_cast<std::uint64_t>(slot) * memory.streams.stream4_cub_temp_bytes;
@@ -1781,10 +1783,7 @@ void instantiate_cuda_graph_job_templates(
                 memory.streams.stream4_key_b + slot_candidate_offset,
                 memory.streams.stream4_val_a + slot_candidate_offset,
                 memory.streams.stream4_val_b + slot_candidate_offset,
-                memory.streams.stream4_score_key_a + slot_candidate_offset,
-                memory.streams.stream4_score_key_b + slot_candidate_offset,
-                memory.streams.stream4_score_count_a + slot_candidate_offset,
-                memory.streams.stream4_score_count_b + slot_candidate_offset,
+                hist_a.keys, hist_b.keys, hist_a.counts, hist_b.counts,
                 memory.streams.stream4_keep_flags + slot_candidate_offset,
                 memory.streams.stream4_block_counts + slot_block_offset,
                 memory.streams.stream4_block_offsets + slot_block_offset,
@@ -4910,8 +4909,11 @@ FinalizeDepthState finalize_depth_single_gpu(
 #endif
         const std::uint32_t candidate_capacity =
             static_cast<std::uint32_t>(plan.final_selected_candidate_capacity);
-        CandidateMeta* selected_device = memory.final.final_selected_buffer;
-        if (selected_device == nullptr) {
+        const auto donor_layout = plan.config.compact_final_selection ? direct_layout : HistoryBackpointerLayout{};
+        if (donor_layout.entry_bytes() != plan.final_selected_entry_bytes)
+            throw std::invalid_argument("incompatible final selection and direct history strides");
+        const FinalWinners selected_device{memory.final.final_selected_buffer, donor_layout};
+        if (selected_device.data == nullptr) {
             throw std::runtime_error("multi rank final selected buffer is missing");
         }
         final_filter_load_balance_exact_cuda(
@@ -4920,7 +4922,7 @@ FinalizeDepthState finalize_depth_single_gpu(
             memory.final.final_keep_flags,
             memory.final.final_block_counts,
             memory.final.final_block_offsets,
-            selected_device,
+            memory.final.final_selected_buffer,
             memory.final.final_candidate_count,
             memory.final.final_request_count,
             final_threshold,
@@ -4931,7 +4933,7 @@ FinalizeDepthState finalize_depth_single_gpu(
             plan.storage_shard_count,
             plan.config.shard_capacity_candidates,
             plan.config.stream4_batch_candidates,
-            streams.stream3);
+            streams.stream3, donor_layout);
         check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final exact filter");
         std::uint32_t selected_count = 0;
         check_cuda(cudaMemcpy(
@@ -5302,7 +5304,7 @@ FinalizeDepthState finalize_depth_single_gpu(
             std::array<std::uint32_t, 2> phase_max{};
             for (std::uint32_t phase = 0U; phase < 2U; ++phase) {
                 const auto& phase_counts = phase == 0U ? less_counts : selected_equal_counts;
-                const auto* phase_input = selected_device + (phase == 0U ? 0U : less_counts[local_rank]);
+                const auto phase_input = selected_device.from(phase == 0U ? 0U : less_counts[local_rank]);
                 final_count_births_cuda(
                     phase_input, phase_counts[local_rank], world_size, control, streams.stream3);
                 check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final births");
@@ -5393,7 +5395,7 @@ FinalizeDepthState finalize_depth_single_gpu(
                 for (std::uint64_t begin = 0; begin < phase_max[phase]; begin += stripe_capacity) {
                     const auto count = begin < local_count
                         ? std::min(stripe_capacity, local_count - static_cast<std::uint32_t>(begin)) : 0U;
-                    const auto* input = selected_device + local_begin + std::min<std::uint64_t>(begin, local_count);
+                    const auto input = selected_device.from(local_begin + std::min<std::uint64_t>(begin, local_count));
                     drain_response_slot(work_slot);
                     if (births.needs_histogram(count)) {
                         // Read the selected records, never the exchange scratch or

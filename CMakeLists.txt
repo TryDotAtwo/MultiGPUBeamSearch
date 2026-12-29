@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
+# BEAM_RUNNER_INPUTS=cxx-cuda-v1
+# The runner, calibration tools and shared C ABI library consume C/C++
+# and CUDA sources, including the ABI headers. Cargo builds the separate
+# controller. Remove this declaration if those CMake targets gain Rust
+# inputs. Older and external source trees keep the full checkout key.
 set(BEAM_CUDA_ARCHITECTURES "75;86" CACHE STRING "CUDA architectures to build, e.g. 75;86 or 120")
 include(cmake/BeamStateSizing.cmake)
 beam_configure_state_sizing()
@@ -145,6 +150,10 @@ add_executable(history_budget_tests tests/history_budget_tests.cpp)
 add_executable(history_prefault_tests tests/history_prefault_tests.cpp)
 target_include_directories(history_prefault_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(history_budget_tests PRIVATE beam_core)
+
+add_executable(final_winners_test tests/final_winners_test.cpp)
+target_link_libraries(final_winners_test PRIVATE beam_core)
+target_compile_options(final_winners_test PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
 
 add_executable(native_capacity_test tests/native_capacity_test.cpp)
 target_compile_options(native_capacity_test PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
@@ -660,6 +669,7 @@ add_test(NAME native_loaded_graph_hash_tests COMMAND native_loaded_graph_hash_te
 add_test(NAME native_manifest_tests COMMAND native_manifest_tests)
 add_test(NAME production_runner_build_info COMMAND production_runner --build-info)
 add_test(NAME tensor_binding_tests COMMAND tensor_binding_tests)
+add_test(NAME final_winners_test COMMAND final_winners_test)
 add_test(NAME native_capacity_test COMMAND native_capacity_test)
 add_test(NAME native_layer_domain_test COMMAND native_layer_domain_test)
 add_test(NAME config_limits_tests COMMAND config_limits_tests)

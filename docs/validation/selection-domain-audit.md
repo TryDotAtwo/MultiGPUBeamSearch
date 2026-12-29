@@ -1,5 +1,11 @@
 # Automatic beam width and the cost of choosing a schedule
 
+[Fixed-width storage and a subsequent public max](../../test_results/owner-frontier-20261229/README.md)
+reported a 638 MiB lower sampled peak per GPU at K = 37,481,794 with
+matching ordered history. A separate public call expanded 90,594,610
+parents. A failed build of two independent CUDA tests is recorded
+separately from those runs and the path checks.
+
 [One physical series across three revisions](../../test_results/owner-reuse-20261229/README.md)
 reports the ordinary maximum, a pressure comparison, direct input
 projection and an independent rotation replay on the same two devices.
@@ -206,9 +212,10 @@ A timed comparison never inherits a position in that sequence. The
 exercise this separation and the ordinary cold, warm and reuse calls.
 
 After K is resolved, [acquisition](../../integrations/cayleypy_native/multigpubeamsearch/inference_purchase.py)
-uses the history of an executed plan, even on control cache hits. The
-one-versus-two dispatch experiment can move to a larger scale. A fixed
-CUDA graph can also shed padded rows at the same number of dispatches.
+uses the history of an executed plan, even on control cache hits. Eager
+comparisons require measured groups and equal residual dispatches on
+the projected layers. A fixed CUDA graph can also shed padded rows at
+the same number of dispatches.
 Price the available experiments before choosing the highest positive
 expected saving after cost. Missing duration or cost does not grant a trial.
 
@@ -780,3 +787,146 @@ These counts describe the captured grid. They cannot predict every cache
 miss, partial layer, or concurrent kernel. Explicit profiles retain their
 own selection. [Host checks and NVCC](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52449863580)
 covered dependence on shape, SM count, residency and occupancy limits.
+
+## Reachable model inputs
+
+The old probe advanced sixteen moves between samples. A single move of
+order eight returned to the same state on every sample. Merely changing
+the stride would leave a new periodicity problem.
+
+[The adapter](../../integrations/cayleypy_native/multigpubeamsearch/autotune.py)
+and [the Rust job](../../rust/beam-runtime/src/inference_job.rs) use a queue
+of witnessed (position, label) pairs. The root witnesses one pair per
+position. A gather g carries a label from g[j] to j independently of the
+rest of a state. On finding an unseen pair, apply the actual move to its
+entire parent, then insert every new pair in that row. Every row is
+reachable. Closure of the queue implies coverage of each reachable pair
+by induction along the moves. For N positions the number of rows cannot
+exceed 1 + N(N−1). Stop earlier at the number of rows that fit the probe
+or the smaller of two dispatches in a comparison. The two shapes score
+the same prefix cyclically, beginning with the actual start on a bound
+comparison. An ordinary Rust request without a pair uses the center.
+A rootless diagnostic pair cannot promote a challenger.
+
+This establishes marginal input coverage after exhaustion. A nonlinear
+model can change a key on an unseen combination. The measured decision
+remains conditional. The sample policy and actual row digest invalidate
+the old cache. [Rust job tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455446235)
+checked a periodic generator, shorter periods and a changed start.
+
+## Which eager observations can change the deployment
+
+Let b be the incumbent batch and t a larger proposal. The comparison
+executes t parents. To reuse its timing on a peak of n local parents,
+the sequence of dispatch sizes must split into whole measured groups
+plus the same residual dispatch for both arms. At n ≤ b there is no
+change. At n = t one measured group suffices. A larger peak requires
+t divisible by b and n mod t ≤ b. A peak strictly between b and t
+would introduce an unmeasured tail. A rejected projection previously
+could still consume a paid trial.
+
+Take the smallest changed peak m. Apart from the whole-layer case,
+write t = kb and q = floor(m/t). Then
+ceil((m−b)/(qb)) ≤ k ≤ floor(m/(qb)). Each interval has at most
+two integers and there are O(√(m/b)) distinct positive quotients.
+Check the other peaks for those candidates. When all earlier searches
+ended below K, apply this constraint only to their observed peaks.
+The largest local workload is an exposure model. Changes in the
+slowest rank, kernel choice or overlap can change real wall time.
+This derivation covers the candidates with fewer launches that are
+usable under this timing model. It makes no optimality claim about
+different unmeasured launch shapes.
+
+A compatible earlier measurement inside a constant dispatch-count
+interval can supply evidence even if a new probe there is not priced.
+Inspect actual cache hints within the legal domain separately. The
+same signature, matched keys, control projection, recorded exposure
+and admission checks still apply.
+
+## Packed winners and workspace lifetimes
+
+Stream 3 retains the original candidate id. Stream 4 sorts full records
+and eliminates duplicates under the existing identity contract. Do not
+compress away the score or tie information until the global threshold,
+equal-score allocation and survivor order have all been resolved.
+
+After that decision, [a donor entry](../../src/final_winners.hpp) can
+contain the local parent, parent rank, selection owner and move alone.
+For a maximum local parent capacity P, W ranks and M legal moves, let
+b(n) be the bit length of n−1. The required width is
+b(P) + 2b(W) + b(M). The compact route uses a 32- or 64-bit word.
+Every rank uses the same upper quota, including at uneven K. At K of
+three billion, W of 128 and M of 30 this needs 25 + 14 + 5 = 44 bits.
+The path retains the full record for wide history consumers and
+diagnostics. A single rank has no distinct donor region.
+
+The score histogram uses the slot's retired hash array. Each slot
+reserves the same stride in the dispatcher and the component probe.
+A count and a key fit in the old 128-bit hash stride. During a dirty
+union the two counters follow the two index arrays in the value buffer.
+Two 4-byte indices per candidate and two counters fit for every positive
+capacity C since 8C + 8 ≤ 32C. The named storage falls from 124C to
+100C before alignment and CUB temporary storage. Neither this difference
+nor donor size alone predicts the realized peak. The deployed plan takes
+the maximum of the simultaneous requirements for the live phases.
+
+### Small frontiers can have larger messages than states
+
+A reconstruction uses one eight-word send, W eight-word receive packets,
+a four-word query and a two-word answer. The collected-solution path
+needs at least one group of W+1 records. On a distributed launch, reserve
+the larger requirement before exposing any suffix of the staging area
+to retired survivor banks. The next-frontier view is still limited to P
+actual states. The tracked-solution packet uses the history buffer at
+a different lifetime and has its own packet floor. Neither floor changes
+the logical history size or the width of a transferred link.
+
+On two ranks with a single local 128-byte state, the next-frontier
+view previously offered 128 bytes. A one-record gather alone needs
+192 bytes, and tracing the path needs 240. At 128 ranks the latter
+needs 8,304 bytes. These are message sizes calculated from the protocol.
+
+## A failed key comparison is evidence only at a specific input
+
+A paid comparison can displace a live planner. [The installed search
+checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52460564203)
+exercise the same ordered control and target on a repeated invocation.
+Only after reading every required rank and tail, retain a counterexample
+with the two different signed 32-bit keys, rank, batch, count, parent row
+and move. Bind this observation to the current executors, reference
+projection, workload and sampled rows. It is stored separately from a
+verified timing. A verified matching profile takes precedence.
+
+Use the counterexample to avoid reissuing that comparison before closing
+the admitted planner. When the target may select a new folded projection
+on its own, a difference in the target is insufficient for suppression.
+A changed input, unreadable or incomplete output, or an expired deadline
+does not create an exclusion. Other candidates and later controls remain
+available.
+
+## Solution capture is a page, not an exclusion
+
+In a unique permutation frontier each invertible move has at most one
+preimage of the target. A list of M slots covers every direct hit of M
+moves. A backwards neighborhood, suffixes or a repeated input can have
+more hits. The earlier default list of 1,024 entries was not a proof of
+a bound. The first-mode host minimum could miss a better row. Collection
+aborted on overflow.
+
+The [page reader](../../tools/solution_pages.cuh) consumes a complete
+list directly. On overflow the issued prefix of parents remains live.
+After drain and before publication, run the same Stream 2 predicate on
+the active logical map. Use the retired Stream 3 partition and hash ring.
+Each invocation covers at most floor(min(partition rows, ring rows) / M)
+parents. One candidate gives at most one hit. Saturate the capture count
+instead of wrapping its index, then count the recovered rows in 64 bits.
+The original stop flag and initial capture remain unchanged. An early
+stop still covers only parents issued up to that point.
+
+First mode takes the same minimum over the pages. Collection keeps the
+next ordered page past its CPU cursor. Any record omitted from a local
+next-K has at least K smaller eligible records ahead of it globally.
+Ranks finish reading scratch before the same bytes carry the maximum
+rank-local result count and the exchange. Only the actual maximum needs
+padding. Multiple passes may be required for a large output or repeated
+paths. The public output limit and replay still apply.
