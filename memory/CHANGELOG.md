@@ -1,3 +1,8 @@
+## 2026-12-29 - Price short cold searches before another inference helper call
+
+- Record comparable host and worker costs. The measured host overhead alone can rule out another cold inference trial when even replacing every remaining inference by zero service would not repay it under the observed model. An upper bound cannot authorize a trial. Limit partial cache reuse to requests covered by the decision.
+- Retain the logical cutoff partition on retries at an automatically resolved width. A diagnostic capacity probe at explicit K cannot pin it. Updated the remote operations rule for CLI, SSH and migration of pre-existing files.
+
 ## 2026-12-29 - Own the NVML observer lifetime and isolate the remaining natural layer
 
 - [History pair](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813) passed the ordered backpointer and replay comparison and measured the selected startup. Its later VRAM sampler requested NVML handles without initialization. No saturated capacity time was recorded there.
