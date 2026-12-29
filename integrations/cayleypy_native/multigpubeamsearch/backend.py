@@ -941,8 +941,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         applied=selected or downstream.get('phase')=='admitted_control'
         if applied:
             env.update(downstream['environment'])
-            if measured and objective!='working':
-                env.update(downstream.get('owner_environment',{}))
+            if objective!='working':
+                if measured:
+                    env.update(downstream.get('owner_environment',{}))
+                elif downstream.get("wire_decision", {}).get("selected") == "compact":
+                    # Only this storage-invariant intervention can transfer
+                    # separately from a measured, complete pipeline profile.
+                    env["BEAM_STREAM5_COMPACT_WIRE"] = "1"
             microbatch_metadata['configured_row_budget']=int(env['BEAM_B_MICRO'])
             microbatch_metadata['derived_parent_batch']=int(env['BEAM_B_MICRO'])//rows_per_parent
             microbatch_metadata['derived_candidates_per_slot']=microbatch_metadata['derived_parent_batch']*contract.move_count

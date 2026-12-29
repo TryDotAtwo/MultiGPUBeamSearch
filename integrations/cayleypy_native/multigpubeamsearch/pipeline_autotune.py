@@ -6,7 +6,8 @@ import time
 
 from .calibration_frontier import write_frontiers
 from .models import verify_prepared_model
-from .pipeline_probe import FULL_STEP_REPEATS, NativePipelineProbe, natural_growth, trial_window
+from .pipeline_probe import (FULL_STEP_REPEATS, NativePipelineProbe, RangeExcluded, measure_challenger,
+                             natural_growth, trial_window)
 from .pipeline_profiles import rank_frontier_counts, single_frontier, supports_ring_depth
 from .full_step_only import tune_pipeline
 from .errors import NativeBackendError
@@ -21,9 +22,18 @@ def tune_downstream(contract, model, runtime, options, devices, beam_width,
         raise NativeBackendError("pipeline calibration budget exhausted before planning")
 
     def tune(session):
-        return _tune_downstream(contract, model, runtime, options, devices, beam_width,
+        data = _tune_downstream(contract, model, runtime, options, devices, beam_width,
             run_dir, environment, runner, inference, session, forward_depth_limit, prior_work,
             deadline=deadline, optional_deadline=deadline-reference_reserve)
+        # A stored decision is not an executable policy.
+        data.pop("wire_decision", None)
+        if (len(devices) > 1 and getattr(options, "stream5_compact_wire", None) is None
+                and "BEAM_STREAM5_COMPACT_WIRE" not in environment
+                and not getattr(options, "calibration_discover_capacity", False)):
+            from .wire_evidence import apply_pair
+            apply_pair(data, contract, model, runtime, options, devices, beam_width,
+                       environment, inference, forward_depth_limit, deadline)
+        return data
 
     if planning_session is not None:
         return tune(planning_session)
@@ -61,14 +71,14 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     # execution retains its original touch-BFS settings and requested beam.
     probe_env=dict(environment,BEAM_SOLVED_NEIGHBORHOOD_RADIUS='0',
                    BEAM_STREAM2_SUFFIX_RADIUS='0',BEAM_SOLVE_BUCKET_MODE='0')
-    def verify(texts,plans):
+    def verify(texts,plans,completed=FULL_STEP_REPEATS):
         verify_prepared_model(model,contract)
         for text,count in zip(texts,rank_frontier_counts(plans)):
             fields={}
             for line in text.splitlines():
                 if '=' in line and ' ' not in line:
                     key,value=line.split('=',1);fields[key]=value
-            if fields.get('calibration_saturated_steps' if grow else 'completed_depths')!=str(FULL_STEP_REPEATS):return False
+            if fields.get('calibration_saturated_steps' if grow else 'completed_depths')!=str(completed):return False
             if int(fields.get('last_final_frontier_size','-1'))!=count:return False
             if 'production_runner_error=' in text:return False
         return inference.get('phase')=='inference_verified'
@@ -97,7 +107,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     selector=None
     if forward_depth_limit is not None:
         selector=FullStepSelector(initial_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
-            contract.move_count,forward_depth_limit,history=prior_work)
+            contract.move_count,forward_depth_limit,history=prior_work,
+            range_trials=getattr(actual, "supports_range_exclusion", False))
     no_work=None
     if selector is None or not selector.expected:
         no_work=('unknown_forward_depth' if selector is None else
@@ -146,7 +157,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         if not options.calibration_full_frontier:
             adaptive_context["component_purchase_policy"]="exposed-work-v1"
         from .owner_calibration import adapt_owner, alternatives
-        routes=alternatives(options,environment) if (selector and options.calibration_full_frontier and world>1 and
+        routes=alternatives(options,environment,initial_plans) if (selector and options.calibration_full_frontier and world>1 and
             not getattr(options,'calibration_discover_capacity',False)) else {}
         if routes:
             adaptive_context['owner_modes']=routes
@@ -391,8 +402,13 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             def live_measure(row, seconds):
                 started=time.monotonic()
                 with trial_window(actual, seconds):
-                    cohort=[replace(r,profile=row['name'])
-                        for r in actual.measure(row['environment'],row['plans'])]
+                    # Ring-only observations update a different posterior
+                    # that needs a complete direction, even on a loss.
+                    if selector and row is not base and 'ring_source' not in row:
+                        rows=measure_challenger(actual,row['environment'],row['plans'],samples,'baseline')
+                    else:
+                        rows=actual.measure(row['environment'],row['plans'])
+                    cohort=[replace(r,profile=row['name']) for r in rows]
                 return row, cohort, time.monotonic()-started
 
             def refresh_control(seconds):
@@ -408,7 +424,12 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     selector.observe(base, cohort, wall)
                     selector.defer_reference(wall, refresh_control)
                     return cohort
-                _, cohort, wall = live_measure(row, row.get("trial_seconds"))
+                started=time.monotonic()
+                try:
+                    _, cohort, wall = live_measure(row, row.get("trial_seconds"))
+                except RangeExcluded as error:
+                    selector.exclude(row, error.evidence, time.monotonic()-started)
+                    return None
                 if selector:
                     selector.observe(row, cohort, wall, service_known='ring_source' not in row)
                 if row is base and control_cache:
@@ -432,6 +453,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     search_trace['stop_reason']=('time_budget' if time.monotonic()>=deadline
                         else 'coarse_measurement_failed')
                     break
+                if measured is None:
+                    continue
                 samples.extend(measured);completed.append(row)
                 search_trace['coarse_full_tested'].append(row['name'])
             eligible=completed
@@ -486,6 +509,9 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     except ValueError as error:
                         trace.setdefault('full_rejected',[]).append(dict(name=row['name'],reason=str(error)))
                         continue
+                    if measured is None:
+                        trace.setdefault('range_excluded',[]).append(row['name'])
+                        continue
                     samples.extend(measured);eligible.append(row);trace['full_tested'].append(row['name'])
                 winner,rejections=select(samples,baseline='baseline')
                 trace['winner']=winner.profile
@@ -493,7 +519,10 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     search_trace['stop_reason']=selector.trace['stop_reason'];break
                 if search_trace['stop_reason']=='time_budget':break
                 if fine_rows and not trace['full_tested']:
-                    search_trace['stop_reason']='no_valid_neighbor_measurements';break
+                    search_trace['stop_reason']=('no_statistically_separated_gain'
+                        if len(trace.get('range_excluded',[]))==len(fine_rows)
+                        else 'no_valid_neighbor_measurements')
+                    break
                 if not proposed or not fine_rows:
                     search_trace['stop_reason']='no_new_admissible_neighbors';break
                 local_winner,_=select(samples,baseline=previous)

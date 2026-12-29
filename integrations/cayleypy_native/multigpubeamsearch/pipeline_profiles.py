@@ -237,6 +237,15 @@ def shared_slot(plans, requested=None):
     return value
 
 
+def compact_wire(plans, requested=None):
+    value = _binary_layout(plans, "STREAM5_COMPACT_WIRE", requested)
+    if value == "1" and len(plans) == 1:
+        raise ValueError("single-rank compact transport is unavailable")
+    if value is None and requested == "1":
+        raise ValueError("native admission did not acknowledge compact transport")
+    return value
+
+
 def single_frontier(plans, requested=None):
     """Single GPU and multi-rank runs can both reuse an arena."""
     value = _binary_layout(plans, "single_frontier", requested)
@@ -252,6 +261,7 @@ def validate_rank_plans(plans):
     # Rust wheels predating negotiation validate only the original fields.
     if plans and all(isinstance(p, dict) for p in plans):
         shared_slot(plans)
+        compact_wire(plans)
         single_frontier(plans)
     if _native_validate_rank_plans(plans) is True:
         return True

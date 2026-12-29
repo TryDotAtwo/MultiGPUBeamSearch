@@ -66,7 +66,30 @@ def parse_plan(text):
     return result
 
 
-def parse_depths(text, expected_parents, repeats):
+class RangeExcluded(ValueError):
+    """A valid prefix rules out promotion. It cannot supply a full timing."""
+
+    def __init__(self, control, seconds):
+        super().__init__('timed rank already reached the control lower endpoint')
+        self.evidence = dict(control_seconds=control, measured_by_rank=[t[1:] for t in seconds])
+
+
+def measure_challenger(probe, environment, plans, control, baseline):
+    # A known complete baseline with the same K and rank set is mandatory.
+    # Compare seconds before division by K. Rounding can miss an exclusion
+    # but monotone division cannot make an excluded sample strictly faster.
+    if not getattr(probe, 'supports_range_exclusion', False):
+        return probe.measure(environment, plans)
+    reference = [r for r in control if r.profile == baseline]
+    parents = sum(rank_frontier_counts(plans))
+    if not reference or any(r.parents != parents or len(r.seconds_by_rank) != len(plans)
+                            for r in reference):
+        raise ValueError("incompatible full-step control")
+    bound = min(max(r.seconds_by_rank) for r in reference)
+    return probe.measure(environment, plans, beat_seconds=bound)
+
+
+def parse_depths(text, expected_parents, repeats, *, rank=None):
     rows = []
     for line in text.splitlines():
         if not line.startswith('calibration_depth='):
@@ -74,6 +97,8 @@ def parse_depths(text, expected_parents, repeats):
         fields = dict(part.split('=', 1) for part in line.split())
         if int(fields['calibration_depth']) != len(rows):
             raise ValueError('missing, duplicate or reordered calibration depth')
+        if rank is not None and int(fields.get('rank', -1)) != rank:
+            raise ValueError('wrong calibration rank')
         if int(fields['parents']) != expected_parents:
             raise ValueError('frontier workload changed during calibration')
         seconds = float(fields['depth_sec'])
@@ -137,7 +162,11 @@ class NativePipelineProbe:
         self.puzzle_id = puzzle_id
         self.planning_session = planning_session
 
-    def _run(self, environment, *, planning, components=False):
+    @property
+    def supports_range_exclusion(self):
+        return self.grow and self.growth.supports_depth
+
+    def _run(self, environment, *, planning, components=False, beat_seconds=None):
         from .backend import _stop_process_tree
         if time.monotonic() >= self.deadline:
             raise ValueError('pipeline calibration budget expired')
@@ -155,6 +184,7 @@ class NativePipelineProbe:
         env.pop('BEAM_BENCHMARK_FRONTIER_FILE', None)
         env.pop('BEAM_BENCHMARK_GROW_STEPS', None)
         env.pop('BEAM_BENCHMARK_GROW_DEPTH_V2', None)
+        env.pop('BEAM_BENCHMARK_BEAT_SECONDS', None)
         env.pop('BEAM_CALIBRATION_COMPONENT_ONLY', None)
         for key in ('BEAM_SESSION_DIR', 'BEAM_RANK_STATUS_DIR', 'BEAM_CALIBRATION_PLAN_SESSION'):
             env.pop(key, None)
@@ -166,6 +196,8 @@ class NativePipelineProbe:
             env['BEAM_BENCHMARK_FRONTIER_REPEATS'] = str(self.repeats)
             if self.grow:
                 env['BEAM_BENCHMARK_GROW_STEPS'] = str(self.repeats)
+                if beat_seconds is not None:
+                    env['BEAM_BENCHMARK_BEAT_SECONDS'] = repr(float(beat_seconds))
                 if self.growth.copy_slots:
                     env['BEAM_BENCHMARK_GROW_DEPTH_V2'] = '1'
             env['BEAM_HISTORY_DIR'] = str(directory/'history')
@@ -305,6 +337,9 @@ class NativePipelineProbe:
         validate_rank_plans(plans)
         key = "BEAM_STREAM5_SHARED_SLOT"
         shared_slot(plans, environment.get(key, self.environment.get(key)))
+        from .pipeline_profiles import compact_wire
+        key = "BEAM_STREAM5_COMPACT_WIRE"
+        compact_wire(plans, environment.get(key, self.environment.get(key)))
         arena = self._check_frontier(environment, plans)
         actual = plans[0]["SHARD_COUNT"]
         if ((requested is not None and int(requested) != actual) or
@@ -334,14 +369,18 @@ class NativePipelineProbe:
                 if rows is not None and int(rows) != plans[0]["B_MICRO"]:
                     raise ValueError("ensemble outer slot differs from admitted parents")
 
-    def measure(self, environment, plans):
+    def measure(self, environment, plans, *, beat_seconds=None):
+        if beat_seconds is not None and (not self.supports_range_exclusion or
+                not math.isfinite(beat_seconds) or beat_seconds <= 0):
+            raise ValueError('invalid natural trial control')
         arena = self._check_frontier(environment, plans)
         self._check_forwards(environment, plans)
         for rank, path in enumerate(() if self.grow else self.fixtures):
             if path.stat().st_size != rank_frontier_counts(plans)[rank] * self.physical_bytes:
                 raise ValueError('fixture must fill the exact admitted rank frontier')
         with CalibrationTelemetry() as telemetry:
-            texts = self._run(environment, planning=False)
+            bound = {} if beat_seconds is None else dict(beat_seconds=beat_seconds)
+            texts = self._run(environment, planning=False, **bound)
         self._check_telemetry(telemetry, 'full-step')
         if arena is not None:
             for text, plan in zip(texts, plans):
@@ -362,9 +401,13 @@ class NativePipelineProbe:
                 actual = {int(v) for v in re.findall(r"^RING_COUNT=(\d+)$", text, re.MULTILINE)}
                 if actual != {plan["RING_COUNT"]}:
                     raise ValueError("full trial ran with a different physical ring depth")
+        from .wire_evidence import verify_trial
+        verify_trial(texts, plans)
         if self.grow and self.growth.copy_slots and any(
                 'calibration_history=copy_slots' not in text.splitlines() for text in texts):
             raise ValueError('runner did not bind the requested copy-slot history')
+        if any('calibration_range_excluded=' in text for text in texts):
+            self._validate_exclusion(texts, plans, beat_seconds)
         if self.verify(texts, plans) is not True:
             raise ValueError('full-pipeline correctness verification failed')
         if self.grow and any(f'calibration_saturated_steps={self.repeats}' not in text.splitlines() for text in texts):
@@ -376,3 +419,19 @@ class NativePipelineProbe:
         return [Measurement('', parents, tuple(row[index] for row in seconds), True, True)
                 for index in range(1, self.repeats)]
 
+    def _validate_exclusion(self, texts, plans, bound):
+        if (bound is None or len(texts) != self.world or len(plans) != self.world or
+                any(re.findall(r"^calibration_range_excluded=(.*)$", t, re.M) != ["1"] for t in texts)):
+            raise ValueError("unexpected or inconsistent range exclusion")
+        completed = sum(line.startswith("calibration_depth=") for line in texts[0].splitlines())
+        if (not 1 < completed < self.repeats or
+                any(re.findall(r"^calibration_saturated_steps=(.*)$", t, re.M) != [str(completed)]
+                    for t in texts)):
+            raise ValueError("invalid excluded prefix length")
+        quotas = rank_frontier_counts(plans)
+        seconds = [parse_depths(t, quotas[i], completed, rank=i) for i, t in enumerate(texts)]
+        if (max(row[-1] for row in seconds) < bound or
+                any(s >= bound for row in seconds for s in row[1:-1]) or
+                self.verify(texts, plans, completed) is not True):
+            raise ValueError("unverified range exclusion")
+        raise RangeExcluded(bound, seconds)

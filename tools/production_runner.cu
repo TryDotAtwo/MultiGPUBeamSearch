@@ -3,6 +3,7 @@
 #include "../native/history_bridge.hpp"
 #include "../src/history_backpointer.hpp"
 #include "../src/startup_footprint.hpp"
+#include "../src/calibration_range.hpp"
 #include "../src/native_layer_domain.hpp"
 #include "../src/native_capacity.hpp"
 #include "../src/state_identity.hpp"
@@ -2604,8 +2605,9 @@ SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
 // Stop only when every rank has exhausted its frontier.
 std::uint32_t propagate_frontier_live(
     std::uint64_t frontier_size, const StaticDeviceMemory& memory,
-    const DispatcherStreams& streams, ncclComm_t comm, std::uint32_t world_size) {
-    std::uint32_t local = frontier_size != 0ULL ? 1U : 0U;
+    const DispatcherStreams& streams, ncclComm_t comm, std::uint32_t world_size,
+    bool exclude_trial) {
+    std::uint32_t local = beam::calibration::frontier_vote(frontier_size, exclude_trial);
     if (world_size <= 1U) return local;
     if (memory.final.post_depth_scratch == nullptr)
         throw std::runtime_error("frontier live allreduce scratch buffer is unavailable");
@@ -3640,10 +3642,12 @@ int run_production_runner(int argc, char** argv) {
     const auto benchmark_grow_steps = env_u32("BEAM_BENCHMARK_GROW_STEPS", 0);
     const auto grow_protocol = env_u32("BEAM_BENCHMARK_GROW_DEPTH_V2", 0);
     const bool grow_copy_only = grow_protocol == 1U;
-    if (grow_protocol > 1U || (grow_copy_only &&
-        (!benchmark_grow_steps || publish_rank_status || env_present("BEAM_SESSION_DIR") ||
-         env_bool("BEAM_CALIBRATION_PLAN_SESSION", false) || env_bool("BEAM_BENCHMARK_PLAN_ONLY", false) ||
-         env_bool("BEAM_CALIBRATION_COMPONENT_ONLY", false))))
+    const bool isolated_growth = benchmark_grow_steps && !publish_rank_status && !env_present("BEAM_SESSION_DIR") &&
+        !env_bool("BEAM_CALIBRATION_PLAN_SESSION", false) && !env_bool("BEAM_BENCHMARK_PLAN_ONLY", false) &&
+        !env_bool("BEAM_CALIBRATION_COMPONENT_ONLY", false);
+    const double beat_seconds = beam::calibration::beat_seconds(
+        std::getenv("BEAM_BENCHMARK_BEAT_SECONDS"), isolated_growth);
+    if (grow_protocol > 1U || (grow_copy_only && !isolated_growth))
         throw std::invalid_argument("BEAM_BENCHMARK_GROW_DEPTH_V2=1 requires an isolated natural calibration");
     if (publish_rank_status && (repair_resident_mode || solve_bucket_mode)) {
         throw std::invalid_argument("rank status currently supports single-puzzle first-solution mode only");
@@ -5592,6 +5596,7 @@ int run_production_runner(int argc, char** argv) {
                       << " depth_sec=" << depth_sec
                       << " next_frontier_size=" << frontier_size << std::endl;
         }
+        bool exclude_trial = false;
         if(benchmark_grow_steps) {
             // The global keep count is shared by every rank. Local fullness
             // alone must never decide when ranks stop collective execution.
@@ -5599,9 +5604,11 @@ int run_production_runner(int argc, char** argv) {
             if(calibration_input_full) {
                 if(calibration_input_parents != benchmark_parent_count)
                     throw std::runtime_error("natural calibration rank frontier mismatch");
+                const auto token = beam::calibration::depth_token(depth_sec);
+                exclude_trial = beam::calibration::excludes_gain(beat_seconds, calibration_saturated_steps, token);
                 std::cout << "calibration_depth=" << calibration_saturated_steps++
                           << " rank=" << rank << " parents=" << calibration_input_parents
-                          << " depth_sec=" << depth_sec << " search_depth=" << depth
+                          << " depth_sec=" << token << " search_depth=" << depth
                           << " next_frontier_size=" << frontier_size << std::endl;
             }
         }
@@ -5706,8 +5713,10 @@ int run_production_runner(int argc, char** argv) {
         } else if (calibration_limit_reached) {
             break;
         }
-        const bool frontier_live = propagate_frontier_live(
-            frontier_size, memory, streams, nccl_runtime.comm, world_size) != 0U;
+        const auto frontier_vote = propagate_frontier_live(
+            frontier_size, memory, streams, nccl_runtime.comm, world_size, exclude_trial);
+        const bool range_excluded = frontier_vote == beam::calibration::range_excluded;
+        const bool frontier_live = frontier_vote != 0U && !range_excluded;
         std::uint32_t tracked_path_stop = 0U;
 #if BEAM_DEBUG_PATH_TRACE
         if (tracked_solution.should_stop_after_missing(depth)) {
@@ -5727,6 +5736,10 @@ int run_production_runner(int argc, char** argv) {
                 tracked_path_stop);
         } else {
             continue_depths = frontier_live && tracked_path_stop == 0U;
+        }
+        if (range_excluded) {
+            std::cout << "calibration_range_excluded=1" << std::endl;
+            break;
         }
         if (!continue_depths) {
 #if BEAM_DEBUG_PATH_TRACE

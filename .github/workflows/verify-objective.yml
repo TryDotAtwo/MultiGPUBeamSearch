@@ -1,4 +1,4 @@
-name: Verify the public release with owned shutdown windows
+name: Verify published source for collective early exclusion
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -17,7 +17,7 @@ jobs:
           python-version: '3.11'
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: 878dd44c80e27ade61104b8572601f32d417d3b0
+          REV: 632a6ebaa329f7239f811324d405b1d4635c26ca
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail

@@ -1286,3 +1286,126 @@ more full layers through the timing parser. The third reused the recorded
 new one. Both Python and Rust identities took this route. These are
 scripted process receipts and times. They check the decision, its cost
 and cache binding without demonstrating a GPU speedup.
+
+## Necessary solution lengths before device discovery
+
+For each position block B from the relative-action partition every gather
+maps B onto the same successor block σ(B). Thus after d steps the multiset
+at B is exactly the initial multiset at σ^d(B). On each cycle this is a
+rotation of a finite word of multisets. The rotations giving the target
+are empty or one residue class modulo the word's least period. Intersect
+these classes, including shared factors of the periods. A word of length d
+must work on all cycles at once.
+
+The union of blocks on each cycle is invariant under every move. If its
+labels are distinct, the target determines a unique gather on this union
+and hence its sign. Repetition can make either sign possible, so omit
+that component. Write s(g) for the vector of odd-permutation indicators
+over the retained components, and a for any one generator. Composition
+adds signs modulo two. At length d the required sign vector must belong to
+
+    (d mod 2) s(a) + span { s(g) XOR s(a) | g is a move }.
+
+One binary basis handles both parities. Intersect the remaining parity
+condition with the rotation class. Test the positive interval ending at
+the caller's max_steps, including any reverse suffix. The calculation
+depends on positions, generators and label repetitions. It neither
+enumerates states nor loops over the requested horizon.
+
+The [dispatcher](../../integrations/cayleypy_native/multigpubeamsearch/dispatch.py)
+handles zero depth and an already solved root first. An empty intersection
+yields a negative result with the reason in goal_depths and no device
+allocation or predictor call. A nonempty set only passes a necessary test.
+It leaves the search depth, numerical scores, all original move labels,
+the frontier width and replay unchanged. This analysis is for validated
+permutation gathers, independent of the CNOT matrix engine.
+
+The [installed check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52488842245)
+covered a transitive action with incompatible block colors even at the
+uint32 horizon, a two-step solution using a one-step touch suffix at
+fixed K, coupled signs with and without repeated labels, and periods four
+and six. Native launch was scripted. The public dispatcher, constraint
+calculation and original-graph replay came from the installed package.
+
+## Topology-specific candidate record choice
+
+The [24-byte record](../../src/owner_wire.hpp) preserves the full hash,
+local parent index, score and move. NCCL receive offsets determine the
+sender. The decoded record and the allocated send and receive slots
+remain 32-byte CandidateMeta. The byte reduction concerns only remote
+candidate payload. It has no effect on the number of peers, counts or
+the final request and response protocol.
+
+During an explicit full-frontier comparison, the [owner selector](../../integrations/cayleypy_native/multigpubeamsearch/owner_calibration.py)
+can price the compact format where every rank reports its support.
+For measured transport T at fixed volume, the proportional-byte scenario
+saves T × (32−24)/32. Shared-slot service uses the changed payload size.
+This forecast does not establish the cost of packing, contention or
+overlap. Keep the unresolved and adverse scenarios, price the complete
+comparison and require separated whole-layer timings to switch.
+The earlier [two-rank experiment](stable-owner-exchange.md#compact-transport-at-fixed-placement)
+saved 25% of candidate payload but showed no layer speedup.
+
+For a change to the wire alone, check equality of the actual allocated
+bytes and execution geometry on every rank. A [separate pair](../../integrations/cayleypy_native/multigpubeamsearch/wire_evidence.py)
+can outlive a decision to stop comparing unrelated schedules. Only store
+a live reference and challenger with the same natural growth, approved
+workload and all-rank timing coverage. Never load a winner flag or a
+different topology as evidence. A component-only request performs no
+additional search or fixture generation.
+
+For each arm, subtract the sum of the slowest-rank layer times from
+the observed measurement wall, clipped at zero. This estimates remaining
+wall, including setup, growth and the first saturated warmup. It is not a
+measurement of an isolated phase. Debit any increase without credit for
+a decrease. Multiply the gap between the bottom of the raw timing range
+and the top of the compact range by the predicted full layers for the
+admitted raw plan. Require a positive balance after the debit and the
+lookup cost. This economic transfer is conditional on the recorded
+cohort. The current request still owns its native memory admission.
+
+The [installed comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52491001490)
+exercised the new choice on a scripted two-rank backend. The recorded
+gain was 0.2 seconds per full layer and the extra time outside measured
+layers was 3 seconds. One previous full layer retained raw, 201 over
+two calls selected compact. Another topology, a different root and an
+explicit raw pin did not inherit the switch. An incorrect record size
+on a single rank invalidated the trial. These figures test selection
+and the actual launch environment. They are synthetic timings.
+
+## Stop a losing full-step pilot without truncating an eligible result
+
+With a complete current control and a common K, let b be the smallest
+slowest-rank time of its timed layers. The selection rule requires the
+largest timed rank value of a challenger, divided by K, to be strictly
+below b/K. A single reported t >= b rules this out under every extension
+of the prefix. Monotone floating-point division preserves the exclusion.
+The [native comparison](../../src/calibration_range.hpp) uses the same
+decimal token as the log. It skips the warmup. Its vote dominates both
+liveness values in the existing MAX. The final timed step needs no vote.
+
+Only optional service and owner trials during isolated natural growth
+use this bound. Reference refresh and successful comparisons still
+require complete cohorts. A ring-only trial retains its signed evidence
+model and runs the original protocol. On a stop, validate every rank,
+the prefix, final sizes, telemetry, model and the actual crossing before
+recording an exclusion. A failed timing never supplies evidence. A new
+compact-wire exclusion supersedes a cached positive wire comparison.
+
+Censoring can hide the distinction between an overlap and a slowdown.
+Group service comparisons by the sign of the proposed proxy change.
+Within that group, start with the same three Jeffreys half-masses for
+proportional change, overlap and reversal. Every purchased observation
+adds one sample of transaction cost and attainable switching value.
+The cost includes setup and growth. For an excluded prefix the value is
+zero against the reference or any already admitted faster incumbent.
+No unobserved timing or direction is filled in. The price still reserves
+a whole cohort in the initial scenarios. These are conditional estimates.
+All measured winners need the same strict separation as before.
+
+[Release compilation and the installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52492878485)
+exercised a two-process CPU fixture with the actual C++ token and vote
+functions. Only rank one reached the boundary at receipt precision.
+Reference, loss and win consumed 6, 2 and 6 saturated steps including
+warmup. A missing vote was rejected. This establishes neither a physical
+NCCL timing nor the frequency of those exclusions on a particular job.

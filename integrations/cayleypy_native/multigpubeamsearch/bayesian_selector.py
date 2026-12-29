@@ -40,7 +40,7 @@ class FullStepSelector:
     or a probability that a particular unmeasured runner will win.
     """
 
-    def __init__(self, width, moves, depth, *, history=None):
+    def __init__(self, width, moves, depth, *, history=None, range_trials=False):
         self.width = width
         self.moves, self.depth = moves, depth
         self.limit = full_step_limit(width, moves, depth)
@@ -53,6 +53,11 @@ class FullStepSelector:
         self.history = evidence
         self.counts = [0, 0, 0]
         self.effects = []
+        # A stopped pilot reveals a non-win and a transaction price. Its
+        # median and its direction relative to the proxy are unobserved.
+        # Group comparisons by proxy sign from the outset, so we never
+        # have to impute an opposite-direction outcome from a censored loss.
+        self.trials = {} if range_trials else None
         self.overhead = 0.
         self.pending_reference = None
         self.refresh_failed = False
@@ -66,6 +71,18 @@ class FullStepSelector:
     def weights(self):
         total = sum(self.counts) + len(self.counts) * _HALF
         return tuple((v + _HALF) / total for v in self.counts)
+
+    def _record(self, x, high, wall):
+        sign = (x > 0) - (x < 0)
+        self.trials.setdefault(sign, []).append((high, wall))
+        return sign
+
+    def exclude(self, row, evidence, wall):
+        if self.trials is None or not isfinite(wall) or wall < 0 or self.pending_reference:
+            raise ValueError("invalid excluded pilot")
+        sign = self._record(_proxy(row) - self.anchor, None, wall)
+        self.trace.setdefault("excluded", []).append(dict(name=row["name"], wall_seconds=wall,
+            proxy_sign=sign, **evidence))
 
     def observe(self, row, measured, wall, *, service_known=True):
         name = row["name"]
@@ -93,7 +110,9 @@ class FullStepSelector:
             if launches != self.launches:
                 raise ValueError("full-step repeat count changed")
             x = _proxy(row) - self.anchor if service_known else None
-            if x:
+            if self.trials is not None and x is not None:
+                self._record(x, timing.high * self.width, wall)
+            elif x:
                 faster = timing.high < self.reference.low
                 slower = self.reference.high < timing.low
                 direction = (int(slower) - int(faster)) * (1 if x > 0 else -1)
@@ -105,7 +124,7 @@ class FullStepSelector:
         self.high_ratio = max(getattr(self, "high_ratio", 1.), timing.high / timing.median)
         self.trace["observations"].append(dict(name=name, seconds=seconds,
             wall_seconds=wall, observed_direction=direction, launches=launches,
-            posterior=self.weights))
+            posterior=self.weights if self.trials is None else None))
 
     def defer_reference(self, wall, refresh):
         """A prior control can screen proposals. A switch needs a live comparison."""
@@ -138,8 +157,38 @@ class FullStepSelector:
         scenarios = [(_HALF, direction * x) for direction in _DIRECTIONS]
         scenarios += [(1., direction * sign * size) for direction, size in self.effects]
         total = fsum(p for p, _ in scenarios)
-        return self.price_scenarios(row["name"], incumbent, remaining,
-                                    [(p / total, y) for p, y in scenarios], self.seconds)
+        price = self.price_scenarios(row["name"], incumbent, remaining,
+                                     [(p / total, y) for p, y in scenarios], self.seconds)
+        if self.trials is not None and price["fits"]:
+            self._condition(price, self.trials.get(sign, ()), total, incumbent, remaining)
+        return price
+
+    def _condition(self, price, trials, mass, incumbent, remaining):
+        """Posterior predictive utility using observed prices, including early stops.
+
+        Start with the three Jeffreys cells above. Each comparison adds
+        one observation of the switching outcome and the price actually
+        paid. Aggregating the two non-winning outcomes avoids assigning a
+        fictitious adverse direction or effect size to a short prefix.
+        """
+        if not trials:
+            return
+        assert self.pending_reference is None
+        upper = max(price["max_scenario_seconds"], max(w for _, w in trials))
+        low = incumbent.low * self.width
+        gaps = [low-high for high, _ in trials if high is not None and high < low]
+        denominator = mass + len(trials)
+        saving = (mass * price["expected_saving_per_step"] + fsum(gaps)) / denominator
+        cost = (mass * price["expected_probe_seconds"] + fsum(w for _, w in trials)) / denominator
+        probability = (mass * price["separated_mass"] + len(gaps)) / denominator
+        gross = None if self.expected is None else self.expected * saving
+        price.update(observed_comparisons=len(trials), separated_mass=probability,
+            expected_saving_per_step=saving, expected_probe_seconds=cost,
+            max_scenario_seconds=upper, fits=upper <= remaining,
+            trial_seconds=min(remaining, max(upper, gross or 0.)),
+            net_expected_seconds=None if gross is None else gross-cost,
+            break_even_full_steps=cost/saving if saving > 0 else None,
+            net_seconds_at_limit=self.limit*saving-cost)
 
     def price_scenarios(self, name, incumbent, remaining, scenarios, anchor):
         """Pool outcomes by the observation that permits switching.
