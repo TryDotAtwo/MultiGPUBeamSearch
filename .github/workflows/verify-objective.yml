@@ -1,23 +1,45 @@
-name: Check quotient at published and consumed depths
+name: Exercise reuse and the shutdown boundary without a rental
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  limits:
+  worker:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: |
-          g++ -O2 -std=c++17 -Wall -Wextra -Werror tests/native_layer_domain_test.cpp -o "$RUNNER_TEMP/layer"
-          "$RUNNER_TEMP/layer"
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
+      - name: Price returns and replay the owner session with an injected clock
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_permutation_frontier.py test_maximum_inference_seed.py
+          python tools/test_owner_session.py -v
+      - name: Check the paid entry point with the provider disabled
+        env:
+          PYTHONPATH: tools
+        run: |
+          python - <<'PY'
+          import os, json
+          from pathlib import Path
+          import owner_vast as c
+          from owner_session_transport import run_series, plan_for
+          assert not os.environ.get("VAST_API_KEY")
+          c.api=lambda *a: (_ for _ in ()).throw(AssertionError("API during simulation"))
+          c.OUT.mkdir(exist_ok=True)
+          record=dict(session_ready=True,run_id=c.RUN,source_sha=os.environ["GITHUB_SHA"],label=c.LABEL,
+            idle_since=c.time.time(),session_deadline_unix=c.time.time()+600,create_unix=c.time.time()-1,
+            budget_usd=1,noncompute_allowance_usd=0.1,actual_hourly_usd=0.15,
+            regime="demo",environment="demo",dependency_transfer_usd=0.01,source_transfer_usd=0,
+            next_work_seconds=30,continuation=True,instance_id=7,cleanup="pending",status="passed",exposures=[])
+          record["plan"]=plan_for(record,record["exposures"],1,100)
+          c.owned=lambda: [dict(dph_total=0.15,id=7)]
+          c.cleanup=lambda obj: obj.update(cleanup="verified_absent",cleanup_unix=c.time.time())
+          c.attributed=lambda obj: None
+          c.transport.update_request=lambda *a,**kw: None
+          c.save(record)
+          c.hold()
+          saved=json.loads(c.RECEIPT.read_text())
+          assert saved["decisions"][0]["action"]=="release"
+          assert saved["cleanup"]=="verified_absent"
+          print("observed source of release:",saved["decisions"][0]["reason"])
+          PY
