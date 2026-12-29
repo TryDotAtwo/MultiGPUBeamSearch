@@ -1,3 +1,7 @@
+## 2026-12-29 - Bind the default adapter to the compact selection implementation
+
+- [The uploaded release source](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453691373) round-tripped through setup_sources and matched the build inputs. [Host and CUDA compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52452710344) covered exact winners and charged admission. [The histogram follow-up](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453076729) compiled both sort paths and verified the corrected geometry model.
+
 ## 2026-12-29 - Queue matched revisions during setup and compare their ordered links
 
 - Permit several already prepared requests in a single series message. Preserve the owner, original deadline, and per-request price and source checks. Explicit one-off finish commands still end the series.
