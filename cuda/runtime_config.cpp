@@ -1,4 +1,5 @@
 #include "runtime_config.hpp"
+#include "../src/stream4_flush.hpp"
 #define BEAM_STREAM1_WEIGHT_IO_MANIFEST_ONLY
 #include "../tools/stream1_weight_io.hpp"
 
@@ -416,21 +417,12 @@ std::vector<std::uint32_t> shard_count_candidates(
     return shards;
 }
 
-void add_unique_batch(std::vector<std::uint32_t>& batches, std::uint64_t value, std::uint32_t unit) {
-    if (value == 0ULL) {
-        return;
-    }
-    const std::uint32_t batch = round_up_u32(value, unit);
-    if (std::find(batches.begin(), batches.end(), batch) == batches.end()) {
-        batches.push_back(batch);
-    }
-}
-
 std::vector<std::uint32_t> stream4_batch_candidates(
     const RuntimeConfig& base,
     std::uint64_t logical_shard_size,
     std::uint32_t ring_slot_count,
-    std::uint32_t stream4_flow_scale_ppm) {
+    std::uint32_t stream4_flow_scale_ppm,
+    const Stream4Residency& resident) {
     const std::uint64_t stream3_batch =
         static_cast<std::uint64_t>(ring_slot_count) * ring_slot_candidate_count(base);
     if (env_present("BEAM_STREAM4_BATCH_CANDIDATES")) {
@@ -472,23 +464,10 @@ std::vector<std::uint32_t> stream4_batch_candidates(
         return {round_up_u32(std::max(min_batch, ceil_div_u64(per_shard, jobs)), unit)};
     }
 
-    std::vector<std::uint32_t> batches;
-    add_unique_batch(batches, min_batch, base.stream4_batch_alignment);
-    for (std::uint32_t div : {1U, 2U, 3U, 4U, 6U, 8U, 12U, 16U, 24U, 32U}) {
-        add_unique_batch(batches, ceil_div_u64(logical_shard_size, div), base.stream4_batch_alignment);
-    }
-    for (std::uint64_t batch = min_batch; batch <= max_batch / 2ULL; batch *= 2ULL) {
-        add_unique_batch(batches, batch, base.stream4_batch_alignment);
-    }
-    std::sort(batches.begin(), batches.end());
-    batches.erase(std::remove_if(
-        batches.begin(),
-        batches.end(),
-        [&](std::uint32_t batch) {
-            return static_cast<std::uint64_t>(batch) < min_batch ||
-                   static_cast<std::uint64_t>(batch) > max_batch;
-        }), batches.end());
-    return batches;
+    const auto rows = estimated_stream4_input_candidates_per_depth(base, stream4_flow_scale_ppm);
+    return flush_transitions(min_batch, checked_u32(max_batch, "maximum flush"),
+        base.stream4_batch_alignment, ceil_div_u64(rows, base.shard_count), rows,
+        resident.concurrent_blocks, env_present("BEAM_STREAM4_TRIGGER_CANDIDATES"));
 }
 
 void order_candidate(RuntimeConfigCandidate& out, const Stream4Residency& stream4,
@@ -943,7 +922,7 @@ RuntimeConfigBuild build_runtime_config_from_budget(
                     (staging < build.resident_staging_slots ||
                      useful_ring_count(base, staging, pool) < build.preferred_ring_count))
                     continue;
-                for (const auto batch : stream4_batch_candidates(base, logical_shard, staging, stream4_flow_scale_ppm)) {
+                for (const auto batch : stream4_batch_candidates(base, logical_shard, staging, stream4_flow_scale_ppm, stream4)) {
                     RuntimeConfigCandidate c;
                     if (try_make_candidate(base, shard_count, batch, staging,
                             min_stream4_jobs_per_shard, target_stream4_jobs_per_shard,

@@ -1,3 +1,8 @@
+## 2026-12-29 - Respect explicit flush bounds and classify real startup allocation failures
+
+- For explicit flush constraints replace the historical divisor list with the aligned transitions of estimated jobs, whole-input eligibility and covering sort slots. The default constant-capacity case retains its closed-form solution. Compare transitions with an independent exhaustive small domain.
+- Route typed LibTorch construction OOMs and CUDA allocation errors from CUB through device-capacity recovery. Other exceptions remain hard errors.
+
 ## 2026-12-29 - Admit the final execution layout and keep distributed progress independent
 
 - Check changes to graph count, ring depth, suffix and pipeline settings against real startup. Retain the already admitted layout for the same K after a capacity failure. Identical layouts reuse the admission. [Sixteen controller cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52424176979) passed.
