@@ -1,3 +1,7 @@
+## 2026-12-29 - Consume cold inference admission from the public adapter
+
+- [Verified native source](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52498883662) for automatic setup. Preserve rank-local plan sizes, selection cost, inference growth and build identity in a scheduled result. Match local depth logging when automatic calibration reporting is enabled.
+
 ## 2026-12-29 - Price an uncalibrated eager model using the real dispatcher
 
 - Within disposable admission, execute just the score path on an actual root for every selected lane. Use the measured device delta plus allocator blocks returned since the high water. Credit the already charged reserve once. Preserve the explicit reserve ABI, measured adapter profiles and standalone benchmark.
