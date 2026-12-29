@@ -1,3 +1,9 @@
+## 2026-12-29 - Recognize dependent orbits and protect wide exchange admission
+
+- Carry an elementary projection of invariant position orbits with compatible recolorings through native auto-sizing and CayleyPy. No state, move identity or physical order changes. [Both consumers](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52480376570) retained independent colorings when the map failed.
+- Size staged request slots in uint64 before checking CUB’s signed count. An oversized geometry no longer aborts the search for another feasible plan. Do not charge the request sort to local or direct ordinal publication.
+- For explicit reflection on repeated labels, distinguish invalid solutions from a valid reflected word that does not transfer to the original start. Keep the original answer and each independently replayable path. [Limits, CUDA compilation and installed reflection](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52480796461) passed.
+
 ## 2026-12-29 - Reserve collective votes once and reuse response buffers for ordinal delivery
 
 - Allocate permanent rank vote storage before sizing the frontier. Use the recovered physical layout during readmission, including the warm inference path. A failed batch no longer removes untested larger batches without a monotonicity proof.

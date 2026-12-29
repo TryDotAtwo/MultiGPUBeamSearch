@@ -1102,3 +1102,52 @@ gave [256,768] for b=512 with 435 structural candidates. Cold and
 insufficiently exposed calls skipped enumeration. No such GPU frontier
 was allocated. The eager stopping reason was corrected and
 [checked separately](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471817747).
+
+## Dependent position orbits
+
+After merging positions that have equal labels after every common word,
+take orbits of positions under the supplied permutations. For two such
+orbits U and V, look for a surjection q from U to V commuting with each
+gather g, and a function f on labels such that
+
+    q(g(i)) = g(q(i))
+    start[q(i)] = f(start[i]).
+
+Induction gives x[q(i)] = f(x[i]) for every reachable x. One retained
+orbit U therefore determines all of V in the capacity calculation.
+The labels of V may be permuted or coarser than those of U. No physical
+row, model input, move number, state key or history entry is changed.
+
+Choose one point i in U. For each possible image in V, propagate q and f
+along the generators. A disagreement on a position or label rejects that
+image. The image of any total equivariant map is a nonempty invariant
+subset of V and so equals V. All fibers have equal size by transitivity.
+Thus V's size divides U's and V cannot have more colors. Visit orbits
+in decreasing order of size, then distinct colors, then increasing least
+index. A later orbit could determine an earlier one only at equal sizes
+and color counts, when both maps are invertible. Composition lets just
+the retained orbits serve as possible sources.
+
+For this kind of dependence the test is complete after the equal-label
+refinement. If for every word the label at j is given by a fixed function
+of the label at i, two words sending i to a common position send j to
+positions agreeing in color under every continuation. Those positions
+were already merged. The position map is therefore well-defined.
+This does not find dependencies on a tuple of several independent orbits.
+
+Restriction to a retained union of orbits removes whole factors of the
+arrangement product. Each discarded position can be reconstructed, and
+the action on a discarded orbit follows from q. Thus restriction keeps
+word relations even when colors repeat. Use it on both the last published
+layer and the parent horizon. With n positions and m generators, trying
+all images of one point per ordered orbit pair costs O(m n²), independent
+of the number of reachable states.
+
+The [installed and native check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52480376570)
+used simultaneous adjacent swaps with an identity move. The Python
+witness included a reversed copy and a coarser labeling. It gave a
+ceiling of 12 and a two-rank parent bound of 6. Moving the marker so it split
+a pair of equal labels broke the dependence and restored the ceiling of 24
+without changing the color multiplicities. The C++ check exercised both
+outcomes directly. These bounds concern the unrestricted action, with
+no claim of having physically executed a frontier of that size.

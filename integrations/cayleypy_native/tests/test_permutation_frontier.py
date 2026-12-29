@@ -107,6 +107,42 @@ def test_synchronized_strips_and_one_independent_move():
     assert split['upper_bound'] == m*m
 
 
+def test_reversed_orbits_with_many_to_one_labels_and_a_changed_root():
+    from multigpubeamsearch.inference_domain import expansion_domain
+    from multigpubeamsearch.resident_geometry import ResidentGeometry
+
+    # All strips follow the same adjacent swaps. The outside strips
+    # use reversed coordinates. Six steps including idle realize all S4.
+    def swap(column):
+        move = list(range(12))
+        for i in (2 - column, 4 + column, 10 - column):
+            move[i], move[i + 1] = move[i + 1], move[i]
+        return tuple(move)
+
+    moves = (tuple(range(12)),) + tuple(swap(i) for i in range(3))
+    fine = (0, 0, 1, 2)
+    root = (4, 3, 3, 3) + fine + fine[::-1]
+    graph = SimpleNamespace(start=root, generators=moves)
+    # Exact equality removes the last strip. The first is a function
+    # of the middle with 0 and 1 both mapped to 3, and 2 mapped to 4.
+    published = layer_domain(graph, ceiling=100, depth=6)
+    assert published["upper_bound"] == 12  # 4! / 2!
+    assert published["relative_action_positions"] == 4
+    limits = dict(legal=100, probe_cap=100, bounds={})
+    direct = expansion_domain(limits, graph, 2, 6)
+    assert direct == expansion_domain(limits, graph, 2, 6, published=published)
+    assert direct["probe_cap"] == 6
+    assert graph.start == root and graph.generators == moves
+
+    # Mark just one of the two zeros. Both orders become distinguishable,
+    # even though every strip retains the same color counts as before.
+    changed = SimpleNamespace(start=(3, 3, 3, 4) + root[4:], generators=moves)
+    split = layer_domain(changed, ceiling=100, depth=6)
+    assert split["upper_bound"] == 24 and split["relative_action_positions"] == 8
+    prepared = ResidentGeometry(root, 2, 6, False, (100, 100, 12, 12), None)
+    assert not prepared.accepts(changed)
+
+
 def test_projected_parent_words_when_reusing_the_publication_bound():
     from multigpubeamsearch.inference_domain import expansion_domain
 
