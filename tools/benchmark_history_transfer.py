@@ -197,12 +197,13 @@ def observe_auto(exp, prepared, report, path):
 def run_boundary(exp, prepared, contract, invocation, report, path):
     """Use the deployed planner and a real grown layer on the same binary."""
     from benchmark_capacity import full_step
-    from multigpubeamsearch.maximum_beam import discover_capacity
+    from multigpubeamsearch.maximum_beam import capacity_environment, discover_capacity
 
     directory = prepared.options.cache_dir / "capacity-check"
     directory.mkdir()
     build = json.loads((prepared.options.runner_path.parent / "native-build.json").read_text())
     env = dict(invocation["env"])
+    env.update(capacity_environment())
     # The action runs after the pair. Its elapsed time is outside both arms.
     env.pop("BEAM_PROFILE_HISTORY_COPY", None)
     started = time.monotonic()

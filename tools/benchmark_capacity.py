@@ -60,7 +60,7 @@ def initialize(experiment, prepared):
 
 
 def capacity_plan(experiment, prepared, invocation, runtime, mode, directory, *, retired=None):
-    from multigpubeamsearch.maximum_beam import discover_capacity
+    from multigpubeamsearch.maximum_beam import capacity_environment, discover_capacity
     from multigpubeamsearch.options import owner_environment
     from multigpubeamsearch.working_capacity import maximum_options
 
@@ -72,6 +72,7 @@ def capacity_plan(experiment, prepared, invocation, runtime, mode, directory, *,
                         single_frontier=bool(mode) if reuse else None)
     options = maximum_options(requested)
     env = dict(invocation["env"], **owner_environment(options, 2))
+    env.update(capacity_environment())
     # Preserve the production physical queue and any caller-specified limit.
     env.update(BEAM_SOLVED_NEIGHBORHOOD_RADIUS="0", BEAM_STREAM2_SUFFIX_RADIUS="0",
                BEAM_SOLVE_BUCKET_MODE="0")

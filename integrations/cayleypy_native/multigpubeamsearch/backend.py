@@ -658,6 +658,9 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     # Bind before inference admission, maximum-width discovery and downstream
     # tuning. All of them derive the native process environment from this one.
     env.update(owner_environment(options, len(devices)))
+    if maximum_requested or getattr(options, "calibration_discover_capacity", False):
+        from .maximum_beam import capacity_environment
+        env.update(capacity_environment())
     env.update({"BEAM_GENERATOR_PATH": str(puzzle), "BEAM_PUZZLE_INFO_JSON": str(puzzle),
                 "BEAM_TEST_CSV": str(inputs), "BEAM_WEIGHT_DIR": str(model.weights_dir),
                 "BEAM_RUNTIME_CONFIG_MODE": "auto", "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": str(effective_touch_bfs_radius),

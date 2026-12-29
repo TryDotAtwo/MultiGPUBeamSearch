@@ -748,14 +748,16 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t free_before_bytes,
     std::uint64_t stream3_resident_candidates,
     bool compact_history_storage,
-    Stream4Residency stream4) {
+    Stream4Residency stream4,
+    std::uint32_t selected_rows,
+    std::uint64_t observed_charge) {
     RuntimeConfigBuild build;
     RuntimeConfig& config = build.config;
     config.user_global_beam_width = beam;
     config.world_size = world_size;
     config.local_rank = local_rank;
     config.compact_history_storage = compact_history_storage && world_size > 1U;
-    const std::uint32_t stream1_row_budget = env_u32("BEAM_B_MICRO", 8192);
+    const auto stream1_row_budget = selected_rows ? selected_rows : env_u32("BEAM_B_MICRO", 8192);
     config.b_micro = stream1_parent_batch_from_row_budget(stream1_row_budget, stream1_model);
     config.stream4_batch_alignment =
         env_present("BEAM_STREAM4_BATCH_ALIGNMENT")
@@ -795,7 +797,7 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     // A cold layout is provisional until loaded. The session feeds back the
     // largest observed startup cost outside static storage and the model.
     // An explicitly requested reserve also applies to single-shot launches.
-    build.gpu_headroom_bytes = env_u64("BEAM_GPU_HEADROOM_BYTES", 0ULL);
+    build.gpu_headroom_bytes = std::max<std::uint64_t>(observed_charge, env_u64("BEAM_GPU_HEADROOM_BYTES", 0ULL));
     build.gpu_budget_bytes =
         free_before_bytes > build.gpu_headroom_bytes ? free_before_bytes - build.gpu_headroom_bytes : 0ULL;
     if (config.b_micro == 0U || config.inference_parallelism == 0U ||
