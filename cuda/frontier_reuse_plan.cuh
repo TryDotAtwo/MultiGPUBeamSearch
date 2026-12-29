@@ -132,6 +132,10 @@ public:
 
     const std::uint32_t* take(std::uint32_t count) { return frontier_slots_take(free_, count); }
 
+    // Ordinal retirement updates the same stack on the layer stream and
+    // returns ownership before end()/publish() or a subsequent host take().
+    FrontierFreeSlots& slots() { return free_; }
+
     void end(const FrontierParentChunk& chunk) {
         if (!snapshotted_) release(chunk);
     }

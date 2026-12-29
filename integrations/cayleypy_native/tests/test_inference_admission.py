@@ -225,7 +225,10 @@ def test_one_rank_readmission_reopens_only_automatic_arena(monkeypatch, tmp_path
         def admit(self, beam, request):
             first = request["BEAM_B_MICRO"] == "8192"
             assert request.get("BEAM_SHARD_COUNT") == (None if first else "5")
-            return [dict(SHARD_COUNT=5, single_frontier=int(first if pin is None else pin))]
+            return [dict(SHARD_COUNT=5, single_frontier=int(first if pin is None else pin),
+                         preferred_ring_count=2, resident_staging_slots=1, preferred_sort_slots=1,
+                         RING_COUNT=2, STREAM3_RING_SLOTS=1, STREAM4_ACTIVE_SORT_SLOTS=1,
+                         STREAM1_CONCURRENCY=1)]
         def close(self):
             pass
 

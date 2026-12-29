@@ -694,10 +694,19 @@ FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const Deri
     return shape;
 }
 
+// All ordinals have reached the history array before the first reference
+// count is written. The two interpretations never overlap in time.
+std::uint64_t donor_storage(bool reuse, std::uint64_t selected, std::size_t stride,
+                            std::uint64_t capacity) {
+    return std::max<std::uint64_t>(selected * stride, reuse ? capacity * sizeof(std::uint32_t) : 0);
+}
+
 template <typename CursorT>
 void take_final_common(CursorT& cursor, const RuntimeConfig& config, const FinalLayoutShape& shape) {
     if (config.world_size > 1U) {
-        cursor.template take<std::byte>(shape.selected_capacity * shape.donor_stride, alignof(CandidateMeta));
+        cursor.template take<std::byte>(
+            donor_storage(config.single_frontier, shape.selected_capacity, shape.donor_stride, shape.frontier),
+            alignof(CandidateMeta));
     } else {
         cursor.template take<std::byte>(shape.frontier * shape.history_stride, alignof(CandidateMeta));
         cursor.template take<FinalRequest>(shape.requests);
@@ -1060,7 +1069,8 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
     Cursor final_common{reinterpret_cast<std::byte*>(memory.scratch_pool), 0};
     if (plan.config.world_size > 1U) {
         memory.final.final_selected_buffer = final_common.take<std::byte>(
-            plan.final_selected_candidate_capacity * plan.final_selected_entry_bytes, alignof(CandidateMeta));
+            donor_storage(plan.config.single_frontier, plan.final_selected_candidate_capacity,
+                          plan.final_selected_entry_bytes, plan.frontier_states), alignof(CandidateMeta));
     } else {
         memory.final.final_candidate_buffer = reinterpret_cast<CandidateMeta*>(
             final_common.take<std::byte>(plan.final_history_buffer_bytes(), alignof(CandidateMeta)));
