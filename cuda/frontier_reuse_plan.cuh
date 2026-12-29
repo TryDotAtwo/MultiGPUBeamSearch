@@ -24,6 +24,7 @@ struct FrontierReuseGroups {
     std::vector<std::uint32_t> offsets;
     std::vector<std::uint32_t> source_counts;
     std::uint32_t size;
+    std::uint32_t chunk_size;
 
     std::uint32_t children(std::uint32_t group) const { return source_counts[group]; }
     std::uint32_t kept(std::uint32_t group) const { return source_counts[size + 1U + group]; }
@@ -32,19 +33,26 @@ struct FrontierReuseGroups {
 template <class Reduce>
 FrontierReuseGroups prepare_frontier_reuse_groups(
     const StaticMemoryPlan& plan, StaticDeviceMemory& memory, HistoryBackpointerLayout layout,
-    std::uint32_t target_count, cudaStream_t stream, Reduce&& reduce) {
-    const std::uint32_t groups = plan.frontier_group_count;
+    std::uint32_t target_count, cudaStream_t stream, Reduce&& reduce,
+    std::uint32_t common_chunk = 0) {
+    const auto chunk = common_chunk ? common_chunk : plan.frontier_parent_chunk;
+    if (!chunk || chunk > plan.frontier_parent_chunk)
+        throw std::invalid_argument("invalid parent snapshot length");
+    const auto required = ((plan.frontier_states + chunk - 1U) / chunk) * plan.config.world_size;
+    if (required > plan.frontier_group_count)
+        throw std::logic_error("common parent groups exceed the planned count storage");
+    const auto groups = static_cast<std::uint32_t>(required);
     const auto rank = plan.config.local_rank;
     const auto world = plan.config.world_size;
     const FrontierReuseBuckets buckets{
-        world, rank, groups / world, plan.frontier_parent_chunk,
+        world, rank, groups / world, chunk,
         static_cast<std::uint32_t>(plan.frontier_states)};
     auto* counts = memory.final.frontier_group_counts;
     const auto words = 2ULL * groups + 1U;
     FrontierReuseGroups result{
         std::vector<std::uint32_t>(static_cast<std::size_t>(groups) + 1U),
         std::vector<std::uint32_t>(words),
-        groups};
+        groups, chunk};
     BEAM_CUDA_CHECK(cudaMemsetAsync(counts, 0, words * sizeof(*counts), stream));
     frontier_reuse_count_cuda(memory.final.final_candidate_buffer, layout, target_count, buckets,
         counts, counts + groups + 1U, stream);
@@ -78,8 +86,8 @@ FrontierReuseGroups prepare_frontier_reuse_groups(
 inline std::vector<FrontierParentChunk> frontier_parent_order(
     const StaticMemoryPlan& plan, const FrontierReuseGroups& groups, std::uint32_t rank,
     std::uint32_t old_count) {
-    const auto chunk_size = plan.frontier_parent_chunk;
-    const auto group_base = rank * (plan.frontier_group_count / plan.config.world_size);
+    const auto chunk_size = groups.chunk_size;
+    const auto group_base = rank * (groups.size / plan.config.world_size);
     std::vector<FrontierParentChunk> result;
     result.reserve(old_count / chunk_size + (old_count % chunk_size != 0U));
     // Emit releasing chunks first. The remaining chunks consume space
@@ -131,6 +139,10 @@ public:
     }
 
     const std::uint32_t* take(std::uint32_t count) { return frontier_slots_take(free_, count); }
+
+    // Ordinal retirement updates the same stack on the layer stream and
+    // returns ownership before end()/publish() or a subsequent host take().
+    FrontierFreeSlots& slots() { return free_; }
 
     void end(const FrontierParentChunk& chunk) {
         if (!snapshotted_) release(chunk);

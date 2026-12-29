@@ -37,7 +37,11 @@ struct MlpLibTorch {
         const auto format = manifest_string(manifest, "dtype");
         if (format != "fp16" && format != "bf16") throw std::runtime_error("unsupported MLP dtype");
         dtype = format == "fp16" ? torch::kFloat16 : torch::kBFloat16;
-        const auto norm = manifest_string(manifest, "normalization");
+        // Match the exported MLP contract and load_stream1_manifest.
+        // Missing means none. A present malformed field remains an error.
+        static const std::regex norm_key(R"("normalization"\s*:)");
+        const auto norm = std::regex_search(manifest, norm_key)
+            ? manifest_string(manifest, "normalization") : std::string("none");
         if (norm != "none" && norm != "batchnorm_folded" && norm != "layernorm") {
             throw std::runtime_error("unsupported MLP normalization");
         }

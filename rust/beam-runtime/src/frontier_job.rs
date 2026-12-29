@@ -224,10 +224,19 @@ pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
             capacity["maximum_objective"] = json!(options.maximum_objective);
         }
         artifacts::atomic_json(&owner.root.join("capacity.json"), &capacity)?;
-        let mut pipeline =
-            owner.downstream(beam, &inference, &owner.environment(&inference)?, paired)?;
+        // Only the final fixed-K admission is authoritative. A width probe or
+        // an earlier batch must not turn automatic storage into a user pin.
+        let deployed = || {
+            let mut env = owner.environment(&inference)?;
+            let plans = inference["inference_admission"]["plans"]
+                .as_array()
+                .ok_or_else(|| Error::Message("missing admitted frontier layout".into()))?;
+            crate::planning::frontier::bind(&mut env, plans)?;
+            Ok::<_, Error>(env)
+        };
+        let mut pipeline = owner.downstream(beam, &inference, &deployed()?, paired)?;
         // A selected cache hit can have raised the measured deployment charge.
-        let mut environment = owner.environment(&inference)?;
+        let mut environment = deployed()?;
         let mut width = beam;
         let mut working = Value::Null;
         if maximum && (paired || options.calibration_full_frontier) {

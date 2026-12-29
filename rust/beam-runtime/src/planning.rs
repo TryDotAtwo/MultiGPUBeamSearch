@@ -1,4 +1,6 @@
 //! Persistent exact-capacity planner; no rank enters NCCL before all are ready.
+pub(crate) mod frontier;
+
 use crate::{probes::ProbeCohort, Error, Result};
 use beam_core::planning::{
     scheduling_key, validate_rank_plans, RankPlan, RING_COUNT, SHARD_COUNT, TUNABLE_KEYS,
@@ -27,6 +29,9 @@ pub(crate) struct StartupMeasurement {
     // default. Ignore accounting and scheduler targets: pinning a proven
     // shape can change targets while all executed dimensions stay fixed.
     layout: Vec<Value>,
+    // A physical retry pins its own request only, not the next width.
+    #[serde(skip)]
+    recovery: Option<BTreeMap<String, String>>,
 }
 
 fn layout(plans: &[Value]) -> Vec<Value> {
@@ -37,6 +42,9 @@ fn layout(plans: &[Value]) -> Vec<Value> {
                 "startup_overhead_bytes",
                 "gpu_headroom_bytes",
                 "gpu_budget_bytes",
+                // Availability is rechecked on every admission, but a fresh
+                // process's host snapshot is not part of the GPU layout.
+                "history_shared_available_bytes",
                 "preferred_ring_count",
                 "preferred_sort_slots",
                 "preferred_staging_slots",
@@ -163,6 +171,7 @@ fn decode_admission(
         plans.push(plan);
     }
     if !reasons.is_empty() {
+        frontier::binding(&values)?;
         if plans.iter().any(|p| {
             p.global_beam_width != beam
                 || p.required_bytes > p.budget_bytes
@@ -186,6 +195,7 @@ pub struct PlanningSession {
     components: bool,
     can_measure_startup: bool,
     ring_depth_tuning: bool,
+    frontier: frontier::Policy,
     inherited_headroom: Option<u64>,
     pub(crate) startup: Option<StartupMeasurement>,
     world: usize,
@@ -313,6 +323,7 @@ impl PlanningSession {
         let ring_depth_tuning = ring_capability(&ready)?;
         Ok(Self {
             group,
+            frontier: frontier::Policy::new(&ready, environment)?,
             ring_depth_tuning,
             inference_micro: environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO").cloned(),
             inherited_shards: environment.get(SHARD_COUNT).and_then(|s| s.parse().ok()),
@@ -437,12 +448,16 @@ impl PlanningSession {
             }
             let charge = previous.headroom_bytes;
             let measured = self.request_admission(beam, environment, true)?;
+            let startup = self.startup.as_ref().unwrap();
             if layout(&plans) != layout(&measured) {
-                return Err(Error::Message(
-                    "native startup changed layout on the same charged request".into(),
-                ));
+                if startup.recovery.is_none() || !frontier::valid_retry(&plans, &measured)? {
+                    return Err(Error::Message(
+                        "native startup changed layout on the same charged request".into(),
+                    ));
+                }
+                plans = measured;
             }
-            if self.startup.as_ref().unwrap().headroom_bytes == charge {
+            if startup.headroom_bytes == charge {
                 break;
             }
             // The charge only increases. If the new arithmetic plan is
@@ -469,7 +484,8 @@ impl PlanningSession {
         if beam == 0 {
             return Err(Error::Message("beam must be positive".into()));
         }
-        let env = self.overrides(environment)?;
+        let mut env = self.overrides(environment)?;
+        self.frontier.resume(beam, &mut env, self.startup.as_ref())?;
         let mut request = json!({"beam":beam,"environment":env});
         if measure_startup {
             request["measure_startup"] = json!(true);
@@ -481,6 +497,14 @@ impl PlanningSession {
             .map(|m| m.headroom_bytes)
             .or(self.inherited_headroom);
         let (values, final_by_rank) = decode_admission(&rows, beam, measure_startup, charged)?;
+        let mut recovery = self.frontier.recovered(&rows, &values, &env, measure_startup)?;
+        if env.contains_key(frontier::SINGLE) {
+            let loaded = self.startup.as_ref().expect("resumed physical recovery");
+            if !frontier::same_controls(&loaded.layout, &values) {
+                return Err(Error::Message("native planner changed recovered geometry".into()));
+            }
+            recovery.clone_from(&loaded.recovery);
+        }
         if env
             .get(SHARD_COUNT)
             .is_some_and(|s| s.parse::<u64>().ok() != values[0]["SHARD_COUNT"].as_u64())
@@ -489,7 +513,7 @@ impl PlanningSession {
         }
         let rings = ring_depth(&values)?;
         if rings.is_some() != self.ring_depth_tuning
-            || environment
+            || env
                 .get(RING_COUNT)
                 .is_some_and(|requested| requested.parse::<u64>().ok() != rings)
         {
@@ -515,6 +539,7 @@ impl PlanningSession {
                 final_by_rank,
                 headroom_bytes,
                 layout: layout(&values),
+                recovery,
             });
         }
         Ok(values)
@@ -524,6 +549,15 @@ impl PlanningSession {
         beam: u64,
         environment: &BTreeMap<String, String>,
     ) -> Result<Vec<Value>> {
+        self.measure_admitted_components(beam, environment, &[])
+    }
+
+    pub(crate) fn measure_admitted_components(
+        &mut self,
+        beam: u64,
+        environment: &BTreeMap<String, String>,
+        plans: &[Value],
+    ) -> Result<Vec<Value>> {
         if !self.components {
             return Err(Error::Message(
                 "native component session unsupported".into(),
@@ -532,7 +566,12 @@ impl PlanningSession {
         if beam == 0 {
             return Err(Error::Message("beam must be positive".into()));
         }
-        let env = self.overrides(environment)?;
+        let mut env = self.overrides(environment)?;
+        if !plans.is_empty() {
+            if let Some(n) = self.frontier.verify(plans, &env)? {
+                env.insert(frontier::SINGLE.into(), n.to_string());
+            }
+        }
         let ready =
             self.exchange(json!({"beam":beam,"environment":env,"prepare_component":true}))?;
         if ready

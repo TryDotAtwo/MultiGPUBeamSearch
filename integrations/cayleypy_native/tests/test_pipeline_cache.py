@@ -17,7 +17,7 @@ def test_identity_ignores_run_files_but_keeps_capacity_policy(monkeypatch):
         BEAM_NCCL_ID_FILE='/run/bid',BEAM_NCCL_RUN_ID='b')
     assert cache_identity(inference,other,beam=1024,world=2,full_frontier=False)==first
     assert cache_identity(inference,other,beam=2048,world=2,full_frontier=False) is None
-    for flag in ('BEAM_STREAM3_OWNER_TILED','BEAM_STREAM5_SHARED_SLOT'):
+    for flag in ('BEAM_STREAM3_OWNER_TILED','BEAM_STREAM5_SHARED_SLOT','BEAM_SINGLE_FRONTIER'):
         assert cache_identity(inference,{**other,flag:'1'},beam=1024,world=2,full_frontier=False)!=first
     other['BEAM_SHARD_CAPACITY_SCALE_PPM']='1500000'
     assert cache_identity(inference,other,beam=1024,world=2,full_frontier=False)!=first
@@ -77,7 +77,8 @@ def test_width_identity_and_changed_native_geometry_cannot_reuse_receipt(tmp_pat
     identity,data,plans=receipt();path=tmp_path/'cache.json';write_profile(path,identity,data)
     different=copy.deepcopy(identity);different['signature']['requested_beam_width']=4096
     assert read_profile(path,different,lambda env:plans) is None
-    for key,value in (('SHARD_CAPACITY_CANDIDATES',4096),('STREAM3_RING_SLOTS',4),('RING_COUNT',8),('B_MICRO',256)):
+    for key,value in (('SHARD_CAPACITY_CANDIDATES',4096),('STREAM3_RING_SLOTS',4),
+                      ('RING_COUNT',8),('B_MICRO',256),('single_frontier',1)):
         fresh=copy.deepcopy(plans)
         for p in fresh:p[key]=value
         assert read_profile(path,identity,lambda env:fresh) is None

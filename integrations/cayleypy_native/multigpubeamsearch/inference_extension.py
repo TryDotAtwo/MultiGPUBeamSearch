@@ -6,7 +6,7 @@ from pathlib import Path
 from struct import unpack_from
 import time
 
-from .inference_purchase import alternatives, price
+from .inference_purchase import alternatives, exposure, price, purchase_window
 
 
 def _choose(rows):
@@ -16,35 +16,58 @@ def _choose(rows):
                -r.get('estimated_trial_seconds', float('inf')), -r['proposal']))
 
 
+def _paid_actions(control, selector, previous, remaining, trial_limit,
+                  *, admission_due=True, observed_prices=()):
+    window, bounds = purchase_window(control, selector, previous, remaining, trial_limit,
+                                     admission_due=admission_due, observed_prices=observed_prices)
+    if window is None:
+        return (), bounds
+    prefix = previous.get('prefix', ())
+    actions = alternatives(control, selector.width, prefix=prefix,
+                           include_full=not prefix or bool(selector.history.full_layers), window=window)
+    return actions, bounds
+
+
 def offer(control, width, moves, depth, history, previous, remaining, *, trial_limit=None):
-    prefix = (previous or {}).get('prefix', ())
-    actions = alternatives(control, width, prefix=prefix,
-                           include_full=not prefix or bool(history and history.full_layers))
+    selector, facts = exposure(width, moves, depth, history, previous, control['signature']['world_size'])
+    if 'reason' in facts:
+        return facts
+    actions, bounds = _paid_actions(control, selector, previous, remaining, trial_limit)
     if not actions:
-        return dict(reason='no_remaining_work_change')
-    return _best_experiment(control, width, moves, depth, history, previous, remaining, actions,
-                            trial_limit=trial_limit)
+        return {**facts, 'reason': 'no_remaining_work_change', **bounds}
+    chosen = _best_experiment(control, width, moves, depth, history, previous, remaining, actions,
+                              trial_limit=trial_limit)
+    return dict(chosen, **bounds)
 
 
 def _best_experiment(control, width, moves, depth, history, previous, remaining, actions, **kwargs):
     from .inference_admission import measured_candidates
     evidence = measured_candidates(control)
+    model = None
+    batch = control['parent_batch']
+    if (history and previous and any(r['parent_batch'] == batch for r in evidence)
+            and all(r.get('executor') == 'native_cuda_graph'
+                    for r in control['records'] if r['batch'] == batch)):
+        from .inference_replay import ReplayModel
+        model = ReplayModel(control, batch)
+    elif history and previous and any(r['parent_batch'] == batch for r in evidence):
+        from . import inference_eager
+        if inference_eager.enabled(control):
+            from .inference_replay import RankLaunchModel
+            model = RankLaunchModel(control, batch)
+
     def quote(t):
         return price(control, width, moves, depth, history, previous, remaining, t,
-                     evidence=evidence, **kwargs)
-    # Every proposal needs these same observations. A missing cohort
-    # cannot justify pricing thousands of plateau edges separately.
-    if not history or not previous:
-        return quote(actions[0])
+                     evidence=evidence, replay_model=model, **kwargs)
     chosen = _choose(quote(t) for t in actions)
     chosen['alternatives_considered'] = len(actions)
     return chosen
 
 
-def comparison_counts(width, world, batches):
-    """Cover the real root, balanced K quotas and the timed comparison cohort."""
+def comparison_counts(width, world, batches, *, quotas=()):
+    """Cover the root, balanced K, measured group and changed eager launches."""
     low, extra = divmod(width, world)
-    quotas = {low, low + int(bool(extra)), max(batches)}
+    quotas = {low, low + int(bool(extra)), max(batches), *quotas}
     return {str(b): sorted({1, b, *(n % b for n in quotas if n % b)}) for b in batches}
 
 
@@ -181,17 +204,27 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         history = work.read()
         previous = (work.observed_cost(include_partial=True)
                     if history and history.completed else None)
-        prefix = (previous or {}).get('prefix', ())
-        proposals = alternatives(current, width, prefix=prefix,
-                                 include_full=not prefix or bool(history.full_layers))
-        pending = [t for t in proposals if t not in visited]
+        selector, facts = exposure(width, moves, depth, history, previous,
+                                   current['signature']['world_size'])
+        if 'reason' in facts:
+            # Even an already-paid pair needs this control's own exposure
+            # before it can change the choice. Keep the live planner.
+            trace.append(dict(facts, incumbent=b, alternatives_considered=0,
+                              selection_seconds=time.monotonic() - started,
+                              workload_forecast=dict(facts, selected_batch=b, direction=0)))
+            break
+        prefix = previous.get('prefix', ())
         # A prospectively unpriced shape can still have matched evidence.
         # Cache names are hints only. Require the same ABI, bounds, keys,
         # executor, reference and exposure checks as for a fresh comparison.
         lookup = ()
         if cached is not None:
             if known_targets is None:
-                lookup = pending
+                # Callback-only legacy caches do not have an index. A hit
+                # is free even when no fresh action is affordable.
+                proposals = alternatives(current, width, prefix=prefix,
+                                         include_full=not prefix or bool(history.full_layers))
+                lookup = [t for t in proposals if t not in visited]
             else:
                 sig = current['signature']
                 bounds = sig.get('inference_domain', {})
@@ -200,15 +233,18 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
                     legal = min(bounds.get('legal', bounds['probe_cap']), local)
                     lookup = sorted({t for t in known_targets(b)
                                      if type(t) is int and 0 < t <= legal and t not in visited})
-        if not pending and not lookup:
-            trace.append(dict(reason='no_remaining_work_change'))
-            break
         reference = reference_profile(current, b)
         def domain(target):
             # Pass the active reference to both the lookup and the paid
             # probe. A later hop in the chain may have a different mask.
-            return dict(current['signature']['inference_domain'], paired_reference=reference,
-                        source='priced_launch_comparison', probe_cap=max(b, target))
+            from . import inference_eager
+            scope = dict(current['signature']['inference_domain'], paired_reference=reference,
+                         source='priced_launch_comparison', probe_cap=max(b, target))
+            if inference_eager.enabled(current):
+                scope['eager_quotas'] = inference_eager.exposures(
+                    width, current['signature']['world_size'], prefix,
+                    include_full=not prefix or bool(history.full_layers), smaller=min(b, target))
+            return scope
         def forecast(row, target):
             return workload_forecast(row, (b, target), moves, depth, history, previous,
                                      admission_due=incremental_admission())
@@ -233,13 +269,8 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         if incompatible:
             # This evidence is specific to b -> t. A later control may
             # still compare against t, so leave the visited set unchanged.
-            pending = [t for t in pending if t not in incompatible]
             trace.extend(dict(reason='cached_key_mismatch', incumbent=b, proposal=t,
                               witness=vars(diff)) for t, diff in incompatible.items())
-        if not hits and not pending:
-            if not incompatible:
-                trace.append(dict(reason='no_remaining_work_change'))
-            break
         if hits:
             def retained_gain(hit):
                 _, t, projection = hit
@@ -250,11 +281,25 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
                             elapsed_seconds=time.monotonic()-started)
             trace.append(decision)
         else:
+            due = incremental_admission()
+            proposals, bounds = _paid_actions(
+                current, selector, previous, deadline - time.monotonic(), trial_limit,
+                admission_due=due, observed_prices=costs)
+            pending = [t for t in proposals if t not in visited and t not in incompatible]
             remaining = deadline - time.monotonic()
+            if not pending or remaining <= 0:
+                if not incompatible:
+                    reason = ('deadline' if remaining <= 0 else
+                              bounds.get('reason', 'no_remaining_work_change'))
+                    trace.append(dict({**facts, **bounds}, incumbent=b, reason=reason,
+                                      selection_seconds=time.monotonic()-started,
+                                      alternatives_considered=0))
+                break
             decision = _best_experiment(
                 current, width, moves, depth, history, previous, remaining, pending,
                 trial_limit=trial_limit, outcomes=outcomes, observed_prices=costs,
-                admission_due=incremental_admission())
+                admission_due=due)
+            decision.update(bounds)
             issued = time.monotonic()
             decision['selection_seconds'] = issued - started
             trace.append(decision)

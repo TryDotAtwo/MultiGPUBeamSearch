@@ -122,7 +122,7 @@ impl ComponentEvaluator for NativeComponents {
         let telemetry = Telemetry::start()?;
         let result = self
             .planner
-            .measure_components(self.beam, environment)
+            .measure_admitted_components(self.beam, environment, plans)
             .map_err(|error| {
                 crate::probes::rank_error(error, &self.directory.join("planning"), plans.len())
             });

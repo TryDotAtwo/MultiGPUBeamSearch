@@ -1,6 +1,7 @@
 #pragma once
 
 #include "static_memory.hpp"
+#include "../src/native_capacity.hpp"
 
 #include <cstdint>
 
@@ -61,7 +62,9 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t observed_charge = 0,
     bool cohort_shared = false,
     std::uint32_t cohort_shards = 0,
-    bool direct_history = false);
+    bool direct_history = false,
+    const native_capacity::PlanGather& gather = {},
+    const RuntimeConfigBuild* failed_startup = nullptr);
 
 RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t beam,

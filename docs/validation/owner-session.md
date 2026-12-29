@@ -24,6 +24,12 @@ rate of $0.11916667/h the two release-to-request gaps of about 260 and
 1196 s would have cost about $0.009 and $0.040 to bridge. Those are
 counterfactual idle charges. They do not establish net savings.
 
+[The subsequent solution checks](../../test_results/owner-solutions-20261229/README.md)
+used a single new activation for four tasks. Both auxiliary CUDA targets
+passed. Runner preparation after the first build took 1.19 to 1.27 s,
+including a new Python revision with a 44,588-byte source delta. The
+original workflow retained responsibility for teardown and the bill.
+
 ## Operation
 
 The [controller and inert template](https://github.com/TryDotAtwo/MultiGPUBeamSearch/tree/fab403aefe9f58d76c90927f6cf6ef88ee327fac/tools)

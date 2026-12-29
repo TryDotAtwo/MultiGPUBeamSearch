@@ -153,6 +153,12 @@ def _word_bound(generators, depth, cap):
     return limit
 
 
+def label_partition(start):
+    """First-occurrence colors are unchanged by a bijection of labels."""
+    labels = {}
+    return bytes(labels.setdefault(x, len(labels)) for x in start)
+
+
 def _position_quotient(start, generators):
     """Factor only positions guaranteed equal after every common move word.
 
@@ -162,10 +168,9 @@ def _position_quotient(start, generators):
     The induced actions are permutations. One label per class reconstructs
     the entire state, including the root, without any search-state merge.
     """
-    labels = {}
-    colors = bytes(labels.setdefault(x, len(labels)) for x in start)
+    colors = label_partition(start)
     n = len(colors)
-    if len(labels) == n:
+    if len(set(colors)) == n:
         return None
     identity = bytes(range(n))
     while True:

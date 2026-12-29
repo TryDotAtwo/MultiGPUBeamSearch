@@ -53,13 +53,23 @@ pre-launch capability fallback. `beam_mode` keeps CayleyPy's algorithm meaning;
 our adapter supports simple search. Importing the adapter alone changes nothing.
 
 The automatic executor uses one implementation across the cohort.
-If a supported rank is below SM80, the job uses LibTorch. Otherwise it
-uses the common CUTLASS route. GPU names appear in diagnostics only.
+The installed Rust plan considers the selected ranks, model, head and any
+supplied runner before building. A standalone MLP with one output per
+move and a Q dimension incompatible with the eight-element GEMM alignment
+uses LibTorch. The scalar kernel has separate alignment requirements.
+A prebuilt runner must pass the same artifact and device checks. For
+the other supported shapes a new build keeps the deployed score reference
+(LibTorch below SM80, CUTLASS from SM80). GPU names are diagnostic.
+Matching model weights alone cannot establish identical keys across
+executors.
 `inference_backend` is an optional diagnostic override, separate from search
 `backend`. MLPs and ensembles calibrate the selected executor when `autotune=True`:
 native MLPs measure CUDA Graph replay, LibTorch MLPs measure the eager path,
-and ensembles measure their actual ordered readout. Other registered families
-retain conservative profiles until they have an executor-specific probe.
+and ensembles measure their actual ordered readout. The initial row proposal
+covers the largest observed resident thread count rounded up to complete
+parent expansions. An incomplete device description uses the native row
+default. Calibration can cross that proposal. With calibration disabled,
+the ABI and largest local quota constrain the unmeasured proposal.
 Native VRAM planning still admits the requested beam. Requested GPU count is never
 silently reduced. The global top-k equals the requested width; native storage
 has its own alignment. Inspect `result.native_metadata` for beam width, executor,
@@ -382,7 +392,7 @@ solution was found within this run's budget, not that the state is unreachable.
 | State | 1–150 logical positions; integer labels 0–127 for lengths up to128, and0–255 above128; matching center/start multiset. Repeated colors are allowed by the graph boundary. |
 | Moves | Ordered gather permutations, 1–255 generators; touch-BFS additionally requires at most 32. |
 | State specialization | Build uses `STATE_LEN=n`, explicit move count, and storage `ceil((n+4)/16)*16`; small states do not retain a fixed 128-byte stride. |
-| Model runtime | Native MLP artifact, scalar or one output per move, FP16/BF16, supported BatchNorm-folded/LayerNorm schema. FP16 requires SM75+, BF16 SM80+. Current Q GEMM requires the move count divisible by 8; scalar output does not. |
+| Model runtime | Native MLP artifact, scalar or one output per move, FP16/BF16, supported BatchNorm-folded/LayerNorm schema. FP16 requires SM75+, BF16 SM80+. Only the standalone CUTLASS Q GEMM requires the move count divisible by 8. LibTorch accepts the exact move count. |
 | MLP dimensions | `num_classes >= max(state_len, max_label+1)`, 1–1024 residual blocks, hidden widths divisible by 8, hidden1 >= hidden2, and square hidden2 residual blocks. This can rule out an otherwise supported colored graph. |
 | Search options | Simple mode, global beam width, strict maximum path length, return path. Native touch-BFS uses `NativeOptions(touch_bfs_radius=..., touch_bfs_max_entries=...)`; its suffix stays inside `max_steps` and host expansion has a finite entry cap. |
 | Device placement | The CayleyPy adapter manages local Linux CUDA devices. The [external rank worker](CLUSTER.md) runs an existing native binary on 1–128 scheduler-assigned GPUs across nodes. |
@@ -799,9 +809,12 @@ The context does not activate the CayleyPy backend: call `enable_native` first,
 or use the standalone `multigpubeamsearch.beam_search` function inside it.
 
 Graph/model artifacts, native binary, selected devices, beam, depth or options
-changes close the old worker group before preparing another search. Changing
-only the initial state preserves the group. A session owns one sequential group;
-concurrent searches and nested sessions are rejected. `session.close()` explicitly
+changes close the old worker group before preparing another search. A new root
+keeps the group when it preserves the usable automatic width and parent
+domain. A different root cannot inherit a numerical batch switch justified
+by sampled keys on its predecessor. The session checks this scope before
+submitting work to either owner. A session owns one sequential group.
+Concurrent searches and nested sessions are rejected. `session.close()` explicitly
 releases resources; context exit also closes on exceptions. A timeout, failed rank
 or invalid result destroys the entire group. Metadata `persistent_session` records
 worker PIDs, request count and whether resources were reused. This is a local

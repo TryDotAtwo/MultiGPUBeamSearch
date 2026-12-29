@@ -7,7 +7,7 @@ import time
 from .calibration_frontier import write_frontiers
 from .models import verify_prepared_model
 from .pipeline_probe import NativePipelineProbe, trial_window
-from .pipeline_profiles import rank_frontier_counts, supports_ring_depth
+from .pipeline_profiles import rank_frontier_counts, single_frontier, supports_ring_depth
 from .full_step_only import tune_pipeline
 from .errors import NativeBackendError
 
@@ -48,6 +48,10 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     baseline={'BEAM_B_MICRO':str(micro),'BEAM_ENSEMBLE_INFERENCE_MICRO':str(micro)}
     if 'BEAM_SHARD_COUNT' in environment:
         baseline['BEAM_SHARD_COUNT'] = environment['BEAM_SHARD_COUNT']
+    admission = inference.get("inference_admission", {})
+    if admission.get("startup", {}).get("single_frontier_recovery"):
+        from .plan_session import recovery_schedule
+        baseline.update(recovery_schedule(admission["plans"]))
     native_single=model.backend=='mlp' if model is not None else False
     if native_single:
         baseline['BEAM_B_MICRO']=str(micro*(contract.move_count if model.manifest['output_dim']==1 else 1))
@@ -71,6 +75,9 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     actual=NativePipelineProbe(runner,probe_env,beam_width,world,directory/'actual-plans',
         fixtures,storage,deadline=search_deadline,verify=verify,grow=grow)
     actual.planning_session=session
+    if "BEAM_RING_COUNT" in baseline:
+        # A recovered schedule has already negotiated this option on every rank.
+        actual._ring_depth = supports_ring_depth(admission["plans"])
     actual.telemetry_signature=dict(inference.get("signature", {}), world_size=world,
                                     device_indices=list(devices))
     # Failure to admit the real requested beam is an execution error, never a
@@ -79,6 +86,12 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     try:initial_plans=actual.admit(baseline)
     except ValueError as error:
         raise NativeBackendError('requested beam failed all-rank native admission') from error
+    # Direct downstream calls can arrive without a retained admission.
+    # Freeze the actual storage before creating any cache identity, cost
+    # model, one-shot probe or component request. Keep it out of tunable keys.
+    arena = single_frontier(initial_plans, environment.get("BEAM_SINGLE_FRONTIER"))
+    if arena is not None:
+        environment["BEAM_SINGLE_FRONTIER"] = probe_env["BEAM_SINGLE_FRONTIER"] = arena
     admission_wall=time.monotonic()-admission_started
     from .bayesian_selector import FullStepSelector, POLICY
     selector=None
@@ -282,7 +295,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 search_trace['shared_proposal']=dict(name='coarse-registry',
                     registry_sha256=shared['registry_sha256'])
             pressure=service_envelope(rows,plan,moves=contract.move_count,
-                inference_seconds=inference['estimate']['median'],parent_batch=micro)
+                inference_seconds=inference['estimate']['median'],parent_batch=micro,inference=inference)
             proposed,heuristic=narrow(proposed,baseline,pressure,plan=plan,moves=contract.move_count)
             search_trace['heuristic']=heuristic
             search_trace['coarse']=trace
@@ -449,7 +462,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                                 raise NativeBackendError('adaptive refinement changed exact frontier')
                             component_rows=actual.measure_components(env,target,move_count=contract.move_count)
                             estimate=service_envelope(component_rows,target[0],moves=contract.move_count,
-                                inference_seconds=inference['estimate']['median'],parent_batch=micro)
+                                inference_seconds=inference['estimate']['median'],parent_batch=micro,inference=inference)
                             row=dict(name=name,environment=env,plans=target,
                                 rank_measurements=component_rows,estimate=estimate)
                             data['tested'].append(row)
@@ -525,6 +538,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     probe=NativePipelineProbe(runner,probe_env,workload,world,directory/'measurements',
         fixtures,storage,deadline=search_deadline,verify=verify,grow=grow)
     probe.telemetry_signature=actual.telemetry_signature
+    probe._ring_depth = supports_ring_depth(initial_plans)
     # The planner already admitted this exact baseline on every rank.
     # No CUDA planning arena survives into a full trial.
     if session is not None:
