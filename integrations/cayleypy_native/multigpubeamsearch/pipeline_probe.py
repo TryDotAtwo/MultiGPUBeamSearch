@@ -1,6 +1,7 @@
 """Native rank-plan and full-frontier adapters for downstream calibration."""
 from __future__ import annotations
 from contextlib import contextmanager
+from dataclasses import dataclass
 import math
 import json
 import os
@@ -14,6 +15,41 @@ from .calibration_stats import Measurement
 from .pipeline_profiles import (validate_forward_batches, validate_rank_plans, rank_frontier_counts,
                                 shared_slot, single_frontier, supports_ring_depth, validate_ring_depth)
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
+
+
+# Existing full-step receipt requires a warmup before its measured rows.
+FULL_STEP_REPEATS = 1 + 5
+
+
+@dataclass(frozen=True)
+class NaturalGrowth:
+    horizon: int | None
+    supports_depth: bool
+
+    @property
+    def copy_slots(self):
+        return self.supports_depth and self.horizon is None
+
+    def depth(self, repeats):
+        # The last published frontier can fill for the first time after
+        # H expansions. Allow the requested verification cohort after it.
+        # A standalone probe has no H. Its time budget and saturation
+        # count stop it, with no history allocation proportional to depth.
+        ceiling = (1 << 32) - 1 if self.supports_depth else 64  # v1 CLI bound
+        return ceiling if self.horizon is None else min(ceiling, self.horizon + repeats)
+
+    def receipt(self, beam, repeats):
+        return dict(kind='native-natural-growth-v1', requested_beam=beam,
+                    growth_horizon=self.horizon, runner_depth=self.depth(repeats),
+                    history='copy_slots' if self.copy_slots else 'search')
+
+
+def natural_growth(metadata, horizon):
+    if metadata.get('frontier_calibration_protocol') != 'natural-growth-v1':
+        return None
+    if horizon is not None and (type(horizon) is not int or not 0 <= horizon < 1 << 32):
+        raise ValueError('invalid forward depth for natural growth')
+    return NaturalGrowth(horizon, metadata.get('growth_depth_protocol') == 'caller-or-copy-slots-v2')
 
 
 def parse_plan(text):
@@ -73,10 +109,12 @@ class NativePipelineProbe:
     One process group per rank is always cleaned up on timeout or failure.
     """
     def __init__(self, runner, environment, beam_width, world_size, directory,
-                 fixtures, physical_bytes, *, deadline, verify, repeats=6, puzzle_id=0, planning_session=None, grow=False):
-        if not 6 <= repeats <= 16:
-            raise ValueError('need a warmup depth and at least five measurements')
+                 fixtures, physical_bytes, *, deadline, verify, repeats=FULL_STEP_REPEATS, puzzle_id=0, planning_session=None, grow=False):
         self.grow = bool(grow)
+        self.growth = grow if isinstance(grow, NaturalGrowth) else NaturalGrowth(None, False)
+        limit = (1 << 32) - 1 if self.growth.supports_depth else 16  # legacy fixture/growth ABI
+        if type(repeats) is not int or not FULL_STEP_REPEATS <= repeats <= limit:
+            raise ValueError('invalid cohort for warmup, full-step receipt or native depth ABI')
         self.runner = Path(runner)
         self.environment = dict(environment)
         self.beam = beam_width
@@ -116,7 +154,10 @@ class NativePipelineProbe:
         env.pop('BEAM_BENCHMARK_PLAN_ONLY', None)
         env.pop('BEAM_BENCHMARK_FRONTIER_FILE', None)
         env.pop('BEAM_BENCHMARK_GROW_STEPS', None)
+        env.pop('BEAM_BENCHMARK_GROW_DEPTH_V2', None)
         env.pop('BEAM_CALIBRATION_COMPONENT_ONLY', None)
+        for key in ('BEAM_SESSION_DIR', 'BEAM_RANK_STATUS_DIR', 'BEAM_CALIBRATION_PLAN_SESSION'):
+            env.pop(key, None)
         if planning:
             env['BEAM_BENCHMARK_PLAN_ONLY'] = '1'
         elif components:
@@ -125,8 +166,15 @@ class NativePipelineProbe:
             env['BEAM_BENCHMARK_FRONTIER_REPEATS'] = str(self.repeats)
             if self.grow:
                 env['BEAM_BENCHMARK_GROW_STEPS'] = str(self.repeats)
+                if self.growth.copy_slots:
+                    env['BEAM_BENCHMARK_GROW_DEPTH_V2'] = '1'
             env['BEAM_HISTORY_DIR'] = str(directory/'history')
             env['BEAM_HISTORY_DISK_PATH'] = str(directory/'history')
+        depth = 1 if planning else self.repeats
+        if self.grow and not (planning or components):
+            depth = self.growth.depth(self.repeats)
+            if depth < self.repeats:
+                raise ValueError("growth cohort exceeds runner depth ABI")
         processes = []
         try:
             for rank in range(self.world):
@@ -134,7 +182,7 @@ class NativePipelineProbe:
                 if not planning and not components and not self.grow:
                     rank_env['BEAM_BENCHMARK_FRONTIER_FILE'] = str(self.fixtures[rank])
                 log = (directory/f'rank-{rank}.log').open('wb')
-                command = [str(self.runner), str(self.puzzle_id), '1' if planning else str(32+self.repeats if self.grow and not components else self.repeats),
+                command = [str(self.runner), str(self.puzzle_id), str(depth),
                            str(self.beam), str(self.world), str(rank)]
                 process = subprocess.Popen(command, env=rank_env, cwd=directory, stdout=log,
                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -314,6 +362,9 @@ class NativePipelineProbe:
                 actual = {int(v) for v in re.findall(r"^RING_COUNT=(\d+)$", text, re.MULTILINE)}
                 if actual != {plan["RING_COUNT"]}:
                     raise ValueError("full trial ran with a different physical ring depth")
+        if self.grow and self.growth.copy_slots and any(
+                'calibration_history=copy_slots' not in text.splitlines() for text in texts):
+            raise ValueError('runner did not bind the requested copy-slot history')
         if self.verify(texts, plans) is not True:
             raise ValueError('full-pipeline correctness verification failed')
         if self.grow and any(f'calibration_saturated_steps={self.repeats}' not in text.splitlines() for text in texts):

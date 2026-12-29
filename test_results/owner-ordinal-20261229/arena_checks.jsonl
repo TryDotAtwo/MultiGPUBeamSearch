@@ -1,0 +1,2 @@
+{"run_id":"52476472953","source":"a23b6234e0aa32accad3c96876d9d8c901d98894","ordinal":2,"physical_nodes":1,"executable":"static_memory_cuda_tests","status":"passed","build_key":"13c0bbde34e9fae1160fad4c60a6633dcd0ed88cbdeda9339cf6b00d7c3c1b85"}
+{"run_id":"52476472953","source":"a23b6234e0aa32accad3c96876d9d8c901d98894","ordinal":2,"physical_nodes":1,"executable":"union_memory_cuda_tests","status":"passed","build_key":"13c0bbde34e9fae1160fad4c60a6633dcd0ed88cbdeda9339cf6b00d7c3c1b85"}

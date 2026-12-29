@@ -1,5 +1,12 @@
 # Automatic beam width and the cost of choosing a schedule
 
+[The matched single-arena series](../../test_results/owner-ordinal-20261229/README.md)
+retained 215,000,638 ordered links in all three storage runs. Both
+ordinary max calls expanded 111,466,308 parents using one arena and
+the admitted concurrency. Allocation recovery took 24 startup observations.
+At the smaller paired K the pre-existing bank overlay made two arenas
+cheaper by 144 MiB per device.
+
 [Fixed-width storage and a subsequent public max](../../test_results/owner-frontier-20261229/README.md)
 reported a 638 MiB lower sampled peak per GPU at K = 37,481,794 with
 matching ordered history. A separate public call expanded 90,594,610
@@ -1102,3 +1109,101 @@ gave [256,768] for b=512 with 435 structural candidates. Cold and
 insufficiently exposed calls skipped enumeration. No such GPU frontier
 was allocated. The eager stopping reason was corrected and
 [checked separately](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471817747).
+
+## Dependent position orbits
+
+After merging positions that have equal labels after every common word,
+take orbits of positions under the supplied permutations. For two such
+orbits U and V, look for a surjection q from U to V commuting with each
+gather g, and a function f on labels such that
+
+    q(g(i)) = g(q(i))
+    start[q(i)] = f(start[i]).
+
+Induction gives x[q(i)] = f(x[i]) for every reachable x. One retained
+orbit U therefore determines all of V in the capacity calculation.
+The labels of V may be permuted or coarser than those of U. No physical
+row, model input, move number, state key or history entry is changed.
+
+Choose one point i in U. For each possible image in V, propagate q and f
+along the generators. A disagreement on a position or label rejects that
+image. The image of any total equivariant map is a nonempty invariant
+subset of V and so equals V. All fibers have equal size by transitivity.
+Thus V's size divides U's and V cannot have more colors. Visit orbits
+in decreasing order of size, then distinct colors, then increasing least
+index. A later orbit could determine an earlier one only at equal sizes
+and color counts, when both maps are invertible. Composition lets just
+the retained orbits serve as possible sources.
+
+For this kind of dependence the test is complete after the equal-label
+refinement. If for every word the label at j is given by a fixed function
+of the label at i, two words sending i to a common position send j to
+positions agreeing in color under every continuation. Those positions
+were already merged. The position map is therefore well-defined.
+This does not find dependencies on a tuple of several independent orbits.
+
+Restriction to a retained union of orbits removes whole factors of the
+arrangement product. Each discarded position can be reconstructed, and
+the action on a discarded orbit follows from q. Thus restriction keeps
+word relations even when colors repeat. Use it on both the last published
+layer and the parent horizon. With n positions and m generators, trying
+all images of one point per ordered orbit pair costs O(m n²), independent
+of the number of reachable states.
+
+The [installed and native check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52480376570)
+used simultaneous adjacent swaps with an identity move. The Python
+witness included a reversed copy and a coarser labeling. It gave a
+ceiling of 12 and a two-rank parent bound of 6. Moving the marker so it split
+a pair of equal labels broke the dependence and restored the ceiling of 24
+without changing the color multiplicities. The C++ check exercised both
+outcomes directly. These bounds concern the unrestricted action, with
+no claim of having physically executed a frontier of that size.
+
+## Recovery after a failed startup
+
+The two [physical sizing traces](../../test_results/owner-ordinal-20261229/ordinal_sizing.jsonl)
+each recorded 24 successful observations, including the first setup.
+The failed K was still predicted to fit. The first implementation then
+loaded every admissible interior proposal until the bracket closed.
+The recorded final high-water mark does not say which upload established it.
+
+During recovery a successful interior upload may raise a rank's high-water
+mark. Revisit the refused width at the new charge. If arithmetic now
+rejects that width or reduces required concurrency, use arithmetic for
+the rest of the bracket, confirming the proposed deployment on all ranks.
+When the refusal remains unexplained, keep the physical checks. The
+planner never treats another K as evidence of a successful setup.
+An invalid peer reply is an error in both branches.
+
+[The installed adapter and native checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670)
+exercise both cases. The Python fixture starts at 45, observes an OOM at
+60, measures a new maximum at 30, and next uploads 50. Rust checks two
+child processes and the C++ test checks the native selector. This is a
+change in allocation count under known conditions, with no measured GPU
+speedup yet.
+
+## Horizon of an explicit full-frontier trial
+
+A caller with H forward expansions can first publish K at expansion H.
+Use H plus the requested number of complete measurements, capped at the
+uint32 runner ABI. Keep normal history and early termination. The extra
+work belongs to the requested comparison only. It cannot change the search
+depth or projected exposure used to price an optional trial.
+
+An isolated calibration without H can use the caller's time budget,
+requested saturated step count and the full uint32 depth range when the
+runner advertises `caller-or-copy-slots-v2`. The protocol keeps pinned
+D2H slots and stream events, skips the replay archive and reports
+`calibration_history=copy_slots`. A stop signal ends the measurement.
+This mode cannot publish a search result. Its timings exclude the CPU
+archive writer. Legacy runners retain their actual depth limit of 64,
+and the original fixed-fixture reader retains its 16-repeat ABI.
+
+[Release compilation and the installed launch test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52483502003)
+exercised an odd cycle with moves +1 and −1. The 75th distinct position
+at a single depth first appears after 74 expansions. The test calls
+the native launcher with a CPU executable implementing that action.
+The three other checks in that run hit an outdated test double. The
+[updated fixture](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670)
+verifies the actual forward horizon at both inference and the explicit
+working reference. No CUDA history timing was inferred from the CPU run.

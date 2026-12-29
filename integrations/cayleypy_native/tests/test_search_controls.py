@@ -110,6 +110,42 @@ def test_reflection_returns_original_frame_and_preserves_collection():
     assert result.native_metadata['collected_solutions'][0]['final_orientation']=='reflected'
 
 
+def test_reflection_filters_only_valid_but_nontransferable_colored_paths():
+    from cayleypy import CayleyGraphDef
+    from multigpubeamsearch.reflection import reflected_search
+    from multigpubeamsearch.results import NativeBeamSearchResult
+
+    # g, g^-1 and h = (0 2). The reflected root is 001. The swap h
+    # solves it but fixes the original 010, so its inverse cannot transfer.
+    graph = CayleyGraph(CayleyGraphDef.create(
+        [[1, 2, 0], [2, 0, 1], [2, 1, 0]], central_state=[1, 0, 0]), device="cpu")
+    start = [0, 1, 0]
+    args = dict(start_state=start, return_path=True, reflect_mode="after_original")
+
+    def run(paths, **options):
+        def search(params):
+            root = params["start_state"]
+            assert root in (start, [0, 0, 1])
+            solutions = ((0,),) if root == start else paths
+            return NativeBeamSearchResult(True, 1, list(solutions[0]), {}, graph.definition,
+                solutions=solutions, native_metadata=dict(status="found", root=root,
+                    collected_solutions=[dict(path=list(path)) for path in solutions]))
+        return reflected_search(search, graph, dict(args, **options), "native")
+
+    kept = run(((2,),))
+    assert kept.path == [0] and kept.solutions == ((0,),) and kept.native_metadata["root"] == start
+    assert kept.native_metadata["reflection_nontransferable"] == 1
+    # g² also solves the reflected root. Its inverse word transfers.
+    mixed = run(((2,), (0, 0)))
+    assert mixed.solutions == ((0,), (1, 1))
+    assert [r["final_orientation"] for r in mixed.native_metadata["collected_solutions"]] == [
+        "original", "reflected"]
+    only = run(((2,),), reflect_mode="only", reflection_source=[0])
+    assert not only.path_found and only.solutions == () and only.native_metadata["status"] != "found"
+    with pytest.raises(ValueError, match="replay in the searched frame"):
+        run(((2,), (0,)))
+
+
 def test_invalid_reflection_source_fails_before_search():
     from multigpubeamsearch.reflection import reflected_search
     graph=CayleyGraph(PermutationGroups.lrx(5),device='cpu')

@@ -442,8 +442,8 @@ std::size_t stream4_cub_temp_bytes(std::uint32_t stream4_capacity) {
                                                       std::max(score_sort_bytes, score_reduce_bytes))), 256);
 }
 
-std::size_t final_materialize_cub_temp_bytes(std::uint32_t max_requests) {
-    if (max_requests > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+std::size_t final_materialize_cub_temp_bytes(std::uint64_t max_requests) {
+    if (max_requests > std::numeric_limits<int>::max()) {
         throw std::invalid_argument("final materialize request count exceeds CUB int count range");
     }
     std::uint32_t* key_in = nullptr;
@@ -677,16 +677,9 @@ FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const Deri
         shape.donor_stride = shape.history_stride;
     }
     shape.requests = shape.frontier;
-    const std::uint64_t requested_final_chunk =
-        config.final_materialize_chunk_candidates == 0U
-            ? static_cast<std::uint64_t>(config.stream3_batch_candidates)
-            : static_cast<std::uint64_t>(config.final_materialize_chunk_candidates);
-    shape.final_chunk = std::max<std::uint64_t>(1ULL, std::min<std::uint64_t>(shape.frontier, requested_final_chunk));
-    shape.final_exchange = std::max<std::uint64_t>(
-        shape.final_chunk,
-        (shape.final_chunk * static_cast<std::uint64_t>(config.final_materialize_exchange_scale_ppm) +
-         999'999ULL) /
-            1'000'000ULL);
+    const auto extent = final_materialize_extent(config, shape.frontier);
+    shape.final_chunk = extent.chunk;
+    shape.final_exchange = extent.exchange;
     shape.final_slots = FINAL_MATERIALIZE_SLOT_COUNT;
     shape.survivors =
         static_cast<std::uint64_t>(storage_shard_count) * config.shard_capacity_candidates;
@@ -786,7 +779,7 @@ std::size_t bytes_final_materialize(const StaticMemoryPlan& plan, const FinalLay
         cursor.take<FinalResponse>(shape.final_slots * shape.final_exchange, alignof(FinalResponse));
         cursor.take<FinalHistoryRecord>(shape.final_slots * shape.final_chunk, alignof(FinalHistoryRecord));
         cursor.take<FinalHistoryRecord>(shape.final_slots * shape.final_exchange, alignof(FinalHistoryRecord));
-        cursor.take_bytes(final_materialize_cub_temp_bytes(static_cast<std::uint32_t>(shape.final_exchange)), 256);
+        cursor.take_bytes(plan.final_materialize_cub_temp_bytes, 256);
     }
     return align_up_size(cursor.offset, 256);
 }
@@ -858,8 +851,8 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     plan.stream4_cub_temp_bytes = stream4_cub_temp_bytes(config.shard_capacity_candidates);
     plan.layout_union_bytes = bytes_union(config);
     plan.union_cub_temp_bytes = union_capacity(config) ? stream4_cub_temp_bytes(union_capacity(config)) : 0;
-    plan.final_materialize_cub_temp_bytes = config.direct_ordinal ? 0 :
-        final_materialize_cub_temp_bytes(static_cast<std::uint32_t>(plan.final_materialize_exchange_capacity));
+    plan.final_materialize_cub_temp_bytes = uses_final_request_sort(config)
+        ? final_materialize_cub_temp_bytes(plan.final_materialize_exchange_capacity) : 0;
     plan.current_frontier_bytes = static_cast<std::size_t>(plan.frontier_states) * sizeof(State128);
     plan.frontier_parent_chunk = final_shape.parent_chunk;
     plan.frontier_group_count = final_shape.parent_groups;

@@ -47,6 +47,7 @@ pub struct PipelineProbe {
     deadline: Instant,
     counter: u64,
     fastest: Option<Duration>,
+    copy_slots: bool,
     closed: bool,
 }
 impl PipelineProbe {
@@ -60,7 +61,9 @@ impl PipelineProbe {
     ) -> Result<Self> {
         if config.beam == 0
             || !(1..=65535).contains(&config.world)
-            || !(6..=16).contains(&config.repeats)
+            || config.repeats < 6
+            || (!config.grow && config.repeats > 16)
+            || u32::try_from(config.repeats).is_err()
             || config.physical_bytes == 0
             || config.device_indices.len() != config.world as usize
             || (!config.grow && config.fixtures.len() != config.world as usize)
@@ -106,8 +109,19 @@ impl PipelineProbe {
             deadline,
             counter: 0,
             fastest: None,
+            copy_slots: false,
             closed: false,
         })
+    }
+    // A standalone job has a wall deadline but no search-depth contract.
+    // Opt in only when the bound runner advertises bounded D2H storage.
+    pub(crate) fn bind_standalone_growth(&mut self, signature: &Value) {
+        self.copy_slots = self.config.grow
+            && signature.get("growth_depth_protocol").and_then(Value::as_str)
+                == Some("caller-or-copy-slots-v2");
+    }
+    pub(crate) fn history_scope(&self) -> &'static str {
+        if self.copy_slots { "copy_slots" } else { "search" }
     }
     pub fn cancellation(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
@@ -151,6 +165,8 @@ impl PipelineProbe {
             "BEAM_BENCHMARK_PLAN_ONLY",
             "BEAM_BENCHMARK_FRONTIER_FILE",
             "BEAM_BENCHMARK_GROW_STEPS",
+            "BEAM_BENCHMARK_GROW_DEPTH_V2",
+            "BEAM_RANK_STATUS_DIR",
             "BEAM_CALIBRATION_COMPONENT_ONLY",
             "BEAM_CALIBRATION_PLAN_SESSION",
             "BEAM_SESSION_DIR",
@@ -189,11 +205,17 @@ impl PipelineProbe {
         }
         let mut commands = Vec::new();
         let mut environments = Vec::new();
-        let depth = if self.config.grow {
-            32 + self.config.repeats
+        let depth = if self.copy_slots {
+            env.insert("BEAM_BENCHMARK_GROW_DEPTH_V2".into(), "1".into());
+            u32::MAX as usize
+        } else if self.config.grow {
+            64 // natural-growth-v1 runner's CLI bound
         } else {
             self.config.repeats
         };
+        if depth < self.config.repeats || (!self.copy_slots && self.config.repeats > 16) {
+            return Err(Error::Message("growth cohort exceeds runner depth ABI".into()));
+        }
         for rank in 0..self.config.world {
             let mut rank_env = env.clone();
             for (key, value) in [
@@ -346,6 +368,9 @@ impl ProfileEvaluator for PipelineProbe {
         let (texts, directory, wall, telemetry_verified) = self.run(&bound)?;
         let mut seconds = Vec::new();
         for (rank, (text, count)) in texts.iter().zip(&counts).enumerate() {
+            if self.copy_slots && !text.lines().any(|l| l == "calibration_history=copy_slots") {
+                return Err(Error::Message("natural calibration history mode mismatch".into()));
+            }
             let fields = parse_plan(text)?;
             if fields.get("GLOBAL_BEAM_WIDTH_EFFECTIVE") != Some(&self.config.beam) {
                 return Err(Error::Message(

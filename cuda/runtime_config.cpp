@@ -883,6 +883,9 @@ static RuntimeConfigBuild build_runtime_layout(
     const auto fits = [&](RuntimeConfigCandidate& c) {
         const auto& layout = c.config;
         const auto per_rank = ceil_div_u64(beam, world_size);
+        // An oversized staged request sort rules out just this pair.
+        // Smaller staging or the direct single-frontier retry can still fit.
+        if (!final_request_sort_fits(layout, per_rank)) return false;
         const auto banks = static_cast<std::uint64_t>(layout.shard_count) * layout.shard_buffer_count;
         const auto bytes_per_bank =
             static_cast<std::uint64_t>(layout.shard_capacity_candidates) * sizeof(CandidateMeta) +

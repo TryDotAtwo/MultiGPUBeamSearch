@@ -189,6 +189,59 @@ def _position_quotient(start, generators):
         colors = refined
 
 
+def _orbit_quotient(start, generators):
+    """Keep only position orbits whose colors cannot be read from another.
+
+    A map q: U -> V commuting with every gather and a function f satisfying
+    start[q(i)] = f(start[i]) preserve that equation after every word.
+    The image of q covers V by transitivity. Its fibers have equal size.
+    In particular a permutation on U determines its entire action on V.
+
+    After _position_quotient this also detects every dependency of one
+    position's color on another's under common words. If w(i) == v(i),
+    the colors of w(j) and v(j) agree after all further gathers, so the
+    first quotient already identified those positions. Hence q is a map.
+    """
+    orbits = _blocks(bytes(range(len(start))), generators)
+    if len(orbits) == 1:
+        return None
+
+    def determines(i, j):
+        image = {i: j}
+        colors = {}
+        pending = deque([i])
+        while pending:
+            x = pending.popleft()
+            y = image[x]
+            if colors.setdefault(start[x], start[y]) != start[y]:
+                return False
+            for g in generators:
+                a, b = g[x], g[y]
+                if a not in image:
+                    image[a] = b
+                    pending.append(a)
+                elif image[a] != b:
+                    return False
+        return True
+
+    # Dependencies compose. A source has at least as many positions and
+    # colors. If both counts tie, both maps are bijections and the first
+    # orbit in position order can represent either. Each possible image
+    # of one fixed source point costs at most one traversal of that orbit.
+    counts = {orbit: len({start[i] for i in orbit}) for orbit in orbits}
+    keep = []
+    for target in sorted(orbits, key=lambda o: (-len(o), -counts[o], o[0])):
+        if not any(len(source) % len(target) == 0 and counts[source] >= counts[target]
+                   and any(determines(source[0], j) for j in target) for source in keep):
+            keep.append(target)
+    if len(keep) == len(orbits):
+        return None
+    positions = sorted(i for orbit in keep for i in orbit)
+    index = {i: k for k, i in enumerate(positions)}
+    return (tuple(start[i] for i in positions),
+            tuple(bytes(index[g[i]] for i in positions) for g in generators))
+
+
 def _arrangements(start, generators):
     blocks=_blocks(generators[0],generators)
     arrangements=1
@@ -211,6 +264,12 @@ def layer_domain(contract, *, ceiling, depth=None):
     cap = _word_bound(generators, depth, min(ceiling, result['block_arrangements']))
     result.update(word_ceiling=cap, depth_limit=depth, external_ceiling=ceiling)
     quotient = _position_quotient(contract.start, generators) if cap > 1 else None
+    if cap > 1 and len(result['block_sizes']) > 1:
+        # Restrict the exact quotient, never replace its equivalence test.
+        # Dropping entire dependent orbits deletes arrangement factors and
+        # preserves all word relations, including at the parent horizon.
+        root, moves = quotient or (contract.start, generators)
+        quotient = _orbit_quotient(root, moves) or quotient
     if quotient is not None:
         root, generators = quotient
         projected = _arrangements(root, generators)

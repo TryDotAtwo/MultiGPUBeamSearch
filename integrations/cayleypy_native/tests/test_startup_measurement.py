@@ -373,3 +373,31 @@ def test_slot_is_negotiated_once_then_locked_for_components(monkeypatch, tmp_pat
         b.override = dict(STREAM5_SHARED_SLOT=0)
         with pytest.raises(ValueError, match="STREAM5_SHARED_SLOT"):
             session.admit(60, {})
+
+
+def test_interior_setup_can_explain_an_earlier_oom(monkeypatch, tmp_path):
+    from multigpubeamsearch.maximum_beam import size_regular
+
+    def layout(req, row):
+        k = req["beam"]
+        row.update(preferred_sort_slots=1, preferred_ring_count=1, resident_staging_slots=1,
+                   STREAM4_ACTIVE_SORT_SLOTS=1, RING_COUNT=1, STREAM3_RING_SLOTS=1,
+                   STREAM1_CONCURRENCY=1, estimated_required_device_bytes=k)
+        if k > row["gpu_budget_bytes"] or (k > 50 and req.get("measure_startup")):
+            return dict(capacity_rejected=True, admitted=False, reason="capacity")
+        if req.get("measure_startup") and k != 45 and row["LOCAL_RANK"] == 1:
+            row["startup_overhead_bytes"] = 50
+        return dict(admitted=True, plan=row)
+
+    with launch(monkeypatch, tmp_path) as session:
+        for rank in session.sessions:
+            rank.override = layout
+        result = size_regular(90, admit=session.admit, deadline=float("inf"),
+                              confirm=session.confirm_startup)
+        assert result["effective_beam"] == session.startup["beam"] == 50
+        assert result["upper_rejected_beam"] == 51
+        assert session.startup["measured_by_rank"] == [40, 50]
+        assert [r["recovery_repriced_upper"] for r in result["sizing_checks"]
+                if "recovery_repriced_upper" in r] == [60]
+        for rank in session.sessions:
+            assert [q["beam"] for q in rank.requests if q.get("measure_startup")] == [45, 60, 30, 50]

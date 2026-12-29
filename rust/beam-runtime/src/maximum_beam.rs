@@ -70,10 +70,24 @@ fn environment(config: &Config) -> Environment {
     env
 }
 
-/// Observe only the selected geometry on the ordinary path. A real OOM
-/// without a new byte estimate gives an upper bracket but no prediction of
-/// the shortfall. Bisect that bracket physically instead of retrying K-1,
-/// K-2, ... . With a higher charge, cheap arithmetic can predict a new K.
+// Only a capacity refusal or lost concurrency explains a previous OOM.
+// A malformed rank reply must fail the entire discovery.
+fn predicted(
+    planner: &mut crate::planning::PlanningSession,
+    width: u64,
+    profile: &Environment,
+) -> Result<bool> {
+    match planner.admit(width, profile) {
+        Ok(plans) => parallel_plan(&plans),
+        Err(Error::CapacityRejected(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// A real OOM without a new byte estimate starts physical recovery.
+/// The first successful interior upload can price a previously unknown
+/// shortfall. Stop loading intermediate widths if the new arithmetic
+/// bound already excludes that refusal. Always confirm the final plan.
 pub(crate) fn discover_confirmed(
     config: &Config,
     working: bool,
@@ -85,15 +99,29 @@ pub(crate) fn discover_confirmed(
     let env = environment(config);
     let mut rejections = Vec::new();
     let mut probes = 0;
-    let mut physical = false;
+    let mut refusal = None;
     loop {
         let mut result = discover(&limits, working, deadline, |width, profile| {
             let plans = planner.admit_for_search(width, profile)?;
-            if physical && parallel_plan(&plans)? {
-                planner.confirm(width, profile, plans)
-            } else {
-                Ok(plans)
+            let Some(high) = refusal else { return Ok(plans) };
+            if !parallel_plan(&plans)? {
+                return Ok(plans);
             }
+            let charge = planner.startup.as_ref().map(|m| m.headroom_bytes);
+            let result = planner.confirm(width, profile, plans);
+            match &result {
+                Ok(actual) if parallel_plan(actual)? => {
+                    if high > width + 1 && charge != planner.startup.as_ref().map(|m| m.headroom_bytes) {
+                        probes += 1;
+                        if !predicted(planner, high, profile)? {
+                            refusal = None;
+                        }
+                    }
+                }
+                Ok(_) | Err(Error::CapacityRejected(_)) => refusal = Some(width),
+                Err(_) => {}
+            }
+            result
         })?;
         let capacity = &mut result.capacity;
         let width = capacity.effective_beam;
@@ -126,7 +154,15 @@ pub(crate) fn discover_confirmed(
             ));
         }
         limits.upper_bound = width - 1;
-        physical = previous == planner.startup.as_ref().map(|m| m.headroom_bytes);
+        let unchanged = previous == planner.startup.as_ref().map(|m| m.headroom_bytes);
+        if !unchanged {
+            probes += 1;
+        }
+        refusal = if unchanged || predicted(planner, width, &env)? {
+            Some(width)
+        } else {
+            None
+        };
     }
 }
 

@@ -1,4 +1,4 @@
-name: Verify the bounded ordinal release
+name: Verify the pinned runner and delayed allocation pricing
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -17,7 +17,7 @@ jobs:
           python-version: '3.11'
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: 49d5dfc2519ef5b507a0688c3f5b34af418947f5
+          REV: ce721e711f387a72149d24811b031f12c80c6a56
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail
