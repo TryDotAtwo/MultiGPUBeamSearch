@@ -817,7 +817,9 @@ threshold_initialized
 
 ```text
 WORLD_SIZE == 1:
-    threshold scheduling may keep the existing single-GPU host-side periodic path.
+    Use the explicit single-rank period when supplied. Otherwise use the
+    number of physical A/B banks as an initial work interval. Pressure
+    can require an earlier exact union independent of this interval.
 
 WORLD_SIZE > 1:
     GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS must not drive threshold scheduling.
@@ -829,7 +831,9 @@ WORLD_SIZE > 1:
         Online: max(CDF_physical_A,CDF_physical_B) per logical shard, then sum disjoint logical domains.
         Final: sum physical histograms only after a common logical A/B sort/reduce has removed duplicates.
     Stream5 owns threshold collective communication.
-    Each rank publishes threshold_request_local as a service field after enough completed local Stream4 work.
+    Each rank requests a refresh after STORAGE_SHARD_COUNT completed local
+    Stream4 jobs. This accounts for one sweep worth of work even with skew.
+    The request may also be forced by pressure or end-of-depth drainage.
     Every rank participates in threshold request reduction at Stream5 exchange points.
     Collective request reduction:
         threshold_request_global = ncclAllReduceMax(threshold_request_local)
@@ -872,10 +876,10 @@ BEAM_WIDTH_ALIGNMENT =
     WORLD_SIZE * SHARD_COUNT * STREAM4_BATCH_ALIGNMENT
 
 GLOBAL_BEAM_WIDTH_EFFECTIVE =
-    round_up(USER_GLOBAL_BEAM_WIDTH, BEAM_WIDTH_ALIGNMENT)
+    USER_GLOBAL_BEAM_WIDTH
 
-N_LOCAL =
-    ceil(GLOBAL_BEAM_WIDTH_EFFECTIVE / WORLD_SIZE)
+N_LOCAL =  # per-rank storage capacity, separate from the assigned logical quota
+    round_up(USER_GLOBAL_BEAM_WIDTH, BEAM_WIDTH_ALIGNMENT) / WORLD_SIZE
 
 LOGICAL_SHARD_SIZE =
     ceil(N_LOCAL / SHARD_COUNT)
@@ -888,25 +892,34 @@ SHARD_BUFFER_COUNT =
 
 Each logical shard always has two resident physical shard buffers: A/B.
 
+B = STREAM3_BATCH_CANDIDATES
+R = min(posted_receive_capacity, max(B, global_spill_capacity), (WORLD_SIZE - 1) * B)
 SHARD_CAPACITY_CANDIDATES =
-    round_up(ceil(LOGICAL_SHARD_SIZE * SHARD_CAPACITY_SCALE_PPM / 1_000_000),
+    round_up(max(LOGICAL_SHARD_SIZE + B + R,
+                 ceil(LOGICAL_SHARD_SIZE * SHARD_CAPACITY_SCALE_PPM / 1_000_000),
+                 STREAM4_BATCH_CANDIDATES, STREAM4_TRIGGER_CANDIDATES),
              STREAM4_BATCH_ALIGNMENT)
+The automatic scale is unity. Explicit capacity and manual configurations
+remain subject to the two-bank signed CUB bound and actual write credits.
 
-RING_COUNT =
-    ceil(LOGICAL_SHARD_SIZE / (B_MICRO * MOVE_COUNT))
+J = ceil(ceil(GLOBAL_BEAM_WIDTH_EFFECTIVE / WORLD_SIZE) / (B_MICRO * RING_SLOT_COUNT))
+RING_COUNT = min(J, requested_depth, BEAM_RING_COUNT_LIMIT, floor(UINT32_MAX / RING_SLOT_COUNT))
+The caller may impose a pool limit. The default requested depth is two,
+one group in production and one held until the owner exchange completes.
+A single group uses one ring. Deeper queues can cover measured stalls.
+For a fixed K, single-ring recovery is possible after memory rejection.
+For max, compare overlap with the number of real groups available at
+resident staging before considering larger transactions or smaller pools.
+An explicit manual ring count keeps the caller's allocation.
 
-Automatic eager LibTorch/ensemble physical-pool refinement (2026-10-10):
-    RING_COUNT = min(derived RING_COUNT, BEAM_RING_COUNT_LIMIT)
-    default BEAM_RING_COUNT_LIMIT = 16, positive uint32 only
-This bounds reusable physical buffers and graph executables, not logical
-frontier width or shard capacity. Dispatcher frontier_cursor must still reach
-every parent by recycling Free rings. Legacy native-graph execution retains the
-derived count unless the limit is explicitly configured. Every changed physical
-geometry requires fresh native memory admission. The same lower-bound pruning
-policy is used in Python; it never replaces native admission or full-depth
-performance validation. A pool upper bound is not an overlap guarantee.
-Manual configuration with explicit BEAM_RING_COUNT retains its requested
-physical count and remains subject to native memory admission.
+An independent sort job launches ceil(physical_bank_capacity / mark_threads)
+blocks for the threshold kernel. For each concurrency-capable rank query
+the compiled kernel's resident blocks per SM and multiply by actual SMs.
+The initial lane count covers the largest such grid subject to independent
+shards. A fully serialized device needs one lane. The smallest resident
+grid bounds the common estimate of block waves. This model predicts work.
+Only the end-to-end consumer can measure the effect of a different queue
+or concurrent sort count.
 
 GLOBAL_SPILL_CAPACITY =
     0
@@ -914,8 +927,9 @@ GLOBAL_SPILL_CAPACITY =
 Config search:
     choose SHARD_COUNT and STREAM4_BATCH_CANDIDATES under memory budget
     allocate all STORAGE_SHARD_COUNT resident physical shard buffers with SHARD_CAPACITY_CANDIDATES slots each
-    reject default candidates with too few Stream4 jobs per logical shard
-    score candidates by Stream4 waves, Stream4 jobs, batch size, shard count
+    keep useful overlap and resident grids before comparing estimated work
+    apply explicit job and locality targets only when specified
+    confirm changed terminal allocations by uploading their actual graphs
 ```
 
 Логи:
@@ -1980,15 +1994,19 @@ remote_send_buffer[
 
 ## Multi-rank round admission and receive credits (2026-10-26)
 
-Before launching local Stream3 collection, reserve `B + R` free entries in at least
-one non-processing physical bank of every logical shard. `B` is the local Stream3
-batch bound; `R` is the admitted remote receive-slot capacity. The automatic
-physical capacity floor includes both contributions, not `max(B, R)`.
+Before local collection, each logical shard must have enough writable
+capacity for the local append L and the following receive credit R.
+Let x and y be free space in its two idle banks, largest first. A busy
+bank contributes zero. Require x >= L and (x - L >= R or y >= R).
+For a full transaction L is B. Use the actual row count for a local tail.
+A single rank has no receive credit. The automatic physical capacity
+covers a logical share and both contributions. It cannot bound all skew.
 
 The existing once-per-round threshold-request collective runs at this admission
-point, including ranks with no local send work. If filtering cannot admit the
-round, fail before local collection and payload exchange; receiving into a full
-bank and waiting for capacity is not a valid execution path.
+point, including ranks with no local send work. If the initial check fails, drain writers,
+take the exact union of both banks, apply the global threshold and tie
+prefix and check admission again. If it still fails, stop before sending
+payload that the receiver cannot store.
 
 After local collection, its captured ready-queue may transfer a bank to Stream4
 only if a non-processing sibling still has `R` free entries. Stream3 remains the

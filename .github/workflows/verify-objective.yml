@@ -1,21 +1,107 @@
-name: Check cache and component choices on the deployed graph layout
+name: Check queue arithmetic and compile the CUDA and LibTorch consumers
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  installed:
+  host:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
+      - name: Check real group count and compiled grid arithmetic
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_startup_measurement.py test_pipeline_autotune.py::test_cached_full_profile_is_reused_before_expensive_verification_budget test_bayesian_selector.py::test_public_search_prices_probes_and_applies_measured_environment
+          g++ -O2 -std=c++17 -Wall -Wextra -Werror -Isrc -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3 src/config.cpp tests/config_limits_tests.cpp -o "$RUNNER_TEMP/history"
+          "$RUNNER_TEMP/history"
+      - name: CUDA compiler and repository-pinned CUTLASS headers
+        run: |
+          set -eu
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-key.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/cuda-key.deb"
+          sudo apt-get -qq update -o Acquire::Retries=3
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8
+          mkdir "$RUNNER_TEMP/cutlass"
+          curl -fsSL --retry 3 https://codeload.github.com/NVIDIA/cutlass/tar.gz/afa1772203677c5118fcd82537a9c8fefbcc7008 -o "$RUNNER_TEMP/cutlass.tar.gz"
+          echo "e62fb320c2b61e7e0c7a1163c9c5a58f6dd86025adf7df4d124933152482997f  $RUNNER_TEMP/cutlass.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/cutlass.tar.gz" -C "$RUNNER_TEMP/cutlass" --strip-components=1
+          nccl=$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]/ && !found {print $3; found=1}')
+          test -n "$nccl"
+          cd "$RUNNER_TEMP"
+          apt-get download "libnccl-dev=$nccl"
+          dpkg-deb -x libnccl-dev*.deb nccl
+      - name: Compile the changed CUDA translation units
+        run: |
+          set -eu
+          cuda=/usr/local/cuda-12.8
+          args=(-std=c++17 --expt-relaxed-constexpr -arch=sm_86 -Icuda -Isrc -Itools
+            -I"$RUNNER_TEMP/cutlass/include" -I"$RUNNER_TEMP/cutlass/tools/util/include"
+            -I"$RUNNER_TEMP/nccl/usr/include" -DBEAM_HAS_CUTLASS=1 -DBEAM_HAS_CUTLASS_FMHA=1
+            -I"$RUNNER_TEMP/cutlass/examples/41_fused_multi_head_attention"
+            -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128
+            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3 -DBEAM_BUILD_CUDA_ARCHES='"86"'
+            -DBEAM_ENABLE_DEPTH_LOGS=1 -DBEAM_ENABLE_DEBUG_LOGS=0 -DBEAM_HAS_LIBTORCH_STREAM1=1 -DBEAM_ENABLE_DEBUG=0)
+          jobs=()
+          for file in cuda/dispatcher.cu cuda/stream4.cu cuda/runtime_config.cpp; do
+            "$cuda/bin/nvcc" "${args[@]}" -c "$file" -o "$RUNNER_TEMP/$(basename "$file").o" &
+            jobs+=("$!")
+          done
+          failed=0
+          for pid in "${jobs[@]}"; do wait "$pid" || failed=1; done
+          exit "$failed"
+  gather:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile the mapped input with the production Torch headers
+        run: |
+          cd "$RUNNER_TEMP"
+          python3 -m pip install --no-deps -q --target include-root \
+            nvidia-cuda-runtime-cu12==12.8.90 nvidia-cuda-nvcc-cu12==12.8.93 nvidia-cuda-cccl-cu12==12.8.90 nvidia-nccl-cu12==2.26.2
+          python3 - <<'PY'
+          # Read just the archive directory and header span from the official cu128 wheel.
+          import pathlib, urllib.request, zipfile, shutil
+          url = 'https://download.pytorch.org/whl/cu128/torch-2.7.1%2Bcu128-cp311-cp311-manylinux_2_28_x86_64.whl'
+          with open('torch.zip','w+b') as f:
+              def get(span):
+                  request = urllib.request.Request(url, headers={'Range': 'bytes=' + span})
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      if response.status == 200:
+                          f.seek(0)
+                          shutil.copyfileobj(response, f)
+                          return True
+                      interval, total = response.headers['Content-Range'].split('/')
+                      begin, end = map(int,interval.split()[1].split('-'))
+                      print('range',begin,end,'of',total)
+                      f.truncate(int(total))
+                      f.seek(begin)
+                      shutil.copyfileobj(response, f)
+                      assert f.tell()==end+1
+                      return False
+              full = get('-4194304')
+              with zipfile.ZipFile(f) as z:
+                  headers=[x for x in z.infolist() if x.filename.startswith('torch/include/')]
+                  assert headers
+                  if not full:
+                      start=min(x.header_offset for x in headers)
+                      last=max(x.header_offset for x in headers)
+                      end=min(x.header_offset for x in z.infolist() if x.header_offset>last)
+                      get(f'{start}-{end-1}')
+                  z.extractall('include-root', members=headers)
+              print('Torch header files',len(headers))
+          PY
+          cat > "$RUNNER_TEMP/flags" <<EOF
+          -std=c++20 -O0 -I. -Icuda -Isrc -Itools
+          -I$RUNNER_TEMP/include-root/torch/include
+          -I$RUNNER_TEMP/include-root/nvidia/nccl/include
+          -I$RUNNER_TEMP/include-root/torch/include/torch/csrc/api/include
+          -I$RUNNER_TEMP/include-root/nvidia/cuda_runtime/include
+          -I$RUNNER_TEMP/include-root/nvidia/cuda_nvcc/include
+          -I$RUNNER_TEMP/include-root/nvidia/cuda_cccl/include
+          -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=24
+          EOF
+          cd "$GITHUB_WORKSPACE"
+          g++ @"$RUNNER_TEMP/flags" -c tools/stream1_libtorch_ring_slot_launcher.cpp -o "$RUNNER_TEMP/launcher.o"

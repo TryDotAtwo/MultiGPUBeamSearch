@@ -11,6 +11,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/core/InferenceMode.h>
+#include <c10/util/Exception.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -296,7 +297,12 @@ struct RingSlotLauncher::Impl {
 };
 
 RingSlotLauncher::RingSlotLauncher(RingSlotLauncherConfig config)
-    : impl_(std::make_unique<Impl>(std::move(config))) {}
+    try : impl_(std::make_unique<Impl>(std::move(config))) {}
+    catch (const c10::OutOfMemoryError& error) {
+        // Startup admission can recover from allocation pressure. A
+        // malformed model or other c10::Error must still fail the request.
+        throw DeviceCapacityError(error.what());
+    }
 
 RingSlotLauncher::~RingSlotLauncher() = default;
 RingSlotLauncher::RingSlotLauncher(RingSlotLauncher&&) noexcept = default;

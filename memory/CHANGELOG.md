@@ -1,3 +1,25 @@
+## 2026-12-29 - Respect explicit flush bounds and classify real startup allocation failures
+
+- For explicit flush constraints replace the historical divisor list with the aligned transitions of estimated jobs, whole-input eligibility and covering sort slots. The default constant-capacity case retains its closed-form solution. Compare transitions with an independent exhaustive small domain.
+- Route typed LibTorch construction OOMs and CUDA allocation errors from CUB through device-capacity recovery. Other exceptions remain hard errors.
+
+## 2026-12-29 - Admit the final execution layout and keep distributed progress independent
+
+- Check changes to graph count, ring depth, suffix and pipeline settings against real startup. Retain the already admitted layout for the same K after a capacity failure. Identical layouts reuse the admission. [Sixteen controller cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52424176979) passed.
+- Distributed progress counts completed owner work over both shard banks. The explicit single-rank cadence does not change distributed scheduling. Updated the architecture contract and selection audit.
+
+## 2026-12-29 - Expose producer overlap and verify the deployed execution geometry
+
+- Keep the physical queue separate from staging and shard capacity. Start with one ring per useful stage, cap it at real rounds and preserve any caller limit. The new protocol lets timed profiles request deeper queues. Match native and Python arithmetic and hand off only supported controls. [Installed adapter tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52422630699).
+- Derive the initial sort lanes from independent shards, the actual marking grid and per-rank occupancy. Charge serialized work and mark blocks. Keep pre-admission targets visible. A physical capacity fallback at fixed K cannot qualify as full concurrency at max. [Compiled native geometry and CPU checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423006572) passed in the host job. Its standalone LibTorch job needed the NCCL headers, supplied in [the successful build](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423104040).
+- Preallocate one mapped gather input per inference lane outside the Torch forward budget, before observing launcher memory. Release it after dispatch synchronization. Rust now confirms changed startup and cached layouts, preserves explicit K and gates queue tuning on native support. [Targeted Rust tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52422071893).
+- [Billing reconciliation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52421535317) attributed $0.001 to interrupted run 52409136692. Previously attributed $2.260 plus $0.016 for run 52146195457. The $30 campaign total before resumption is $2.277.
+
+## 2026-12-28 - Verify the deployed CUDA graph allocation
+
+- Bind measured admission to the actual beam and the rank layouts. Price the per-rank high water, replan on a larger charge and upload a changed terminal layout. Keep arithmetic probes in the interior. Only a terminal capacity refusal justifies physical recovery below that width. A fixed request retains K. Reuse measurement on an identical in-process handoff. [Hosted admission and recovery](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52408942938) exercised 29 tests, including one-rank OOM and changed graphs.
+- Check the reported peak in both two-buffer and one-buffer geometry. A smaller component need not move the maximum across phases. [Both peak cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52406994767).
+
 ## 2026-12-28 - Use the deployed rank profile and wave credit throughout admission
 
 - Invalidate measured startup on a changed input kernel on any rank. Validate allocator and history replies even next to an OOM. Carry the highest observed cost into component planning. [Python](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52146447064) and [Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52146093116).
