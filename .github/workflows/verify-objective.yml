@@ -24,9 +24,9 @@ jobs:
                           if not m.isfile() or not m.name.endswith(('.log','.txt')): continue
                           if 'capacity-check' not in m.name and 'diagnostic' not in m.name: continue
                           data=f.extractfile(m).read().decode(errors='replace').splitlines()
-                          out=[x for x in data if re.search('fatal|fail|exception|bad.alloc|error|out of memory|OOM|require|invalid',x,re.I)]
+                          out=[x for x in data if re.search('final_birth_placement|final placement|grow[= ]|^rank=|^world_rank|^[^ ]*depth=',x,re.I)]
                           print('LOG',Path(m.name).name,len(data),'matches',len(out))
-                          for line in (out[-5:] or data[-2:]):
+                          for line in (out[-12:] or data[-2:]):
                               if re.search('token|password|key=|secret|auth|https?:',line,re.I): continue
                               print('DIAGNOSTIC',re.sub(r'/[^ ]+/', '<dir>/',line[:550]))
           PY
