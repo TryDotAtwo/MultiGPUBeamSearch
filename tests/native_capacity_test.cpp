@@ -79,7 +79,7 @@ int main() {
             return Admission{k + reserve <= 16, physical ? 3U : 0U};
         });
     assert(repriced.width == 13 && repriced.headroom == 3);
-    assert(observed.size() == 2 && observed[0].first == 16 && observed[1].first == 13);
+    assert(observed.size() == 2 && std::get<0>(observed[0]) == 16 && std::get<0>(observed[1]) == 13);
 
     // A mathematical ceiling can settle both choices in one setup.
     const auto tiny = choose(23, 5, 200, true, true, true, 0,
