@@ -15,7 +15,7 @@ def _choose(rows):
 
 
 def offer(control, width, moves, depth, history, previous, remaining, *, trial_limit=None):
-    actions = alternatives(control, width)
+    actions = alternatives(control, width, prefix=(previous or {}).get('prefix', ()))
     if not actions:
         return dict(reason='no_remaining_work_change')
     return _best_experiment(control, width, moves, depth, history, previous, remaining, actions,
@@ -115,14 +115,20 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
     """
     from .autotune import valid_comparison
     from .errors import NativeBackendError
-    from .inference_purchase import comparison_forecast
+    from .inference_admission import measured_candidates
+    from .inference_purchase import workload_forecast
     trace = []
     current = control
     visited = {current['parent_batch']}
     outcomes, costs = [], []
     while True:
         b = current['parent_batch']
-        pending = [t for t in alternatives(current, width) if t not in visited]
+        work = work_for(current)
+        history = work.read()
+        previous = (work.observed_cost(include_partial=True)
+                    if history and history.completed else None)
+        prefix = (previous or {}).get('prefix', ())
+        pending = [t for t in alternatives(current, width, prefix=prefix) if t not in visited]
         if not pending:
             trace.append(dict(reason='no_remaining_work_change'))
             break
@@ -136,28 +142,28 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         if started >= deadline:
             trace.append(dict(reason="deadline"))
             break
+        def forecast(row, target):
+            return workload_forecast(row, (b, target), moves, depth, history, previous,
+                                     admission_due=current is control)
+
         hits = []
         if cached is not None:
             known = known_targets(b) if known_targets is not None else pending
             for target in sorted(set(pending).intersection(known)):
                 row = cached((b, target), domain(target))
-                if row is not None and valid_comparison(row, (b, target), reference=reference):
-                    hits.append((row, target))
+                if (row is not None and row.get('signature', {}).get('requested_beam_width') == width
+                        and valid_comparison(row, (b, target), reference=reference)):
+                    hits.append((row, target, forecast(row, target)))
         if hits:
             def retained_gain(hit):
-                row, t = hit
-                by_batch = comparison_forecast(row, (b, t))['by_batch']
-                return (row['parent_batch'] != b,
-                        1 - by_batch[str(t)]['median_seconds'] / by_batch[str(b)]['median_seconds'], -t)
-            measured, target = max(hits, key=retained_gain)
+                _, t, projection = hit
+                return (projection['selected_batch'] == t,
+                        projection.get('net_seconds', float('-inf')), -t)
+            measured, target, projection = max(hits, key=retained_gain)
             decision = dict(incumbent=b, proposal=target, reason='reuse',
                             elapsed_seconds=time.monotonic()-started)
             trace.append(decision)
         else:
-            work = work_for(current)
-            history = work.read()
-            previous = (work.observed_cost(include_partial=True)
-                        if history and history.completed else None)
             remaining = deadline - time.monotonic()
             decision = _best_experiment(
                 current, width, moves, depth, history, previous, remaining, pending,
@@ -190,13 +196,26 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
             break
         if not hits and not decision['cache_hit']:
             costs.append(decision['elapsed_seconds'])
-        if measured['parent_batch'] == b:
-            ref = comparison_forecast(measured, (b, target))['by_batch']
-            outcomes.append(-int(ref[str(b)]['high_seconds'] < ref[str(target)]['low_seconds']))
+        if not hits:
+            projection = forecast(measured, target)
+        decision['workload_forecast'] = projection
+        if projection['selected_batch'] == b:
             decision['result'] = 'retained_reference'
+            if 'by_batch' not in projection:
+                # An unsupported eager tail gives no directional observation.
+                # Missing exposure or costs preclude all further transfers.
+                if projection['reason'] != 'unmeasured_eager_tail':
+                    break
+            else:
+                outcomes.append(projection['direction'])
             continue
         decision['result'] = 'faster_inference'
-        current = measured
+        # The signed pair answers the full-width question. Admission needs
+        # the selected batch's own reserve and estimate, including when a
+        # prefix reverses that answer. Never rewrite the measured receipt.
+        deployed = next(row for row in measured_candidates(measured)
+                        if row['parent_batch'] == target)
+        current = dict(measured, **deployed, workload_forecast=projection)
         outcomes, costs = [], []
         if accepted is not None:
             accepted.append(current)

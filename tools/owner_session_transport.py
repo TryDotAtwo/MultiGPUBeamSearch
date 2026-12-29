@@ -83,17 +83,46 @@ def plan_for(record, history, source_seconds, setup_seconds):
     """Only prospective costs. Equivalent warm-ups cancel in both arms."""
     rate = record["actual_hourly_usd"]
     scope = dict(environment=record["environment"], regime=record["regime"])
-    measured = Cost.activation(queue=0, transfer=0, setup=setup_seconds, build=0, warmup=0,
-                               hourly=rate, transfer_usd=record["dependency_transfer_usd"])
+    # The setup clock already spans both uploads. Charge each byte
+    # tariff once and validate the two quotes independently.
+    attach = Cost.activation(queue=0, transfer=source_seconds, setup=0, build=0, warmup=0,
+                             hourly=rate, transfer_usd=record["source_transfer_usd"])
+    setup = Cost.activation(queue=0, transfer=0, setup=setup_seconds, build=0, warmup=0,
+                            hourly=rate, transfer_usd=record["dependency_transfer_usd"])
+    measured = Cost(setup.seconds, setup.usd + record["source_transfer_usd"])
     build = record.get("build_seconds", 0)
     history.append(dict(**scope, build_key=record.get("build_key"),
                         cold=dict(setup_seconds=measured.seconds, setup_usd=measured.usd,
                                   build_seconds=build, build_usd=build * rate / 3600)))
-    attach = Cost.activation(queue=0, transfer=source_seconds, setup=0, build=0, warmup=0,
-                             hourly=rate, transfer_usd=record["source_transfer_usd"])
     return dict(**scope, attach=dict(seconds=attach.seconds, usd=attach.usd),
                 work_seconds=record["next_work_seconds"], finished=not record["continuation"],
                 stopped_hourly=record.get("stopped_hourly"), restore=record.get("restore"))
+
+
+def _through_next_request(row, requested):
+    """Complete a released worker's last exposure once, in the imported copy."""
+    exposures = list(row["exposures"])
+    if not exposures:
+        return exposures
+    last = exposures[-1]
+    observed = last.get("observed_until")
+    if observed is None or last.get("next_seconds") is not None:
+        # Explicit finish can follow setup or a linked job without a hold.
+        return exposures
+    # serve records the release timestamp in its decision, even after
+    # linked observations. idle_since on the receipt is the FIRST idle.
+    decisions = row.get("decisions") or ()
+    if decisions and decisions[-1]["action"] == "release" and "until" in decisions[-1]:
+        start = decisions[-1]["until"] - observed
+    elif not row.get("linked") and "idle_since" in row:
+        start = row["idle_since"]
+    else:
+        # Without an origin, retain only the actual censored observation.
+        return exposures
+    if start + observed <= row["cleanup_unix"] <= requested:
+        delay = requested - start
+        exposures[-1] = dict(last, observed_until=delay, next_seconds=delay)
+    return exposures
 
 
 def previous_gaps(rows, current):
@@ -105,13 +134,15 @@ def previous_gaps(rows, current):
     timeline = list({a.get("run_id", a["cleanup_unix"]): a for a in timeline}.values())
     for a, b in zip(timeline, timeline[1:]+[current]):
         if "exposures" in a:
-            result.extend(a["exposures"])
+            result.extend(_through_next_request(a, b["create_unix"]))
             continue
         gap = b["create_unix"] - a["cleanup_unix"]
         if gap >= 0:
             result.append(dict(environment=a["environment"], regime=a["regime"],
                                next_seconds=gap, observed_until=gap))
     return result
+
+
 # A durable worker is owned by the provisioning run until explicit close or
 # until its ORIGINAL deadline. Followups cannot buy, relabel or extend it.
 ACTIVATION = r"""
@@ -283,6 +314,9 @@ def run_series(ctrl, record):
         key, build = observed_build(ctrl.OUT / name / "report.json")
         if key and build > 0:
             record.update(build_key=key, build_seconds=build)
+            sample = dict(build_seconds=build, build_usd=build * record["actual_hourly_usd"] / 3600)
+            history.append(dict(environment=record["environment"], regime=record["regime"],
+                                build_key=key, build=sample))
         report.update(delta_bytes=n, delta_seconds=elapsed)
         record.setdefault("linked", []).append(report)
         ctrl.save(record)
