@@ -1,3 +1,13 @@
+## 2026-12-29 - Report the dual-GPU storage pair, maximum and narrow replay
+
+- [Five jobs on one host](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453841653) consumed a single dependency transfer. Three jobs used the same binary. At identical geometry, the two storage runs agreed on all 215,000,638 ordered links and reduced sampled device usage by 638 MiB per rank. Include traffic differences, full costs, historical retention forecasts and the auxiliary build failure. No attribution of speedup from one pair.
+- Publish the independent call at K = 90,594,610 and the K = 2 replay, together with the comparison, through the scoped dataset publisher.
+
+## 2026-12-29 - Launch auxiliary targets from the registered CMake project
+
+- [One of five observations](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453841653) finished three replay calls and failed to build independent CUDA tests from an activation copy. Preserve the search outcome before the build. Resolve the build key for the memory, projection, hash, kernel and eager auxiliary targets. Reject a missing key-specific cache even if another one exists.
+- [The hosted consumer test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52459291534) built and ran two small C witnesses in a shared cache with a decoy. It tests activation routing only. The two physical CUDA unit tests remain outstanding.
+
 ## 2026-12-29 - Check the narrow layout arithmetic and archive
 
 - [Host contract and source verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52458114585) passed the packet-size checks for one, two and 128 ranks. The public source archive matched both the complete and CMake digests. The additional allocation test for a simulated 128-rank plan is separate from physical cluster validation.

@@ -283,7 +283,9 @@ def cached_targets(options, batch):
     """Names are hints only. The actual read must pass the complete signature."""
     try:
         prefix = f'pair-{batch}-'
-        return {int(p.name.split('-')[2]) for p in (options.cache_dir/'profiles').glob(prefix+'*.json')
+        return {int(p.name.split('-')[2])
+                for directory in ('profiles', 'inference-key-mismatches')
+                for p in (options.cache_dir/directory).glob(prefix+'*.json')
                 if p.name.split('-')[2].isdigit()}
     except (ValueError, OSError):
         return set()
@@ -305,11 +307,51 @@ def _cached(cache, signature, pair, *, reference=None):
     return None
 
 
-def cached_comparison(base, contract, options, beam_width, devices, pair, domain):
+def _write_cache(target, payload, *, deadline=None):
+    from uuid import uuid4
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix('.'+uuid4().hex+'.tmp')
+    try:
+        temporary.write_text(payload)
+        if deadline is None or time.monotonic() < deadline:
+            temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _mismatch_file(options, signature, reference):
+    # The timing cache deliberately omits the control projection. A
+    # counterexample is only useful for that exact ordered comparison.
+    path = _profile_file(options, dict(signature, paired_reference=reference))
+    return options.cache_dir/'inference-key-mismatches'/path.name
+
+
+def cached_comparison(base, contract, options, beam_width, devices, pair, domain, *,
+                      include_mismatch=False):
     """Replay exact evidence without GPU setup or a new timing allowance."""
     signature, _ = _probe_inputs(base, contract, domain, beam_width, len(devices), False, pair)
-    return _cached(_profile_file(options, signature), signature, pair,
-                   reference=domain.get('paired_reference'))
+    reference = domain.get('paired_reference')
+    hit = _cached(_profile_file(options, signature), signature, pair, reference=reference)
+    if hit is not None or not include_mismatch or reference is None:
+        return hit
+    from .inference_extension import KeyMismatch
+    try:
+        row = json.loads(_mismatch_file(options, signature, reference).read_text())
+        if (row['signature'] != signature or row['reference'] != reference
+                or row['moves'] != contract.move_count):
+            return None
+        diff = KeyMismatch(**row['witness'])
+        if not diff.valid_for(signature, contract.move_count):
+            return None
+        # The native helper can reselect its folded projection on every
+        # invocation. A different target mask could change the offending
+        # key. Only suppress a fixed target or a conflict in the control.
+        if (row['target']['executors'] == reference['executors']
+                and (diff.batch == pair[0] or row['target']['folded'] is None)):
+            return diff
+    except (KeyError, TypeError, ValueError, OSError):
+        pass
+    return None
 
 
 def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,
@@ -396,21 +438,13 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         # A rebound sweep is also an exact-width result. The original owner
         # paid for it once. Persist the target key with its provenance so a
         # later explicit K does not have to pay again.
-        from uuid import uuid4
         payload=json.dumps(data,indent=2)
         (directory/'inference-selection.json').write_text(payload)
         if recovering:
             # Admission evidence belongs to this run, never the ordinary sweep cache.
             return data
         # Cache measurements. The caller re-prices any remaining alternatives.
-        target = cache
-        target.parent.mkdir(parents=True,exist_ok=True)
-        temporary=target.with_suffix('.'+uuid4().hex+'.tmp')
-        try:
-            temporary.write_text(payload)
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
+        _write_cache(cache, payload)
         return data
 
     if live_probe is not None and shared is None:
@@ -595,6 +629,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                                  'capacity_readiness' if capacity_bootstrap else 'initial_control')
     data['probe_times'] = probe_times
     if pair is not None:
+        witness = {}
         if not matches_reference(data, pair[0], reference):
             # A fresh measurement with a different control has no bearing
             # on this choice. Never publish it over a usable cache entry.
@@ -602,7 +637,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
             selected = pair[0]
         else:
             data['comparison_status'] = ('keys_equal' if keys_agree(
-                probe_dir, devices, pair, contract.move_count, len(states), counts, deadline=deadline)
+                probe_dir, devices, pair, contract.move_count, len(states), counts,
+                deadline=deadline, witness=witness)
                 else 'different_or_missing_keys')
             from .inference_purchase import measured_winner
             selected, forecast = measured_winner(data, pair)
@@ -617,6 +653,16 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         data['calibration_wall_seconds'] = time.monotonic() - started
         if time.monotonic() >= deadline:
             raise TimeoutError('comparison exceeded its allowance')
+        if witness:
+            data['key_mismatch'] = witness
+            if reference is not None and not capacity_limited:
+                from .inference_extension import reference_profile
+                target = reference_profile(data, pair[1])
+                conflict = dict(signature=signature, reference=reference, target=target,
+                                moves=contract.move_count, witness=witness)
+                _write_cache(_mismatch_file(options, signature, reference),
+                             json.dumps(conflict), deadline=deadline)
+            return data
         if not valid_comparison(data, pair):
             return data
     return publish(data)

@@ -6,6 +6,15 @@ were 53,517 and 28,050 bytes. The second reused the release binary and
 the third built the changed kernels. Provider cleanup was verified
 after the final observation.
 
+[Five observations on one worker](../../test_results/owner-frontier-20261229/README.md)
+included a further request that arrived after the previous search.
+Two observations reused one compiled binary. The fourth failed after
+replay because a test launcher sent CMake to an activation's copy of
+the binaries. The [hosted reproducer](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52459291534)
+binds the test targets to the sidecar's build key. Only the directory
+under `cache_dir/builds/<build_key>` holds the CMake project. Neither an
+activation's bin directory nor the first available CMake tree identifies it.
+
 The previous controller destroyed its own reservation after a single
 observation. Revisions [52423376813](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813),
 [52426466786](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
