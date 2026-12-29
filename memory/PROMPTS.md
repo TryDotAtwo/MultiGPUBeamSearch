@@ -1,3 +1,5 @@
+2026-12-29: Ivan via project coordination requests Bayesian acquisition both in the development decisions and in the ordinary inference controller. Replace the fixed start and shuffled probes. Account for warmup, reuse, optional trials, full cost and remaining work.
+
 2026-12-29: «Ну выгрузить что было на моём компе на гитхаб и hf - это можно конечно». One-time publication of existing project material is allowed.
 
 2026-12-29: «Конечно можно мой комп использовать для cli и подообного. Главное на мой комп не качать и с него не качать никуда. А по ssh подрубаться и прочее - можно конечно». This supersedes the earlier restriction on CLI and SSH for remote control. All project files and compute remain remote.

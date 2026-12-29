@@ -135,6 +135,54 @@ inline Plan plan(
     return result;
 }
 
+// The first pass already validated the complete (phase, donor) histogram.
+// For each prefix removed, retain exactly the histogram of the suffix. A
+// final stripe, or any stripe with a single remaining birth, needs no recount.
+class StripeBirths {
+public:
+    StripeBirths(const std::uint32_t* counts, std::size_t world)
+        : remaining_(counts, counts + world),
+          left_(std::accumulate(remaining_.begin(), remaining_.end(), std::uint64_t{0})),
+          active_(std::count_if(remaining_.begin(), remaining_.end(), [](auto v) { return v != 0; })) {}
+
+    bool needs_histogram(std::uint32_t count) const {
+        return count != 0 && count < left_ && active_ > 1;
+    }
+
+    // row is [births | targets]. When needed the caller supplies a fresh
+    // world+1 histogram of the selected records, including its invalid-rank
+    // sentinel. Otherwise the contents are ignored, also on an idle donor.
+    // Return whether stable grouping by birth is the identity.
+    bool consume(std::uint32_t count, std::uint32_t* row) {
+        const auto world = remaining_.size();
+        if (count > left_) throw std::invalid_argument("final placement stripe exceeds donor suffix");
+        if (needs_histogram(count)) {
+            if (row[world] || std::accumulate(row, row + world, std::uint64_t{0}) != count)
+                throw std::invalid_argument("final placement stripe birth histogram is incomplete");
+            for (std::size_t i = 0; i < world; ++i)
+                if (row[i] > remaining_[i])
+                    throw std::invalid_argument("final placement stripe exceeds a birth interval");
+        } else {
+            for (std::size_t i = 0; i < world; ++i) row[i] = std::min(count, remaining_[i]);
+        }
+        std::fill_n(row + world, world, 0U);
+        std::size_t groups = 0;
+        for (std::size_t i = 0; i < world; ++i) {
+            if (!row[i]) continue;
+            ++groups;
+            remaining_[i] -= row[i];
+            if (!remaining_[i]) --active_;
+        }
+        left_ -= count;
+        return groups <= 1;
+    }
+
+private:
+    std::vector<std::uint32_t> remaining_;
+    std::uint64_t left_;
+    std::size_t active_;
+};
+
 // Exclusive span ends address the birth-sorted stripe.
 struct Span {
     std::uint32_t end;

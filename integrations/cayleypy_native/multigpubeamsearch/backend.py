@@ -827,7 +827,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         # both integer and automatically resolved widths.
         challenger = None
         trace = []
-        if (options.calibration_max_batch is None and objective != 'working'
+        if (objective != 'working'
                 and 'inference_domain' in calibration.get('signature', {})):
             from .inference_extension import explore
 
@@ -848,7 +848,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
 
             def compare(pair, scope, seconds):
                 end = min(pipeline_deadline, time.monotonic() + seconds)
-                directory = run_dir / f'inference-comparison-{pair[1]}'
+                directory = run_dir / f'inference-comparison-{pair[0]}-{pair[1]}'
                 directory.mkdir()
                 bounded = replace(options, calibration_seconds=min(options.calibration_seconds, seconds))
                 return tune_inference(contract, model, runtime, bounded, devices, beam_width,

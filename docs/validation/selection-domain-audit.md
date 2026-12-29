@@ -245,6 +245,12 @@ The same executable completed CUDA setup with an 8,837,618-byte residual
 on each rank at K = 79,405,056, with five logical shards, six staging
 slots, two rings and one concurrent sort. It selected eight-byte history.
 A subsequent NVML initialization error preceded timing of that full layer.
+After correcting sampler lifetime, the [second run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
+again admitted this width. [Retained rank diagnostics](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52429513164)
+show a placement span coverage failure before a completed large layer.
+The fix carries the remaining birth histogram across stripes and validates
+any intermediate mixed stripe directly against the selected records.
+The old check combined several failure cases and cannot identify the corrupt counter.
 Physical startup and actual steady execution are separate observations.
 
 ### Same width, two staging sizes

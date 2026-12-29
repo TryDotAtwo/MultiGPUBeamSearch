@@ -1,109 +1,25 @@
-"""Decide whether a larger inference measurement pays for this exact search."""
+"""Decide whether an inference measurement pays for this exact search."""
 from __future__ import annotations
 
-import math
 from pathlib import Path
 import time
 
-from .bayesian_selector import FullStepSelector
-from .inference_admission import measured_candidates
+from .inference_purchase import alternatives, price
 
 
-def _next(control, width):
-    signature = control['signature']
-    domain = signature.get('inference_domain')
-    if not domain or domain['source'] in ('caller', 'bootstrap'):
-        return dict(reason='explicit_domain')
-    world = signature['world_size']
-    p = signature['probe_parents']
-    local = (width + world - 1) // world
-    target = min(domain['legal'], local, p + p)
-    if target <= p:
-        return dict(reason='no_larger_real_workload')
-    return dict(parents=p, proposal=target)
+def _choose(rows):
+    """A feasible offer beats a diagnostic. Break ties by the lower bill."""
+    return max(rows, key=lambda r: (r['reason'] == 'offer',
+               r.get('expected_net_seconds', float('-inf')),
+               -r.get('estimated_trial_seconds', float('inf')), -r['proposal']))
 
 
 def offer(control, width, moves, depth, history, previous, remaining, *, trial_limit=None):
-    """Price a matched one-call vs two-call comparison.
-
-    The first hardware scale is not a permanent cap. Repeat the previous
-    launch-count transition on twice the work, or on the last partial group.
-    A full-step observation limits credited service. The unknown response
-    can align, disappear under overlap or reverse. The selector's Jeffreys
-    predictive probabilities cover all three cases before any comparison.
-    """
-    proposal = _next(control, width)
-    if 'reason' in proposal:
-        return proposal
-    p, target = proposal['parents'], proposal['proposal']
-    world = control['signature']['world_size']
-    local = (width + world - 1) // world
-    selector = FullStepSelector(width, moves, depth, history=history)
-    out = dict(parents=p, proposal=target, upper_steps=selector.limit,
-               expected_steps=selector.expected, previous_calls=history.completed)
-    if not selector.expected or not previous:
-        return dict(out, reason='no_completed_exposure_or_cost')
-    # A missing second timing gives no observed scale for a launch saving.
-    # Within each class use the fastest measured schedule. Counting every
-    # visited batch as an independent vote would favor dense search regions.
-    estimates = measured_candidates(control)
-    def by_launches(n):
-        rows = (r['estimate'] for r in estimates
-                if (p + r['parent_batch'] - 1) // r['parent_batch'] == n)
-        return min(rows, key=lambda e: e['median'], default=None)
-    single, split = by_launches(1), by_launches(2)
-    if not single or not split:
-        return dict(out, reason='missing_launch_contrast')
-    incumbent = next((r['estimate'] for r in estimates
-                      if r['parent_batch'] == control['parent_batch']), None)
-    if incumbent is None:
-        return dict(out, reason='missing_control')
-    sweep = control.get('probe_reuse', {}).get(
-        'original_wall_seconds', control.get('calibration_wall_seconds'))
-    admission = previous['admission_seconds']
-    step = previous['full_step_seconds']
-    if not all(type(n) in (float, int) and math.isfinite(n) and n > 0
-               for n in (sweep, admission, step)):
-        return dict(out, reason='missing_observed_cost')
-    # Price the previous entire sweep (including startup, warmup, precision
-    # checks, telemetry and teardown) scaled by work, even though only two
-    # batches will be run. Reserve a fresh admission if the new shape fails.
-    # Compilation is already sunk and the selected executable does not change.
-    price = sweep * target / p + admission
-    # Estimate the cost of one additional dispatch from *equal work*.
-    # An interval gap in seconds per global parent must be converted back
-    # to the measured cohort. A partial last batch can eliminate a whole
-    # dispatch. Its cost cannot be inferred from its fill fraction.
-    gap = max(0., split['low'] - single['high'], single['low'] - split['high'])
-    dispatch = gap * p * world
-    current_jobs = (local + p - 1) // p
-    proposed_jobs = (local + target - 1) // target
-    avoided = current_jobs - proposed_jobs
-    # This is a local service model, not an occupancy or speed guarantee.
-    # Credit only work unavailable at the already observed scale. Discount
-    # the gap if an available plan already beats the one-call reference.
-    weights = selector.weights
-    # Already charged the spread of the one-call sample in the separated gap.
-    # A reference cannot be strictly faster than itself.
-    gap_to_incumbent = (0. if incumbent is single else
-                        max(0., single['high'] - incumbent['low']) * width)
-    exposed = min(step, incumbent['low'] * width)
-    saved = math.fsum(prob * min(exposed, max(0., response * avoided * dispatch - gap_to_incumbent))
-                      for prob, response in zip(weights, (-1, 0, 1)))
-    gross = selector.expected * saved
-    out.update(estimated_trial_seconds=price, expected_saving_per_step=saved,
-               expected_net_seconds=gross-price, direction_weights=weights,
-               measured_dispatch_gap_seconds=dispatch, avoided_dispatches=avoided,
-               prior_step_seconds=step)
-    if gross <= price:
-        return dict(out, reason='cost_exceeds_expected_saving')
-    # A positive estimate is not permission to consume the baseline's time.
-    allowance = min(remaining - admission, gross - admission)
-    if trial_limit is not None:
-        allowance = min(allowance, trial_limit)
-    if allowance < price - admission:
-        return dict(out, reason='insufficient_time_for_trial_and_admission')
-    return dict(out, reason='offer', trial_seconds=allowance)
+    actions = alternatives(control, width)
+    if not actions:
+        return dict(reason='no_remaining_work_change')
+    return _choose(price(control, width, moves, depth, history, previous, remaining, target,
+                         trial_limit=trial_limit) for target in actions)
 
 
 def comparison_counts(width, world, batches):
@@ -161,54 +77,71 @@ def _same_reference(control, observation):
 
 def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_limit=None,
             cached=None, accepted=None):
-    """Advance the observation scale only after evidence from an executed plan.
+    """Use exact hits first. Re-price from execution history after each response.
 
-    The initial call is also the fallback. Cached comparisons can be followed
-    across previous calls. A newly proposed schedule has no forward-work credit
-    until real search has used it. Strictly increasing workloads rule out cycles.
+    A measurement does not supply a completed search on its winner. Keep
+    history specific to the plan and never transfer work to a new shape.
     """
     from .autotune import valid_comparison
     from .errors import NativeBackendError
+    from .inference_admission import measured_candidates
     trace = []
     current = control
+    visited = {current['parent_batch']}
+    outcomes, costs = [], []
     while True:
-        proposal = _next(current, width)
-        if 'reason' in proposal:
-            trace.append(proposal)
+        b = current['parent_batch']
+        pending = [t for t in alternatives(current, width) if t not in visited]
+        if not pending:
+            trace.append(dict(reason='no_remaining_work_change'))
             break
-        pair = current['parent_batch'], proposal['proposal']
-        domain = dict(current['signature']['inference_domain'],
-                      source='priced_launch_comparison', probe_cap=pair[1])
+        def domain(target):
+            return dict(current['signature']['inference_domain'],
+                        source='priced_launch_comparison', probe_cap=max(b, target))
         started = time.monotonic()
         if started >= deadline:
-            trace.append(dict(proposal, reason="deadline"))
+            trace.append(dict(reason="deadline"))
             break
-        measured = cached(pair, domain) if cached is not None else None
-        if measured is None:
+        hits = []
+        if cached is not None:
+            for target in pending:
+                row = cached((b, target), domain(target))
+                if row is not None and valid_comparison(row, (b, target)):
+                    hits.append((row, target))
+        if hits:
+            measured, target = min(hits, key=lambda hit: (
+                hit[0]['parent_batch'] == b, hit[0]['estimate']['median'], hit[1]))
+            decision = dict(incumbent=b, proposal=target, reason='reuse',
+                            elapsed_seconds=time.monotonic()-started)
+            trace.append(decision)
+        else:
             work = work_for(current)
-            decision = offer(current, width, moves, depth, work.read(), work.observed_cost(),
-                             deadline-time.monotonic(), trial_limit=trial_limit)
+            history, previous = work.read(), work.observed_cost()
+            remaining = deadline - time.monotonic()
+            offers = [price(current, width, moves, depth, history, previous, remaining,
+                            t, trial_limit=trial_limit, outcomes=outcomes,
+                            observed_prices=costs) for t in pending]
+            decision = _choose(offers)
+            decision['alternatives'] = [row for row in offers if row is not decision]
             trace.append(decision)
             if decision['reason'] != 'offer':
                 break
+            target = decision['proposal']
             issued = time.monotonic()
             try:
-                measured = probe(pair, domain, decision['trial_seconds'])
+                measured = probe((b, target), domain(target), decision['trial_seconds'])
                 if time.monotonic() > min(deadline, issued+decision['trial_seconds']):
                     raise TimeoutError('trial overran its allowance')
             except (TimeoutError, NativeBackendError, RuntimeError, OSError) as error:
-                # The verified original still undergoes current memory admission.
-                decision['result'] = 'unavailable'
-                decision['error_type'] = type(error).__name__
+                decision.update(result='unavailable', error_type=type(error).__name__)
                 break
             finally:
-                decision['elapsed_seconds'] = time.monotonic()-started
-        else:
-            decision = dict(proposal, reason='reuse', elapsed_seconds=time.monotonic()-started)
-            trace.append(decision)
+                decision['elapsed_seconds'] = time.monotonic()-issued
+                costs.append(decision['elapsed_seconds'])
+        visited.add(target)
         decision['cache_hit'] = measured.get('cache_hit', False)
         if (measured.get('signature', {}).get('requested_beam_width') != width
-                or not valid_comparison(measured, pair)):
+                or not valid_comparison(measured, (b, target))):
             state = measured.get('comparison_status')
             decision['result'] = state if state and state != 'keys_equal' else 'unverified'
             break
@@ -219,11 +152,14 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         if not same:
             decision['result'] = 'reference_projection_changed'
             break
-        if measured.get('parent_batch') != pair[1]:
+        if measured['parent_batch'] == b:
+            ref = {r['parent_batch']: r['estimate'] for r in measured_candidates(measured)}
+            outcomes.append(-int(ref[b]['high'] < ref[target]['low']))
             decision['result'] = 'retained_reference'
-            break
+            continue
         decision['result'] = 'faster_inference'
         current = measured
+        outcomes, costs = [], []
         if accepted is not None:
             accepted.append(current)
     return (None if current is control else current), trace

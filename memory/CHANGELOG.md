@@ -1,3 +1,9 @@
+## 2026-12-29 - Bind optional inference work to a completed workload and conserve stripe counts
+
+- Stop at the first verified control. Price a matched comparison after K is resolved and on cache hits using observed full-layer exposure and the measured startup, warmup, repetitions and admission. Keep exact cohort key checks before any switch.
+- The [second physical attempt](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786) cost $0.051 and the lease was released. Total charged through this attempt is $2.383. [Rank diagnostics](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52429513164) show a placement stripe coverage error. Carry a checked suffix of the donor histogram and avoid recounting a complete stripe via temporary sort keys.
+- No full-layer throughput or feasibility at 79,405,056 has yet been established.
+
 ## 2026-12-29 - Publish history transport measurements and pin the tested native inputs
 
 - Resolve the verified GitHub archive for c9a7d30, including the real setup protocol, constrained flush transitions and direct history transfer. [Archive and 54 adapter checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426995126) passed. The existing remote history contains the local owner implementation. No source checkout or results were transferred through the user's computer.

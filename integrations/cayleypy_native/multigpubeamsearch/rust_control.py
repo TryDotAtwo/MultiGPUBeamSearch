@@ -311,6 +311,8 @@ def inference_coarse_batches(cap):
         native = extension()
     except (NativeUnavailable, ImportError):
         return None
+    if getattr(native, "INFERENCE_BATCH_POLICY", None) != "launch-bisection-v1":
+        return None
     builder = getattr(native, "inference_coarse_batches", None)
     if not callable(builder):
         return None
@@ -332,6 +334,8 @@ def inference_refinement_batches(winner, cap, visited):
     try:
         native = extension()
     except (NativeUnavailable, ImportError):
+        return None
+    if getattr(native, "INFERENCE_BATCH_POLICY", None) != "launch-bisection-v1":
         return None
     builder = getattr(native, "inference_refinement_batches", None)
     if not callable(builder):
