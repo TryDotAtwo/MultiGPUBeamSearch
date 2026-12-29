@@ -178,13 +178,6 @@ impl InferencePool {
         );
         Ok(Some(capture))
     }
-    /// A session can allocate its arena before it receives the first batch.
-    /// Preserve the full timed parent workload and the legal fallback domain.
-    pub(crate) fn prefer_initial_workspace(&mut self, batch: u64) {
-        if self.starts == 0 && self.resident() && (1..=self.config.capacity).contains(&batch) {
-            self.workspace = batch;
-        }
-    }
     pub(crate) fn resident(&self) -> bool {
         self.config.protocol == Protocol::Session
     }
@@ -369,10 +362,8 @@ impl InferencePool {
         let mut failures = Vec::new();
         let result = (|| {
             self.remaining(deadline)?;
-            // A larger fallback also needs a fresh arena when the first
-            // workspace was deliberately sized to a shared control.
-            if batch > self.workspace
-                || (self.workspace_limited && self.ranks.iter().all(Option::is_none))
+            if self.workspace_limited
+                && (batch > self.workspace || self.ranks.iter().all(Option::is_none))
             {
                 self.clear()?;
                 self.workspace = batch;

@@ -1,13 +1,13 @@
-name: Preserve warm controls through admission and fallback
+name: Compile bounded peer buffers and persistent admission votes
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  installed:
+  nvcc:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -15,19 +15,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
+      - name: Prepare CUDA 12.8 compiler and NCCL headers
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip install -q --no-deps ..
-          cp test_startup_measurement.py "$RUNNER_TEMP/"
+          set -euo pipefail
           cd "$RUNNER_TEMP"
-          python -I -c 'from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)'
-          python -I -m pytest -q test_startup_measurement.py::test_readmission_retains_physical_rescue_only_for_the_same_control
-  rust:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check projected cohorts and admission on the actual Rust consumer
-        run: cargo test --locked -p beam-runtime --test inference_tuning shared_oom_tries_smaller_controls_first_but_keeps_nonmonotone_fallbacks
+          curl --retry 2 -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends -y cuda-nvcc-12-8 cuda-cccl-12-8 cuda-cudart-dev-12-8 cuda-nvtx-12-8
+          python -m pip install --no-deps -q nvidia-nccl-cu12==2.26.2
+      - name: Build the runner and all new dispatch and plan code
+        run: |
+          set -euo pipefail
+          root=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          export PATH="/usr/local/cuda-12.8/bin:$PATH"
+          nvcc --version
+          args=(-std=c++17 -Isrc -Icuda -Itools -Ithird_party -I. -Inative -I"$root/nvidia/nccl/include"
+                -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16
+                -DBEAM_ENABLE_DEBUG=0 -DBEAM_MOVE_COUNT=3 -DBEAM_HAS_LIBTORCH_STREAM1=0 -DBEAM_HAS_CUTLASS=0
+                --expt-relaxed-constexpr -arch=sm_86 -c)
+          for source in cuda/dispatcher.cu cuda/static_memory.cu cuda/runtime_config.cpp tools/production_runner.cu; do
+            echo "Compile $source"
+            nvcc "${args[@]}" "$source" -o "$RUNNER_TEMP/$(basename "$source").o"
+          done

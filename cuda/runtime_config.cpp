@@ -755,7 +755,7 @@ static RuntimeConfigBuild build_runtime_layout(
     std::uint32_t cohort_shards,
     bool direct_history,
     const native_capacity::FrontierFloor* single,
-    bool freeze_exchange) {
+    bool freeze_exchange, bool ordinal_placement) {
     RuntimeConfigBuild build;
     RuntimeConfig& config = build.config;
     config.user_global_beam_width = beam;
@@ -798,10 +798,14 @@ static RuntimeConfigBuild build_runtime_layout(
     if (frontier > 1U || (single && env_present("BEAM_SINGLE_FRONTIER") && !frontier))
         throw std::invalid_argument("BEAM_SINGLE_FRONTIER must be 0 or 1 and cannot be overridden");
     config.single_frontier = single || frontier;
+    config.direct_ordinal = ordinal_placement && config.single_frontier && config.compact_final_selection;
+    config.automatic_ordinal_packets = config.direct_ordinal &&
+        !env_present("BEAM_FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM");
     const auto reuse_banks = env_u32("BEAM_REUSE_RETIRED_SURVIVORS", 1U);
     if (reuse_banks > 1U) throw std::invalid_argument("BEAM_REUSE_RETIRED_SURVIVORS must be 0 or 1");
     config.reuse_retired_survivors = reuse_banks != 0U;
     const std::uint32_t default_final_exchange_scale_ppm =
+        config.automatic_ordinal_packets ? 1'000'000U :
         world_size > UINT32_MAX / 1'000'000U ? UINT32_MAX : world_size * 1'000'000U;
     config.final_materialize_exchange_scale_ppm =
         env_u32("BEAM_FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM", default_final_exchange_scale_ppm);
@@ -1038,7 +1042,8 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint32_t cohort_shards,
     bool direct_history,
     const native_capacity::PlanGather& gather,
-    const RuntimeConfigBuild* failed_startup) {
+    const RuntimeConfigBuild* failed_startup,
+    bool ordinal_placement) {
     const bool manual = env_equals("BEAM_RUNTIME_CONFIG_MODE", "manual") || env_present("BEAM_MANUAL_CONFIG");
     const bool may_reuse = !manual && !env_present("BEAM_SINGLE_FRONTIER");
     const bool may_share = !manual && world_size > 1 && !cohort_shared && !env_present("BEAM_STREAM5_SHARED_SLOT");
@@ -1046,7 +1051,7 @@ RuntimeConfigBuild build_runtime_config_from_budget(
         return build_runtime_layout(beam, world_size, local_rank, stream1_model, free_before_bytes,
             stream3_resident_candidates, compact_history_storage, stream4, selected_rows,
             observed_charge, cohort_shared || shared, cohort_shards ? cohort_shards : shards,
-            direct_history, single, failed_startup != nullptr);
+            direct_history, single, failed_startup != nullptr, ordinal_placement);
     };
     return native_capacity::admit_layout<RuntimeConfigBuild>(
         may_share, may_reuse, make, gather, failed_startup);

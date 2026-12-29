@@ -5,14 +5,14 @@ from multigpubeamsearch.beam_capacity import CapacityRejected
 from multigpubeamsearch import plan_session as planner
 
 
-def install_ranks(monkeypatch, *, arena_binding, layout=None):
+def launch(monkeypatch, tmp_path, env=None, *, arena_binding=False):
     class Rank:
         def __init__(self, command, environment, *args, **kw):
             self.env = environment
             self.rank = int(environment["RANK"])
             self.requests = []
             self.reject = False
-            self.override = layout or {}
+            self.override = {}
 
         def send_request(self, request):
             self.requests.append(request)
@@ -48,10 +48,6 @@ def install_ranks(monkeypatch, *, arena_binding, layout=None):
             pass
 
     monkeypatch.setattr(planner, "InferenceSession", Rank)
-
-
-def launch(monkeypatch, tmp_path, env=None, *, arena_binding=False):
-    install_ranks(monkeypatch, arena_binding=arena_binding)
     session = planner.NativePlanSession("runner", env or {}, 2, tmp_path / "plan", deadline=None)
     session.arm_startup_measurement()
     return session
@@ -285,70 +281,6 @@ def test_oom_switches_only_the_loaded_frontier_before_binding(monkeypatch, tmp_p
         b.override = dict(single_frontier_binding=1, single_frontier=0)
         with pytest.raises(ValueError, match="single_frontier"):
             session.admit(60, {})
-
-
-def test_readmission_retains_physical_rescue_only_for_the_same_control(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-    from multigpubeamsearch import inference_admission, models
-    from multigpubeamsearch.options import NativeOptions
-
-    key = "BEAM_SINGLE_FRONTIER"
-    charge = "BEAM_GPU_HEADROOM_BYTES"
-    uploads = []
-
-    def layout(req, row):
-        env = req["environment"]
-        batch = int(env["BEAM_B_MICRO"])
-        measure = req.get("measure_startup", False)
-        # Arithmetic alone always proposes double. Only the actual upload
-        # discovers that the first batch needs one arena.
-        recover = measure and batch == 2 and key not in env
-        arena = int(recover or env.get(key, "0"))
-        if measure:
-            uploads.append((batch, row["LOCAL_RANK"]))
-            if batch == 1:
-                row["startup_overhead_bytes"] = 23
-        row.update(B_MICRO=batch, SHARD_COUNT=5, STREAM5_SHARED_SLOT=0, STREAM1_CONCURRENCY=1,
-                   single_frontier_binding=1, single_frontier=arena,
-                   preferred_sort_slots=1, preferred_ring_count=1, resident_staging_slots=1,
-                   STREAM4_ACTIVE_SORT_SLOTS=1 + arena, STREAM4_BATCH_CANDIDATES=16,
-                   RING_COUNT=1, STREAM3_RING_SLOTS=1, ring_depth_tuning=1)
-        return dict(admitted=True, plan=row, single_frontier_recovery=recover)
-
-    install_ranks(monkeypatch, arena_binding=True, layout=layout)
-    monkeypatch.setattr(models, "verify_prepared_model", lambda *args: None)
-    data = dict(parent_batch=2, signature={"world_size": 2}, estimate={"median": 1.},
-                records=[dict(batch=b, device=r, parents=4, seconds=[1.] * 6,
-                              torch_reserved_peak_bytes=0, correctness_passed=True, numeric_error=0)
-                         for b in (2, 1) for r in (0, 1)])
-    challenger = dict(data, parent_batch=1)
-    env = {}
-
-    def admit(name, trial=None):
-        run = tmp_path / name
-        run.mkdir()
-        _, owner = inference_admission.admit_inference(
-            None, SimpleNamespace(backend="ensemble"), None, NativeOptions(report_calibration=False),
-            (0, 1), 60, run, env, "runner", data, challenger=trial, retain_session=True,
-            previous_admission=data.get("inference_admission"))
-        return owner
-
-    with admit("control"):
-        assert env[key] == "1" and env[charge] == "40"
-    # A rejected optional comparison closed the planner but left B unchanged.
-    with admit("retained") as owner:
-        assert owner.startup["single_frontier_recovery"]
-        assert uploads == [(2, 0), (2, 1)]
-        assert env[key] == "1" and env[charge] == "40"
-        assert "BEAM_FINAL_BIRTH_PLACEMENT" not in env
-        for rank in owner.sessions:
-            request = rank.requests[0]["environment"]
-            assert charge not in rank.env and request[charge] == "40"
-            assert request[key] == "1" and request["BEAM_STREAM4_ACTIVE_SORT_SLOTS"] == "2"
-    with admit("changed", challenger) as owner:
-        assert uploads == [(2, 0), (2, 1), (1, 0), (1, 1)]
-        assert env[key] == "0" and env[charge] == "23" and env["BEAM_SHARD_COUNT"] == "5"
-        assert not owner.startup.get("single_frontier_recovery")
 
 
 def test_slot_is_negotiated_once_then_locked_for_components(monkeypatch, tmp_path):

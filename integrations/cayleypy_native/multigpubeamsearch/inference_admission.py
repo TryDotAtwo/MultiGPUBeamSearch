@@ -149,7 +149,7 @@ def select_admitted(calibration, admit, *, challenger=None, recovery=None):
 
 def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environment,runner,calibration,
                     *, retain_session=False, deadline=None, challenger=None,
-                    recovery_probe=None, capacity=None, preserve_parallel=False, previous_admission=None):
+                    recovery_probe=None, capacity=None, preserve_parallel=False):
     """Fresh native memory snapshots use each batch's own calibrated reserve."""
     from .plan_session import NativePlanSession
     from .pipeline_profiles import shared_slot, single_frontier
@@ -175,13 +175,6 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
     original_slot = environment.get(slot_key)
     arena_key = "BEAM_SINGLE_FRONTIER"
     original_arena = environment.get(arena_key)
-    # Only the live caller can mark a reserve as the output of this search's
-    # first admission. A profile loaded from disk grants no such authority.
-    previous = previous_admission or {}
-    headroom = "BEAM_GPU_HEADROOM_BYTES"
-    prior_setup = previous.get("startup")
-    measured_charge = (prior_setup is not None and
-                       environment.get(headroom) == str(prior_setup["headroom_bytes"]))
     # A previous automatic control is evidence for that batch. It must not
     # become a user pin when an optional challenger requires readmission.
     if calibration.get("inference_admission", {}).get("automatic_slot"):
@@ -204,19 +197,6 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         fixed_shards = selected_shards
         sized_slot = shared_slot(sized, original_slot)
         sized_arena = single_frontier(sized, original_arena)
-
-    # A declined optional probe may still have released all workers. Retain
-    # the actual control (including a physical fallback), ahead of a max
-    # sizing record. Other batches keep the same tie partition only.
-    prior_plans = previous.get("plans")
-    same_partition = (prior_plans and previous.get("requested_beam") == beam and
-                      len(prior_plans) == len(devices) and
-                      all(str(p.get("SHARD_COUNT")) == fixed_shards for p in prior_plans))
-    if same_partition:
-        sized_slot = shared_slot(prior_plans, original_slot)
-        sized_arena = single_frontier(prior_plans, original_arena)
-    evidence = previous if same_partition else capacity or {}
-    setup = evidence.get("startup")
 
     def recover(trials, attempts):
         nonlocal recovery_started
@@ -244,10 +224,6 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
         env=dict(environment,BEAM_B_MICRO=str(candidate["parent_batch"]*multiplier),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(candidate["parent_batch"]),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(candidate["reserve_bytes"]))
-        if measured_charge:
-            # The plan owner installs a reused charge per request or measures
-            # the new form. A process-level reserve disables both mechanisms.
-            env.pop(headroom)
         if fixed_shards is not None:
             env["BEAM_SHARD_COUNT"] = fixed_shards
         if candidate.get("recovered"):
@@ -268,16 +244,16 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
                 env.pop(key, None)
             else:
                 env[key] = selected
+        setup = (capacity or {}).get("startup")
         reuse = (setup and setup.get("profile") and setup.get("beam") == beam and
-                 headroom not in env and not candidate.get("extended_trial") and
-                 (same_partition or preserve_parallel or not setup.get("single_frontier_recovery")) and
+                 (preserve_parallel or not setup.get("single_frontier_recovery")) and
                  all(env.get(k) == v for k, v in setup["profile"].items()))
         trial=str(candidate["parent_batch"])+("-shared" if shared else "")
         session=NativePlanSession(runner,env,len(devices),root/trial,
                                   deadline=deadline)
         try:
             if reuse and hasattr(session, "reuse_startup"):
-                session.reuse_startup(evidence, beam)
+                session.reuse_startup(capacity, beam)
             arm = getattr(session, "arm_startup_measurement", None)
             if arm is not None:
                 arm()
@@ -286,7 +262,7 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
                 request["BEAM_SHARD_COUNT"] = fixed_shards
             if reuse and setup.get("single_frontier_recovery"):
                 from .plan_session import recovery_schedule
-                request.update(recovery_schedule(evidence["plans"]))
+                request.update(recovery_schedule(capacity["plans"]))
             plans=session.admit(beam, request)
             if hasattr(session, "confirm_startup"):
                 plans=session.confirm_startup(beam, request, plans)
@@ -311,18 +287,10 @@ def admit_inference(contract,model,runtime,options,devices,beam,run_dir,environm
             raise
         if getattr(session, "startup", None) is not None:
             verified_startup.update(session.startup)
-            verified_startup["profile"] = {
-                **{k: env.get(k) for k in (
-                    "BEAM_B_MICRO", "BEAM_ENSEMBLE_INFERENCE_MICRO", "BEAM_ENSEMBLE_RESERVE_BYTES",
-                    "BEAM_STREAM1_FOLDED_PROFILE", "BEAM_COMPACT_HISTORY", "BEAM_FINAL_BIRTH_PLACEMENT")},
-                "BEAM_SHARD_COUNT": str(plans[0]["SHARD_COUNT"]),
-                arena_key: single_frontier(plans) or arena,
-                slot_key: received if len(devices) > 1 and received is not None else slot,
-            }
-        if headroom in env:
-            environment[headroom] = env[headroom]
+        if "BEAM_GPU_HEADROOM_BYTES" in env:
+            environment["BEAM_GPU_HEADROOM_BYTES"] = env["BEAM_GPU_HEADROOM_BYTES"]
         elif verified_startup:
-            environment[headroom] = str(verified_startup["headroom_bytes"])
+            environment["BEAM_GPU_HEADROOM_BYTES"] = str(verified_startup["headroom_bytes"])
         if retain_session:retained.append(session)
         else:session.close()
         return plans

@@ -12,7 +12,6 @@ struct Engine {
     timeouts: Vec<Duration>,
     fail_at: Option<(u64, Error)>,
     closed: bool,
-    min_rows: Option<u64>,
     max_rows: Option<u64>,
     throttled: bool,
     equal_keys: bool,
@@ -48,9 +47,7 @@ impl InferenceEvaluator for Engine {
             interval_seconds: 5.,
         };
         telemetry.samples[1][0].throttled = self.throttled;
-        let failures = if self.min_rows.is_some_and(|limit| batch < limit)
-            || self.max_rows.is_some_and(|limit| batch > limit)
-        {
+        let failures = if self.max_rows.is_some_and(|limit| batch > limit) {
             vec![RankFailure {
                 rank: 1,
                 error: "CUDA capacity rejected".into(),
@@ -110,7 +107,6 @@ fn engine() -> Engine {
         timeouts: vec![],
         fail_at: None,
         closed: false,
-        min_rows: None,
         max_rows: None,
         throttled: false,
         equal_keys: false,
@@ -375,36 +371,6 @@ fn an_odd_capacity_recovers_all_the_way_to_one_parent() {
     assert_eq!(result.parent_batch, 1);
     assert_eq!(small.calls, [17, 9, 5, 3, 2, 1]);
     assert!(result.capacity_limited_search);
-}
-
-#[test]
-fn shared_oom_tries_smaller_controls_first_but_keeps_nonmonotone_fallbacks() {
-    let mut options = config();
-    options.shared_batch = Some(128);
-    let mut small = engine();
-    small.max_rows = Some(64);
-    let budget = Duration::from_secs(60);
-    let result = tune_inference(&mut small, &options, budget).unwrap();
-    assert_eq!(small.calls, [128, 64]);
-    assert_eq!(result.parent_batch, 64);
-    assert!(result.capacity_limited_search && !result.shared_profile_validated);
-    assert!(!result.stat_rejected.contains_key(&options.cap.to_string()));
-    assert!(small.timeouts[1] <= small.timeouts[0]);
-
-    // An off-ladder proposal and every smaller shape fail. Only an
-    // intermediate larger shape fits, so neither end is a capacity bound.
-    options.cap = 8;
-    options.shared_batch = Some(3);
-    let mut irregular = engine();
-    irregular.min_rows = Some(4);
-    irregular.max_rows = Some(4);
-    let result = tune_inference(&mut irregular, &options, budget).unwrap();
-    assert_eq!(irregular.calls, [3, 2, 1, 8, 4]);
-    assert_eq!(result.parent_batch, 4);
-    assert!(result
-        .measurements
-        .iter()
-        .all(|m| m.parents == options.parents * u64::from(options.world)));
 }
 
 #[test]
