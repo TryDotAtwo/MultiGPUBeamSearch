@@ -278,6 +278,11 @@ class RustResidentWorkers:
         self._terminal = None
         return outcome
 
+    @property
+    def close_grace_seconds(self):
+        # A legacy owner without a shutdown quote remains reusable.
+        return getattr(self._owner, 'close_grace_seconds', None)
+
     def close(self):
         self._terminal = None
         self._outcome = None

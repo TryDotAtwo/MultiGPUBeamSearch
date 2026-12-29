@@ -291,6 +291,7 @@ def _pair_run(tmp_path, monkeypatch, *, width, batch):
         assert record['comparison_promoted'] and not record['cache_hit']
 
     run.seed = seed
+    run.graph, run.control, run.options = graph, current, options
     def work_for(record):
         return run.work if record is current else Workload(tmp_path/'work.sqlite', str(record['parent_batch']))
     run.search = lambda depth=3000: explore(current, width=width, moves=graph.move_count, depth=depth,
@@ -458,3 +459,124 @@ def test_launch_cost_interval_keeps_discontinuous_edges_and_exact_budget():
     clipped = alternatives(data, smaller, prefix=prefix, window=(256, 768))
     assert clipped == tuple(t for t in edges if 256 <= t <= 768)
     print("PURCHASE_DOMAIN", width, choice['purchase_interval'], choice['alternatives_considered'])
+
+
+@pytest.mark.parametrize('engine', ['python', 'rust'])
+def test_renewal_prices_the_next_request_before_releasing_workers(tmp_path, monkeypatch, engine):
+    from multigpubeamsearch import NativeSession, backend, models, persistent, rust_control
+    from multigpubeamsearch.forward_work import SearchExposure
+    from multigpubeamsearch.options import NativeOutcome
+    from multigpubeamsearch.resident_transport import ResidentWorkers
+
+    run = _pair_run(tmp_path, monkeypatch, width=17, batch=8)
+    run.seed(6, True)
+    graph = run.graph
+    graph.graph_hash, graph.center = 'a'*64, graph.start
+    graph.state_len = graph.num_classes = len(graph.start)
+    model = NS(backend='mlp', artifact_hash='b'*64)
+    native = rust_control.extension() if engine == 'rust' else None
+    monkeypatch.setattr(models, 'verify_prepared_model', lambda *a: None)
+    workers = []
+    elapsed = [0.]
+    monkeypatch.setattr(persistent, 'time', NS(monotonic=lambda: elapsed[0]))
+    work = Workload(tmp_path/'visits.sqlite', '', 'active-8').for_start(graph.start)
+
+    class Workers:
+        pids = [1]
+        sequence = 0
+        closed = False
+
+        def __init__(self):
+            if native:
+                self.owner = native.SearchSession()
+                self.close_grace_seconds = self.owner.close_grace_seconds
+            else:
+                self.close_grace_seconds = ResidentWorkers.close_grace_seconds
+
+        def begin_preparation(self, identity):
+            return self.owner.begin_preparation(identity)
+
+        def remember_preparation(self, identity):
+            self.owner.remember_preparation(identity)
+            return True
+
+        def submit(self, start, directory, timeout):
+            self.sequence += 1
+            # A real completed terminal on reuse now exposes many full layers.
+            counts = [1, 8] + [17] * 2000
+            (directory / 'native.log').write_text('GLOBAL_BEAM_WIDTH_EFFECTIVE=17\n' +
+                ''.join(f'runtime_depth_start={i} frontier_size={n}\n'
+                        f'runtime_depth_done={i} depth_sec=0.1\n' for i,n in enumerate(counts)) +
+                f'completed_depths={len(counts)}\n'
+                'puzzle_solved=0 puzzle_id=0 seconds=200.2 solution_length=-1 solution=\n')
+            return 200.2
+
+        def take_terminal(self, directory):
+            return backend.parse_terminal(directory / 'native.log', None)
+
+        def close(self):
+            self.closed = True
+            elapsed[0] += .25
+            if native:
+                self.owner.close()
+
+    def execute(contract, model, options, requested, depth, directory, devices, *, runtime):
+        assert requested == 17
+        selected = run.control
+        if workers:
+            assert workers[-1].closed
+            run.work = work
+            selected, _ = run.search()  # normal admission path rechecks the proposal
+            assert selected['parent_batch'] == 6
+        else:
+            session.stage_exposure(SearchExposure(work, depth, 2998, .001),
+                                   [{'full_step_seconds': .1}], True, .25)
+        elapsed[0] += 1.1  # 1 s of setup, including first admission
+        session._workers = Workers()
+        workers.append(session._workers)
+        return NativeOutcome(None, .1, requested, directory,
+            dict(profile=dict(inference_calibration=selected), terminal_records=1,
+                 native_seconds=.1, native_forward_depth_limit=depth))
+
+    def call(i):
+        path = tmp_path / str(i)
+        path.mkdir()
+        result = session.run(execute, graph, model, run.options, 17, 3000, path, (0,))
+        assert result.effective_beam_width == 17
+        return result.metadata['persistent_session']['reused']
+
+    with NativeSession(engine=engine) as session:
+        assert not call(1)
+        assert call(2)
+        first = json.loads((tmp_path/'2'/'resident-decision.json').read_text())
+        assert first['decisions'][0]['reason'] == 'restart_cost_exceeds_exposure'
+        assert len(workers) == 1 and not workers[0].closed
+        assert work.read().full_layers == 2001
+        assert not call(3)
+        last = json.loads((tmp_path/'3'/'resident-decision.json').read_text())
+        assert last['action'] == 'reopen_for_cached_pair'
+        assert last['deployed_batch'] == 6 and last['observed_shutdown_seconds'] == .25
+        price = last['decisions'][-1]['workload_forecast']['admission_seconds']
+        assert price == pytest.approx(1 + workers[0].close_grace_seconds + .25)
+        assert last['net_seconds'] > 0 and run.measured == [8, 6]
+
+
+def test_quote_never_probes_and_only_transfers_cost_between_roots(tmp_path):
+    work = Workload(tmp_path/'work.sqlite', '', 'prepared')
+    other = work.for_start([0, 1])
+    assert other.record(20, 67, layer_seconds=[3.]*20, admission_seconds=None)
+    assert other.observed_cost() is None
+    def quote(root, cost, refused=()):
+        chosen, trace = explore(control(), width=1_000_003, moves=3, depth=80,
+            work_for=lambda _: work.for_start(root), probe=lambda *a: pytest.fail('launched'),
+            deadline=time.monotonic()+90, restart_seconds=cost, prepared_admission=1.,
+            refused=refused)
+        assert chosen is None
+        return trace[-1]
+    assert quote([1, 0], .01)['reason'] == 'no_completed_exposure_or_cost'
+    assert quote([0, 1], 60.)['reason'] == 'restart_cost_exceeds_exposure'
+    paid = quote([0, 1], .01)
+    assert paid['resident_action'] == 'reopen_for_comparison'
+    assert paid['admission_seconds'] == pytest.approx(1.01)
+    assert quote([0, 1], .01, (paid['proposal'],)).get('proposal') != paid['proposal']
+    assert other.observed_cost() is None

@@ -1,4 +1,4 @@
-name: Verify the heterogeneous schedule release inputs
+name: Verify the public release with owned shutdown windows
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -17,7 +17,7 @@ jobs:
           python-version: '3.11'
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: 22b9871f3a54659b3153c537ec7815b7bb83bc58
+          REV: 878dd44c80e27ade61104b8572601f32d417d3b0
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail

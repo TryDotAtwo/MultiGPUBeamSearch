@@ -10,6 +10,8 @@ from .errors import NativeBackendError
 
 
 class ResidentWorkers:
+    close_grace_seconds = 2.
+
     def __init__(self, command, *, world, directory, cwd, env):
         self.directory = Path(directory).resolve()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -79,7 +81,7 @@ class ResidentWorkers:
         self.closed = True
         if self.directory.exists():
             (self.directory/'stop').touch()
-        deadline = time.monotonic()+2
+        deadline = time.monotonic()+self.close_grace_seconds
         for process in self.processes:
             try:process.wait(timeout=max(.01,deadline-time.monotonic()))
             except subprocess.TimeoutExpired:pass

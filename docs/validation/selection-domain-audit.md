@@ -998,8 +998,8 @@ Re-establish the decision in that case. Old device reservations must be
 released before fresh admission. This does not destroy the shared build,
 compiled kernels on disk or validated comparison measurements. The cost
 is another preparation for those incompatible inputs. Reused profiles
-describe their original preparation. A compatible warm request never
-pays for an extra timing run.
+describe their original preparation. A compatible warm request can
+reconsider its plan before submitting work as described below.
 
 ## Eager launches on unequal ranks
 
@@ -1244,3 +1244,45 @@ shards. The disjoint case refused the width. Lane limits 3 and 2 agreed
 on 2 and retained a target of 4. Identical proposals cost one vote.
 The exercise also injected a planning failure on only one rank. These
 checks do not measure physical NCCL progress or cross-node performance.
+
+## Repricing a compatible resident search
+
+The [resident session](../../integrations/cayleypy_native/multigpubeamsearch/persistent.py)
+used to record completed work and then call submit without consulting
+those observations. A long sequence with the same resource identity could
+therefore never amortize a new batch decision. Before submission both
+owners now ask the [same selector](../../integrations/cayleypy_native/multigpubeamsearch/inference_extension.py)
+for a quote. A quote cannot run a comparison or change an admission.
+
+The unit of remaining work is the next requested search. Unknown future
+calls get no credit. Use that root's posterior number of full steps and
+mean total service at smaller widths, with unchanged runner, model,
+devices, layout and stop policy. Another root that only used a prepared
+group can use the observed price of that group's admission. It receives
+no depth observations or service times from the first root.
+
+Without new work the current allocation is ready. A replacement pays
+for closing the group, preparing another control and admitting the
+new choice. Estimate preparation from elapsed time minus the slowest
+rank's terminal search time, excluding identifiable optional comparison
+and extra admission charges. Use the transport's shutdown grace initially
+and the measured close time after replacement. The grace estimates normal
+shutdown and does not bound escalation. A paid comparison additionally
+needs its process, warmup, measurement and key validation allowance.
+The same rented cohort serves both actions.
+
+If all exposed time could not cover replacement, skip even the pair
+lookup. Otherwise prefer evidence compatible with the control's projection.
+Keep a capacity refusal for the lifetime of that admission. Charge selection
+wall time, retain live workers on missing evidence and check live memory
+and score compatibility again through ordinary preparation on a positive
+decision. An estimate does not authorize direct mutation of worker state.
+The optional resident-decision.json lists the quote and deployed batch.
+
+The [installed package](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52487583493)
+kept a group after one full layer. A second call supplied two thousand
+more full layers through the timing parser. The third reused the recorded
+8 versus 6 pair at K=17 and released the old group before preparing the
+new one. Both Python and Rust identities took this route. These are
+scripted process receipts and times. They check the decision, its cost
+and cache binding without demonstrating a GPU speedup.
