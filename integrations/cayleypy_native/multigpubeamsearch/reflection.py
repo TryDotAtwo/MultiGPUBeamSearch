@@ -33,25 +33,35 @@ def reflected_search(search, graph, kwargs, backend):
         raise ValueError('reflection_source does not solve the original puzzle')
     state = list(contract.center)
     for move in source: state = [state[i] for i in contract.generators[move]]
+    transformed = replace(contract, start=tuple(state))
     reflected = search(dict(kwargs, start_state=state))
     rows = [dict(row, final_orientation='original') for row in
             (original.native_metadata.get('collected_solutions', []) if original else [])]
     if original and original.path_found and not rows:
-        rows = [dict(path=list(original.path), final_orientation='original')]
+        rows = [dict(path=list(path), final_orientation='original')
+                for path in (original.solutions or (original.path,))]
+    skipped = 0
     for path in reflected.solutions:
+        if not transformed.replay(path):
+            raise ValueError('reflected solution does not replay in the searched frame')
         converted = tuple(inverses[move] for move in reversed(path))
-        # Repeated-color graphs can have a nontrivial stabilizer. Never publish
-        # a reflected path merely because it solved the transformed state.
+        # A stabilizer of the colored center need not fix the original
+        # start. Reject only the candidate that fails to transfer.
         if not contract.replay(converted):
-            raise ValueError('reflected solution does not replay in the original frame')
+            skipped += 1
+            continue
         rows.append(dict(path=list(converted), final_orientation='reflected',
                          searched_path=list(path), reflected_source_path=list(source)))
     unique = {tuple(row['path']): row for row in rows}
     rows = list(unique.values())
     best = min(unique, key=len) if unique else None
-    metadata = dict(reflected.native_metadata, reflect_mode=mode, collected_solutions=rows,
+    keep_original = original is not None and (best is None or unique[best]['final_orientation'] == 'original')
+    base = original if keep_original else reflected
+    metadata = dict(base.native_metadata, reflect_mode=mode, collected_solutions=rows,
                     reflection_runs=[r.native_metadata for r in (original, reflected) if r is not None],
+                    reflection_nontransferable=skipped,
+                    status='found' if best is not None else 'not_found_within_budget',
                     replay_valid=True if best is not None else None)
-    return replace(reflected, path_found=best is not None, path=list(best) if best is not None else None,
+    return replace(base, path_found=best is not None, path=list(best) if best is not None else None,
                    path_length=len(best) if best is not None else 0,
                    solutions=tuple(unique), native_metadata=metadata)
