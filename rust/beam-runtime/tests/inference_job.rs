@@ -95,6 +95,11 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
     assert!(prepare(&changed).is_err());
     changed.probe_pair = Some([7, 33]);
     assert!(prepare(&changed).is_err());
+    // Pair probes need a real, representable rank quota. An unbounded
+    // preparation request may still use a larger symbolic width below.
+    changed.beam_width = (u64::from(u32::MAX) + 1) * 2;
+    changed.probe_pair = Some([8, 16]);
+    assert!(prepare(&changed).is_err());
     changed = request.clone();
     changed.options.calibration_max_batch = 16;
     assert_ne!(first.key, prepare(&changed).unwrap().key);

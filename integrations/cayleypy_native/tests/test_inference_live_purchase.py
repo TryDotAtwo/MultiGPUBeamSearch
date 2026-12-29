@@ -95,9 +95,13 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
             batch = int(env['BEAM_ENSEMBLE_INFERENCE_MICRO'])
             assert beam == width and int(env['BEAM_B_MICRO']) == graph.move_count * batch
             assert self.reserve == (1 << 30) + max(devices) + batch
+            if batch != cap:
+                # A fresh choice for the larger shape alone would return a
+                # different partition and change the cutoff tie order.
+                assert env.get('BEAM_SHARD_COUNT') == '3'
             admissions.append(batch)
             return [dict(WORLD_SIZE=len(devices), LOCAL_RANK=r, B_MICRO=batch,
-                         GLOBAL_BEAM_WIDTH_EFFECTIVE=beam, preferred_sort_slots=1,
+                         GLOBAL_BEAM_WIDTH_EFFECTIVE=beam, SHARD_COUNT=3, preferred_sort_slots=1,
                          preferred_ring_count=1, resident_staging_slots=1, RING_COUNT=1,
                          STREAM4_ACTIVE_SORT_SLOTS=1, STREAM3_RING_SLOTS=1,
                          STREAM1_CONCURRENCY=1) for r in devices]
@@ -116,18 +120,22 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
         assert batch == admissions[-1] == int(env['BEAM_ENSEMBLE_INFERENCE_MICRO'])
         assert int(env['BEAM_B_MICRO']) == graph.move_count * batch
         assert {row['device'] for row in evidence['records'] if row['batch'] == batch} == set(devices)
-        if len(admissions) == 1:
+        assert env['BEAM_SHARD_COUNT'] == '3'
+        if turn == 0:
             # Stand in for the terminal callback, keeping the real plan identity,
             # SQL storage and prediction used by the next native request.
             work = forward_work.workload(contract, model, runtime, options, devices,
                                          beam, depth, env, signature=evidence['signature'])
             assert not work.read().completed
+            other = forward_work.workload(contract, model, runtime, options, devices, beam, depth,
+                                          dict(env, BEAM_SHARD_COUNT='4'), signature=evidence['signature'])
+            assert work.key != other.key
             limit = full_step_limit(beam, contract.move_count, depth)
             assert work.record(256, limit, layer_seconds=[.12] * 256, admission_seconds=.1)
         else:
             assert evidence['comparison_status'] == 'keys_equal'
             assert evidence['signature']['paired_batches'] == [cap, 2 * cap]
-            assert evidence['cache_hit'] is (len(admissions) == 3)
+            assert evidence['cache_hit'] is (turn == 2)
         raise Delivered
 
     monkeypatch.setattr(autotune, 'CalibrationTelemetry', Telemetry)
@@ -148,7 +156,7 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
             decision = runtime.profile['inference_exploration']['decisions'][0]
             assert decision['previous_calls'] == 1 and decision['expected_steps'] == .75 * 256
             assert decision['expected_net_seconds'] > 0
-        assert not active and admissions[turn] == expected
+        assert not active and admissions[-1] == expected
         assert launches == [(cap, 2)] + ([(2 * cap, 2)] if turn else [])
         assert probes == [(cap, cap)] + ([(2 * cap, cap), (2 * cap, 2 * cap)] if turn else [])
-    assert admissions == [cap, 2 * cap, 2 * cap]
+    assert admissions == [cap, cap, 2 * cap, cap, 2 * cap]

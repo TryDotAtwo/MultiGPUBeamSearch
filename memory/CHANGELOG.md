@@ -1,3 +1,9 @@
+## 2026-12-29 - Preserve logical tie order across acquisition and account for CUDA Graph padding
+
+- Admit the original control before looking up comparisons. Carry its logical shards through workload identity, optional trials and re-admission. Release the retained planner only for a paid measurement or a validated replacement.
+- With 17 local parents and service 1+B per captured graph, the probe 8 versus 16 reports 18 versus 17 while the real replay counts predict 27 versus 34. Include the left edge 9 of that two-replay plateau. The 8 versus 6 inversion tests the other direction.
+- Both Rust and Python keep original measurements, project fixed graphs by measured per-replay cost, reject mixed executors and check integer keys. Eager execution uses measured cohorts without assuming graph padding.
+
 ## 2026-12-29 - Isolate control setup, warm reuse and stripe coverage on one build
 
 - [Installed control checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52430776304) passed 76 Python and 19 Rust cases including the real control path with stubbed GPU workers, actual workload history and repeated use of a verified pair.

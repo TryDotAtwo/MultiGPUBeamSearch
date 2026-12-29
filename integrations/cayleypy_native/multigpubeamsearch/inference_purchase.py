@@ -11,13 +11,63 @@ def _jobs(parents, batch):
     return (parents + batch - 1) // batch
 
 
-def alternatives(control, width):
-    """Comparable local interventions, not a bound on legal batch sizes.
+def comparison_forecast(data, pair):
+    """Project equal-work observations onto ceil(K/world) for a fixed graph.
 
-    A two-dispatch cohort isolates a single dispatch change. Grow from the
-    executed shape again after a win. A fixed-size graph also pays for its
-    padded tail, so it can benefit from *shrinking* at equal launch count.
+    CUDA graph replay pays for the captured rows even on a short tail.
+    Preserve the original cohort and report this projection separately.
+    Input-dependent masking and overlap can change the actual cost.
     """
+    signature = data['signature']
+    width, world, p = (signature[k] for k in ('requested_beam_width', 'world_size', 'probe_parents'))
+    n = _jobs(width, world)
+    estimates = {r['parent_batch']: r['estimate'] for r in measured_candidates(data)}
+    if set(estimates) != set(pair):
+        return dict(kind='incomplete')
+    executors = {r.get('executor') for r in data['records'] if r['batch'] in pair}
+    if len(executors) != 1:
+        return dict(kind='executor_mismatch')
+    graph = executors == {'native_cuda_graph'}
+    projected = {}
+    for b in pair:
+        probe_jobs, rank_jobs = _jobs(p, b), _jobs(n, b)
+        # Estimates use seconds per global parent in the measured cohort.
+        scale = p * world * (rank_jobs / probe_jobs if graph else 1.)
+        row = {k+'_seconds': estimates[b][k] * scale for k in ('low', 'high', 'median')}
+        projected[str(b)] = dict(row, probe_replays=probe_jobs, rank_replays=rank_jobs)
+    return dict(kind='native_cuda_graph_largest_rank_replay_forecast' if graph else 'measured_cohort',
+                width=width, world=world, parents_per_rank=p, largest_rank_parents=n, by_batch=projected)
+
+
+def measured_winner(data, pair):
+    forecast = comparison_forecast(data, pair)
+    rows = forecast.get('by_batch')
+    if not rows or data.get('comparison_status') != 'keys_equal':
+        return pair[0], forecast
+    a, b = map(str, pair)
+    return (pair[1] if rows[b]['high_seconds'] < rows[a]['low_seconds'] else pair[0]), forecast
+
+
+def _left_edges(local, b, legal):
+    """First batch on each plateau of rank and reference replay counts.
+
+    ceil(x/t) = floor((x-1)/t)+1. Jump to the first integer after the
+    maximal interval on which the quotient is constant. O(sqrt(local))
+    distinct intervals even for billion-state frontiers.
+    """
+    t = 1
+    while t <= legal:
+        yield t
+        stop = legal
+        for n in (local, b):
+            q = (n - 1) // t
+            if q:
+                stop = min(stop, (n - 1) // q)
+        t = stop + 1
+
+
+def alternatives(control, width):
+    """Enumerate structural opportunities, never execute a queue of probes."""
     signature = control['signature']
     domain = signature.get('inference_domain')
     if not domain or domain.get('source') == 'bootstrap':
@@ -26,16 +76,17 @@ def alternatives(control, width):
     local = _jobs(width, signature['world_size'])
     legal = min(domain.get('legal', domain['probe_cap']), local)
     jobs = _jobs(local, b)
-    larger = min(b + b, legal)
-    options = []
-    if larger > b and _jobs(local, larger) < jobs:
-        options.append(larger)
     rows = [r for r in control['records'] if r['batch'] == b]
     if rows and all(r.get('executor') == 'native_cuda_graph' for r in rows):
-        tight = _jobs(local, jobs)
-        if tight < b and tight <= legal:
-            options.append(tight)
-    return tuple(options)
+        # Within a plateau a smaller capture pads fewer rows while the
+        # price model charges no more for it. This is dominance in the
+        # forecast, not a claim of monotone hardware performance.
+        return tuple(t for t in _left_edges(local, b, legal)
+                     if _jobs(local, t) < jobs or _jobs(local, t) * t < jobs * b)
+    # An eager tail uses another shape. A one-vs-two probe can measure a
+    # single dispatch difference without assuming fixed graph padding.
+    larger = min(b + b, legal)
+    return (larger,) if larger > b and _jobs(local, larger) < jobs else ()
 
 
 def _positive(n):
@@ -76,7 +127,7 @@ def _comparison_cost(control, target):
 
 
 def price(control, width, moves, depth, history, previous, remaining, target, *,
-          trial_limit=None, outcomes=(), observed_prices=()):
+          trial_limit=None, outcomes=(), observed_prices=(), evidence=None):
     b = control['parent_batch']
     p = control['signature']['probe_parents']
     world = control['signature']['world_size']
@@ -100,7 +151,7 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     # helper receipts. A cache read is never a timing of a new trial.
     if observed_prices:
         comparison = max(comparison, math.fsum(observed_prices) / len(observed_prices))
-    estimates = measured_candidates(control)
+    estimates = measured_candidates(control) if evidence is None else evidence
     ref = next((r['estimate'] for r in estimates if r['parent_batch'] == b), None)
     if ref is None:
         return dict(out, reason='missing_control')
@@ -113,7 +164,7 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     # the unresolved and reversed directions retain the current runner.
     # A single shape supplies no evidence about the response direction.
     if target < b:
-        effect = 1 - target / b
+        effect = 1 - new_jobs * target / (old_jobs * b)
         mechanism = 'fixed_graph_padded_rows'
     else:
         effect = avoided / old_jobs
@@ -129,7 +180,7 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
         dispatch = gap * p * world
         direction = int(split['low'] > single['high']) - int(single['low'] > split['high'])
         selector.counts[direction + 1] += 1
-        aligned = min(exposed, dispatch * avoided)
+        aligned = min(exposed, dispatch * max(0, avoided))
         mechanism = 'measured_one_vs_two'
         out['measured_dispatch_gap_seconds'] = dispatch
     saved = selector.weights[2] * aligned
