@@ -1,3 +1,7 @@
+## 2026-12-29 - Deliver the native scoring agreement through setup_sources
+
+- [Hosted archive validation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52495801137) matched the CMake and complete source digests of the native and LibTorch scorers.
+
 ## 2026-12-29 - Check the actual scorer before distributed selection
 
 - Agree on mode and protocol, intersect the existing ensemble readout choices and compare loaded scorer digests on the live path. Keep the collective outside recoverable startup probes and charge no extra digest pass to one rank.
