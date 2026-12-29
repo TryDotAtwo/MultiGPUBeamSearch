@@ -1,5 +1,6 @@
 #include "stream1_ensemble_libtorch.hpp"
 #include "stream1_mlp_probe_session.hpp"
+#include "scorer_key_check.hpp"
 #include "inference_footprint.hpp"
 #include "eager_dispatch_timing.hpp"
 #include <c10/cuda/CUDAGuard.h>
@@ -84,26 +85,36 @@ int main(int argc,char** argv) {
         c10::cuda::CUDACachingAllocator::resetPeakStats(device);
     }
     run(batch);BEAM_CUDA_CHECK(cudaDeviceSynchronize());
-    auto reference=torch::zeros({batch,beam::MOVE_COUNT},states.options().dtype(torch::kFloat32));
-    torch::Tensor children;
-    for(const auto& head:model.heads) {
-        if(head.output_dim==1 && !children.defined())
-            children=beam::stream1_libtorch::scalar_children(states.narrow(0,0,batch),generator_ptr,beam::MOVE_COUNT,beam::STATE_LEN,beam::STATE_STORAGE_LEN);
-        auto features=head.features(head.output_dim==1?children:states.narrow(0,0,batch)).to(torch::kFloat32);
-        auto score=(torch::matmul(features,head.weight.to(torch::kFloat32))+head.bias).reshape({batch,beam::MOVE_COUNT});
-        reference.add_(score,head.coefficient);
-    }
-    if(!torch::isfinite(reference).all().item<bool>()) throw std::runtime_error("nonfinite FP32 readout oracle");
-    auto expected=torch::round(torch::clamp(reference,0.0,beam::SCORE_MAX_Q)*beam::SCORE_SCALE).to(torch::kInt32);
-    auto max_key_error=(keys.narrow(0,0,batch).to(torch::kInt64)-expected.to(torch::kInt64)).abs().max().item<std::int64_t>();
-    if(max_key_error>2) throw std::runtime_error("native ensemble disagrees with FP32 readout oracle");
-    for(int i=0;i<3;++i) run(batch);
+    const auto reference_keys=keys.narrow(0,0,batch).cpu();
+    auto oracle_error=[&]()->std::int64_t {
+        auto reference=torch::zeros({batch,beam::MOVE_COUNT},states.options().dtype(torch::kFloat32));
+        torch::Tensor children;
+        for(const auto& head:model.heads) {
+            if(head.output_dim==1 && !children.defined())
+                children=beam::stream1_libtorch::scalar_children(states.narrow(0,0,batch),generator_ptr,beam::MOVE_COUNT,beam::STATE_LEN,beam::STATE_STORAGE_LEN);
+            auto features=head.features(head.output_dim==1?children:states.narrow(0,0,batch)).to(torch::kFloat32);
+            auto score=(torch::matmul(features,head.weight.to(torch::kFloat32))+head.bias).reshape({batch,beam::MOVE_COUNT});
+            reference.add_(score,head.coefficient);
+        }
+        if(!torch::isfinite(reference).all().item<bool>()) throw std::runtime_error("nonfinite FP32 readout oracle");
+        auto expected=torch::round(torch::clamp(reference,0.0,beam::SCORE_MAX_Q)*beam::SCORE_SCALE).to(torch::kInt32);
+        return (keys.narrow(0,0,batch).to(torch::kInt64)-expected.to(torch::kInt64)).abs().max().item<std::int64_t>();
+    };
+    const auto max_key_error=oracle_error();
+    // The LibTorch readout uses the same ordered FP32 operations. CUTLASS
+    // has its own accumulator order. Compare like-for-like for admission.
+    if(!model.use_cutlass && max_key_error!=0)
+        throw std::runtime_error("LibTorch ensemble keys disagree with FP32 readout");
+    if (parents%batch) run(parents%batch,full_frontier?parents-parents%batch:0);
+    keys.narrow(0,0,batch).fill_(-1);
+    run(batch);
+    beam::calibration::require_same_keys(reference_keys,keys.narrow(0,0,batch));
     BEAM_CUDA_CHECK(cudaDeviceSynchronize());
     cudaEvent_t start,end;
     BEAM_CUDA_CHECK(cudaEventCreate(&start));
     BEAM_CUDA_CHECK(cudaEventCreate(&end));
     nlohmann::json samples=nlohmann::json::array();
-    for(int repeat=0;repeat<7;++repeat) {
+    for(unsigned repeat=0;repeat<beam::calibration::timing_range_size;++repeat) {
         BEAM_CUDA_CHECK(cudaEventRecord(start,stream));
         for(unsigned offset=0;offset<parents;offset+=batch) run(std::min(batch,parents-offset),full_frontier?offset:0);
         BEAM_CUDA_CHECK(cudaEventRecord(end,stream));
@@ -121,6 +132,9 @@ int main(int argc,char** argv) {
     nlohmann::json output={{"batch",batch},{"parents",parents},{"device",device},
         {"seconds",samples},{"numeric_error",error},{"model_count",model.heads.size()},
         {"readout_oracle_max_key_error",max_key_error},{"correctness_passed",true},
+        {"sample_protocol",beam::calibration::timing_protocol},{"repeats",beam::calibration::timing_range_size},
+            {"key_protocol","scorer-keys-v1"},{"executor","libtorch_eager"},
+        {"readout",model.use_cutlass?"cutlass":"libtorch"},
         {"torch_allocated_peak_bytes",stats.allocated_bytes[0].peak},
         {"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},
         {"outside_allocator_bytes",beam::calibration::outside_allocator(

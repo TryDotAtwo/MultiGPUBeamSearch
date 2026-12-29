@@ -4,6 +4,7 @@ use crate::{
     calibration::{bind_shards, Environment, Profile},
     downstream_job,
     frontier_job::Request,
+    full_steps::FullSteps,
     inference_admission::{self, Candidate},
     inference_job, inference_recovery, maximum_beam,
     pipeline::{Config, PipelineProbe},
@@ -381,15 +382,18 @@ impl<'a> Owner<'a> {
             Some(interval) => interval.low_seconds,
             None => inference["estimate"]["low"].as_f64().unwrap_or(f64::INFINITY) * width as f64,
         };
-        let repeats = 6;
-        let predicted = seconds * repeats as f64;
+        let execution = &self.request.execution;
+        let steps = FullSteps::from_receipt(pipeline)?;
+        if steps.protocol != FullSteps::from_signature(execution.grow, &inference["signature"]).protocol {
+            return Err(Error::Message("working reference changed the full-step protocol".into()));
+        }
+        let predicted = seconds * steps.repeats as f64;
         if !predicted.is_finite() || predicted >= budget.as_secs_f64() {
             return Err(Error::Message(
                 "working reference exceeds full-step verification budget".into(),
             ));
         }
         let directory = self.directory(&format!("working-reference-{width}"))?;
-        let execution = &self.request.execution;
         let mut environment = env.clone();
         for key in [
             "BEAM_SOLVED_NEIGHBORHOOD_RADIUS",
@@ -398,7 +402,7 @@ impl<'a> Owner<'a> {
         ] {
             environment.insert(key.into(), "0".into());
         }
-        let mut owner = PipelineProbe::launch_cancellable(
+        let mut owner = PipelineProbe::launch_bound(
             Config {
                 runner: execution.runner.path.clone(),
                 environment,
@@ -408,7 +412,7 @@ impl<'a> Owner<'a> {
                 directory: directory.join("probe"),
                 fixtures: vec![],
                 physical_bytes: execution.physical_bytes,
-                repeats,
+                repeats: steps.repeats,
                 puzzle_id: execution.puzzle_id,
                 grow: execution.grow,
                 gpu_uuids: serde_json::from_value(inference["signature"]["gpu_uuids"].clone())?,
@@ -418,8 +422,8 @@ impl<'a> Owner<'a> {
             },
             budget,
             self.cancel.clone(),
+            steps,
         )?;
-        owner.bind_standalone_growth(&inference["signature"]);
         let history = owner.history_scope();
         let profile = Profile {
             name: "baseline".into(),
@@ -430,11 +434,12 @@ impl<'a> Owner<'a> {
         let selected = result?;
         cleanup?;
         self.verify()?;
-        let data = json!({"phase":"pipeline_measured","pipeline_verified":true,"measurement_scope":"full_requested_frontier",
+        let mut data = json!({"phase":"pipeline_measured","pipeline_verified":true,"measurement_scope":"full_requested_frontier",
             "calibration_history":history,
             "requested_beam_width":width,"requested_beam_effective":width,"selection":selected.estimate.profile,
             "environment":selected.environment,"estimate":selected.estimate,"measurements":selected.measurements,
             "cache_hit":false,"policy":"fresh same-profile working-width comparison"});
+        steps.annotate(&mut data);
         artifacts::atomic_json(&directory.join("selection.json"), &data)?;
         Ok(data)
     }

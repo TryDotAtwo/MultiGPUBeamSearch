@@ -11,6 +11,29 @@ import time
 spec=importlib.util.spec_from_file_location('_beam_runtime',sys.argv[1])
 runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
 assert hasattr(runtime,'InferencePool'), 'Rust inference pool adapter is missing'
+assert runtime.INFERENCE_SAMPLE_PROTOCOL == 'observed-range-v1'
+
+def select(**fields):
+    return json.loads(runtime.inference_select_compatible(json.dumps(fields)))[0]
+
+# This JSON entry point sees no helper receipts. Only an explicit declaration
+# can admit a pair of post-warmup samples, and it binds every named profile.
+samples = [dict(profile=name, parents=8, seconds_by_rank=[wall, wall / 2],
+                correctness_passed=True, memory_admitted=True)
+           for name, wall in [('a', 4.), ('a', 5.), ('b', 3.), ('b', 2.)]]
+job = dict(samples=samples, baseline='a')
+tag = dict(inference_sample_protocol=runtime.INFERENCE_SAMPLE_PROTOCOL, inference_repeats=2)
+winner = select(**job, **tag)
+assert winner['profile'] == 'b' and winner['repeats'] == 2
+for bad in [job, dict(job, inference_repeats=2), dict(job, **tag, samples=samples[:-1]),
+            dict(job, **dict(tag, inference_repeats=2.0)),
+            dict(job, **dict(tag, inference_sample_protocol='unknown'))]:
+    try: select(**bad)
+    except ValueError: pass
+    else: raise AssertionError(bad)
+samples[-1]['seconds_by_rank'][0] = 4.
+assert select(**job, **tag)['profile'] == 'a'
+
 with tempfile.TemporaryDirectory() as directory:
     root=Path(directory)
     worker=root/'probe.py'

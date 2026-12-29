@@ -9,6 +9,7 @@ import subprocess
 import time
 
 from .calibration_stats import Measurement, estimate, select
+from .inference_observations import timing_samples, valid_readings
 from .errors import NativeBackendError
 from .models import verify_prepared_model
 from .build import file_sha256
@@ -67,10 +68,21 @@ def _python_select_inference(samples, *, baseline):
 
 
 
-def select_inference(samples, *, baseline):
+def select_inference(samples, *, baseline, timing=None):
     from .rust_control import inference_select_compatible
 
-    native = inference_select_compatible(samples, baseline)
+    if timing is not None:
+        from collections import Counter
+        from .component_observations import RANGE_MINIMUM, RANGE_PROTOCOL
+        from .calibration_stats import InferenceRange
+        repeats = timing.get('inference_repeats')
+        if (timing.get('inference_sample_protocol') != RANGE_PROTOCOL or type(repeats) is not int
+                or repeats < RANGE_MINIMUM or not all(isinstance(r, InferenceRange) for r in samples)
+                or set(Counter(r.profile for r in samples).values()) != {repeats}):
+            raise ValueError("incomplete versioned inference sample")
+        native = inference_select_compatible(samples, baseline, timing=timing)
+    else:
+        native = inference_select_compatible(samples, baseline)
     return _python_select_inference(samples, baseline=baseline) if native is None else native
 
 
@@ -151,6 +163,10 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             'runner':runtime.build_metadata['binary_sha256'],
             'probe':runtime.build_metadata.get('calibration_binary_sha256'),
             'probe_protocol':runtime.build_metadata.get('calibration_protocol','oneshot'),
+            **{k: runtime.build_metadata[k] for k in (
+                'inference_key_protocol', 'inference_executor', 'inference_readout',
+                'inference_sample_protocol', 'inference_repeats')
+                if k in runtime.build_metadata},
             **({'growth_depth_protocol':runtime.build_metadata['growth_depth_protocol']}
                if 'growth_depth_protocol' in runtime.build_metadata else {}),
             'gpu_properties':[str(torch.cuda.get_device_properties(d)) for d in devices],
@@ -547,7 +563,7 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                         if (code or len(parsed)!=1 or not parsed[0].get('correctness_passed')
                                 or parsed[0].get('device') != rank or parsed[0].get('batch') != batch
                                 or not matches_probe_work(signature, batch, parsed)
-                                or parsed[0].get('numeric_error') or len(parsed[0]['seconds'])<5):
+                                or parsed[0].get('numeric_error') or not valid_readings(parsed[0])):
                             from .calibration_session import cuda_capacity_rejection
                             # A malformed receipt cannot become a memory error
                             # because the same log also mentions CUDA OOM.
@@ -573,6 +589,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                 'signature':signature,'batch':batch,'rank_measurements':rows,
                 'gpu_telemetry':telemetry_records[str(batch)],
                 'failure':rejected.get(str(batch))},indent=2))
+            if rows and not matches_probe_work(signature, batch, rows):
+                raise NativeBackendError('inference helper returned another workload or scorer')
             records.extend(rows)
             if recovering:
                 failure = rejected.get(str(batch), 'incomplete recovery rank cohort')
@@ -590,10 +608,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                     rejected[str(batch)]='GPU telemetry missing, incomplete or throttled'
                     if recovering:
                         raise NativeBackendError(rejected[str(batch)])
-                for repeat in range(min(len(row['seconds']) for row in rows)):
-                    samples.append(Measurement(str(batch),parents*len(devices),
-                        tuple(row['seconds'][repeat] for row in rows),True,True,
-                        throttled=not telemetry_verified))
+                samples.extend(timing_samples(signature,rows,batch,parents*len(devices),
+                                              throttled=not telemetry_verified))
                 reserves[str(batch)]=cohort_reserve(rows)
                 try:
                     estimate(str(batch), samples)
@@ -636,7 +652,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         raise TimeoutError('fixed-width recovery timed out, feasibility undetermined')
     if pair is not None and set(str(n) for n in pair) != {row.profile for row in samples}:
         return {'comparison_status':'incomplete', 'rejected':rejected, 'signature':signature}
-    winner,stat_rejected=select_inference(samples,baseline=str(baseline))
+    winner,stat_rejected=select_inference(samples,baseline=str(baseline),
+        timing=signature if 'inference_sample_protocol' in signature else None)
     verify_prepared_model(model,contract)
     data={'shared_profile':shared if shared_used else None,
           'shared_profile_validated':shared_used, 'shared_proposal':shared is not None,
@@ -738,7 +755,7 @@ def valid_cached_profile(data, signature, max_batch):
                 return False
             if type(row.get('torch_reserved_peak_bytes')) is not int or row['torch_reserved_peak_bytes']<0:
                 return False
-            if len(row['seconds'])<5 or any(not math.isfinite(x) or x<=0 for x in row['seconds']):
+            if not valid_readings(row) or any(not math.isfinite(x) or x<=0 for x in row['seconds']):
                 return False
         expected_reserve=cohort_reserve(rows)
         return data['reserve_bytes']==expected_reserve

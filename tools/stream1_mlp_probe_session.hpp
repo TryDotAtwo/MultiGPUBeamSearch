@@ -10,6 +10,11 @@
 
 namespace beam::calibration {
 
+// One complete timing has no within-shape variation to observe. Two
+// suffice for the endpoints of the observed range. Warmup is separate.
+inline constexpr unsigned timing_range_size = 2;
+inline constexpr char timing_protocol[] = "observed-range-v1";
+
 // Optional paired benchmark evidence. Save exact emitted keys only on the
 // worker, outside the CUDA event interval. The public API leaves this off.
 template<class Tensor>

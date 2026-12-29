@@ -1490,3 +1490,98 @@ a second call with automatic width, and conflicting widths before build.
 The test supplied synthetic GPU properties and replaced compilation and
 the native worker with a controlled executable. This establishes the
 dispatcher contract, not physical NCCL, capacity, or inter-node speed.
+
+## Cost of an eligible natural full-step trial
+
+The earlier six-step count above came from the unversioned timing receipt.
+With natural growth v2 both selectors can observe dispersion after one
+untimed saturated depth and two timed depths. Each timed observation is
+the slowest participating rank at a common K. The two endpoints describe
+only the observed range. They imply no confidence level, tail bound or
+guarantee that a future step has a similar duration. The strict ordering
+test and exact search remain unchanged. A longer explicitly requested
+cohort still needs all its observations.
+
+Bind the timing protocol and expected count before using a short
+observation. Separate versions also apply to control forecasts and
+routing decisions. A missing warmup or a partial comparison cannot
+produce a verified winner. When compatible controls are available,
+reuse them to price the decision before refreshing the control for a
+live comparison. Charge the actual trial wall, including growth to K.
+Reducing the saturated count from six to three does not halve the cost
+of setup, compilation or reaching saturation.
+
+[Installed control](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52501891325)
+used the same two-process host fixture. The control, excluded loss and
+complete gain used 3, 2 and 3 saturated steps. The 4-second cold sample
+did not veto a gain. The old unversioned identity still rejects a
+two-reading receipt. [Native selector](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52502403294)
+checked matching receipts, the early exclusion path and the PyO3 protocol
+boundary. These checks establish control flow, not GPU throughput.
+
+## Check the executor's integer keys before comparing timing
+
+The previous LibTorch MLP probe divided a full batch into groups of 32
+parents. A difference above two score units relative to those other GEMM
+shapes rejected the control. Smaller differences could still break a tie.
+The new helper checks finite FP32 logits against their actual stored int32
+keys on the measured full shape, its residual dispatch and each paired
+capture. The independent host rounding implementation handles ties to even.
+A second forward must reproduce every key at the original shape.
+
+For a native MLP, compare the selected captured projection directly to the
+uncaptured original on the same rows. Check the residual prefix with
+poisoned output. The independent dense backbone has different arithmetic.
+Report its key distance on the witness prefix once and split that work if
+its dense workspace runs out of memory. For an ensemble, compare the
+selected readout to its repeated invocation and check the numeric guard.
+The LibTorch readout must match the same ordered FP32 computation. A
+CUTLASS-to-FP32 difference is a separate measurement. The previous
+two-unit cutoff is gone. Agreement of an executor with itself does not
+establish equivalence of two independent arithmetic implementations.
+
+Bind the actual executor and optional ensemble readout to scorer-keys-v1
+in fresh, cached and recovery measurements. Changing batch still requires
+the exact observed keys of both arms at every sampled rank and tail. A
+stored promotion binds its ordered pair, count map, control and target
+receipts and its repriced deployment on the submitted workload. These
+are observations on the sampled inputs, not a guarantee about unseen
+activations. The public search may keep an admitted control when it lacks
+evidence for changing the scoring partition.
+
+[Compilation and admission](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52504401996)
+covered all three helpers and an independent rounding fixture. Two test
+cases attempted to buy a 20 ms comparison on 12 ms of remaining work.
+[The installed deployment check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52505402583)
+now verifies that refusal before isolating the choice conditional on
+funded evidence. [Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52504703906)
+tested pair import, fallback after capacity rejection and incomplete ranks.
+
+## Rank-complete inference measurements
+
+A full batch, a residual dispatch and a repeated forward are different
+work. Warm the exact scorer and verify its keys before pricing it. The
+new helpers time two full workloads per rank. This is the smallest
+number with two endpoints for observed spread. It makes no confidence
+or independence claim. A helper can request a longer series. Require
+the declared length at each rank for all batches and timed tail shapes,
+and take the slowest rank at each common index. A trailing unobserved
+dispatch cannot be filled by timing the full shape.
+
+The build binds the protocol and length. They travel through the
+comparison, cache, startup fallback and the installed PyO3 boundary.
+An older extension can defer to the Python rule. An untagged helper
+still needs its legacy minimum, not a truncated new receipt. The
+[installed and Rust checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52507897635)
+exercise declared counts, incomplete cohorts and memory recovery.
+[All three helpers compiled](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52506356152).
+These checks alone do not establish that a real deployment saves time.
+
+A cold scheduler rank can encounter an allocation failure inside a
+scripted model. TorchScript can wrap the CUDA allocator exception in a
+generic runtime error. A physical forward now compares the device OOM
+counter immediately around each launch. A changed counter on failure
+triggers the same collective capacity vote as a typed allocator
+exception. Other exceptions still abort the request. The assumption
+is one worker process controlling the allocator on that device during
+startup, before the concurrent search and any benchmark work.

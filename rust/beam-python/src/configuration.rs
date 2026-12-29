@@ -116,8 +116,16 @@ fn inference_select_compatible(request: &str) -> PyResult<String> {
         .ok_or_else(|| PyValueError::new_err("missing inference samples"))?;
     let samples: Vec<beam_core::calibration::Measurement> = serde_json::from_value(samples)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let selected = beam_core::inference::select_inference_compatible(&samples, baseline)
-        .map_err(PyValueError::new_err)?;
+    // Measurement carries no sampling metadata. A shorter cohort is
+    // admissible only with a complete declaration on this request.
+    let repeats = beam_runtime::inference::signature_repeats(&request)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let selected = match repeats {
+        Some(n) => beam_core::inference::select_observed_inference(&samples, baseline, n)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?,
+        None => beam_core::inference::select_inference_compatible(&samples, baseline)
+            .map_err(PyValueError::new_err)?,
+    };
     serde_json::to_string(&selected).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 #[pyclass]

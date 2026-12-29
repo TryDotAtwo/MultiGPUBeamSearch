@@ -13,6 +13,7 @@ mod downstream_full;
 pub mod downstream_job;
 pub mod frontier_job;
 mod frontier_native;
+pub mod full_steps;
 pub mod history;
 pub mod inference;
 pub mod inference_admission;

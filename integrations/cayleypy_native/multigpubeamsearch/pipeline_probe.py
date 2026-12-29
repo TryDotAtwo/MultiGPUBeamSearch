@@ -11,14 +11,15 @@ import subprocess
 import time
 import uuid
 
-from .calibration_stats import Measurement
+from .calibration_stats import FullStepRange, Measurement
+from .component_observations import LEGACY_MINIMUM, RANGE_MINIMUM, RANGE_PROTOCOL
 from .pipeline_profiles import (validate_forward_batches, validate_rank_plans, rank_frontier_counts,
                                 shared_slot, single_frontier, supports_ring_depth, validate_ring_depth)
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
 
 # Existing full-step receipt requires a warmup before its measured rows.
-FULL_STEP_REPEATS = 1 + 5
+FULL_STEP_REPEATS = 1 + LEGACY_MINIMUM
 
 
 @dataclass(frozen=True)
@@ -39,9 +40,21 @@ class NaturalGrowth:
         return ceiling if self.horizon is None else min(ceiling, self.horizon + repeats)
 
     def receipt(self, beam, repeats):
-        return dict(kind='native-natural-growth-v1', requested_beam=beam,
+        # Preserve the identity of the original long trials. A short trial
+        # requires both an opted-in runner and its own complete receipt.
+        timing = (dict(full_step_sample_protocol=RANGE_PROTOCOL, full_step_repeats=repeats)
+                  if self.supports_depth and repeats < FULL_STEP_REPEATS else {})
+        return dict(kind='native-natural-growth-v1', requested_beam=beam, **timing,
                     growth_horizon=self.horizon, runner_depth=self.depth(repeats),
                     history='copy_slots' if self.copy_slots else 'search')
+
+
+def full_step_repeats(grow):
+    # A cold step is never evidence. Two post-warmup observations are
+    # necessary and sufficient to observe a within-profile spread.
+    if isinstance(grow, NaturalGrowth) and grow.supports_depth:
+        return 1 + RANGE_MINIMUM
+    return FULL_STEP_REPEATS
 
 
 def natural_growth(metadata, horizon):
@@ -134,11 +147,14 @@ class NativePipelineProbe:
     One process group per rank is always cleaned up on timeout or failure.
     """
     def __init__(self, runner, environment, beam_width, world_size, directory,
-                 fixtures, physical_bytes, *, deadline, verify, repeats=FULL_STEP_REPEATS, puzzle_id=0, planning_session=None, grow=False):
+                 fixtures, physical_bytes, *, deadline, verify, repeats=None, puzzle_id=0, planning_session=None, grow=False):
         self.grow = bool(grow)
         self.growth = grow if isinstance(grow, NaturalGrowth) else NaturalGrowth(None, False)
         limit = (1 << 32) - 1 if self.growth.supports_depth else 16  # legacy fixture/growth ABI
-        if type(repeats) is not int or not FULL_STEP_REPEATS <= repeats <= limit:
+        minimum = full_step_repeats(self.growth)
+        if repeats is None:
+            repeats = minimum
+        if type(repeats) is not int or not minimum <= repeats <= limit:
             raise ValueError('invalid cohort for warmup, full-step receipt or native depth ABI')
         self.runner = Path(runner)
         self.environment = dict(environment)
@@ -416,7 +432,8 @@ class NativePipelineProbe:
                    for rank, text in enumerate(texts)]
         parents = sum(rank_frontier_counts(plans))
         # First complete depth is warmup. No mean-of-means or summed GPU rates.
-        return [Measurement('', parents, tuple(row[index] for row in seconds), True, True)
+        sample = FullStepRange if self.repeats < FULL_STEP_REPEATS else Measurement
+        return [sample('', parents, tuple(row[index] for row in seconds), True, True)
                 for index in range(1, self.repeats)]
 
     def _validate_exclusion(self, texts, plans, bound):

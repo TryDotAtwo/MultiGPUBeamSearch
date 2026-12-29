@@ -1,5 +1,6 @@
 //! Rank-local inference probes. Scoring and numerical oracles stay in C++/CUDA.
 use crate::{calibration::Environment, probes::ProbeSession, Error, Result};
+use beam_core::calibration::SampleProtocol;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -81,19 +82,126 @@ pub(crate) fn rank_reserve(row: &Value) -> Option<u64> {
     peak.checked_add(outside).map(|n| n.max(MIN_TOTAL))
 }
 
+// Untagged receipts are legacy. A tagged ensemble uses the eager dispatcher
+// even when its final readout is CUTLASS. Neither MLP has a readout field.
+fn valid_scorer(row: &Value) -> bool {
+    let Some(protocol) = row.get("key_protocol") else {
+        return true;
+    };
+    if protocol != "scorer-keys-v1" {
+        return false;
+    }
+    match (row["executor"].as_str(), row.get("readout")) {
+        (Some("native_cuda_graph" | "libtorch_eager"), None) => true,
+        (Some("libtorch_eager"), Some(value)) => matches!(value.as_str(), Some("cutlass" | "libtorch")),
+        _ => false,
+    }
+}
+
+/// Call after validate_receipt. An unversioned signature cannot vouch
+/// for a tagged helper, and dropping the row tag must not downgrade a job.
+pub(crate) fn matches_scorer(row: &Value, signature: &Value) -> bool {
+    match (row.get("key_protocol"), signature.get("inference_key_protocol")) {
+        (None, None) => signature.get("inference_executor").is_none()
+            && signature.get("inference_readout").is_none(),
+        (Some(protocol), Some(expected)) => {
+            protocol == expected
+                && row.get("executor") == signature.get("inference_executor")
+                && row.get("readout") == signature.get("inference_readout")
+                && row.get("readout").is_none_or(|value| value == &signature["inference_backend"])
+        }
+        _ => false,
+    }
+}
+
+pub const INFERENCE_SAMPLE_PROTOCOL: &str = "observed-range-v1";
+
+fn sampling_error() -> Error {
+    Error::Message("invalid or incomplete inference timing cohort".into())
+}
+
+// A declaration counts timed passes only. Neither a short array nor an
+// executor tag on its own changes the legacy minimum.
+fn declared_repeats(protocol: Option<&Value>, count: Option<&Value>) -> Result<Option<usize>> {
+    match (protocol, count) {
+        (None, None) => Ok(None),
+        (Some(tag), Some(value)) if tag == INFERENCE_SAMPLE_PROTOCOL => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= SampleProtocol::ObservedRange.measured_minimum())
+            .map(Some)
+            .ok_or_else(sampling_error),
+        _ => Err(sampling_error()),
+    }
+}
+
+pub fn signature_repeats(signature: &Value) -> Result<Option<usize>> {
+    declared_repeats(
+        signature.get("inference_sample_protocol"),
+        signature.get("inference_repeats"),
+    )
+}
+
+pub(crate) fn receipt_repeats(row: &Value) -> Result<Option<usize>> {
+    declared_repeats(row.get("sample_protocol"), row.get("repeats"))
+}
+
+pub(crate) fn sample_protocol(declared: Option<usize>) -> SampleProtocol {
+    if declared.is_some() {
+        SampleProtocol::ObservedRange
+    } else {
+        SampleProtocol::Legacy
+    }
+}
+
+/// The common-prefix rule for untagged ranks does not authorize truncating
+/// a declared series. Each row has already passed validate_receipt.
+pub(crate) fn common_repeats(rows: &[Value]) -> Result<Option<usize>> {
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let declared = receipt_repeats(first)?;
+    for row in &rows[1..] {
+        if receipt_repeats(row)? != declared {
+            return Err(sampling_error());
+        }
+    }
+    Ok(declared)
+}
+
+fn valid_series(values: &[Value]) -> bool {
+    values.iter().all(|v| v.as_f64().is_some_and(|n| n.is_finite() && n > 0.))
+}
+
 pub fn validate_receipt(row: &Value, rank: u32, batch: u64, parents: u64) -> Result<()> {
-    let seconds = row["seconds"]
-        .as_array()
-        .ok_or_else(|| Error::Message("missing inference timing cohort".into()))?;
+    let seconds = row["seconds"].as_array().ok_or_else(sampling_error)?;
+    if let Some(repeats) = receipt_repeats(row)? {
+        if seconds.len() != repeats {
+            return Err(sampling_error());
+        }
+        if let Some(dispatches) = row.get("eager_dispatch_seconds") {
+            for (shape, series) in dispatches.as_object().ok_or_else(sampling_error)? {
+                let count = shape.parse::<u64>().map_err(|_| sampling_error())?;
+                let values = series.as_array().ok_or_else(sampling_error)?;
+                if !(1..=batch).contains(&count)
+                    || count.to_string() != shape.as_str()
+                    || values.len() != repeats
+                    || !valid_series(values)
+                {
+                    return Err(sampling_error());
+                }
+            }
+        }
+    } else if seconds.len() < SampleProtocol::Legacy.measured_minimum() {
+        return Err(sampling_error());
+    }
     if row["batch"].as_u64() != Some(batch)
         || row["parents"].as_u64() != Some(parents)
         || row["device"].as_u64() != Some(rank as u64)
+        || !valid_scorer(row)
         || row["correctness_passed"] != true
         || row["numeric_error"].as_u64() != Some(0)
-        || seconds.len() < 5
-        || seconds
-            .iter()
-            .any(|v| !v.as_f64().is_some_and(|n| n.is_finite() && n > 0.))
+        || !valid_series(seconds)
         || rank_reserve(row).is_none()
     {
         return Err(Error::Message("invalid inference session receipt".into()));
@@ -458,6 +566,7 @@ impl InferencePool {
                     thread::sleep(Duration::from_millis(5));
                 }
             }
+            let _ = common_repeats(&rows)?;
             rows.sort_by_key(|r| r["device"].as_u64());
             if self.config.protocol == Protocol::Oneshot {
                 self.clear()?;

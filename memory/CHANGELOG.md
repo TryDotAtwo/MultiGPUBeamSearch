@@ -1,3 +1,31 @@
+## 2026-12-29 - Require complete inference timings on every participating rank
+
+- Bind helper sample count to the build and measured workload. Check each dispatch and recovery before using the slowest rank at each common index. Preserve unversioned evidence rules. [Compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52506356152) and [installed Python, PyO3 and Rust checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52507897635) passed.
+- Add a trained public search observation that separates the cold calibration and the next ordinary request on an already prepared worker.
+
+## 2026-12-29 - Recover a wrapped TorchScript OOM during scheduled admission
+
+- Both physical ranks reached a CUDA allocator failure inside the trained attention projection. TorchScript wrapped the native OOM in a runtime error. Bind recovery to the current device allocator counter during the cold forward. Preserve ordinary errors, collective rejection and fixed K.
+
+## 2026-12-29 - Bind inference evidence to the measured scorer and the requested comparison
+
+- Compare exact keys on identical inputs and dispatches. Check eager raw logits, graph replay and the actual ensemble readout. Separate arithmetic differences against independent implementations from executable substitutions. Bind measured and cached rank cohorts, the paired tails and the memory fallback to the selected scorer.
+- [Three helpers and CPU rounding](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52504401996) compiled and passed. The first installed check found two funding-fixture mismatches. [Targeted installed repricing](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52505402583) passed all three cases including the unfunded root. [Rust controls](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52504703906) passed 52 checks with one ignored. These are CPU and compilation results.
+
+## 2026-12-29 - Price complete natural full steps in the public and Rust selectors
+
+- Use the observed range after a warmup and two saturated layers on compatible natural-growth runners. Preserve explicit longer trials and legacy five-reading requirements. Keep rank-verified early losses separate from eligible cohorts and bind control, routing and pipeline caches to the trial protocol.
+- [Installed CPU checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52501891325) passed 44 tests including reference, early loss and accepted gain at 3/2/3 depths. [Rust and PyO3](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52502403294) passed 39 tests with one ignored and verified the direct probe protocol boundary. No GPU speedup is inferred.
+
+## 2026-12-29 - Prepare a measured scheduler deployment with the tested wheel
+
+- Delegate the NCCL ID timeout to the remaining group deadline. Use a unique Slurm step identity if the elastic run ID is a placeholder. When a prebuilt runner still needs a model exporter, discover its checked sources independently of CUDA installation.
+- [Installed CPython 3.12 wheel](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52499856546) exercised the real Rust plan and supervisor with three CPU subprocesses. The release benchmark now drives trained fixed and automatic requests under one torchrun group. The harness separates preparation, source compilation, native admission, rank traces, sampled device memory and replay. Physical observations follow separately.
+
+## 2026-12-29 - Consume cold inference admission from the public adapter
+
+- [Verified native source](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52498883662) for automatic setup. Preserve rank-local plan sizes, selection cost, inference growth and build identity in a scheduled result. Match local depth logging when automatic calibration reporting is enabled.
+
 ## 2026-12-29 - Price an uncalibrated eager model using the real dispatcher
 
 - Within disposable admission, execute just the score path on an actual root for every selected lane. Use the measured device delta plus allocator blocks returned since the high water. Credit the already charged reserve once. Preserve the explicit reserve ABI, measured adapter profiles and standalone benchmark.

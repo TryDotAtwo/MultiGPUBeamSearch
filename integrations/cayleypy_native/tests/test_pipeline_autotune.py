@@ -363,10 +363,11 @@ print(f'calibration_saturated_steps={count}')
         probe = NativePipelineProbe(runner, env, 75, 1, tmp_path / str(horizon),
             [tmp_path / 'unused'], 16, deadline=time.monotonic()+30, verify=lambda *_:True, grow=grow)
         text, = probe._run({}, planning=False)
-        assert len(parse_depths(text, 75, FULL_STEP_REPEATS)) == FULL_STEP_REPEATS
+        assert probe.repeats == 3
+        assert len(parse_depths(text, 75, probe.repeats)) == probe.repeats
         assert 'search_depth=74 ' in text
         assert ('calibration_history=copy_slots' in text) == (horizon is None)
-        expected = 2**32-1 if horizon is None else horizon + FULL_STEP_REPEATS
+        expected = 2**32-1 if horizon is None else horizon + probe.repeats
         assert f'depth_limit={expected}' in text.splitlines()
     legacy = natural_growth(dict(frontier_calibration_protocol='natural-growth-v1'), 74)
     assert legacy.depth(FULL_STEP_REPEATS) == 64 and not legacy.copy_slots

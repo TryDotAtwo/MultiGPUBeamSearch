@@ -74,6 +74,19 @@ fn batches(
     })
 }
 
+/// After validating the original job identity, remeasure just one shape.
+/// Keep the original sample, workload and scorer. The reduced workspace
+/// neither runs nor supplies evidence for the previous paired comparison.
+pub(crate) fn trial_signature(signature: &Value, batch: u64) -> Value {
+    let mut target = signature.clone();
+    target["probe_capacity"] = json!(batch);
+    if let Some(fields) = target.as_object_mut() {
+        fields.remove("paired_batches");
+        fields.remove("paired_counts");
+    }
+    target
+}
+
 pub(crate) fn select(
     data: &Value,
     max_batch: u64,
@@ -112,8 +125,7 @@ pub(crate) fn select(
             }
             Err(error) => return Err(error),
         };
-        let mut expected = signature.clone();
-        expected["probe_capacity"] = json!(batch);
+        let expected = trial_signature(signature, batch);
         if trial["signature"] != expected || trial["parent_batch"].as_u64() != Some(batch) {
             return Err(Error::Message("recovery changed the inference workload".into()));
         }

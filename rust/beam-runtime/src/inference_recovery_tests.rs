@@ -33,7 +33,8 @@ impl InferenceEvaluator for Probe {
         let rows = (0..2)
             .filter(|rank| !self.failures.iter().any(|f| f.rank == *rank))
             .map(|rank| json!({"batch":batch,"device":rank,"parents":parents,
-                "seconds":vec![0.1;7],"correctness_passed":true,"numeric_error":0,
+                "sample_protocol":"observed-range-v1","repeats":2,
+                "seconds":[0.1,0.11],"correctness_passed":true,"numeric_error":0,
                 "torch_reserved_peak_bytes":batch * 100 + u64::from(rank)}))
             .collect();
         Ok(ProbeResult {
@@ -67,6 +68,7 @@ fn evidence(batch: u64, failures: Vec<RankFailure>) -> Result<Value> {
     let mut data = json!(result?);
     data["signature"] = json!({"world_size":2,"probe_parents":32,"max_batch":32,
         "probe_capacity":batch,"device_indices":[0,1],"gpu_uuids":["a","b"],
+        "inference_sample_protocol":"observed-range-v1","inference_repeats":2,
         "requested_beam_width":63});
     Ok(data)
 }
@@ -132,6 +134,13 @@ fn recovery_uses_complete_occupancy_and_skips_rejected_plateaus() -> Result<()> 
     capacity["plans"][1]["cohort_mark_candidates"] = json!(100);
     assert_eq!(resident_parents(&capacity, 2, 2), None);
     let mut data = evidence(32, vec![])?;
+    // The diagnostic challenger was rejected. A fresh third shape keeps
+    // this workload but no longer carries the original pair's key claims.
+    data["probe_pair"] = json!([32, 26]);
+    data["signature"]["paired_batches"] = json!([32, 26]);
+    data["signature"]["paired_counts"] = json!({"32":[1,31,32],"26":[1,5,6,26]});
+    data["comparison_status"] = json!("incomplete");
+    data["comparison_promoted"] = json!(false);
     data["rejected"]["26"] = json!("prior capacity rejection");
     let mut probes = vec![];
     let selected = select(&data, 32, 63, resident, false, |_, c| {

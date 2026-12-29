@@ -80,6 +80,31 @@ fn promotion_interval(values: &[f64]) -> (f64, f64) {
 }
 pub(crate) const STANDARD_REPEATS: usize = 5;
 
+/// Select the shorter range only for explicitly versioned live cohorts.
+/// Bare measurements and offline paired promotion retain their old minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleProtocol {
+    Legacy,
+    ObservedRange,
+}
+pub use self::SampleProtocol as FullStepProtocol;
+impl SampleProtocol {
+    pub const fn measured_minimum(self) -> usize {
+        match self {
+            Self::Legacy => STANDARD_REPEATS,
+            Self::ObservedRange => 2, // first observable spread after warmup
+        }
+    }
+
+    pub fn estimate(self, profile: &str, samples: &[Measurement]) -> Result<Estimate> {
+        estimate_with_minimum(profile, samples, self.measured_minimum())
+    }
+
+    pub fn select(self, samples: &[Measurement]) -> Result<(Estimate, BTreeMap<String, String>)> {
+        select_with_minimum(samples, "baseline", 0.0, self.measured_minimum())
+    }
+}
+
 fn summarize(profile: &str, values: &mut [f64], minimum: usize) -> Result<Estimate> {
     if values.len() < minimum {
         return Err(ContractError::Invalid("insufficient measured repeats"));

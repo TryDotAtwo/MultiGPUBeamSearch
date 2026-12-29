@@ -23,14 +23,28 @@ struct PipelineProbe {
 impl PipelineProbe {
     #[new]
     fn new(py: Python<'_>, config: &str, timeout: f64) -> PyResult<Self> {
-        let config =
+        use beam_runtime::{full_steps::FullSteps, pipeline::Config};
+        // Keep Config's original public Rust struct and strict legacy decoder.
+        // A short direct probe must opt into the bound natural-growth runner.
+        let mut raw: serde_json::Value =
             serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let protocol = raw.as_object_mut().and_then(|o| o.remove("growth_depth_protocol"));
+        let config: Config = if protocol.is_some() {
+            serde_json::from_value(raw)
+        } else {
+            serde_json::from_str(config)
+        }.map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let steps = FullSteps::for_runner(config.grow, protocol.as_ref().and_then(|p| p.as_str()));
         if !timeout.is_finite() || timeout <= 0. {
             return Err(PyValueError::new_err("timeout must be finite and positive"));
         }
         let timeout = Duration::try_from_secs_f64(timeout).map_err(error)?;
         let inner = py
-            .allow_threads(|| beam_runtime::pipeline::PipelineProbe::launch(config, timeout))
+            .allow_threads(|| {
+                beam_runtime::pipeline::PipelineProbe::launch_bound(
+                    config, timeout, Arc::new(AtomicBool::new(false)), steps,
+                )
+            })
             .map_err(error)?;
         Ok(Self {
             cancel: inner.cancellation(),

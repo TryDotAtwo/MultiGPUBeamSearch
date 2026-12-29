@@ -8,7 +8,7 @@ from math import isfinite
 from pathlib import Path
 from uuid import uuid4
 
-from .calibration_stats import Measurement, estimate
+from .calibration_stats import full_step_samples, estimate
 from .pipeline_profiles import validate_rank_plans
 
 
@@ -18,13 +18,14 @@ class ReferenceCache:
     width: int
     world: int
     repeats: int
+    growth: dict | None = None
 
     def read(self):
         try:
             value = json.loads(self.path.read_text())
             if value["key"] != self.path.stem:
                 return None
-            rows = [Measurement(**item) for item in value["measurements"]]
+            rows = full_step_samples(value["measurements"], self.growth)
             wall = value["wall_seconds"]
             if (len(rows) != self.repeats - 1 or
                     type(wall) not in (float, int) or not isfinite(wall) or wall <= 0):
@@ -79,4 +80,4 @@ def reference_cache(root, identity, plans, repeats):
                repeats=repeats, measurement="natural-growth-v1")
     digest = sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return ReferenceCache(Path(root) / "pipeline-references" / (digest + ".json"),
-                          sig["requested_beam_width"], len(plans), repeats)
+                          sig["requested_beam_width"], len(plans), repeats, context.get("natural_growth"))

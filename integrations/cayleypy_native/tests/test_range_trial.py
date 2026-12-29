@@ -27,8 +27,8 @@ def test_range_trial(tmp_path, monkeypatch):
                     str(source),'-o',str(exe)],check=True)
     monkeypatch.setattr(pipeline,'CalibrationTelemetry',nullcontext)
     lengths = []
-    def verify(texts, plans, steps=pipeline.FULL_STEP_REPEATS):
-        lengths.append(steps)
+    def verify(texts, plans, steps=None):
+        lengths.append(probe.repeats if steps is None else steps)
         return all('last_final_frontier_size=64' in t for t in texts)
     probe = pipeline.NativePipelineProbe(exe, {'BEAM_BENCHMARK_BEAT_SECONDS':'0.1'},128,2,
         tmp_path/'trials',('a','b'),128,deadline=time.monotonic()+60,
@@ -53,7 +53,7 @@ def test_range_trial(tmp_path, monkeypatch):
     assert not report['rejected'] and not report['cohorts']
     loss, = report['selector']['excluded']
     assert loss['control_seconds'] == 1. and loss['measured_by_rank']==[[.25],[1.]]
-    assert lengths == [6,2]  # 4s warmup never excludes a trial
+    assert lengths == [3,2]  # 4s warmup never excludes a trial
     row = dict(name='other',estimate=dict(service_work_seconds=1.5))
     before = selector._price(row,selector.reference,inf)
     selector.exclude(row,dict(measured_by_rank=loss['measured_by_rank'],control_seconds=1.),3.)
@@ -65,4 +65,35 @@ def test_range_trial(tmp_path, monkeypatch):
     assert 'inconsistent' in str(data['owner_calibration']['rejected'])
     probe.environment['FAST']='1'
     assert owner.adapt_owner(data,probe,opts,{},selector,inf)=={'BEAM_STREAM3_OWNER_TILED':'1'}
-    assert lengths == [6,2,6] and len(next(iter(data['owner_calibration']['cohorts'].values())))==5
+    assert lengths == [3,2,3] and len(next(iter(data['owner_calibration']['cohorts'].values())))==2
+
+
+def test_complete_range_cannot_be_imported_as_truncated_legacy_timing(tmp_path):
+    from multigpubeamsearch.calibration_stats import estimate, full_step_samples, select
+    from multigpubeamsearch.reference_cache import ReferenceCache
+    from multigpubeamsearch.working_capacity import verification_cost
+
+    grow = pipeline.NaturalGrowth(71, True)
+    count = pipeline.full_step_repeats(grow)
+    receipt = grow.receipt(128, count)
+    assert receipt["full_step_repeats"] == count == 3
+    rows = [dict(profile="baseline", parents=128, seconds_by_rank=[t, 1.],
+                 memory_admitted=True, correctness_passed=True) for t in [1., 2.]]
+    samples = full_step_samples(rows, receipt)
+    reference = ReferenceCache(tmp_path/"id.json", 128, 2, count, receipt)
+    reference.save(samples, 8.)
+    reloaded, wall = reference.read()
+    assert wall == 8. and estimate("baseline", reloaded).high == 2/128
+    assert replace(reference, growth=None).read() is None
+    for bad in (rows[:-1], rows + rows[:1]):
+        with pytest.raises(ValueError, match="incomplete"):
+            full_step_samples(bad, receipt)
+    older = grow.receipt(128, pipeline.FULL_STEP_REPEATS)
+    with pytest.raises(ValueError, match="insufficient"):
+        select(full_step_samples(rows, older), baseline="baseline")
+    with pytest.raises(ValueError, match="mixed"):
+        select(samples + full_step_samples(rows, older), baseline="baseline")
+    # Price the actual invocation, including its cold step.
+    fee = verification_cost(128, {"estimate": {"low": 1/128}}, 4.,
+                            repeats=count, include_reference=False)
+    assert fee["predicted_inference_seconds"] == 3.

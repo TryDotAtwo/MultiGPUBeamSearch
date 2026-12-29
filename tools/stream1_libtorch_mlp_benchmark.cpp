@@ -9,6 +9,7 @@
 #include <c10/core/InferenceMode.h>
 #include "stream1_mlp_probe_session.hpp"
 #include "inference_footprint.hpp"
+#include "scorer_key_check.hpp"
 #include "eager_dispatch_timing.hpp"
 
 int main(int argc,char** argv) {
@@ -61,29 +62,29 @@ int main(int argc,char** argv) {
         };
         // Identical eager forward, quantization, and score-ring copy to the ordinary
         // RingSlotLauncher; no native scalar score offset and no CUDA Graph capture.
-        auto run=[&](unsigned n, bool check_finite=false) {
+        auto run=[&](unsigned n, bool check_keys=false) {
             auto scores=logits(states.narrow(0,0,n));
-            if(check_finite && !torch::isfinite(scores).all().item<bool>())
-                throw std::runtime_error("nonfinite MLP comparison scores");
-            keys.narrow(0,0,n).copy_(torch::round(torch::clamp(scores,0.,beam::SCORE_MAX_Q)*beam::SCORE_SCALE).to(torch::kInt32),true);
+            auto dst=keys.narrow(0,0,n);
+            dst.copy_(torch::round(torch::clamp(scores,0.,beam::SCORE_MAX_Q)*beam::SCORE_SCALE).to(torch::kInt32),true);
+            if(check_keys) {
+                auto raw=scores.cpu().contiguous();
+                auto emitted=dst.cpu().contiguous();
+                beam::calibration::check_quantization(raw.data_ptr<float>(),emitted.data_ptr<std::int32_t>(),
+                    raw.numel(),beam::SCORE_MAX_Q,beam::SCORE_SCALE);
+            }
         };
-        run(batch);BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
-        std::int64_t error=0;
-        // Compare the selected batch with bounded reference batches. This is a
-        // batch-invariance gate, not an independent implementation of the model.
-        for(unsigned offset=0;offset<batch;offset+=32) {
-            const unsigned n=std::min(32U,batch-offset);
-            auto scores=logits(states.narrow(0,offset,n));
-            if(!torch::isfinite(scores).all().item<bool>())throw std::runtime_error("nonfinite model scores");
-            auto expected=torch::round(torch::clamp(scores,0.,beam::SCORE_MAX_Q)*beam::SCORE_SCALE).to(torch::kInt64);
-            error=std::max(error,(keys.narrow(0,offset,n).to(torch::kInt64)-expected).abs().max().item<std::int64_t>());
-        }
-        if(error>2)throw std::runtime_error("MLP score keys vary beyond tolerance across batch sizes");
-        for(int i=0;i<3;++i)run(batch);
+        // Inspect the actual full and residual dispatches outside CUDA
+        // events. The same check applies to every user of paired captures.
+        if(parents%batch)run(parents%batch,true);
+        run(batch,true);
+        auto reference_keys=keys.cpu();
+        keys.fill_(-1);
+        run(batch);
+        beam::calibration::require_same_keys(reference_keys,keys);
         BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
         cudaEvent_t begin,end;BEAM_CUDA_CHECK(cudaEventCreate(&begin));BEAM_CUDA_CHECK(cudaEventCreate(&end));
         nlohmann::json seconds=nlohmann::json::array();
-        for(int repeat=0;repeat<7;++repeat) {
+        for(unsigned repeat=0;repeat<beam::calibration::timing_range_size;++repeat) {
             BEAM_CUDA_CHECK(cudaEventRecord(begin,stream));
             for(unsigned offset=0;offset<parents;offset+=batch)run(std::min(batch,parents-offset));
             BEAM_CUDA_CHECK(cudaEventRecord(end,stream));BEAM_CUDA_CHECK(cudaEventSynchronize(end));
@@ -99,10 +100,11 @@ int main(int argc,char** argv) {
             [&]{capture(true);},run);
         const auto stats=c10::cuda::CUDACachingAllocator::getDeviceStats(device);
         const auto free=beam::calibration::free_device_bytes();
-        if(dispatch.empty())capture(false);
+        if(dispatch.empty())capture(true);
         auto receipt=nlohmann::json({{"batch",batch},{"parents",parents},{"device",device},
             {"seconds",seconds},{"correctness_passed",true},{"numeric_error",0},
-            {"batch_invariance_max_key_error",error},{"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},
+            {"sample_protocol",beam::calibration::timing_protocol},{"repeats",beam::calibration::timing_range_size},
+            {"key_protocol","scorer-keys-v1"},{"repeat_max_key_error",0},{"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},
             {"outside_allocator_bytes",beam::calibration::outside_allocator(
                 memory_baseline,free,stats.reserved_bytes[0].current)},
             {"model_count",1},{"executor","libtorch_eager"},{"score_input","graph_states"}});

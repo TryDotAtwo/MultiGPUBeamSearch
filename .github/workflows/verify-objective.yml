@@ -1,4 +1,4 @@
-name: Verify CUDA and LibTorch cold admission source
+name: Verify trained scorer measurement and OOM admission sources
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -17,7 +17,7 @@ jobs:
           python-version: '3.11'
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: e5efcbd679066f13251d2ce5f685a3606f00853c
+          REV: 76047ad46dc551c188898b5c6252e0a5a49d2ece
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail

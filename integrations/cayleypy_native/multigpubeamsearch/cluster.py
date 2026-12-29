@@ -118,7 +118,7 @@ def scheduler_rank(environ=None):
 def launch_identity(env, run_id):
     if run_id is None:
         run_id = env.get("TORCHELASTIC_RUN_ID")
-        if not run_id and env.get("SLURM_JOB_ID") and env.get("SLURM_STEP_ID"):
+        if run_id in (None, "", "none") and env.get("SLURM_JOB_ID") and env.get("SLURM_STEP_ID"):
             run_id = f"slurm-{env['SLURM_JOB_ID']}-{env['SLURM_STEP_ID']}"
     if not isinstance(run_id, str) or run_id == "none" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id):
         raise ValueError("supply a unique --run-id shared by all nodes")

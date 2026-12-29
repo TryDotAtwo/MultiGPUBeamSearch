@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import count
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -149,6 +150,8 @@ class ScheduledSearch:
                 env[key] = value
         backend.bind_ensemble(env, model, runtime)
         backend.bind_solution_mode(env, options)
+        if options.autotune and options.report_calibration:
+            env["BEAM_RUNTIME_DEPTH_TIMING"] = "1"
         if not options.autotune:
             fixed, _ = backend.microbatch_environment(contract, model, width, self.world,
                 row_limit=runtime.profile["inference_row_limit"],
@@ -168,8 +171,12 @@ class ScheduledSearch:
             raise NativeBackendError("scheduled ranks prepared different scorers or native sources")
         began = time.monotonic()
         self.deadline = min(self.deadline, began + options.timeout_seconds)
-        rank_dir = run_cluster_rank([str(runner),"0",str(depth),str(width)], shared_dir=self.shared,
-                                    run_id="search", timeout=self.remaining(), environ=env, engine=self.engine)
+        remaining = self.remaining()
+        # Keep the supervisor's deadline authoritative, including slow
+        # rank-zero startup. The native rendezvous uses integer seconds.
+        env["BEAM_NCCL_RENDEZVOUS_TIMEOUT_SECONDS"] = str(min(2**32 - 1, math.ceil(remaining)))
+        rank_dir = run_cluster_rank([str(runner), "0", str(depth), str(width)], shared_dir=self.shared,
+                                    run_id="search", timeout=remaining, environ=env, engine=self.engine)
         records = self.exchange("terminal.json", _live_record(rank_dir, self.rank, time.monotonic()-began))
         log = directory / "native.log"
         with log.open("w",encoding="utf-8") as output:
@@ -181,6 +188,9 @@ class ScheduledSearch:
             raise NativeBackendError("scheduled execution changed the requested global beam width")
         if path is None and any(not record["terminal"] for record in records):
             raise NativeBackendError("incomplete scheduled no-solution result")
+        details["build"] = dict(meta)
+        details["profile"] = dict(runtime.profile, memory_planning="native_common_admission",
+                                  native_plans=[r["plan"] for r in records])
         details["cluster"] = dict(world_size=self.world, ranks=self.ranks, devices=self.cohort[1],
             rank=self.rank.global_rank, supervisor=self.engine, rank_dir=str(rank_dir),
             worker_seconds=[r["seconds"] for r in records], planner="native_common_admission")
@@ -196,8 +206,14 @@ def _live_record(directory, rank, seconds):
     communicator = []
     terminal = False
     agreed = False
+    plan = {}
     with (directory / "native.log").open(encoding="utf-8", errors="replace") as log:
         for line in log:
+            if line.startswith(("native_control_", "native_cold_", "B_MICRO=", "SHARD_COUNT=",
+                                "STREAM1_CONCURRENCY=", "STREAM3_RING_SLOTS=", "RING_COUNT=",
+                                "STREAM4_ACTIVE_SORT_SLOTS=", "STREAM5_RECORD_BYTES=", "single_frontier=")):
+                name, _, value = line.strip().partition("=")
+                plan[name] = float(value) if name.endswith("_seconds") else int(value)
             if line.startswith("communicator_rank="):
                 communicator.append(tuple(map(int, re.findall(r"=(\d+)",line)[:4])))
             if line.startswith(("B_MICRO=", "STREAM1_ROWS_PER_JOB=", "STREAM3_BATCH_CANDIDATES=",
@@ -217,4 +233,4 @@ def _live_record(directory, rank, seconds):
     expected = rank.global_rank, rank.world_size, rank.local_rank, rank.local_world_size
     if communicator != [expected] or rank.world_size > 1 and (planned != 1 or not agreed):
         raise NativeBackendError(f"rank {rank.global_rank} did not join the common plan and scorer")
-    return dict(lines=sizes + lines, terminal=terminal, seconds=seconds)
+    return dict(lines=sizes + lines, terminal=terminal, seconds=seconds, plan=plan)

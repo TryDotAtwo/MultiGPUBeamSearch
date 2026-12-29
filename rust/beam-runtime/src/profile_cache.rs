@@ -1,12 +1,12 @@
 //! Calibration caches are evidence, never authority to skip native admission.
 use crate::{
     artifacts,
-    inference::validate_receipt,
-    inference_comparison::{pair_timing, valid_pair, PairTiming, EAGER_KIND, REPLAY_KIND},
+    inference::{matches_scorer, receipt_repeats, sample_protocol, signature_repeats, validate_receipt},
+    inference_comparison::{counts, pair_timing, valid_pair, PairTiming},
     telemetry::Receipt,
     Error, Result,
 };
-use beam_core::calibration::{estimate, Measurement};
+use beam_core::calibration::{Estimate, Measurement};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,26 +23,60 @@ pub fn cache_key(identity: &Value) -> Result<String> {
 fn invalid() -> Error {
     Error::Message("invalid or incomplete cached inference evidence".into())
 }
-pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Result<Value> {
-    if data["signature"] != *signature || data["phase"] != "inference_verified" {
+/// Keep the first arm of an older diagnostic usable on its own. Losing
+/// the optional result field must never turn a bound pair into a sweep.
+pub(crate) fn comparison_control(data: &Value) -> Result<Option<u64>> {
+    let signature = &data["signature"];
+    let bound = signature.get("paired_batches").filter(|v| !v.is_null());
+    let reported = data.get("probe_pair").filter(|v| !v.is_null());
+    let Some(value) = bound.or(reported) else {
+        if !signature["paired_counts"].is_null()
+            || !data["comparison_status"].is_null()
+            || !data["comparison_promoted"].is_null()
+            || !data["comparison_forecast"].is_null()
+        {
+            return Err(invalid());
+        }
+        // Current unpaired jobs stop at the first complete control. Ignore
+        // partial capacity failures, but never reinterpret two complete arms
+        // as such a job after all comparison fields have been stripped.
+        // Earlier sweeps could legitimately return multiple full controls.
+        if signature["trial_policy"] == crate::inference_tuning::INFERENCE_TRIAL_POLICY {
+            let world = signature["world_size"].as_u64().ok_or_else(invalid)?;
+            let mut seen = BTreeMap::<u64, u64>::new();
+            let mut complete = None;
+            for row in data["records"].as_array().ok_or_else(invalid)? {
+                let batch = row["batch"].as_u64().ok_or_else(invalid)?;
+                let n = seen.entry(batch).or_default();
+                *n += 1;
+                if *n == world && complete.replace(batch).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        return Ok(None);
+    };
+    let [control, other]: [u64; 2] = serde_json::from_value(value.clone())?;
+    if control == 0 || other == 0 || control == other
+        || reported.is_some_and(|pair| pair[0].as_u64() != Some(control))
+    {
         return Err(invalid());
     }
-    let batch = data["parent_batch"]
-        .as_u64()
-        .filter(|n| *n > 0 && *n <= max_batch)
-        .ok_or_else(invalid)?;
-    let world = signature["world_size"]
-        .as_u64()
-        .filter(|n| *n > 0 && *n <= 65535)
-        .ok_or_else(invalid)? as usize;
-    let indices: Vec<u32> = serde_json::from_value(signature["device_indices"].clone())?;
-    let uuids: Vec<String> = serde_json::from_value(signature["gpu_uuids"].clone())?;
-    if indices.len() != world {
-        return Err(invalid());
-    }
+    Ok(Some(control))
+}
+
+struct Cohort {
+    parents: u64,
+    peak: u64,
+    estimate: Estimate,
+}
+
+fn cohort(data: &Value, batch: u64, indices: &[u32], uuids: &[String]) -> Result<Cohort> {
+    let world = indices.len();
+    let signature = &data["signature"];
     let telemetry_value = &data["gpu_telemetry"][batch.to_string()];
     let telemetry: Receipt = serde_json::from_value(telemetry_value.clone())?;
-    if telemetry_value["throttled"] != false || !telemetry.verified(&uuids, &indices) {
+    if telemetry_value["throttled"] != false || !telemetry.verified(uuids, indices) {
         return Err(invalid());
     }
     let rows: Vec<_> = data["records"]
@@ -76,40 +110,9 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
         }
     }
     let global = parents.checked_mul(world as u64).ok_or_else(invalid)?;
-    // Job caches store controls only, but a previously exported pair can
-    // also reach admission. Older eager promotions used the probe workload
-    // even if deployment changed its tail. Require raw support for a transfer.
-    if data["probe_pair"][1].as_u64() == Some(batch) {
-        if data["comparison_status"] != "keys_equal" || data["comparison_promoted"] != true {
-            return Err(invalid());
-        }
-        let kind = &data["comparison_forecast"]["kind"];
-        if rows.iter().any(|r| r["executor"] == "native_cuda_graph") {
-            if kind != REPLAY_KIND {
-                return Err(invalid());
-            }
-        } else {
-            let width = signature["requested_beam_width"].as_u64().ok_or_else(invalid)?;
-            if width != global {
-                let pair: [u64; 2] = serde_json::from_value(data["probe_pair"].clone())?;
-                if kind != EAGER_KIND || !valid_pair(pair, capacity, Some(width), world as u32) {
-                    return Err(invalid());
-                }
-                let records = data["records"].as_array().ok_or_else(invalid)?;
-                let projection = pair_timing(pair, width, world as u32, parents, records)?;
-                let PairTiming::Forecast(f) = projection else {
-                    return Err(invalid());
-                };
-                if f.kind != EAGER_KIND
-                    || f.by_batch[&batch].high_seconds >= f.by_batch[&pair[0]].low_seconds
-                {
-                    return Err(invalid());
-                }
-            }
-        }
-    }
     let mut seen = BTreeSet::new();
     let mut peak = 0u64;
+    let declared = signature_repeats(signature)?;
     let mut repeats = usize::MAX;
     for row in &rows {
         let rank = row["device"]
@@ -120,11 +123,11 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
             return Err(invalid());
         }
         validate_receipt(row, rank, batch, parents)?;
+        if !matches_scorer(row, signature) || receipt_repeats(row)? != declared {
+            return Err(invalid());
+        }
         peak = peak.max(crate::inference::rank_reserve(row).ok_or_else(invalid)?);
         repeats = repeats.min(row["seconds"].as_array().unwrap().len());
-    }
-    if data["reserve_bytes"].as_u64() != Some(peak) {
-        return Err(invalid());
     }
     let measurements: Vec<_> = (0..repeats)
         .map(|i| Measurement {
@@ -139,9 +142,68 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
             throttled: false,
         })
         .collect();
-    let summary = estimate(&batch.to_string(), &measurements)?;
+    let summary = sample_protocol(declared).estimate(&batch.to_string(), &measurements)?;
+    Ok(Cohort { parents, peak, estimate: summary })
+}
+
+pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Result<Value> {
+    if data["signature"] != *signature || data["phase"] != "inference_verified" {
+        return Err(invalid());
+    }
+    let batch = data["parent_batch"]
+        .as_u64()
+        .filter(|n| *n > 0 && *n <= max_batch)
+        .ok_or_else(invalid)?;
+    let world = signature["world_size"]
+        .as_u64()
+        .filter(|n| *n > 0 && *n <= 65535)
+        .ok_or_else(invalid)? as usize;
+    let indices: Vec<u32> = serde_json::from_value(signature["device_indices"].clone())?;
+    let uuids: Vec<String> = serde_json::from_value(signature["gpu_uuids"].clone())?;
+    if indices.len() != world {
+        return Err(invalid());
+    }
+    let selected = cohort(data, batch, &indices, &uuids)?;
+    if data["reserve_bytes"].as_u64() != Some(selected.peak) {
+        return Err(invalid());
+    }
     let mut normalized = data.clone();
-    normalized["estimate"] = serde_json::to_value(summary)?;
+    if let Some(control) = comparison_control(data)?.filter(|&control| control != batch) {
+        // A paired result is meaningful only for the ordered request and
+        // the exact set of lengths on which every rank compared its keys.
+        let pair = [control, batch];
+        let width = signature["requested_beam_width"].as_u64().ok_or_else(invalid)?;
+        let capacity = signature["probe_capacity"].as_u64().ok_or_else(invalid)?;
+        let parents = selected.parents;
+        let world = world as u32;
+        if signature["paired_batches"] != json!(pair)
+            || data["probe_pair"] != signature["paired_batches"]
+            || !valid_pair(pair, capacity, Some(width), world)
+            || signature["paired_counts"] != json!(counts(pair, width, world, parents))
+            || data["comparison_status"] != "keys_equal"
+            || data["comparison_promoted"] != true
+        {
+            return Err(invalid());
+        }
+        let baseline = cohort(data, control, &indices, &uuids)?;
+        if baseline.parents != parents {
+            return Err(invalid());
+        }
+        // Reconstruct the same promotion as tune_owned. In particular, the
+        // two tags alone cannot establish a speedup or a valid control.
+        let records = data["records"].as_array().ok_or_else(invalid)?;
+        match pair_timing(pair, width, world, parents, records)? {
+            PairTiming::Measured if selected.estimate.high < baseline.estimate.low => {}
+            PairTiming::Forecast(f)
+                if data["comparison_forecast"]["kind"] == f.kind.as_str()
+                    && f.by_batch[&batch].high_seconds < f.by_batch[&control].low_seconds =>
+            {
+                normalized["comparison_forecast"] = serde_json::to_value(f)?;
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    normalized["estimate"] = serde_json::to_value(selected.estimate)?;
     Ok(normalized)
 }
 fn capacity_reusable(data: &Value, free: Option<&FreeMemory>, signature: &Value) -> bool {

@@ -187,6 +187,7 @@ pub fn proposal_limit(request: &Request) -> Result<u64> {
 
 pub fn prepare(request: &Request) -> Result<Prepared> {
     request.options.validate()?;
+    let _ = crate::inference::signature_repeats(&request.signature)?;
     let root = match (request.probe_pair, request.probe_start.as_deref()) {
         (Some(_), Some(start)) => {
             request.graph.validate_start(start)?;
@@ -200,6 +201,8 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
     if request.beam_width == 0
         || !request.signature.is_object()
         || !request.probe_manifest.is_object()
+        || (request.signature.get("inference_key_protocol").is_some()
+            && request.ensemble != request.signature.get("inference_readout").is_some())
         || request.artifacts.is_empty()
     {
         return Err(Error::Message("invalid prepared inference request".into()));
@@ -385,7 +388,7 @@ pub(crate) fn run_prepared(
         // A smaller dispatch reads the same manifest's prefix.
         prepared.cap = r.batch;
         prepared.capacity = r.batch;
-        prepared.signature["probe_capacity"] = json!(r.batch);
+        prepared.signature = crate::inference_recovery::trial_signature(&prepared.signature, r.batch);
         prepared.shared_batch = None;
     }
     request.helper.verify()?;
@@ -517,6 +520,10 @@ pub(crate) fn run_prepared(
             &prepared.signature,
             request.options.calibration_max_batch,
         )?;
+    } else {
+        // Pairs and recovery bypass the cache. Bind their rows to the
+        // requested scorer before handing the selected shape to a caller.
+        data = profile_cache::normalize(&data, &prepared.signature, prepared.cap)?;
     }
     artifacts::atomic_json(&directory.join("inference-selection.json"), &data)?;
     Ok(data)

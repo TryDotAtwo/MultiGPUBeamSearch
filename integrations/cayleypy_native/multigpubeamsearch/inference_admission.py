@@ -5,7 +5,8 @@ import math
 import time
 from pathlib import Path
 from .inference_domain import MAX_PROBE_BATCH
-from .calibration_stats import Measurement, estimate
+from .calibration_stats import estimate
+from .inference_observations import matches_timing, timing_samples
 from .beam_capacity import CapacityRejected
 from .errors import NativeBackendError
 from .calibration_telemetry import verified_telemetry
@@ -47,6 +48,21 @@ def matches_probe_work(signature, batch, rows):
         return False
     limit = signature.get("max_batch", MAX_PROBE_BATCH)
     if type(limit) is not int or not batch <= limit <= MAX_PROBE_BATCH:
+        return False
+    if not matches_timing(signature, rows):
+        return False
+    protocol = signature.get("inference_key_protocol")
+    if any(k in signature for k in ("inference_key_protocol", "inference_executor", "inference_readout")):
+        executor = signature.get("inference_executor")
+        readout = signature.get("inference_readout")
+        if (protocol != "scorer-keys-v1" or executor not in ("libtorch_eager", "native_cuda_graph")
+                or ("inference_readout" in signature and (
+                    executor != "libtorch_eager" or readout not in ("libtorch", "cutlass")
+                    or readout != signature.get("inference_backend")))
+                or any(r.get("key_protocol") != protocol or r.get("executor") != executor
+                       or r.get("readout") != readout for r in rows)):
+            return False
+    elif any("key_protocol" in r for r in rows):
         return False
     return all(type(row.get("parents")) is int and row["parents"] == expected for row in rows)
 
@@ -98,10 +114,8 @@ def measured_candidates(calibration):
             reserve = cohort_reserve(rows)
         except ValueError:
             continue
-        repeats=min(len(r["seconds"]) for r in rows)
-        samples=[Measurement(str(batch),rows[0]["parents"]*world,
-            tuple(r["seconds"][i] for r in rows),True,True) for i in range(repeats)]
         try:
+            samples=timing_samples(calibration["signature"],rows,batch,rows[0]["parents"]*world)
             value=estimate(str(batch),samples)
         except (ValueError,TypeError,KeyError):
             continue

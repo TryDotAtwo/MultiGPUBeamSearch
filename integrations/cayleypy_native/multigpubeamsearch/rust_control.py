@@ -462,15 +462,24 @@ def inference_capacity_cache_reusable(previous, current):
 
 
 
-def inference_select_compatible(samples, baseline):
-    """Use Rust only for ordinary Measurement rows; preserve Python fallback."""
+def inference_select_compatible(samples, baseline, *, timing=None):
+    """Pass a versioned range only with an independently bound helper count."""
     if type(samples) not in (list, tuple) or type(baseline) is not str:
         return None
-    from .calibration_stats import Estimate, Measurement
+    from .calibration_stats import Estimate, Measurement, InferenceRange
+    from .component_observations import RANGE_MINIMUM, RANGE_PROTOCOL
 
+    transaction = {}
+    if timing is not None:
+        repeats = timing.get("inference_repeats")
+        if (timing.get("inference_sample_protocol") != RANGE_PROTOCOL or
+                type(repeats) is not int or repeats < RANGE_MINIMUM):
+            return None
+        transaction = dict(inference_sample_protocol=RANGE_PROTOCOL, inference_repeats=repeats)
+    sample = InferenceRange if transaction else Measurement
     normalized = []
     for row in samples:
-        if type(row) is not Measurement:
+        if type(row) is not sample:
             return None
         if (
             type(row.profile) is not str
@@ -500,12 +509,14 @@ def inference_select_compatible(samples, baseline):
     # unrelated minimum gain. They must not set the live comparison policy.
     if getattr(native, "INFERENCE_GAIN_POLICY", None) != "observed-range-v2":
         return None
+    if transaction and getattr(native, "INFERENCE_SAMPLE_PROTOCOL", None) != RANGE_PROTOCOL:
+        return None
     builder = getattr(native, "inference_select_compatible", None)
     if not callable(builder):
         return None
     try:
         request = json.dumps(
-            {"baseline": baseline, "samples": normalized},
+            {"baseline": baseline, "samples": normalized, **transaction},
             allow_nan=False,
             separators=(",", ":"),
         )

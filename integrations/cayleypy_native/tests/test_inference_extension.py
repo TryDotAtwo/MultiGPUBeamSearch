@@ -65,8 +65,8 @@ def test_late_search_termination_is_not_credit_for_another_sweep(tmp_path):
                  10_000.)['reason'] == 'cost_exceeds_expected_saving'
 
 
-@pytest.mark.parametrize('bad_tail', [False, True, 'incomplete'])
-def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
+@pytest.mark.parametrize('bad_tail,short', [(False, False), (False, True), (True, True), ('incomplete', False)])
+def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail, short):
     width, moves = 1_000_003, 3
     graph = NS(start=(0, 1, 2), generators=((1, 2, 0), (2, 0, 1), (2, 1, 0)), move_count=moves)
     model = NS(backend='mlp', weights_dir=tmp_path)
@@ -77,6 +77,12 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
         calibration_binary_sha256=hashlib.sha256(helper.read_bytes()).hexdigest()))
     options = NativeOptions(cache_dir=tmp_path/'cache')
     old = control()
+    timing = dict(sample_protocol='observed-range-v1', repeats=2) if short else {}
+    scope = dict(inference_sample_protocol='observed-range-v1', inference_repeats=2) if short else {}
+    if short:
+        old['signature'].update(scope)
+        for row in old['records']:
+            row.update(timing, seconds=row['seconds'][:2])
     # Only one larger eager group is legal. A skipped pair must not
     # conceal a measurement of a different candidate in this regression.
     if bad_tail:
@@ -104,7 +110,8 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
                     if bad_tail == 'incomplete' and batch == 1024 and r == 1 and n == 1:
                         continue
                     (self.directory/f'compare-{r}-{batch}-{n}.bin').write_bytes(payload)
-            return [dict(batch=batch, device=r, parents=parents, seconds=[.02*parents/batch]*7,
+            return [dict(timing, batch=batch, device=r, parents=parents,
+                         seconds=[.02*parents/batch]*timing.get('repeats', 7),
                          torch_reserved_peak_bytes=batch, numeric_error=0, correctness_passed=True)
                     for r in range(2)], []
     class Telemetry:
@@ -121,7 +128,7 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     def work_for(record):
         return Workload(tmp_path/'work.sqlite', str((graph.start, record['parent_batch'])))
     work_for(old).record(20, 67, layer_seconds=[6.]*20, admission_seconds=.7)
-    base = dict(world_size=2, requested_beam_width=width)
+    base = dict(scope, world_size=2, requested_beam_width=width)
     def probe(pair, domain, seconds):
         directory = tmp_path / f'probe-{len(calls)}'
         directory.mkdir()
@@ -177,6 +184,15 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     # The next invocation can reuse only this exact comparison.
     again = probe((512, 1024), trial['signature']['inference_domain'], 120.)
     assert again['cache_hit'] and calls == [512, 1024]
+    if short:
+        assert again['estimate']['repeats'] == 2
+        # An invalid control must invalidate a cached promotion even if
+        # all readings for the named winner are still present.
+        from copy import deepcopy
+        bad = deepcopy(again)
+        arm = next(r for r in bad['records'] if r['device']==1 and r['batch']==512)
+        arm['seconds'].pop()
+        assert not autotune.valid_comparison(bad, (512,1024))
     # Lookup is separate from permission to pay for a fresh measurement.
     # An already-verified response survives an exhausted trial budget.
     def forbid(*args):
@@ -340,8 +356,18 @@ def test_current_exposure_reprices_both_fresh_and_cached_pairs(
     assert run.work.record(0, 0, admission_seconds=admission,
                            partial_layers=[(n, n, .012) for n in prefix])
 
-    # Hold purchase fixed to isolate the deployment decision. The real
-    # comparison loop still checks keys, writes and reads the signed pair.
+    # First account for what the live prefilter can afford. One 12 ms
+    # root cannot pay for two 10 ms probes even with free admission.
+    if len(prefix) == 1:
+        winner, trace = run.search(depth=2)
+        assert winner is None and not run.measured
+        assert trace[0]["reason"] == "cost_exceeds_expected_saving"
+
+    # Condition the deployment test on an already funded comparison.
+    # Keep the real structural proposals, keys, cache and price of switching.
+    def funded(control, *args, **kwargs):
+        return (1, control["signature"]["inference_domain"]["legal"]), {}
+    monkeypatch.setattr('multigpubeamsearch.inference_extension.purchase_window', funded)
     def buy_once(control, width, moves, depth, history, previous, remaining, actions, **kwargs):
         if run.fresh or target not in actions:
             return dict(reason='no_further_trial')

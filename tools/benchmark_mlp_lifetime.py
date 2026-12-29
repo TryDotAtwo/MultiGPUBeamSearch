@@ -104,7 +104,9 @@ def compare_process_lifetime(exp, prepared, args, report):
                 elif keys!=first:
                     raise RuntimeError("Eager keys changed after workspace regrowth")
             samples.append(dict(batch=batch,peak=[r["torch_reserved_peak_bytes"] for r in rows],
-                max_error=max(r["batch_invariance_max_key_error"] for r in rows)))
+                **(dict(repeat_max_error=max(r["repeat_max_key_error"] for r in rows))
+                   if "repeat_max_key_error" in rows[0] else
+                   dict(max_error=max(r["batch_invariance_max_key_error"] for r in rows)))))
     finally:
         pool.close()
     result.update(eager=samples,eager_starts=pool.starts,eager_identical_keys=len(first)//4)

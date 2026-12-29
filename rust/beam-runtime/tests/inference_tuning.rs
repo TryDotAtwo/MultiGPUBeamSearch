@@ -16,6 +16,7 @@ struct Engine {
     max_rows: Option<u64>,
     throttled: bool,
     equal_keys: bool,
+    timed_repeats: Option<[usize; 2]>,
     executor: Option<&'static str>,
     differing_rank: Option<(u64, u64)>,
     seconds_per_replay: std::collections::BTreeMap<u64, [f64; 2]>,
@@ -98,6 +99,14 @@ impl InferenceEvaluator for Engine {
                 }
             }
         }
+        if let Some(lengths) = self.timed_repeats {
+            for row in &mut rows {
+                let rank = row["device"].as_u64().unwrap() as usize;
+                row["sample_protocol"] = json!("observed-range-v1");
+                row["repeats"] = json!(lengths[rank]);
+                row["seconds"].as_array_mut().unwrap().truncate(lengths[rank]);
+            }
+        }
         Ok(ProbeResult {
             batch: Batch { rows, failures },
             telemetry,
@@ -114,6 +123,7 @@ fn engine() -> Engine {
         max_rows: None,
         throttled: false,
         equal_keys: false,
+        timed_repeats: None,
         executor: None,
         differing_rank: None,
         seconds_per_replay: Default::default(),
@@ -239,6 +249,53 @@ fn graph_pair_compares_a_largest_rank_forecast_and_retains_raw_receipts() {
 }
 
 #[test]
+fn imported_pair_cannot_promote_by_losing_the_result_pair_or_reusing_a_forecast() {
+    use beam_runtime::inference_admission::capacity_seed;
+    let (mut helper, options) = graph_request(6);
+    let mut data = json!(tune_inference(&mut helper, &options, Duration::from_secs(60)).unwrap());
+    data["signature"] = json!({"world_size":2,"probe_parents":8,"probe_capacity":8,
+        "max_batch":8,"device_indices":[0,1],"gpu_uuids":["a","b"],"requested_beam_width":34,
+        "trial_policy":"requested-pair-v1",
+        "paired_batches":[8,6],"paired_counts":{"8":[1,8],"6":[1,2,5,6]},
+        "inference_key_protocol":"scorer-keys-v1","inference_executor":"native_cuda_graph"});
+    for row in data["records"].as_array_mut().unwrap() {
+        row["key_protocol"] = json!("scorer-keys-v1");
+    }
+    let admitted = |d: &serde_json::Value| {
+        measured_candidates(d, 8).unwrap().into_iter()
+            .map(|c| c.parent_batch).collect::<Vec<_>>()
+    };
+    assert_eq!(capacity_seed(&data, 8).unwrap()["parent_batch"], 6);
+    assert_eq!(admitted(&data), [6, 8]);
+
+    for fault in ["pair", "counts", "stale", "keys", "executor", "version"] {
+        let mut bad = data.clone();
+        match fault {
+            "pair" => { bad.as_object_mut().unwrap().remove("probe_pair"); }
+            "counts" => bad["signature"]["paired_counts"]["6"] = json!([1, 2, 6]),
+            "stale" => bad["records"][2]["seconds"] = json!(vec![40.; 7]),
+            "keys" => bad["comparison_status"] = json!("different_or_missing_keys"),
+            "executor" => bad["records"][2]["executor"] = json!("libtorch_eager"),
+            _ => { bad["records"][2].as_object_mut().unwrap().remove("key_protocol"); }
+        }
+        assert!(capacity_seed(&bad, 8).is_err(), "{fault}");
+        assert_eq!(admitted(&bad), [8], "{fault}");
+    }
+    let mut stripped = data.clone();
+    for key in ["probe_pair", "comparison_promoted", "comparison_status", "comparison_forecast"] {
+        stripped.as_object_mut().unwrap().remove(key);
+    }
+    for key in ["paired_batches", "paired_counts"] {
+        stripped["signature"].as_object_mut().unwrap().remove(key);
+    }
+    assert!(admitted(&stripped).is_empty());
+
+    // A broken control cannot certify a switch even with all challenger ranks.
+    data["records"][0]["numeric_error"] = json!(1);
+    assert!(admitted(&data).is_empty());
+}
+
+#[test]
 fn graph_replay_charges_each_rank_before_taking_the_maximum() {
     let (mut helper, mut config) = graph_request(6);
     config.probe_width = Some(33);
@@ -265,7 +322,8 @@ fn graph_replay_charges_each_rank_before_taking_the_maximum() {
     // current forecast. The verified control remains usable.
     let mut legacy = json!(result);
     legacy["signature"] = json!({"world_size":2,"probe_parents":8,"probe_capacity":8,
-        "max_batch":8,"device_indices":[1,0],"gpu_uuids":["b","a"],"requested_beam_width":33});
+        "max_batch":8,"device_indices":[1,0],"gpu_uuids":["b","a"],"requested_beam_width":33,
+        "paired_batches":[8,6],"paired_counts":{"8":[1,8],"6":[1,2,4,5,6]}});
     legacy["parent_batch"] = json!(6);
     legacy["comparison_promoted"] = json!(true);
     legacy["comparison_forecast"]["kind"] = json!("native_cuda_graph_largest_rank_replay_forecast");
@@ -328,7 +386,8 @@ fn eager_pair_prices_full_and_tail_shapes_before_the_rank_maximum() {
     // A short tail receipt cannot justify a fresh or exported promotion.
     let mut data = json!(result);
     data["signature"] = json!({"world_size":2,"probe_parents":8,"probe_capacity":8,
-        "max_batch":8,"device_indices":[0,1],"gpu_uuids":["a","b"],"requested_beam_width":33});
+        "max_batch":8,"device_indices":[0,1],"gpu_uuids":["a","b"],"requested_beam_width":33,
+        "paired_batches":[8,6],"paired_counts":{"8":[1,8],"6":[1,2,4,5,6]}});
     assert_eq!(measured_candidates(&data, 8).unwrap()[0].parent_batch, 6);
     let short = json!(vec![3.;6]);
     data["records"][2]["eager_dispatch_seconds"]["4"] = short.clone();
@@ -339,6 +398,37 @@ fn eager_pair_prices_full_and_tail_shapes_before_the_rank_maximum() {
     let result = tune_inference(&mut helper, &options, budget).unwrap();
     assert_eq!(result.parent_batch, 8);
     assert_eq!(result.comparison_status.as_deref(), Some("missing_eager_timing"));
+}
+
+#[test]
+fn declared_samples_cover_all_ranks_shapes_and_oom_fallback() {
+    let budget = Duration::from_secs(60);
+    let mut control = engine();
+    control.timed_repeats = Some([2, 2]);
+    control.max_rows = Some(256);
+    let winner = tune_inference(&mut control, &config(), budget).unwrap();
+    assert_eq!(control.calls, [512, 256]);
+    assert_eq!((winner.parent_batch, winner.estimate.repeats), (256, 2));
+
+    let (mut graph, options) = graph_request(6);
+    graph.timed_repeats = Some([3, 3]);
+    let winner = tune_inference(&mut graph, &options, budget).unwrap();
+    assert_eq!((winner.parent_batch, winner.estimate.repeats), (6, 3));
+    graph.timed_repeats = Some([2, 3]);
+    assert!(tune_inference(&mut graph, &options, budget).is_err());
+
+    let (mut eager, mut options) = graph_request(6);
+    eager.executor = Some("libtorch_eager");
+    eager.timed_repeats = Some([2, 2]);
+    options.probe_width = Some(33);
+    for rank in 0..2 {
+        eager.eager.insert((8, rank), json!({"1":[1.,1.]}));
+        eager.eager.insert((6, rank), json!({"6":[4.,4.],"5":[2.,2.],"4":[3.,3.]}));
+    }
+    let winner = tune_inference(&mut eager, &options, budget).unwrap();
+    assert_eq!((winner.parent_batch, winner.estimate.repeats), (6, 2));
+    eager.eager.get_mut(&(6, 1)).unwrap()["4"] = json!([3.]);
+    assert!(tune_inference(&mut eager, &options, budget).is_err());
 }
 
 #[test]

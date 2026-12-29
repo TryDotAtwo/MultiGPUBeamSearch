@@ -3,7 +3,7 @@ from dataclasses import asdict, replace
 from itertools import product
 import time
 
-from .calibration_stats import Measurement, select
+from .calibration_stats import full_step_samples, select
 from .bayesian_selector import FullStepSelector
 from .options import _OWNER_FLAGS
 from .pipeline_profiles import compact_wire, rank_frontier_counts
@@ -60,8 +60,8 @@ def _admit(probe, reference, environment, geometry, delta):
     return plans
 
 
-def _cohort(measurements, name, width, world):
-    rows = [Measurement(**row) for row in measurements]
+def _cohort(measurements, name, width, world, growth):
+    rows = full_step_samples(measurements, growth)
     if not rows or any(r.profile != name or r.parents != width or len(r.seconds_by_rank) != world for r in rows):
         raise ValueError("invalid owner measurement cohort")
     return rows
@@ -78,7 +78,9 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
     if world < 2 or not arms:
         return {}
     width = reference[0]["GLOBAL_BEAM_WIDTH_EFFECTIVE"]
-    samples = _cohort(data["measurements"], data["selection"], width, world)
+    growth = (probe.growth.receipt(width, probe.repeats)
+              if getattr(probe, "supports_range_exclusion", False) else None)
+    samples = _cohort(data["measurements"], data["selection"], width, world, growth)
     leader, _ = select(samples, baseline=data["selection"])
     if cached:
         # Never restore arbitrary flags from a file. Reconstruct the winner
@@ -87,7 +89,7 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
         for name, rows in record.get("cohorts", {}).items():
             if name not in arms:
                 raise ValueError("unknown cached owner mode")
-            samples.extend(_cohort(rows, name, width, world))
+            samples.extend(_cohort(rows, name, width, world, growth))
         leader, _ = select(samples, baseline=data["selection"])
         if leader.profile != record.get("winner", data["selection"]):
             raise ValueError("cached owner selection does not match measurements")
@@ -163,7 +165,7 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
                 cohort = [replace(m, profile=name) for m in rows]
                 measurement_wall = time.monotonic() - measuring
             records = [asdict(m) for m in cohort]
-            accepted = _cohort(records, name, width, world)
+            accepted = _cohort(records, name, width, world, growth)
             candidate, _ = select(samples + accepted, baseline=data["selection"])
             trial.observe(row, accepted, time.monotonic() - started)
         except RangeExcluded as error:
