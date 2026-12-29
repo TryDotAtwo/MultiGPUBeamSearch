@@ -683,3 +683,41 @@ exercised mixed votes and compiled the CUDA entry point and memory test.
 [Installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445634439)
 passed 56 tests for admission, startup, profiles and cache. The real CUB
 workspace boundary and steady-state performance require a physical GPU.
+
+## State identity, certified per root
+
+The donor's Stream 3 groups by the full Hash128 key before any owner
+exchange. A valid replay of the chosen paths alone cannot prove that
+grouping preserved every distinct state. The ordinary permutation
+[runner](../../tools/production_runner.cu) now asks a sufficient question
+about the actual table and current start, including a changed resident
+task. It publishes the answer as `native_metadata["state_identity"]`.
+
+Write v(x) for the one-hot indicator at every (position, label) of x
+over GF(2). Each gather is linear on these coordinates. The XOR of
+the table entries is the linear map H to the two words of Hash128,
+with zero padding. Begin with root r and keep witnesses x_i whose
+H(v(x_i) + v(r)) are independent. For every generator applied to r or
+a witness, eliminate its projected difference. If a new pivot appears,
+add that child as a witness. For a dependent difference, verify its
+relation in every original one-hot coordinate. Parity of label bytes
+would be insufficient. At most 128 independent differences can enter,
+so there are at most 129 times the number of moves to check.
+
+If all relations hold, the affine hull through r and the witnesses is
+closed under every generator. Induction places every reachable state in
+this hull. Independence of the projected basis makes H injective there.
+Only then can the runner emit `affine_injective`. This says nothing
+about an unrelated external frontier, target membership outside the
+orbit, scoring quality or solution optimality. An injected frontier,
+failed relation or incomplete cohort gives `hash128_unproven`. The
+selection contract is unchanged in that case. A relation can fail
+without an observed pair of colliding states.
+
+[The production table test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52446871951)
+proved identity for the permutations of eleven positions with rank 100
+and 202 images. The full 150-position action declined after 227 images.
+A zero table on distinct reachable states also declined. An independent
+fixture with four distinct keys but a dependent affine projection did
+likewise. [The installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52446963755)
+requires one consistent result per communicator rank in the current log.

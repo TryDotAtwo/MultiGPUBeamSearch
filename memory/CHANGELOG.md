@@ -1,3 +1,12 @@
+## 2026-12-29 - Observe the ordinary public max request on the retained release
+
+- Expose the applied batch, rings, shard partition, slots and flush on release jobs. Compare them to the public request on both actual workers, with per-depth work and peer bytes. Keep fixed-layout controls separate and request their explicit slot settings.
+
+## 2026-12-29 - Certify exact Hash128 identity where the reachable action permits it
+
+- Compute an invariant affine basis from the actual root, generators and XOR table without enumerating the graph. Keep the donor order and public hash semantics if the proof is unavailable.
+- [Orbit tests and CUDA compile](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52446871951) and [installed per-rank and resident reporting](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52446963755) passed. A declined proof does not establish an observed collision.
+
 ## 2026-12-29 - Pin public adapter builds to the new layout agreement
 
 - [Archive verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445982888) matched setup_sources extraction and the native build-input digest of d829366d.

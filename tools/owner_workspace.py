@@ -56,8 +56,9 @@ def execute(base: Path, source: Path, attempt: str, revision: str, arguments: li
             env.update(CMAKE_CXX_COMPILER_LAUNCHER=compiler_cache,
                        CMAKE_CUDA_COMPILER_LAUNCHER=compiler_cache,
                        CCACHE_DIR=str(base / "compiler-cache"), CCACHE_COMPILERCHECK="content")
+        target = "benchmark_deployment.py" if "--session-case" in arguments else "benchmark_history_transfer.py"
         command = [str(base / "venv/bin/python"), "-u",
-                   str(run / "source/tools/benchmark_history_transfer.py"), str(run), *arguments]
+                   str(run / "source/tools" / target), str(run), *arguments]
         # The absolute -S directory participates in the build key. Use a
         # stable real path for the active invocation, then file this small
         # checkout with its own logs. Never overwrite an interrupted run.

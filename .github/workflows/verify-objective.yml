@@ -1,13 +1,13 @@
-name: Verify state-identity metadata from each ordinary and resident request
+name: Verify the new native source archive with the actual adapter
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  installed:
+  archive:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -15,11 +15,39 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
+      - name: Verify setup_sources against the immutable native revision
+        env:
+          REV: 1167c18e75f96478ad7fbeee0aa0ab0530d492af
+          PYTHONPATH: integrations/cayleypy_native
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip install -q --no-deps ..
-          cp test_dispatch.py "$RUNNER_TEMP/"
-          cd "$RUNNER_TEMP"
-          python -I -c "from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)"
-          python -I -m pytest -q test_dispatch.py -k "state_identity or prepared_session_reuses_worker"
+          set -euo pipefail
+          curl --retry 2 -fsSL "https://codeload.github.com/TryDotAtwo/MultiGPUBeamSearch/tar.gz/$REV" -o "$RUNNER_TEMP/release.tar.gz"
+          sha256sum "$RUNNER_TEMP/release.tar.gz" | cut -d' ' -f1
+          stat -c '%s bytes' "$RUNNER_TEMP/release.tar.gz"
+          python -m pip install -q cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          python - <<'PY'
+          import os
+          from dataclasses import replace
+          from pathlib import Path
+          from multigpubeamsearch import sources
+          from multigpubeamsearch.build import source_digest
+          root=Path(os.environ["RUNNER_TEMP"])
+          rev=os.environ["REV"]
+          archive=root/"release.tar.gz"
+          if archive.stat().st_size>sources._MAX_DOWNLOAD: raise ValueError("archive exceeds the download contract")
+          src=replace(sources.NATIVE_SOURCE,revision=rev,root="MultiGPUBeamSearch-"+rev,sha256=sources._sha256(archive))
+          cache=root/"inputs"
+          folder=cache/"sources"/("native-"+rev)
+          folder.mkdir(parents=True)
+          archive.rename(folder/"source.tar.gz")
+          sources._extract(folder/"source.tar.gz",folder/"tree",src)
+          sources.NATIVE_SOURCE=src
+          assert (folder/"tree"/"tools"/"export_stream1_mlp.py").is_file()
+          cutlass=root/"cutlass"
+          (cutlass/"include/cutlass").mkdir(parents=True)
+          (cutlass/"include/cutlass/cutlass.h").touch()
+          opts=sources.setup_sources(cache_dir=cache,cutlass_dir=cutlass,offline=True)
+          assert opts.source_dir==folder/"tree"
+          assert source_digest(opts.source_dir)==source_digest(Path.cwd())
+          print("VERIFIED_PUBLIC_SOURCE",rev,src.sha256)
+          PY
