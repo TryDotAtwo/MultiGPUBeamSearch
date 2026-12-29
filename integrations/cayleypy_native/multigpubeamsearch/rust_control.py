@@ -32,6 +32,37 @@ def extension():
     raise NativeUnavailable('the matching Rust/PyO3 runtime is not installed')
 
 
+def resolve_inference_plan(request):
+    """Decode a typed native decision. Only older extensions may lack v2."""
+    try:
+        native = extension()
+    except (NativeUnavailable, ImportError):
+        return None
+    version = getattr(native, "INFERENCE_PLAN_POLICY", None)
+    if version is None:
+        return None
+    if version != "cohort-shape-v2":
+        raise NativeUnavailable("the installed Rust runtime uses a different inference policy")
+    try:
+        result = native.resolve_inference_plan(json.dumps(request, allow_nan=False))
+        plan = json.loads(result)
+    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        raise NativeUnavailable(str(exc)) from exc
+    if (not isinstance(plan, dict) or set(plan) != {"backend", "policy", "inference_row_limit"}
+            or plan["backend"] not in ("cutlass", "libtorch")
+            or not isinstance(plan["policy"], str) or not plan["policy"]
+            or type(plan["inference_row_limit"]) is not int
+            or not 0 < plan["inference_row_limit"] <= (1 << 32) - 1):
+        raise NativeUnavailable("Rust runtime returned an invalid inference plan")
+    return plan
+
+
+def resolve_inference_backend(request):
+    """Compatibility entry point for callers requesting the route alone."""
+    plan = resolve_inference_plan(request)
+    return None if plan is None else plan["backend"]
+
+
 def worker_executable():
     """Return this distribution's worker without loading the CUDA engine."""
     name = 'beam-runner.exe' if os.name == 'nt' else 'beam-runner'

@@ -22,6 +22,19 @@ def model_rows(contract, model):
     return contract.move_count if 1 in outputs else 1
 
 
+def resident_threads(prop):
+    """Thread positions in one resident wave, with the legacy block proxy."""
+    lanes = getattr(prop, 'max_threads_per_multi_processor', None)
+    if lanes is None:
+        lanes = getattr(prop, 'max_threads_per_block', None)
+    if lanes is None:
+        return None
+    threads = int(prop.multi_processor_count) * int(lanes)
+    if threads <= 0:
+        raise ValueError('invalid GPU residency')
+    return threads
+
+
 def probe_domain(contract, model, runtime, options, devices, *, hardware=None, bootstrap=False):
     """Compute independent representability and initial observation limits.
 
@@ -87,13 +100,8 @@ def probe_domain(contract, model, runtime, options, devices, *, hardware=None, b
             # each of its two CandidateMeta partition arrays, alongside
             # the input frontier. Count only those unavoidable bytes.
             bounds[f'rank_{rank}_storage'] = memory // (storage + 2 * 32 * moves)
-            lanes = getattr(prop, 'max_threads_per_multi_processor', None)
-            if lanes is None:
-                lanes = getattr(prop, 'max_threads_per_block', None)
-            if lanes is not None:
-                threads = int(prop.multi_processor_count) * int(lanes)
-                if threads <= 0:
-                    raise ValueError('invalid GPU residency')
+            threads = resident_threads(prop)
+            if threads is not None:
                 waves.append((threads + factor - 1) // factor)
     legal = min(bounds.values())
     if legal <= 0:
