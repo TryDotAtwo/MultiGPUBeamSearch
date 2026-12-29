@@ -1,6 +1,7 @@
 #include "stream1_ensemble_libtorch.hpp"
 #include "stream1_mlp_probe_session.hpp"
 #include "inference_footprint.hpp"
+#include "eager_dispatch_timing.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -111,6 +112,9 @@ int main(int argc,char** argv) {
         BEAM_CUDA_CHECK(cudaEventElapsedTime(&ms,start,end));
         samples.push_back(ms/1000.0);
     }
+    auto capture=[&]{beam::calibration::capture_comparison(argv[1],device,batch,keys,run);};
+    auto dispatch=beam::calibration::measure_eager_dispatches(
+        identity,"eager_dispatch_counts",batch,samples.size(),stream,start,end,capture,run);
     auto error=flag.item<int>();
     auto stats=c10::cuda::CUDACachingAllocator::getDeviceStats(device);
     const auto free=beam::calibration::free_device_bytes();
@@ -122,7 +126,8 @@ int main(int argc,char** argv) {
         {"outside_allocator_bytes",beam::calibration::outside_allocator(
             memory_baseline,free,stats.reserved_bytes[0].current)},
         {"free_bytes_after",free},{"score_input",full_frontier?"full_frontier_file":identity.contains("calibration_states")?"graph_states":"synthetic_zero_labels"}};
-    beam::calibration::capture_comparison(argv[1],device,batch,keys,run);
+    if(dispatch.empty())capture();
+    else output["eager_dispatch_seconds"]=std::move(dispatch);
     if(std::getenv("MGB_INFERENCE_COMPARE_COUNTS") && flag.item<int>())
         throw std::runtime_error("ensemble comparison produced nonfinite scores");
     BEAM_CUDA_CHECK(cudaEventDestroy(start));

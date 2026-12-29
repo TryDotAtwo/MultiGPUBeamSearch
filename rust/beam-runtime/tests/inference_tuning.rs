@@ -18,6 +18,7 @@ struct Engine {
     executor: Option<&'static str>,
     differing_rank: Option<(u64, u64)>,
     seconds_per_replay: std::collections::BTreeMap<u64, [f64; 2]>,
+    eager: std::collections::BTreeMap<(u64, u64), serde_json::Value>,
 }
 impl InferenceEvaluator for Engine {
     fn capacity(&self) -> u64 {
@@ -72,7 +73,7 @@ impl InferenceEvaluator for Engine {
             // Alternate the slow rank to test the per-repeat critical path.
             let launches = parents.div_ceil(batch) as f64;
             let wall = (batch + 1) as f64 * launches;
-            if self.seconds_per_replay.contains_key(&batch) {
+            if self.seconds_per_replay.contains_key(&batch) || !self.eager.is_empty() {
                 rows.reverse();
             }
             for row in &mut rows {
@@ -89,6 +90,9 @@ impl InferenceEvaluator for Engine {
                         .collect(),
                 };
                 row["seconds"] = json!(times);
+                if let Some(dispatches) = self.eager.get(&(batch, rank)) {
+                    row["eager_dispatch_seconds"] = dispatches.clone();
+                }
             }
         }
         Ok(ProbeResult {
@@ -109,6 +113,7 @@ fn engine() -> Engine {
         executor: None,
         differing_rank: None,
         seconds_per_replay: Default::default(),
+        eager: Default::default(),
     }
 }
 fn config() -> TuneConfig {
@@ -284,8 +289,52 @@ fn graph_projection_is_never_a_substitute_for_keys_or_a_common_executor() {
     let (mut eager, config) = graph_request(16);
     eager.executor = Some("libtorch_eager");
     let result = tune_inference(&mut eager, &config, budget).unwrap();
-    assert_eq!(result.parent_batch, 16);
+    // P=16 does not price the seventeenth eager row on either rank.
+    assert_eq!(result.parent_batch, 8);
+    assert_eq!(result.comparison_status.as_deref(), Some("missing_eager_timing"));
     assert!(result.comparison_forecast.is_none());
+}
+
+#[test]
+fn eager_pair_prices_full_and_tail_shapes_before_the_rank_maximum() {
+    let budget = Duration::from_secs(60);
+    let (mut helper, mut options) = graph_request(6);
+    helper.executor = Some("libtorch_eager");
+    options.probe_width = Some(33);
+    // P=8 costs 9 and 14. At quotas [17,16], B=8 can reuse full groups.
+    // B=6 needs a separate full dispatch and tails 5 and 4 respectively.
+    // Arrival order is reversed. Charging the wrong tail costs 200.
+    helper.eager = [
+        ((8, 0), json!({"1":vec![1.;7]})),
+        ((8, 1), json!({"1":vec![200.;7]})),
+        ((6, 0), json!({"6":vec![4.;7],"5":vec![2.;7],"4":vec![200.;7]})),
+        ((6, 1), json!({"6":vec![5.;7],"5":vec![200.;7],"4":vec![3.;7]})),
+    ].into();
+    let result = tune_inference(&mut helper, &options, budget).unwrap();
+    assert_eq!(result.records[0]["device"], 1);
+    assert_eq!(result.comparison_status.as_deref(), Some("keys_equal"));
+    assert_eq!(result.parent_batch, 6);
+    assert_eq!(result.estimate.median, 14. / 16.);
+    let f = result.comparison_forecast.as_ref().unwrap();
+    assert_eq!(f.kind, "libtorch_eager_rank_dispatch_forecast");
+    assert_eq!(f.by_batch[&8].rank_replays_by_rank, [3, 2]);
+    assert_eq!((f.by_batch[&8].low_seconds, f.by_batch[&8].high_seconds), (18., 19.));
+    assert_eq!(f.by_batch[&6].high_seconds, 13.);
+
+    // A short tail receipt cannot justify a fresh or exported promotion.
+    let mut data = json!(result);
+    data["signature"] = json!({"world_size":2,"probe_parents":8,"probe_capacity":8,
+        "max_batch":8,"device_indices":[0,1],"gpu_uuids":["a","b"],"requested_beam_width":33});
+    assert_eq!(measured_candidates(&data, 8).unwrap()[0].parent_batch, 6);
+    let short = json!(vec![3.;6]);
+    data["records"][2]["eager_dispatch_seconds"]["4"] = short.clone();
+    let admitted = measured_candidates(&data, 8).unwrap();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].parent_batch, 8);
+    helper.eager.get_mut(&(6, 1)).unwrap()["4"] = short;
+    let result = tune_inference(&mut helper, &options, budget).unwrap();
+    assert_eq!(result.parent_batch, 8);
+    assert_eq!(result.comparison_status.as_deref(), Some("missing_eager_timing"));
 }
 
 #[test]

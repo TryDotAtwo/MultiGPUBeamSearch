@@ -36,6 +36,11 @@ def _best_experiment(control, width, moves, depth, history, previous, remaining,
                     for r in control['records'] if r['batch'] == batch)):
         from .inference_replay import ReplayModel
         model = ReplayModel(control, batch)
+    elif history and previous and any(r['parent_batch'] == batch for r in evidence):
+        from . import inference_eager
+        if inference_eager.enabled(control):
+            from .inference_replay import RankLaunchModel
+            model = RankLaunchModel(control, batch)
 
     def quote(t):
         return price(control, width, moves, depth, history, previous, remaining, t,
@@ -49,10 +54,10 @@ def _best_experiment(control, width, moves, depth, history, previous, remaining,
     return chosen
 
 
-def comparison_counts(width, world, batches):
-    """Cover the real root, balanced K quotas and the timed comparison cohort."""
+def comparison_counts(width, world, batches, *, quotas=()):
+    """Cover the root, balanced K, measured group and changed eager launches."""
     low, extra = divmod(width, world)
-    quotas = {low, low + int(bool(extra)), max(batches)}
+    quotas = {low, low + int(bool(extra)), max(batches), *quotas}
     return {str(b): sorted({1, b, *(n % b for n in quotas if n % b)}) for b in batches}
 
 
@@ -215,8 +220,14 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         def domain(target):
             # Pass the active reference to both the lookup and the paid
             # probe. A later hop in the chain may have a different mask.
-            return dict(current['signature']['inference_domain'], paired_reference=reference,
-                        source='priced_launch_comparison', probe_cap=max(b, target))
+            from . import inference_eager
+            scope = dict(current['signature']['inference_domain'], paired_reference=reference,
+                         source='priced_launch_comparison', probe_cap=max(b, target))
+            if inference_eager.enabled(current):
+                scope['eager_quotas'] = inference_eager.exposures(
+                    width, current['signature']['world_size'], prefix,
+                    include_full=not prefix or bool(history.full_layers), smaller=min(b, target))
+            return scope
         def forecast(row, target):
             return workload_forecast(row, (b, target), moves, depth, history, previous,
                                      admission_due=incremental_admission())

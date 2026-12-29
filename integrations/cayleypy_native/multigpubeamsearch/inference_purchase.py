@@ -5,7 +5,8 @@ import math
 
 from .bayesian_selector import FullStepSelector
 from .inference_admission import measured_candidates
-from .inference_replay import ReplayModel
+from . import inference_eager
+from .inference_replay import RankLaunchModel, ReplayModel, quota
 
 
 def _jobs(parents, batch):
@@ -29,6 +30,19 @@ def comparison_forecast(data, pair):
     if len(executors) != 1:
         return dict(kind='executor_mismatch')
     graph = executors == {'native_cuda_graph'}
+    eager = 'eager_dispatch_counts' in signature
+    fields = {}
+    if eager:
+        if graph or not inference_eager.enabled(data):
+            return dict(kind='executor_mismatch')
+        try:
+            fields = {b: inference_eager.EagerModel(data, b).project(width) for b in pair}
+        except (ValueError, KeyError, TypeError, OverflowError):
+            return dict(kind='missing_eager_timing')
+        # Prefix-only work can pay for a different set of shapes. Do not
+        # buy unrelated full-K timings to name a full-width winner.
+        if any(value is None for value in fields.values()):
+            fields = {}
     projected = {}
     for b in pair:
         probe_jobs, rank_jobs = _jobs(p, b), _jobs(n, b)
@@ -36,6 +50,9 @@ def comparison_forecast(data, pair):
             model = ReplayModel(data, b)
             row = model.project(width, b)
             counts = model.counts(width, b)
+        elif fields:
+            row = fields[b]
+            counts = [_jobs(quota(width, world, r), b) for r in range(world)]
         else:
             row = {k: estimates[b][k] * p * world for k in ('low', 'high', 'median')}
             counts = None
@@ -43,14 +60,18 @@ def comparison_forecast(data, pair):
         projected[str(b)] = dict(result, probe_replays=probe_jobs, rank_replays=rank_jobs)
         if counts is not None:
             projected[str(b)]['rank_replays_by_rank'] = counts
-    return dict(kind='native_cuda_graph_rank_replay_forecast' if graph else 'measured_cohort',
+    kind = ('native_cuda_graph_rank_replay_forecast' if graph else
+            'libtorch_eager_rank_dispatch_forecast' if fields else
+            'eager_cohort_without_full_quota' if eager else 'measured_cohort')
+    return dict(kind=kind,
                 width=width, world=world, parents_per_rank=p, largest_rank_parents=n, by_batch=projected)
 
 
 def measured_winner(data, pair):
     forecast = comparison_forecast(data, pair)
     rows = forecast.get('by_batch')
-    if not rows or data.get('comparison_status') != 'keys_equal':
+    if (not rows or data.get('comparison_status') != 'keys_equal'
+            or forecast['kind'] == 'eager_cohort_without_full_quota'):
         return pair[0], forecast
     a, b = map(str, pair)
     return (pair[1] if rows[b]['high_seconds'] < rows[a]['low_seconds'] else pair[0]), forecast
@@ -82,14 +103,14 @@ def reprice_legacy_pair(data, pair):
                 comparison_forecast=forecast, repriced_from=data['comparison_forecast']['kind'])
 
 
-def _left_edges(local, b, legal):
+def _left_edges(local, b, legal, *, start=1):
     """First batch on each plateau of rank and reference replay counts.
 
     ceil(x/t) = floor((x-1)/t)+1. Jump to the first integer after the
     maximal interval on which the quotient is constant. O(sqrt(local))
     distinct intervals even for billion-state frontiers.
     """
-    t = 1
+    t = start
     while t <= legal:
         yield t
         stop = legal
@@ -166,9 +187,29 @@ def alternatives(control, width, *, prefix=(), include_full=True):
         }))
     # Only observed layers constrain the eager transfer. Adding an
     # unvisited full layer could forbid the actual prefix's only comparison.
+    world = signature['world_size']
+    peaks.update(n // world for n, _, _, _ in prefix if n >= world)
     if include_full:
-        peaks.add(local)
-    return _eager_opportunities(peaks, b, legal)
+        peaks.update((local, width // world))
+    matched = _eager_opportunities(peaks, b, legal)
+    if not inference_eager.enabled(control):
+        return matched
+    # A measured residual removes the tiling restriction. Keep exact group
+    # opportunities as well as launch transitions on either quota size.
+    edges = set(matched)
+    for n in peaks:
+        upper = min(n, legal)
+        for t in _left_edges(n, b, upper, start=b + 1):
+            if _jobs(n, t) >= _jobs(n, b):
+                continue
+            edges.add(t)
+            # A complete group of control dispatches avoids having to
+            # measure the full control separately. The first such group
+            # inside a plateau can be cheaper than its left edge.
+            multiple = _jobs(t, b) * b
+            if multiple <= upper and _jobs(n, multiple) == _jobs(n, t):
+                edges.add(multiple)
+    return tuple(sorted(edges))
 
 
 def _positive(n):
@@ -202,7 +243,8 @@ def workload_forecast(data, pair, moves, depth, history, previous, *, admission_
     one new plan across the whole chain of accepted alternatives.
     """
     signature = data['signature']
-    width, world, p = (signature[k] for k in ('requested_beam_width', 'world_size', 'probe_parents'))
+    width = signature['requested_beam_width']
+    world = signature['world_size']
     b, t = pair
     out = dict(full_width_winner=data['parent_batch'], selected_batch=b, direction=0)
     if type(depth) is not int or depth <= 0:
@@ -218,35 +260,50 @@ def workload_forecast(data, pair, moves, depth, history, previous, *, admission_
     if selector.expected:
         layers.append((width, _jobs(width, world), selector.expected, previous['full_step_seconds']))
     graph = all(r.get('executor') == 'native_cuda_graph' for r in data['records'])
-    estimates = {r['parent_batch']: r['estimate'] for r in measured_candidates(data)}
+    eager = 'eager_dispatch_counts' in signature
     admission = previous['admission_seconds'] if admission_due else 0.
     out.update(admission_seconds=admission, prior_partial_steps=sum(row[2] for row in prefix),
-               kind='fixed_graph_replays' if graph else 'matched_eager_groups')
-    # Convert per-global-parent estimates back to the measured cohort.
-    # Fixed graph tails run the captured shape. Eager can tile a measured
-    # cohort only at a boundary common to both shapes. Identical residual
-    # launches cancel. A different unmeasured tail cannot justify a switch.
+               kind='fixed_graph_replays' if graph else
+                    'rank_eager_dispatches' if eager else 'matched_eager_groups')
+    # Fixed graph tails replay the captured shape. New eager helpers
+    # measure partial dispatches. A legacy pair needs a matched tiling on
+    # each rank and a bound on changes of the bottleneck.
     models = {x: ReplayModel(data, x) for x in pair} if graph else {}
+    if eager:
+        try:
+            models = {x: inference_eager.EagerModel(data, x) for x in pair}
+        except (TypeError, ValueError, KeyError, OverflowError):
+            return dict(out, reason='unmeasured_eager_tail')
     counts = {x: [] for x in pair}
     values = {x: {k: [] for k in ('low', 'median', 'high')} for x in pair}
-    savings = []
+    savings, upside = [], []
     for n, peak, frequency, elapsed in layers:
+        bounds = None
         if graph:
             launches = {x: _jobs(peak, x) for x in pair}
             times = {x: models[x].project(n, x) for x in pair}
+        elif peak <= min(pair):
+            # Every eager rank runs precisely the same shape in either arm.
+            continue
+        elif eager:
+            launches = {x: _jobs(peak, x) for x in pair}
+            times = {x: models[x].project(n) for x in pair}
+            if any(v is None for v in times.values()):
+                return dict(out, reason='unmeasured_eager_tail')
         else:
             groups = _eager_groups(peak, *pair)
-            if groups is None:
+            if groups is None or _eager_groups(n // world, *pair) is None:
                 return dict(out, reason='unmeasured_eager_tail')
             launches = {x: groups for x in pair}
-            times = {x: {k: estimates[x][k] * p * world * groups for k in values[x]} for x in pair}
+            times, bounds = inference_eager.matched_projection(data, pair, n)
         for x in pair:
             counts[x].append(frequency * launches[x])
             for k in values[x]:
                 values[x][k].append(frequency * times[x][k])
         lower = times[b]['low']
         upper = times[t]['high']
-        delta = lower - upper
+        delta, favorable = bounds or (lower - upper, times[b]['high'] - times[t]['low'])
+        upside.append(frequency * favorable)
         # Credit only actual exposed time. Preserve a potential regression.
         if delta > 0:
             delta *= min(1., elapsed / lower)
@@ -257,7 +314,7 @@ def workload_forecast(data, pair, moves, depth, history, previous, *, admission_
         rows[str(x)] = dict(row, expected_groups=math.fsum(counts[x]))
     benefit = math.fsum(savings)
     out.update(by_batch=rows, saving_seconds=benefit, net_seconds=benefit - admission)
-    if rows[str(t)]['low_seconds'] > rows[str(b)]['high_seconds']:
+    if math.fsum(upside) < 0:
         return dict(out, direction=-1, reason='projected_regression')
     if benefit <= 0:
         return dict(out, reason='no_separated_workload_gain')
@@ -321,6 +378,15 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     step = previous.get('full_step_seconds', 0.)
     if not _positive(comparison):
         return dict(out, reason='missing_observed_cost')
+    if inference_eager.enabled(control):
+        quotas = inference_eager.exposures(width, world, prefix,
+            include_full=bool(selector.expected), smaller=min(b, target))
+        dispatches = inference_eager.missing_counts(quotas, (b, target))
+        delta = inference_eager.incremental_cost(control, dispatches)
+        if delta is None:
+            return dict(out, reason='missing_observed_cost')
+        out.update(eager_dispatch_counts=dispatches, extra_dispatch_seconds=delta)
+        comparison += delta
     for response in outcomes:
         selector.counts[response + 1] += 1
     # Recent actual wall time includes comparison I/O omitted in old
@@ -335,9 +401,10 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     avoided = old_jobs - new_jobs
     graph = all(r.get('executor') == 'native_cuda_graph'
                 for r in control['records'] if r['batch'] == b)
-    if graph and replay_model is None:
-        replay_model = ReplayModel(control, b)
-    exposed = min(step, replay_model.project(width, b)['low'] if graph else ref['low'] * width)
+    ranked = graph or inference_eager.enabled(control)
+    if ranked and replay_model is None:
+        replay_model = (ReplayModel if graph else RankLaunchModel)(control, b)
+    exposed = min(step, replay_model.project(width, b)['low'] if ranked else ref['low'] * width)
     spread = max(0., (ref['high'] - ref['low']) / ref['median'])
     # Economic scenarios only. When the mechanism dominates, service
     # scales with dispatches (or the fixed graph's padded rows). In
@@ -370,7 +437,9 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     # Do not add these observations to the distribution of full steps.
     def gain(n, peak, visits, seconds):
         before, after = _jobs(peak, b), _jobs(peak, target)
-        if graph:
+        if ranked:
+            # This is a scenario prior to purchase. After measurement
+            # eager costs use actual launches, including partial rows.
             # Preserve the actual service bottleneck even when changing
             # the capture shape moves that bottleneck to another GPU.
             base = replay_model.project(n, b)
@@ -391,9 +460,10 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
             return min(service, visits * (before - after) * dispatch)
         return service * max(0., (before - after) / before - spread)
 
-    if graph:
+    if ranked:
         aligned = gain(width, local, 1, step)
-        out['replay_scope'] = 'rank_quotas_per_repeat'
+        out['replay_scope'] = ('rank_quotas_per_repeat' if graph else
+                               'eager_dispatch_limited_rank_scenario')
     partial = math.fsum(gain(*row) for row in prefix) / selector.history.completed
     saved = selector.weights[2] * aligned
     gross = selector.weights[2] * max(0., selector.expected * aligned + partial)

@@ -214,8 +214,8 @@ exercise this separation and the ordinary cold, warm and reuse calls.
 
 After K is resolved, [acquisition](../../integrations/cayleypy_native/multigpubeamsearch/inference_purchase.py)
 uses the history of an executed plan, even on control cache hits. Eager
-comparisons require measured groups and equal residual dispatches on
-the projected layers. A fixed CUDA graph can also shed padded rows at
+helpers can measure the actual residual launches. Earlier helpers can
+transfer matched groups with common residuals on every active rank. A fixed CUDA graph can also shed padded rows at
 the same number of dispatches.
 Price the available experiments before choosing the highest positive
 expected saving after cost. Missing duration or cost does not grant a trial.
@@ -841,7 +841,7 @@ remains conditional. The sample policy and actual row digest invalidate
 the old cache. [Rust job tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455446235)
 checked a periodic generator, shorter periods and a changed start.
 
-## Which eager observations can change the deployment
+## Eager comparisons with the earlier group-only helper
 
 Let b be the incumbent batch and t a larger proposal. The comparison
 executes t parents. To reuse its timing on a peak of n local parents,
@@ -858,8 +858,8 @@ ceil((m−b)/(qb)) ≤ k ≤ floor(m/(qb)). Each interval has at most
 two integers and there are O(√(m/b)) distinct positive quotients.
 Check the other peaks for those candidates. When all earlier searches
 ended below K, apply this constraint only to their observed peaks.
-The largest local workload is an exposure model. Changes in the
-slowest rank, kernel choice or overlap can change real wall time.
+Apply the test to both quota sizes. Even if a common residual
+cancels within each rank, it can change which rank determines wall time.
 This derivation covers the candidates with fewer launches that are
 usable under this timing model. It makes no optimality claim about
 different unmeasured launch shapes.
@@ -993,3 +993,57 @@ compiled kernels on disk or validated comparison measurements. The cost
 is another preparation for those incompatible inputs. Reused profiles
 describe their original preparation. A compatible warm request never
 pays for an extra timing run.
+
+## Eager launches on unequal ranks
+
+A measured group P can be cheaper on every rank while the deployed
+batch is slower. At K = 2047 and W = 2, the quotas are 1024 and 1023.
+For b = 512 and t = 1024 the shorter rank pays for 512 + 511 or 1023.
+A helper timing only P = 1024 has seen neither of the last two shapes.
+The [installed comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467601564)
+keeps both P series fixed. Making only the short rank's 1023-row launch
+slower reverses the choice, including after a cache hit.
+
+The normal [buyer](../../integrations/cayleypy_native/multigpubeamsearch/inference_purchase.py)
+includes launch-count transitions for each exposed rank size and
+the first multiple of the control within each interval. A multiple can
+avoid a separate full-batch timing. Previously usable complete groups
+remain proposals. These are structural opportunities under a model of
+cost per launch. Unmeasured shape-dependent kernel speed can differ.
+A prior warm observation inside an interval is still eligible.
+The pre-purchase projection uses the original dispatch cost of each
+device. It charges additional timings on the original processes using
+the larger of observed cost per row and cost per launch, plus the
+measured setup outside the timed region or at least one warm launch.
+These are forecasts in seconds. The actual elapsed cost updates subsequent
+offers. A cold call without exposure pays for no such experiment.
+
+For each batch use measured P directly when q = P. Otherwise write
+q = fb + r. If b divides P, estimate one full launch by the time of
+P divided by P/b. In the other case measure b when f is positive.
+Measure r when it is positive. A layer on which both batches cover
+all ranks in one eager launch has identical dispatch shapes and
+contributes no prospective saving. Collect distinct required lengths
+across the two quotas on each changed layer. Include each in the
+score-key comparison and bind these sets in the cache. Where only the
+partial layers were exposed, their measurements need not determine
+a full-width winner. The [model](../../integrations/cayleypy_native/multigpubeamsearch/inference_eager.py)
+uses them only on layers supported by the observations.
+
+The existing key check warms each requested shape. Both [LibTorch helpers](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467503775)
+use the existing CUDA events and repeat count and include the extra
+shapes in allocator accounting. The forecast sums separate launch costs
+per rank and takes the maximum before summarizing repeats. Overlap and
+input effects can change real wall time. Missing timing evidence cannot
+promote a measured group as a full-layer gain. The [explicit Rust
+job](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467835396)
+applies the same decomposition at K. The ordinary adapter prices partial
+work separately. These hosted checks used compiled code and scripted
+timings, with no physical timing claim.
+
+For an older helper, let A and B denote the two group-time vectors
+and u the unknown common tail vector. The difference between max(A+u)
+and max(B+u) is between min(A−B) and max(A−B). Use the lower end for
+purchase credit on an already observed pair and retain the control if the
+gain cannot be separated. A tail with different dispatch shapes cannot use
+this bound.
