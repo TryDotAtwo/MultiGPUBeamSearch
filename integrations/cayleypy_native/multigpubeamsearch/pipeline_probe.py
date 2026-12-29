@@ -215,11 +215,13 @@ class NativePipelineProbe:
                 or row.get('outer_candidates')!=plans[rank]['B_MICRO']*
                     plans[rank]['STREAM3_RING_SLOTS']*move_count):
                 raise ValueError('component calibration contract mismatch')
-            for name in ('stream3_seconds','stream4_group_seconds','union_seconds'):
-                samples=row[name]
-                if len(samples)<5 or any(not math.isfinite(v) or v<=0 for v in samples):
-                    raise ValueError('invalid component timing cohort')
             rows.append(row)
+        from .component_observations import cohort_size
+        cohort_size(rows)
+        if (self.planning_session is not None and self.planning_session.supports_components
+                and getattr(self.planning_session, "component_sample_protocol", None)
+                    != rows[0].get("component_sample_protocol")):
+            raise ValueError("component timing protocol changed after admission")
         self._check_telemetry(telemetry, 'component')
         return rows
 

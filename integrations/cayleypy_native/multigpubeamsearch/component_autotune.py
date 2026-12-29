@@ -65,6 +65,7 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
     tested=[]
     samples=[]
     from .calibration_stats import Measurement,select
+    from .component_observations import RANGE_MINIMUM, cohort_size
     for name,env,target in admitted:
         if time.monotonic()>=probe.deadline:break
         try:
@@ -129,7 +130,7 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
                         except ValueError as error:
                             tested.append({"name":next_name,"rejected":str(error)})
                             continue
-            for repeat in range(5):
+            for repeat in range(cohort_size(rows)):
                 cohort=[]
                 for row in rows:
                     item=dict(row)
@@ -150,7 +151,7 @@ def tune_components(probe, session, plans, baseline, candidates, *, moves, infer
     # Keep the original raw cohort. Jitter widens the comparison range.
     # A replacement measurement is a new purchase, never an implicit retry.
     baseline_retry={'status':'not_needed','attempts':0}
-    winner,rejected=select(samples,baseline='baseline')
+    winner,rejected=select(samples,baseline='baseline',min_repeats=RANGE_MINIMUM)
     best=next(r for r in valid if r['name']==winner.profile)
     return {'phase':'component_calibrated','environment':best['environment'],
             'requested_beam_effective':plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'],

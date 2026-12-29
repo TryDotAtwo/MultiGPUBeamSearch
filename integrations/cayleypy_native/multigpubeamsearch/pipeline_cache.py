@@ -113,11 +113,8 @@ def _valid_receipt_python(data,identity):
         for row in rows:
             if row.get('correctness_passed') is not True or row.get('full_step_verified') is not False:return False
             if row['shard_capacity']!=plans[row['rank']]['SHARD_CAPACITY_CANDIDATES']:return False
-            for key in ('stream3_seconds','stream4_group_seconds','union_seconds'):
-                if len(row[key])<5 or any(not math.isfinite(v) or v<=0 for v in row[key]):return False
-            for transfer in row['transport']:
-                if type(transfer['items']) is not int or transfer['items']<=0:return False
-                if len(transfer['seconds'])<5 or any(not math.isfinite(v) or v<=0 for v in transfer['seconds']):return False
+        from .component_observations import cohort_size
+        cohort_size(rows)
         if full:
             from .calibration_stats import Measurement,select
             if data.get('measurement_scope')!='full_requested_frontier' or data.get('full_grid_complete') is not True:return False

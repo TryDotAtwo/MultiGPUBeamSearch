@@ -1,18 +1,21 @@
-name: Identify timing protocol and the decision boundaries in the actual tree
+name: Exercise the first optional decision and observation protocols
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  consumers:
+  installed:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Locate protocol consumers and project tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - working-directory: integrations/cayleypy_native/tests
         run: |
-          git grep -nE '(^|[^0-9])5([^0-9]|$)|\.len\(\) *[<>=]+ *[0-9]|[mM][iI][nN]_[rR][eE][pP][eE][aA][tT]' -- $(git grep -lE 'stream4_group_seconds|union_seconds|rank_measurements|[Cc]omponent[Pp]robe|component_calibration' -- 'rust/*/src/*.rs') | cut -c1-180
-          git grep -nE '80ms|milliseconds\(80\)|warmups.*[0-9]|warmup.*repeat.*[0-9]' -- 'tools/*probe*' 'tools/*calibrat*' 'tools/*inference*' | head -n 65 | cut -c1-170
-          git ls-files 'integrations/cayleypy_native/tests/*cluster*' 'integrations/cayleypy_native/tests/*component*' 'rust/beam-runtime/tests/*cluster*'
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          PYTHONPATH=.. python -m pytest -q test_pipeline_autotune.py test_component_purchase.py test_component_autotune.py test_startup_measurement.py test_cluster_worker.py

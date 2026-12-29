@@ -49,11 +49,13 @@ class NativePlanSession:
                     [str(runner),str(puzzle_id),'1','1024',str(world),str(rank)],rank_env,
                     directory/f'rank-{rank}.log',deadline=deadline))
             capabilities=[]
+            sample_modes=[]
             for rank,session in enumerate(self.sessions):
                 ready=session.receive()
                 if ready.get('ready') is not True or ready.get('rank')!=rank:
                     raise RuntimeError('native planning service did not acknowledge its rank')
                 capabilities.append(ready.get('component_protocol')=='persistent-exact-capacity-v1')
+                sample_modes.append(ready.get("component_sample_protocol"))
                 if 'startup_protocol' in ready and ready['startup_protocol'] != 'cuda-setup-v1':
                     raise RuntimeError('unknown native startup protocol')
                 startup_modes.append('startup_protocol' in ready)
@@ -63,6 +65,10 @@ class NativePlanSession:
             self._has_setup_protocol = all(startup_modes)
             self._can_observe = self._has_setup_protocol and self._inherited_headroom is None
             if any(capabilities) and not all(capabilities):raise RuntimeError('mixed native component service cohort')
+            from .component_observations import RANGE_PROTOCOL
+            if len(set(sample_modes)) != 1 or sample_modes[0] not in (None, RANGE_PROTOCOL):
+                raise RuntimeError("incompatible component timing protocol")
+            self.component_sample_protocol = sample_modes[0]
             self.supports_components=all(capabilities)
             self.startup_seconds=time.monotonic()-started
         except BaseException as error:
