@@ -156,6 +156,10 @@ def read_profile(path,identity,admit):
             'STREAM4_ACTIVE_SORT_SLOTS','STREAM4_BATCH_CANDIDATES','STREAM4_BATCH_ALIGNMENT')
         if any(a[k]!=b[k] for a,b in zip(old,plans) for k in geometry):return None
         if len(plans)!=len(old):return None
+        from .pipeline_profiles import shared_slot
+        if shared_slot(old) != shared_slot(plans, identity.get('policy_environment', {}).get(
+                'BEAM_STREAM5_SHARED_SLOT')):
+            return None
         return dict(data,cache_hit=True,current_rank_plans=plans,
             cache_validation='fresh_all_rank_admission_and_geometry',
             measurement_scope=('full_requested_frontier' if identity.get('full_frontier')

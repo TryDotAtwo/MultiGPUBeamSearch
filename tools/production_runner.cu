@@ -3836,7 +3836,8 @@ int run_production_runner(int argc, char** argv) {
         // Agree before a request-dependent branch can enter a different
         // number of collectives. Node IDs and local device ordinals may differ.
         const auto request = native_capacity::fields(automatic_width, beam, automatic_batch,
-            regular_root, cli_depth_limit, cli_puzzle_id, requested_rows, requested_charge,
+            regular_root, cli_depth_limit, cli_puzzle_id, requested_rows, requested_charge, manual_layout,
+            env_present("BEAM_STREAM5_SHARED_SLOT"), env_u32("BEAM_STREAM5_SHARED_SLOT", 0),
             env_bool("BEAM_CALIBRATION_PLAN_SESSION", false), env_u32("BEAM_STREAM1_CONCURRENCY", 1),
             env_u32("BEAM_STREAM1_TRANSFORMER_MICRO", 0), env_u32("BEAM_ENSEMBLE_INFERENCE_MICRO", 0),
             stream1_model.backend, stream1_model.output_dim, stream1_model.num_classes,
@@ -4016,6 +4017,52 @@ int run_production_runner(int argc, char** argv) {
             cohort_thread_rows = std::max(cohort_thread_rows, row[4]);
         }
     }
+    // This is the common entry to arithmetic planning, not a collective
+    // inside run_plan. A failed startup allocation may leave only a subset
+    // of workers in run_plan. Every proposal is made by the full cohort.
+    const auto cohort_build = [&](std::uint64_t k, std::uint32_t rows = 0,
+                                  std::uint64_t charge = 0) -> RuntimeConfigBuild {
+        const auto make = [&](bool shared, std::uint32_t shards) {
+            return build_runtime_config_from_budget(k, world_size, rank, stream1_model,
+                planning_free, mark_candidates, compact_storage, sort_residency,
+                rows, charge, shared, shards);
+        };
+        if (!cluster_search || manual_layout || env_present("BEAM_STREAM5_SHARED_SLOT"))
+            return make(false, 0);
+        bool shared = false;
+        std::uint32_t shards = 0;
+        for (;;) {
+            native_capacity::PlanVote local{};
+            std::optional<RuntimeConfigBuild> candidate;
+            std::exception_ptr failure;
+            try {
+                candidate = make(shared, shards);
+                const auto& c = candidate->config;
+                local = native_capacity::fields(native_capacity::PlanState::admitted,
+                    c.stream5_shared_slot, c.shard_count, candidate->stream3_ring_slots,
+                    c.ring_count, c.stream4_batch_candidates, c.stream4_active_sort_slots);
+            } catch (const std::runtime_error& e) {
+                if (std::string(e.what()).rfind("no runtime config fits GPU/final-layout budget:",0) != 0)
+                    failure = std::current_exception();
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (!candidate) local[0] = static_cast<std::uint64_t>(failure ?
+                native_capacity::PlanState::failure : native_capacity::PlanState::capacity);
+            const auto decision = native_capacity::agree_layout(
+                gather_cluster_fields(local, world_size, nccl_runtime.comm), !shared);
+            if (decision.action == native_capacity::LayoutAction::accept)
+                return std::move(*candidate);
+            if (decision.action == native_capacity::LayoutAction::fail) {
+                if (failure) std::rethrow_exception(failure);
+                throw std::runtime_error("peer failed native layout planning");
+            }
+            if (decision.action == native_capacity::LayoutAction::reject)
+                throw std::runtime_error("no runtime config fits GPU/final-layout budget: no common rank layout");
+            shared = true;
+            shards = decision.shards;
+        }
+    };
     // Allocation and graph capture use the production implementation. A
     // startup measurement returns before any search, history or output.
     const auto run_plan = [&](std::uint64_t beam, const RuntimeConfigBuild& config_build,
@@ -4032,6 +4079,7 @@ int run_production_runner(int argc, char** argv) {
     const StaticMemoryPlan plan = config_build.plan;
     const auto owner_record_bytes = config.stream5_compact_wire
         ? sizeof(owner_wire::Record) : sizeof(CandidateMeta);
+    std::cout << "STREAM5_SHARED_SLOT=" << static_cast<unsigned>(config.stream5_shared_slot) << "\n";
     std::cout << "FINAL_HISTORY_STORAGE_BYTES=" << plan.final_history_entry_bytes << "\n";
     std::cout << "STREAM5_COMPACT_WIRE=" << static_cast<unsigned>(config.stream5_compact_wire)
               << "\nSTREAM5_RECORD_BYTES=" << owner_record_bytes << "\n";
@@ -4094,7 +4142,6 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM=" << config.final_materialize_exchange_scale_ppm << "\n";
         std::cout << "STREAM5_SLOT_COUNT=" << plan.stream5_slot_count << "\n";
         std::cout << "STREAM3_OWNER_TILED=" << static_cast<unsigned>(config.stream3_owner_tiled) << "\n";
-        std::cout << "STREAM5_SHARED_SLOT=" << static_cast<unsigned>(config.stream5_shared_slot) << "\n";
         std::cout << "STREAM5_SEND_SLOT_CANDIDATES=" << plan.stream5_send_slot_capacity << "\n";
         std::cout << "STREAM5_RECV_SLOT_CANDIDATES=" << plan.stream5_recv_slot_capacity << "\n";
         std::cout << "FINAL_MATERIALIZE_EXCHANGE_CANDIDATES=" << plan.final_materialize_exchange_capacity << "\n";
@@ -5789,7 +5836,7 @@ int run_production_runner(int argc, char** argv) {
         // Only a requested setup observation allocates graphs. No depth is run.
         const std::vector<std::string> allowed={"BEAM_B_MICRO","BEAM_STREAM3_RING_SLOTS","BEAM_RING_COUNT",
             "BEAM_SHARD_COUNT","BEAM_STREAM4_BATCH_CANDIDATES","BEAM_STREAM4_ACTIVE_SORT_SLOTS",
-            "BEAM_GPU_HEADROOM_BYTES"};
+            "BEAM_GPU_HEADROOM_BYTES","BEAM_STREAM5_SHARED_SLOT"};
         std::map<std::string,std::string> original;
         for(const auto& key:allowed) if(const char* value=std::getenv(key.c_str())) original[key]=value;
         std::optional<StaticDeviceMemory> component_memory;
@@ -5797,7 +5844,7 @@ int run_production_runner(int argc, char** argv) {
         std::cout<<nlohmann::json({{"ready",true},{"rank",rank},{"free_bytes_snapshot",free_before},
             {"component_protocol","persistent-exact-capacity-v1"},
             {"component_sample_protocol","observed-range-v1"},
-            {"ring_depth_tuning",1},{"startup_protocol","cuda-setup-v1"}}).dump()<<std::endl;
+            {"ring_depth_tuning",1},{"shared_slot_binding",1},{"startup_protocol","cuda-setup-v1"}}).dump()<<std::endl;
         std::string line;
         while(std::getline(std::cin,line)) {
             const auto request=nlohmann::json::parse(line);
@@ -5826,11 +5873,15 @@ int run_production_runner(int argc, char** argv) {
                     throw std::runtime_error("plan session cannot change semantic/capacity policy");
                 const auto value=item.value().get<std::string>();
                 parse_u64(value.c_str(),item.key().c_str());
+                if(item.key()=="BEAM_STREAM5_SHARED_SLOT" &&
+                   ((value!="0" && value!="1") ||
+                    (original.count(item.key()) && original.at(item.key())!=value)))
+                    throw std::runtime_error("plan session cannot change an explicit Stream5 slot");
                 setenv(item.key().c_str(),value.c_str(),1);
             }
             const auto requested=request.at("beam").get<std::uint64_t>();
             try {
-                const auto build=build_runtime_config_from_budget(requested,world_size,rank,stream1_model,planning_free,mark_candidates, compact_storage, sort_residency);
+                const auto build=cohort_build(requested);
                 const auto& c=build.config;const auto& p=build.plan;
                 if(request.value("prepare_component",false)) {
                     if(component_memory) throw std::runtime_error("component session allocation is already owned");
@@ -5944,8 +5995,7 @@ int run_production_runner(int argc, char** argv) {
         const auto make = [&](std::uint64_t k, std::uint32_t b, std::uint64_t charge) {
             const auto rows = stream1_inference_rows(b, stream1_model);
             if (rows > UINT32_MAX) throw std::overflow_error("inference row count overflow");
-            return build_runtime_config_from_budget(k, world_size, rank, stream1_model, planning_free,
-                mark_candidates, compact_storage, sort_residency, static_cast<std::uint32_t>(rows), charge);
+            return cohort_build(k, static_cast<std::uint32_t>(rows), charge);
         };
         const auto probe = [&](std::uint64_t k, std::uint32_t batch, std::uint64_t charge, bool physical) {
             std::uint64_t observed = 0;
@@ -6003,8 +6053,7 @@ int run_production_runner(int argc, char** argv) {
                   << "native_control_seconds=" << elapsed << "\n";
         return run_plan(selected.width, build, nullptr);
     }
-    const RuntimeConfigBuild config_build =
-        build_runtime_config_from_budget(beam, world_size, rank, stream1_model, planning_free, mark_candidates, compact_storage, sort_residency);
+    const RuntimeConfigBuild config_build = cohort_build(beam);
     return run_plan(beam, config_build, nullptr);
 }
 

@@ -211,3 +211,19 @@ def test_explicit_diagnostic_list_has_no_hidden_two_plan_quota():
     result = tune_pipeline(32, control, admit=admit, measure=measure, deadline=float("inf"),
                            candidate_profiles=supplied, finish_planning=lambda:closed.append(True))
     assert result["estimate"]["profile"] == "5"
+
+
+def test_shared_slot_must_agree_even_with_legacy_native_validator(monkeypatch):
+    from multigpubeamsearch import rust_control
+    from types import SimpleNamespace
+    monkeypatch.setattr(rust_control, "extension", lambda: SimpleNamespace(validate_rank_plans_json=lambda _: True))
+    plans = _valid_rank_plans_for_native_validation()
+    for p in plans:
+        p.update(STREAM5_SHARED_SLOT=0)
+    assert validate_rank_plans(plans)
+    for bad in (1, 2, False, None):
+        with pytest.raises(ValueError, match="STREAM5_SHARED_SLOT"):
+            validate_rank_plans([plans[0], plans[1], dict(plans[2], STREAM5_SHARED_SLOT=bad)])
+    del plans[1]["STREAM5_SHARED_SLOT"]
+    with pytest.raises(ValueError, match="STREAM5_SHARED_SLOT"):
+        validate_rank_plans(plans)

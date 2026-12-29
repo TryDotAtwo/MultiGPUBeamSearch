@@ -58,7 +58,9 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     bool compact_history_storage = false,
     Stream4Residency stream4 = {},
     std::uint32_t selected_rows = 0,
-    std::uint64_t observed_charge = 0);
+    std::uint64_t observed_charge = 0,
+    bool cohort_shared = false,
+    std::uint32_t cohort_shards = 0);
 
 RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t beam,

@@ -172,3 +172,32 @@ def test_only_selected_max_lends_its_tie_partition_to_recovery(tmp_path, monkeyp
         preserve_parallel=automatic,capacity=capacity)
     assert attempts == (["4", "4"] if automatic else [None, None])
     assert env["BEAM_SHARD_COUNT"] == ("4" if automatic else "2")
+
+
+@pytest.mark.parametrize("pin, expected", [(None, "1"), (False, "0"), (True, "1")])
+def test_preserve_slot_to_deployment(monkeypatch, tmp_path, pin, expected):
+    from types import SimpleNamespace
+    from multigpubeamsearch import plan_session, models, inference_admission
+    from multigpubeamsearch.options import NativeOptions, owner_environment
+    key = "BEAM_STREAM5_SHARED_SLOT"
+    options = NativeOptions(stream5_shared_slot=pin)
+    env = owner_environment(options, 2)
+    assert env.get(key) == (None if pin is None else expected)
+    session_slots = []
+    class Session:
+        def __init__(self, runner, env, world, path, deadline):
+            self.env = env
+        def admit(self, beam, request):
+            assert beam == 1234
+            return [dict(STREAM5_SHARED_SLOT=int(self.env.get(key, "1")), SHARD_COUNT=5)] * 2
+        def bind_exchange(self, plans):
+            session_slots.append(plans[0]["STREAM5_SHARED_SLOT"])
+        def close(self):
+            pass
+    monkeypatch.setattr(plan_session, "NativePlanSession", Session)
+    monkeypatch.setattr(models, "verify_prepared_model", lambda *args: None)
+    result = inference_admission.admit_inference(None, SimpleNamespace(backend="ensemble"),
+        None, options, (0, 1), 1234, tmp_path, env, None, fixture())
+    assert result["parent_batch"] == 8192 and env["BEAM_SHARD_COUNT"] == "5"
+    assert env[key] == expected and session_slots == [int(expected)]
+    assert result["inference_admission"]["automatic_slot"] is (pin is None)

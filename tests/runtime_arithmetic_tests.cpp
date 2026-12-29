@@ -136,9 +136,12 @@ int main() {
     overflow([&] { local_frontier_capacity(config); }, "alignment product overflow");
     {
         const char* names[] = {"BEAM_STREAM4_BATCH_CANDIDATES", "BEAM_SHARD_COUNT",
-            "BEAM_STREAM3_RING_SLOTS", "BEAM_B_MICRO"};
-        const char* values[] = {"262144", "8", "2", "256"};
-        std::string saved[4]; bool existed[4];
+            "BEAM_STREAM3_RING_SLOTS", "BEAM_B_MICRO", "BEAM_STREAM5_SHARED_SLOT",
+            "BEAM_RING_COUNT", "BEAM_RING_COUNT_LIMIT", "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
+            "BEAM_GPU_HEADROOM_BYTES"};
+        constexpr auto count = sizeof(names) / sizeof(names[0]);
+        const char* values[count] = {"262144", "8", "2", "256"};
+        std::string saved[count]; bool existed[count];
         auto set = [](const char* name, const char* value) {
 #ifdef _WIN32
             _putenv_s(name, value ? value : "");
@@ -146,7 +149,7 @@ int main() {
             if (value) setenv(name, value, 1); else unsetenv(name);
 #endif
         };
-        for (unsigned i=0;i<4;++i) {
+        for (unsigned i=0;i<count;++i) {
             const char* value=std::getenv(names[i]); existed[i]=value!=nullptr;
             saved[i]=value?value:""; set(names[i],values[i]);
         }
@@ -168,7 +171,41 @@ int main() {
                 std::cerr << e.what() << '\n';
             }
         }
-        for (unsigned i=0;i<4;++i) set(names[i],existed[i]?saved[i].c_str():nullptr);
+        // Isolate the exchange allocation by keeping one sort lane per
+        // shard. The byte boundary comes from the real layout, including CUB.
+        set("BEAM_STREAM4_ACTIVE_SORT_SLOTS", "8");
+        const auto plan = [](std::uint64_t budget) {
+            return build_runtime_config_from_budget(16384, 2, 0, budget);
+        };
+        const auto roomy = plan(UINT64_MAX);
+        check(!roomy.config.stream5_shared_slot && roomy.config.ring_count == overlap_ring_count,
+              "private exchange retained when the ordinary schedule fits");
+        set("BEAM_STREAM5_SHARED_SLOT", "0");
+        set("BEAM_RING_COUNT_LIMIT", "1");
+        const auto budget = plan(UINT64_MAX).estimated_required_device_bytes;
+        set("BEAM_RING_COUNT_LIMIT", nullptr);
+        const auto limited = plan(budget);
+        check(!limited.config.stream5_shared_slot && limited.config.ring_count == 1 &&
+              limited.preferred_ring_count == overlap_ring_count,
+              "explicit private exchange keeps the one-ring fallback");
+        set("BEAM_STREAM5_SHARED_SLOT", "1");
+        const auto forced = plan(UINT64_MAX);
+        check(forced.config.stream5_shared_slot && forced.estimated_required_device_bytes <= budget,
+              "one shared exchange fits under the private one-ring budget");
+        set("BEAM_STREAM5_SHARED_SLOT", nullptr);
+        const auto restored = plan(budget);
+        check(restored.config.stream5_shared_slot && restored.plan.config.stream5_shared_slot &&
+              restored.plan.stream5_slot_count == 1 &&
+              restored.estimated_required_device_bytes == forced.estimated_required_device_bytes &&
+              restored.config.ring_count == restored.preferred_ring_count &&
+              restored.config.ring_count == roomy.config.ring_count &&
+              restored.config.stream4_active_sort_slots == roomy.config.stream4_active_sort_slots &&
+              restored.stream3_ring_slots == roomy.stream3_ring_slots &&
+              restored.config.user_global_beam_width == limited.config.user_global_beam_width &&
+              restored.config.b_micro == limited.config.b_micro &&
+              restored.config.shard_count == limited.config.shard_count,
+              "shared exchange restores the complete schedule at fixed K, batch and tie order");
+        for (unsigned i=0;i<count;++i) set(names[i],existed[i]?saved[i].c_str():nullptr);
     }
     std::cout << "runtime_arithmetic failures=" << failures << '\n';
     return failures ? 1 : 0;

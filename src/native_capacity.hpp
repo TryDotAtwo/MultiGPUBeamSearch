@@ -8,12 +8,46 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace beam::native_capacity {
 
 template<class... Fields>
 auto fields(Fields... values) {
     return std::array<std::uint64_t, sizeof...(values)>{static_cast<std::uint64_t>(values)...};
+}
+
+// Each planner can see a different CUB scratch size even after agreeing
+// on the free-memory floor and residency. A vote precedes graph upload.
+// Fields are status, shared, logical shards, staging, rings, flush, sort.
+enum class PlanState : std::uint64_t { admitted, capacity, failure };
+using PlanVote = std::array<std::uint64_t, 7>;
+enum class LayoutAction { accept, share, reject, fail };
+struct LayoutVote {
+    LayoutAction action;
+    std::uint32_t shards;
+};
+
+inline LayoutVote agree_layout(const std::vector<PlanVote>& votes, bool may_share) {
+    if (votes.empty()) throw std::invalid_argument("empty native layout vote");
+    bool shared = false, separate = false, same = true, rejected = false;
+    const auto& first = votes.front();
+    auto shards = static_cast<std::uint32_t>(first[2]);
+    for (const auto& row : votes) {
+        if (row[0] == static_cast<std::uint64_t>(PlanState::failure))
+            return {LayoutAction::fail, 0};
+        rejected |= row[0] != static_cast<std::uint64_t>(PlanState::admitted);
+        shared |= row[1] == 1;
+        separate |= row[1] == 0;
+        same &= row == first;
+        if (row[2] != first[2]) shards = 0;
+    }
+    if (rejected) return {LayoutAction::reject, 0};
+    if (same) return {LayoutAction::accept, shards};
+    // Before a common partition exists, replan jointly with the shared
+    // layout. Once S is common it must survive the second admission.
+    if (may_share && shared && separate) return {LayoutAction::share, shards};
+    return {LayoutAction::reject, 0};
 }
 
 // A shape-compatible graph need not have the same legal moves or root.

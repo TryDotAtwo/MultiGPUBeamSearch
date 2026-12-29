@@ -217,8 +217,25 @@ def _python_validate_rank_plans(plans):
     return True
 
 
+def shared_slot(plans, requested=None):
+    """Return the selected protocol. Old cohorts may omit the entire field."""
+    key = "STREAM5_SHARED_SLOT"
+    if not any(key in p for p in plans):
+        return None
+    flags = [p.get(key) for p in plans]
+    if any(type(f) is not int or f not in (0, 1) or f != flags[0] for f in flags):
+        raise ValueError("rank plans disagree on STREAM5_SHARED_SLOT")
+    value = str(flags[0])
+    if (len(plans) == 1 and value != "0") or (requested is not None and value != requested):
+        raise ValueError("native admission changed STREAM5_SHARED_SLOT")
+    return value
+
+
 def validate_rank_plans(plans):
     """Validate rank geometry in Rust, retaining exact Python compatibility."""
+    # Rust wheels predating negotiation validate only the original fields.
+    if plans and all(isinstance(p, dict) for p in plans):
+        shared_slot(plans)
     if _native_validate_rank_plans(plans) is True:
         return True
     return _python_validate_rank_plans(plans)

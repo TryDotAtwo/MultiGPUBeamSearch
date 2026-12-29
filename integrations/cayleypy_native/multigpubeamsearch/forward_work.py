@@ -154,7 +154,7 @@ def workload(contract, model, runtime, options, devices, width, depth, environme
                 *((k, environment.get(k)) for k in (
                     "BEAM_SOLVED_NEIGHBORHOOD_RADIUS", "BEAM_ENSEMBLE_BACKEND",
                     "BEAM_ENSEMBLE_INFERENCE_MICRO", "BEAM_B_MICRO", "BEAM_FINAL_BIRTH_PLACEMENT",
-                    "BEAM_SINGLE_FRONTIER", "BEAM_STREAM5_COMPACT_WIRE",
+                    "BEAM_SINGLE_FRONTIER", "BEAM_STREAM5_COMPACT_WIRE", "BEAM_STREAM5_SHARED_SLOT",
                     "BEAM_STREAM1_FOLDED_PROFILE", "BEAM_SHARD_COUNT")))
     context = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     base = Workload(Path(options.cache_dir) / "full-step-work-v1.sqlite", "", context)

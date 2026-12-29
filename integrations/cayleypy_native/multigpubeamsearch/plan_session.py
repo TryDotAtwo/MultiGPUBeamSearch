@@ -4,7 +4,7 @@ import time
 import uuid
 from .calibration_session import InferenceSession
 from .beam_capacity import CapacityRejected
-from .pipeline_profiles import validate_rank_plans
+from .pipeline_profiles import shared_slot, validate_rank_plans
 
 
 def _layout(plans):
@@ -13,7 +13,7 @@ def _layout(plans):
     # but does not instantiate another graph. Keep actual ABI fields by default.
     metadata = {'startup_overhead_bytes', 'gpu_headroom_bytes', 'gpu_budget_bytes',
                 'preferred_sort_slots', 'preferred_staging_slots', 'preferred_ring_count',
-                'resident_staging_slots'}
+                'resident_staging_slots', 'history_shared_available_bytes'}
     return [{k: v for k, v in row.items() if k not in metadata} for row in plans]
 
 
@@ -22,7 +22,7 @@ def _matches_execution(left, right):
     fields = ('WORLD_SIZE', 'LOCAL_RANK', 'GLOBAL_BEAM_WIDTH_EFFECTIVE', 'B_MICRO',
               'STREAM1_CONCURRENCY', 'SHARD_COUNT', 'SHARD_CAPACITY_CANDIDATES',
               'STREAM3_RING_SLOTS', 'RING_COUNT', 'STREAM4_BATCH_CANDIDATES',
-              'STREAM4_ACTIVE_SORT_SLOTS', 'STREAM4_BATCH_ALIGNMENT',
+              'STREAM4_ACTIVE_SORT_SLOTS', 'STREAM4_BATCH_ALIGNMENT', 'STREAM5_SHARED_SLOT',
               'frontier_state_capacity', 'estimated_required_device_bytes')
     return len(left) == len(right) and all(
         all(a.get(k) == b.get(k) for k in fields) for a, b in zip(left, right))
@@ -37,6 +37,9 @@ class NativePlanSession:
         self._observed_layout = None
         self._observe = False
         startup_modes = []
+        slot_modes = []
+        self._initial_slot = environment.get("BEAM_STREAM5_SHARED_SLOT")
+        self._bound_slot = None
         self.inference_micro=environment.get('BEAM_ENSEMBLE_INFERENCE_MICRO')
         directory=Path(directory);directory.mkdir(parents=True,exist_ok=False)
         try:
@@ -59,6 +62,10 @@ class NativePlanSession:
                 if 'startup_protocol' in ready and ready['startup_protocol'] != 'cuda-setup-v1':
                     raise RuntimeError('unknown native startup protocol')
                 startup_modes.append('startup_protocol' in ready)
+                slot_modes.append(ready.get("shared_slot_binding") == 1)
+            if any(slot_modes) and not all(slot_modes):
+                raise RuntimeError("mixed Stream5 slot binding protocol")
+            self._supports_slot_binding = all(slot_modes)
             if any(startup_modes) and not all(startup_modes):
                 raise RuntimeError('mixed native startup protocol cohort')
             self._inherited_headroom = environment.get('BEAM_GPU_HEADROOM_BYTES')
@@ -96,6 +103,16 @@ class NativePlanSession:
         self.startup = {k: v for k, v in setup.items() if k != 'profile'}
         self._observed_layout = _layout(plans)
         self._observe = False
+
+    def bind_exchange(self, plans):
+        """Freeze the final admission for later component and deploy requests."""
+        value = shared_slot(plans, self._initial_slot)
+        if len(plans) > 1 and self._supports_slot_binding:
+            if value is None:
+                raise ValueError("missing negotiated STREAM5_SHARED_SLOT")
+            if self._bound_slot is not None and self._bound_slot != value:
+                raise ValueError("cannot rebind a deployed Stream5 slot")
+            self._bound_slot = value
 
     def _query(self, beam, environment, measure):
         request = {'beam': beam, 'environment': environment}
@@ -155,6 +172,11 @@ class NativePlanSession:
                     raise ValueError('invalid partial admission')
             raise CapacityRejected('; '.join(failed))
         validate_rank_plans(plans)
+        expected = environment.get("BEAM_STREAM5_SHARED_SLOT", getattr(self, "_initial_slot", None))
+        if expected is not None or getattr(self, "_supports_slot_binding", False):
+            received = shared_slot(plans, expected)
+            if received is None and getattr(self, "_supports_slot_binding", False):
+                raise ValueError("missing negotiated STREAM5_SHARED_SLOT")
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] < beam:
             raise ValueError('native planner shrank requested frontier')
         return plans
@@ -248,6 +270,13 @@ class NativePlanSession:
         environment=dict(environment)
         if 'BEAM_GPU_HEADROOM_BYTES' in environment:
             raise ValueError('planner cannot tune the device reserve')
+        key = "BEAM_STREAM5_SHARED_SLOT"
+        bound = getattr(self, "_bound_slot", None)
+        fixed = bound if bound is not None else getattr(self, "_initial_slot", None)
+        if key in environment and environment.pop(key) != fixed:
+            raise ValueError("planner cannot tune the bound Stream5 slot")
+        if bound is not None and bound != self._initial_slot:
+            environment[key] = bound
         if 'BEAM_ENSEMBLE_INFERENCE_MICRO' in environment:
             if environment.pop('BEAM_ENSEMBLE_INFERENCE_MICRO')!=self.inference_micro:
                 raise ValueError('planner cannot change the frozen model inference microbatch')

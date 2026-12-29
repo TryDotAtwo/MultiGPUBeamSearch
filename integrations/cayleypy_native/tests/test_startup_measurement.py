@@ -237,3 +237,27 @@ def test_charge_explains_rejection_without_uploading_every_interior_width(monkey
         assert result["effective_beam"] == 50
         for rank in session.sessions:
             assert [q["beam"] for q in rank.requests if q.get("measure_startup")] == [30, 60, 50]
+
+
+def test_slot_is_negotiated_once_then_locked_for_components(monkeypatch, tmp_path):
+    with launch(monkeypatch, tmp_path) as session:
+        session._supports_slot_binding = True
+        a, b = session.sessions
+        # Each automatic K is free to use a different layout until selection.
+        a.override = b.override = dict(STREAM5_SHARED_SLOT=0)
+        small = session.admit(20, {})
+        a.override = b.override = dict(STREAM5_SHARED_SLOT=1)
+        large = session.admit(60, {})
+        session.bind_exchange(large)
+        assert "BEAM_STREAM5_SHARED_SLOT" not in a.requests[-1]["environment"]
+        session.measure_components(60, {})
+        for rank in (a, b):
+            assert rank.requests[-2]["environment"]["BEAM_STREAM5_SHARED_SLOT"] == "1"
+        assert not planner._matches_execution(small, [dict(p, STREAM5_SHARED_SLOT=1) for p in small])
+        assert planner._layout(large) == planner._layout(
+            [dict(row, history_shared_available_bytes=100) for row in large])
+        with pytest.raises(ValueError, match="bound Stream5"):
+            session.admit(60, dict(BEAM_STREAM5_SHARED_SLOT="0"))
+        b.override = dict(STREAM5_SHARED_SLOT=0)
+        with pytest.raises(ValueError, match="STREAM5_SHARED_SLOT"):
+            session.admit(60, {})
