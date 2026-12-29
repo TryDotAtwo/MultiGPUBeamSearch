@@ -154,7 +154,12 @@ def test_observed_exposure_uses_published_width_after_maximum_reduction(tmp_path
     monkeypatch.setattr(backend, "snapshot_runtime_runner", lambda *a: tmp_path / "runner")
     monkeypatch.setattr(backend, "verify_prepared_model", lambda *a: None)
     bootstrap = []
-    def inference(*args, domain):
+    def inference(*args, domain, forward_depth_limit, unresolved_width_ceiling):
+        assert forward_depth_limit == backend.native_depth_budget(6, options.touch_bfs_radius)[0]
+        if not bootstrap:
+            assert unresolved_width_ceiling >= args[5]
+        else:
+            assert unresolved_width_ceiling is None
         assert domain["probe_cap"] == options.calibration_max_batch
         bootstrap.append(args[5])
         return dict(parent_batch=4, reserve_bytes=10, phase="inference_verified",

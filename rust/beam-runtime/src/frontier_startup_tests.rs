@@ -27,7 +27,7 @@ fn rank() {
         let k = request["beam"].as_u64().unwrap();
         let setup = request["measure_startup"] == true;
         let charge = request["environment"][HEADROOM].as_str().or(inherited.as_deref());
-        if matches!(mode.as_str(), "layout" | "late_oom" | "late_invalid" | "recovery") {
+        if matches!(mode.as_str(), "layout" | "late_oom" | "late_invalid" | "recovery" | "repriced") {
             let charge = charge.unwrap_or("0").parse::<u64>().unwrap();
             let requested = request["environment"]["BEAM_RING_COUNT"].as_str();
             assert!(requested.is_none() || mode == "layout" || mode == "recovery");
@@ -42,6 +42,12 @@ fn rank() {
                     .open("setups")
                     .unwrap();
                 writeln!(trace, "{k} {charge} {rings}").unwrap();
+            }
+            // A refused boundary reports no price. The next successful
+            // interior upload increases the charge to 16 on rank one.
+            if mode == "repriced" && (k * 8 + charge > 128 || (setup && k == 15)) {
+                println!("{}", json!({"admitted":false,"capacity_rejected":true,"reason":"oom"}));
+                continue;
             }
             // One rank cannot upload the final graph set. The other still
             // has to send a valid observation for this to count as an OOM.
@@ -58,6 +64,9 @@ fn rank() {
                 "resident_staging_slots":1,"estimated_required_device_bytes":8*k,
                 "gpu_budget_bytes":160-charge,"gpu_headroom_bytes":charge
             });
+            if mode == "repriced" {
+                plan["gpu_budget_bytes"] = json!(128 - charge);
+            }
             if mode == "layout" || mode == "recovery" {
                 plan["ring_depth_tuning"] = json!(1);
             }
@@ -208,7 +217,7 @@ fn startup_discovery_retains_the_cohort_charge_only_for_its_profile() {
             assert!(matches!(result, Err(Error::Message(m)) if m.contains("startup")));
         }
     }
-    for mode in ["layout", "late_oom", "late_invalid", "recovery"] {
+    for mode in ["layout", "late_oom", "late_invalid", "recovery", "repriced"] {
         let root = dir.join(mode);
         fs::create_dir(&root).unwrap();
         request.execution.cwd = root.clone();
@@ -227,7 +236,11 @@ fn startup_discovery_retains_the_cohort_charge_only_for_its_profile() {
         assert_eq!(env[HEADROOM], "16");
         let trace = || fs::read_to_string(root.join("setups")).unwrap();
         let ring = Environment::from([("BEAM_RING_COUNT".into(), "3".into())]);
-        if mode == "recovery" {
+        if mode == "repriced" {
+            assert_eq!(capacity["effective_beam"], 14);
+            assert_eq!(capacity["upper_rejected_beam"], 15);
+            assert_eq!(trace(), "8 0 3\n15 8 3\n7 8 3\n14 16 2\n");
+        } else if mode == "recovery" {
             assert_eq!(capacity["effective_beam"], 15);
             assert_eq!(capacity["plans"][1]["single_frontier"], 1);
             assert_eq!(trace(), "8 0 3\n15 8 3\n");

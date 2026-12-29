@@ -203,6 +203,17 @@ int main() {
     assert(repriced.width == 13 && repriced.headroom == 3);
     assert(observed.size() == 2 && std::get<0>(observed[0]) == 16 && std::get<0>(observed[1]) == 13);
 
+    // OOM at 16 reports no size. At 8 we learn a charge of 3, which
+    // explains the refusal. Widths 12, 14 and 15 now need no upload.
+    observed.clear();
+    const auto delayed = choose(16, 1, 1, true, true, true, 0,
+        [&](Count k, unsigned, Count reserve, bool physical) {
+            if (physical) observed.emplace_back(k, reserve);
+            return Admission{k + reserve <= 16 && (!physical || k <= 13), physical ? 3U : 0U};
+        });
+    assert(delayed.width == 13 && delayed.headroom == 3 && delayed.rejected_above == 14);
+    assert((observed == std::vector<std::tuple<Count, Count>>{{16, 0}, {8, 0}, {8, 3}, {13, 3}}));
+
     // A mathematical ceiling can settle both choices in one setup.
     const auto tiny = choose(23, 5, 200, true, true, true, 0,
         [](Count k, unsigned batch, Count, bool) {
