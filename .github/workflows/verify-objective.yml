@@ -1,45 +1,65 @@
-name: Diagnose scheduler outcome on current remote lease
+name: Check goal split and exact first-hit reconstruction
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
-  actions: read
 jobs:
-  inspect:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 12
     steps:
-      - name: Read linked scheduler evidence from Actions
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run download 52505112946 --repo TryDotAtwo/MultiGPUBeamSearch --name "owner-history-transfer" --dir "$RUNNER_TEMP/c"
-      - name: Print redacted failure and stage
-        working-directory: ${{ runner.temp }}/c
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare CUDA 12.8 compiler and NCCL headers
         run: |
-          mark="$(openssl rand -hex 20)"
-          echo "::stop-commands::$mark"
-          python3 - <<'PY'
-          import json, pathlib, re, tarfile
-          def emit(name, data, limit=30):
-              lines = data.decode("utf-8","replace").splitlines()
-              print(name, len(lines))
-              for line in lines[-limit:]:
-                  line = re.sub(r"https?://.*","(url)",line)
-                  if re.search(r"(API_KEY|TOKEN|PASSW|secret|Authorization|private key|identityfile|https?://|^ssh|^scp|gh[pousr]_)", line, re.I): continue
-                  print(re.sub(r"(/root|/home|/tmp|/opt)/[^ :]*", "<work>", line)[:600])
-          p=pathlib.Path('report.json')
-          if p.exists():
-              j=json.loads(p.read_bytes())
-              print('STATUS', j.get('status'),list(j.keys()),list(j.get('completed',{})))
-              emit('reason',str(j.get('error','')).encode())
-          p=pathlib.Path('remote.log')
-          if p.exists():emit('worker',p.read_bytes(),48)
-          for p in sorted(pathlib.Path('.').glob('52505112946-*/remote-evidence.tar.gz')):
-              print('LINKED',p.parent.name)
-              with tarfile.open(p) as f:
-                  for m in f:
-                      if m.isfile() and m.size<8*2**20 and re.search(r'(\.log$|FAILED$|stderr|stdout)',m.name):
-                          emit(pathlib.Path(m.name).name,f.extractfile(m).read(),500)
-          PY
-          echo "::$mark::"
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --retry 2 -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends -y cuda-nvcc-12-8 cuda-cccl-12-8 cuda-cudart-dev-12-8 cuda-nvtx-12-8
+          python -m pip install --no-deps -q nvidia-nccl-cu12==2.26.2
+          python -m pip install -q --no-deps --index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+      - name: Price measured and returned bytes on the admission path
+        run: |
+          set -euo pipefail
+          site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          echo "TORCH_ROOT=$site/torch" >> "$GITHUB_ENV"
+          clang++ -std=c++17 -Isrc -Icuda -Itools -Ithird_party -I. tests/native_capacity_test.cpp -o "$RUNNER_TEMP/capacity"
+          "$RUNNER_TEMP/capacity"
+          clang++ -std=c++17 -Isrc -Icuda -Itools -Ithird_party -I. -DBEAM_STATE_LOGICAL_BYTES=150 -DBEAM_STATE_PHYSICAL_BYTES=160 -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3 tests/state_identity_test.cpp -o "$RUNNER_TEMP/identity"
+          "$RUNNER_TEMP/identity"
+      - name: Compile live CUDA and Torch paths with production headers
+        if: always()
+        run: |
+          set -euo pipefail
+          root=/usr/local/cuda-12.8
+          args=(-std=c++17 -Isrc -Icuda -Itools -Ithird_party -I. -Inative -I"$root/include"
+                -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16
+                -DBEAM_ENABLE_DEBUG=0 -DBEAM_MOVE_COUNT=3 -DBEAM_HAS_LIBTORCH_STREAM1=1 -DBEAM_HAS_CUTLASS=0)
+          site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          "$root/bin/nvcc" "${args[@]}" -I"$site/nvidia/nccl/include" --expt-relaxed-constexpr -arch=sm_86 -c tools/production_runner.cu -o "$RUNNER_TEMP/runner.o"
+  installed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - working-directory: integrations/cayleypy_native/tests
+        run: |
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          python -m pip install -q --no-deps ..
+          cp test_scheduled_search.py test_backend.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -I -c 'from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)'
+          python -I -m pytest -q test_scheduled_search.py test_backend.py -k 'touch_bfs or test_run_native_writes or one_global_beam'
+

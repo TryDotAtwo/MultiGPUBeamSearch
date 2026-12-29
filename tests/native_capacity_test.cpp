@@ -147,7 +147,7 @@ int main() {
         }
         assert(fatal);
         // A physical OOM uses the failed schedule as its reference.
-        // Repricing must retain the executable and use the largest rank.
+        // Repricing must retain the executable and respect the joint bound.
         const auto physical = admit_layout<Build>(false, true, make, {}, &control);
         assert(attempts == 4 && physical.config.single_frontier);
         Startup<Build> measured{physical, 4, 8, 92, true};
@@ -157,6 +157,38 @@ int main() {
         assert(!measured.reprice(91, 31, 8, 100));
         assert(measured.reprice(91, 32, 8, 100));
         assert(measured.build.gpu_budget_bytes == 92 && measured.build.config.single_frontier);
+    }
+    {
+        // Common plan bytes M=92, free floor F=100. Rank 1 needs a larger
+        // setup but also has more free memory and a smaller CUB allocation.
+        // Neither credit alone suffices. At 16 bytes it fits exactly.
+        std::vector<StartupVote> ranks{
+            fields(false, false, false, 4, 92, 100),
+            fields(false, false, false, 16, 89, 105)};
+        Startup<Build> loaded{plan};
+        unsigned uploads = 0;
+        const auto selected = choose(91, 2, 32, true, false, true, 6,
+            [&](Count k, unsigned batch, Count charge, bool physical) {
+                if (!physical) return Admission{true, 0};
+                if (!uploads || !loaded.reprice(k, batch, charge, 100)) {
+                    ++uploads;
+                    loaded.price(ranks, 100, 1);
+                }
+                return Admission{true, loaded.peak};
+            });
+        assert(selected.width == 91 && selected.headroom == 8 && uploads == 1);
+        assert(loaded.build.gpu_headroom_bytes == 16 && loaded.build.gpu_budget_bytes == 89);
+        // The other rank makes the same decision and retains the explicit
+        // floor even when both measured residuals are below that floor.
+        ranks[1][3] = 10;
+        loaded.price(ranks, 100, 0);
+        assert(loaded.peak == 4 && loaded.reprice(91, 32, 6, 100));
+        assert(loaded.build.gpu_headroom_bytes == 6 && loaded.build.gpu_budget_bytes == 94);
+        assert(!loaded.reprice(91, 32, 9, 100));
+        ranks[1][3] = 17;
+        loaded.price(ranks, 100, 0);
+        assert(!loaded.reprice(91, 32, 8, 100));
+        assert(!loaded.reprice(91, 32, loaded.peak, 100));
     }
     plan.config.ring_count--;
     assert(!parallel(plan));

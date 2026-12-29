@@ -48,6 +48,8 @@ def prepare_native(graph, predictor=None, *, native_options=None, fallback=None)
     if not isinstance(options, NativeOptions):
         raise TypeError("native_options must be NativeOptions")
     contract = GraphContract.from_graph(graph, graph.definition.central_state)
+    from .goal_budget import check_packing, fixed
+    check_packing(contract, fixed(options.touch_bfs_radius), fixed(options.stream2_suffix_radius))
     validate_touch_bfs_contract(contract, options.touch_bfs_radius, options.touch_bfs_max_entries)
     devices = runtime_devices(graph, options)
     from .bootstrap import prepare_sources

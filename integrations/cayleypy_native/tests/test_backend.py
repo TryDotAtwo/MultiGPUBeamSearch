@@ -594,8 +594,11 @@ def test_timeout_kills_descendant_process(tmp_path):
     assert not marker.exists()
 
 
-@pytest.mark.parametrize('model_backend,discover', [('mlp',False),('ensemble',False),('ensemble',True)])
-def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(monkeypatch, tmp_path, model_backend,discover):
+@pytest.mark.parametrize('model_backend,discover,k1,k2', [
+    ('mlp', False, 12, 'auto'), ('ensemble', False, 12, 'auto'),
+    ('ensemble', True, 12, 'auto'), ('ensemble', True, 1, 2)])
+def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(
+        monkeypatch, tmp_path, model_backend, discover, k1, k2):
     import torch
     import cayleypy_native.backend as backend
     import cayleypy_native.build as build
@@ -676,7 +679,8 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
                 measurement_scope='full_requested_frontier',
                 environment={'BEAM_B_MICRO':'1','BEAM_ENSEMBLE_INFERENCE_MICRO':'1'})
         monkeypatch.setattr(pipeline_autotune,'tune_downstream',downstream)
-    options = NativeOptions(cache_dir=tmp_path, touch_bfs_radius=12, touch_bfs_max_entries=12345,
+    options = NativeOptions(cache_dir=tmp_path, touch_bfs_radius=k1, touch_bfs_max_entries=12345,
+        stream2_suffix_radius=k2, stream2_suffix_backend="composed_permutations",
         autotune=discover,calibration_discover_capacity=discover,calibration_full_frontier=discover,
         report_calibration=False)
     outcome = backend.run_native(contract, model, options, 1000, 4, tmp_path / "run", (0,))
@@ -695,19 +699,28 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(mon
     if model_backend == 'ensemble':
         assert observed['env']['BEAM_STREAM1_EXECUTOR'] == 'libtorch_eager'
         assert observed['env']['BEAM_BLEND_DIR'] == str(model.weights_dir)
-    assert observed["env"]["BEAM_SOLVED_NEIGHBORHOOD_RADIUS"] == "3"
+    reverse, scan = (3, 0) if k2 == "auto" else (1, 2)
+    assert observed["env"]["BEAM_SOLVED_NEIGHBORHOOD_RADIUS"] == str(reverse)
+    assert observed["env"]["BEAM_STREAM2_SUFFIX_RADIUS"] == str(scan)
+    assert observed["env"]["BEAM_STREAM2_SUFFIX_BACKEND"] == "composed_permutations"
+    assert observed["env"]["BEAM_AUTO_GOAL"] == "0"
     assert observed["env"]["BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES"] == "12345"
     assert outcome.metadata["requested_max_steps"] == 4
     assert outcome.metadata["native_forward_depth_limit"] == 1
-    assert outcome.metadata["configured_touch_bfs_radius"] == 12
-    assert outcome.metadata["effective_touch_bfs_radius"] == 3
+    assert outcome.metadata["configured_touch_bfs_radius"] == k1
+    assert outcome.metadata["effective_touch_bfs_radius"] == reverse
+    assert outcome.metadata["effective_stream2_suffix_radius"] == scan
     assert json.loads((tmp_path / "run/runtime-config.json").read_text())["search_budget"] == {
         "requested_max_steps": 4,
         "native_forward_depth_limit": 1,
-        "configured_touch_bfs_radius": 12,
-        "effective_touch_bfs_radius": 3,
+        "configured_touch_bfs_radius": k1,
+        "effective_touch_bfs_radius": reverse,
+        "configured_stream2_suffix_radius": k2,
+        "effective_stream2_suffix_radius": scan,
+        "stream2_suffix_backend": "composed_permutations",
+        "goal_automatic": False,
         "touch_bfs_max_entries": 12345,
-        "touch_bfs_worst_case_entries": 15,
+        "touch_bfs_worst_case_entries": 15 if k2 == "auto" else 3,
     }
     expected_parents = 1 if discover else 1000
     rows_per_parent = 2 if model_backend == "mlp" else 1

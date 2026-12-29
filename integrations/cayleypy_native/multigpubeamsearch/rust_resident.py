@@ -123,6 +123,11 @@ class RustResidentWorkers:
             key = 'BEAM_' + flag.upper()
             if key in env:
                 identity_options[key] = env[key]
+        for key in ('BEAM_SOLVED_NEIGHBORHOOD_RADIUS', 'BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES',
+                    'BEAM_STREAM2_SUFFIX_RADIUS', 'BEAM_STREAM2_SUFFIX_BACKEND',
+                    'BEAM_AUTO_GOAL', 'BEAM_CANONICAL_GOAL_SUFFIX'):
+            if key in env:
+                identity_options[key] = env[key]
         if session_identity is not None:
             identity_options = dict(identity_options)
             identity_options['python_session_identity'] = session_identity

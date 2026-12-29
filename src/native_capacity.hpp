@@ -256,21 +256,47 @@ struct Admission {
     std::uint64_t setup_bytes;
 };
 
-// One confirmed executable, not merely the parameters from which a
-// planner could derive a different executable. Repricing this very shape
-// needs only its all-rank byte bound. A changed shape still needs upload.
+// Host refusal, device refusal, failure, observed setup, plan bytes,
+// available bytes after this rank's separate model reservation.
+using StartupVote = std::array<std::uint64_t, 6>;
+
+// Reprice only this confirmed executable. A changed shape needs upload.
 template<class Build>
 struct Startup {
     Build build;
     std::uint64_t local_setup = 0, peak = 0, required = 0;
     bool recovered = false;
+    std::optional<std::uint64_t> rank_available = std::nullopt;
+
+    void price(const std::vector<StartupVote>& ranks, std::uint64_t available,
+               std::uint32_t rank) {
+        // The common planner charged M = max(plan_i) against F = min(free_i).
+        // A rank can cover part of its setup with (free_i - F) + (M - plan_i).
+        // Then M + peak <= F iff every plan_i + setup_i <= free_i. Subtract
+        // credits separately so even a failed allocation cannot wrap the sum.
+        const auto& local = ranks.at(rank);
+        local_setup = local[3];
+        rank_available = local[5];
+        required = peak = 0;
+        for (const auto& row : ranks) required = std::max(required, row[4]);
+        for (const auto& row : ranks) {
+            if (row[5] < available) throw std::logic_error("inconsistent startup memory floor");
+            const auto free_credit = row[5] - available;
+            const auto plan_credit = required - row[4];
+            if (row[3] <= free_credit) continue;
+            const auto remaining = row[3] - free_credit;
+            if (remaining > plan_credit) peak = std::max(peak, remaining - plan_credit);
+        }
+    }
 
     bool reprice(std::uint64_t k, std::uint32_t batch, std::uint64_t charge,
                  std::uint64_t available) {
         if (build.config.user_global_beam_width != k || build.config.b_micro != batch ||
             charge < peak || charge > available || required > available - charge) return false;
-        build.gpu_headroom_bytes = charge;
-        build.gpu_budget_bytes = available - charge;
+        // All ranks decide from the same bound above. Publish the actual
+        // local budget, retaining the caller's floor even on a roomier GPU.
+        build.gpu_headroom_bytes = std::max(charge, local_setup);
+        build.gpu_budget_bytes = rank_available.value_or(available) - build.gpu_headroom_bytes;
         return true;
     }
 };

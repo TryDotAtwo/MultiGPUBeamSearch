@@ -75,6 +75,13 @@ def worker_executable():
 def options_descriptor(options):
     from .options import _CUDA_FLAGS
     values = asdict(options)
+    # The legacy inference ABI has no suffix planner. Only the numeric
+    # explicit reservation is part of it. Search launch owns the joint plan.
+    from .goal_budget import entry_limit, fixed
+    values['touch_bfs_radius'] = fixed(options.touch_bfs_radius)
+    values['touch_bfs_max_entries'] = entry_limit(options)
+    values.pop('stream2_suffix_radius', None)
+    values.pop('stream2_suffix_backend', None)
     # The scheduled adapter passes the rendezvous to run_cluster_rank.
     values.pop("cluster_shared_dir", None)
     values.pop("cluster_run_id", None)

@@ -98,6 +98,7 @@ class ScheduledSearch:
                        width=params["beam_width"], depth=params["max_steps"],
                        child_scores=params["use_child_scores"], touch=options.touch_bfs_radius,
                        touch_entries=options.touch_bfs_max_entries, solution=options.solution_mode,
+                       suffix=options.stream2_suffix_radius, suffix_backend=options.stream2_suffix_backend,
                        extra=options.collect_extra_depths, maximum_solutions=options.max_collected_solutions,
                        layout=owner_environment(options,self.world), tune=options.autotune,
                        inference=options.inference_backend, index_sort=options.experimental_index_sort)
@@ -138,7 +139,9 @@ class ScheduledSearch:
     def launch(self, contract, model, options, width, steps, directory, devices, runtime):
         from . import backend
         from .models import verify_prepared_model
-        depth, radius = backend.native_depth_budget(steps, options.touch_bfs_radius)
+        from .goal_budget import budget
+        goal = budget(options, contract, steps)
+        depth, radius = goal.forward, goal.k1
         env = backend.search_environment(contract, model, options, directory, devices, self.world,
                                          radius, width == "max")
         # Preserve site transport and launcher identity without leaking local
@@ -148,6 +151,8 @@ class ScheduledSearch:
             if key.startswith(("NCCL_", "TORCHELASTIC_", "SLURM_")) or key in (
                     "RANK","WORLD_SIZE","LOCAL_RANK","LOCAL_WORLD_SIZE","GROUP_RANK"):
                 env[key] = value
+        goal.bind(env, options)
+        goal.execution(env, options)
         backend.bind_ensemble(env, model, runtime)
         backend.bind_solution_mode(env, options)
         if options.autotune and options.report_calibration:
@@ -188,6 +193,7 @@ class ScheduledSearch:
             raise NativeBackendError("scheduled execution changed the requested global beam width")
         if path is None and any(not record["terminal"] for record in records):
             raise NativeBackendError("incomplete scheduled no-solution result")
+        details.update(goal.metadata(options))
         details["build"] = dict(meta)
         details["profile"] = dict(runtime.profile, memory_planning="native_common_admission",
                                   native_plans=[r["plan"] for r in records])

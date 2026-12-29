@@ -11,6 +11,7 @@
 #include "stream1_weight_io.hpp"
 #include "production_score_mode.hpp"
 #include "benchmark_frontier.hpp"
+#include "goal_suffix.hpp"
 #if defined(__linux__)
 #include "pipeline_component_probe.cuh"
 #endif
@@ -1020,6 +1021,31 @@ struct PackedSuffix {
     std::uint8_t len = 0;
 };
 
+// The CUDA suffix reader extracts five bits per move in little-endian order.
+constexpr std::uint32_t suffix_move_bits = 5U;
+constexpr std::uint32_t suffix_move_count_limit = 1U << suffix_move_bits;
+constexpr std::uint32_t suffix_length_limit =
+    std::numeric_limits<std::uint64_t>::digits / suffix_move_bits;
+
+struct SuffixCapacityError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct SolvedNeighborhoodCollision : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+void validate_suffix_radius(std::uint32_t radius) {
+    if (radius > suffix_length_limit || MOVE_COUNT > suffix_move_count_limit)
+        throw SuffixCapacityError("suffix radius or move alphabet exceeds the packed move format");
+}
+
+void validate_suffix_generators(const std::vector<std::uint8_t>& generators) {
+    if (STATE_STORAGE_LEN > std::numeric_limits<std::uint8_t>::max() + 1U ||
+        generators.size() != MOVE_COUNT * STATE_STORAGE_LEN)
+        throw std::invalid_argument("suffix lookup requires byte-indexed padded generators");
+}
+
 State128 apply_inverse_move_flat_host(
     const State128& child,
     const std::vector<std::uint8_t>& generators,
@@ -1036,50 +1062,62 @@ State128 apply_inverse_move_flat_host(
     return parent;
 }
 
+void require_suffix_extension(PackedSuffix suffix, std::uint8_t move) {
+    if (move >= MOVE_COUNT || move >= suffix_move_count_limit || suffix.len >= suffix_length_limit)
+        throw SuffixCapacityError("move or length exceeds the packed suffix format");
+}
+
 PackedSuffix prepend_suffix_move(PackedSuffix suffix, std::uint8_t move) {
-    if (move >= MOVE_COUNT) {
-        throw std::runtime_error("suffix move exceeds MOVE_COUNT");
-    }
-    if (suffix.len >= 12U) {
-        throw std::runtime_error("solved neighborhood suffix packing supports radius <= 12");
-    }
-    suffix.moves = (suffix.moves << 5U) | static_cast<std::uint64_t>(move);
+    require_suffix_extension(suffix, move);
+    suffix.moves = (suffix.moves << suffix_move_bits) | static_cast<std::uint64_t>(move);
     ++suffix.len;
     return suffix;
 }
 
 PackedSuffix append_suffix_move(PackedSuffix suffix, std::uint8_t move) {
-    if (move >= MOVE_COUNT) {
-        throw std::runtime_error("suffix move exceeds MOVE_COUNT");
-    }
-    if (suffix.len >= 12U) {
-        throw std::runtime_error("stream2 suffix packing supports radius <= 12");
-    }
-    suffix.moves |= static_cast<std::uint64_t>(move) << (5U * suffix.len);
+    require_suffix_extension(suffix, move);
+    suffix.moves |= static_cast<std::uint64_t>(move) << (suffix_move_bits * suffix.len);
     ++suffix.len;
     return suffix;
 }
 
-void append_packed_suffix(std::vector<std::uint8_t>& moves, PackedSuffix suffix) {
-    for (std::uint32_t i = 0; i < suffix.len; ++i) {
-        moves.push_back(static_cast<std::uint8_t>((suffix.moves >> (5U * i)) & 31ULL));
-    }
+std::uint8_t packed_suffix_move_host(PackedSuffix suffix, std::uint32_t index) {
+    if (index >= suffix.len || suffix.len > suffix_length_limit)
+        throw std::out_of_range("packed suffix move index exceeds its length");
+    return static_cast<std::uint8_t>(
+        (suffix.moves >> (suffix_move_bits * index)) & (suffix_move_count_limit - 1U));
 }
 
-std::uint8_t packed_suffix_move_host(PackedSuffix suffix, std::uint32_t index) {
-    return static_cast<std::uint8_t>((suffix.moves >> (5U * index)) & 31ULL);
+void append_packed_suffix(std::vector<std::uint8_t>& moves, PackedSuffix suffix) {
+    for (std::uint32_t i = 0; i < suffix.len; ++i) {
+        moves.push_back(packed_suffix_move_host(suffix, i));
+    }
 }
 
 std::uint64_t next_power_of_two_u64(std::uint64_t value) {
     if (value <= 1ULL) {
         return 1ULL;
     }
+    if (value > (std::numeric_limits<std::uint64_t>::max() >> 1U) + 1U)
+        throw SuffixCapacityError("bucket count exceeds representable power of two");
     --value;
     for (std::uint32_t shift = 1U; shift < 64U; shift <<= 1U) {
         value |= value >> shift;
     }
     return value + 1ULL;
 }
+
+// During BFS the index identifies an exact witness. Once BFS finishes,
+// reuse it for the assigned device slot. Runtime queries need only the suffix.
+struct IndexedSolvedSuffix {
+    std::uint64_t moves;
+    std::uint32_t builder_index;
+    std::uint8_t len;
+
+    PackedSuffix suffix() const { return {moves, len}; }
+};
+
+using SolvedSuffixMap = std::unordered_map<Hash128, IndexedSolvedSuffix, Hash128Hasher>;
 
 struct HostSolvedNeighborhood {
     std::uint32_t radius = 0;
@@ -1089,7 +1127,7 @@ struct HostSolvedNeighborhood {
     std::uint64_t device_bytes = 0;
     std::vector<std::uint32_t> fingerprints;
     std::vector<Hash128> hashes;
-    std::unordered_map<Hash128, PackedSuffix, Hash128Hasher> suffix_by_hash;
+    SolvedSuffixMap suffix_by_hash;
 
     bool enabled() const {
         return radius != 0U && !fingerprints.empty() && !hashes.empty();
@@ -1104,7 +1142,7 @@ struct SolvedNeighborhoodRuntime {
     std::uint64_t device_bytes = 0;
     std::uint32_t* device_fingerprints = nullptr;
     Hash128* device_hashes = nullptr;
-    std::unordered_map<Hash128, PackedSuffix, Hash128Hasher> suffix_by_hash;
+    SolvedSuffixMap suffix_by_hash;
 
     bool enabled() const {
         return radius != 0U && device_fingerprints != nullptr && device_hashes != nullptr;
@@ -1127,7 +1165,7 @@ struct SolvedNeighborhoodRuntime {
         if (found == suffix_by_hash.end()) {
             throw std::runtime_error("solved neighborhood hit is missing CPU suffix");
         }
-        return found->second;
+        return found->second.suffix();
     }
 
     void destroy() {
@@ -1175,35 +1213,113 @@ struct SolvedNeighborhoodRuntime {
     }
 };
 
-struct SolvedNeighborhoodNode {
-    State128 state{};
-    Hash128 hash{};
-    PackedSuffix suffix{};
-};
+// The map owns the entries. Pointers remain valid across rehashes, unlike
+// iterators. Insertion order fixes both the first shortest suffix and packing.
+using SolvedBuildOrder = std::deque<SolvedSuffixMap::value_type*>;
 
-bool place_solved_neighborhood_entry(
-    Hash128 hash,
-    std::vector<std::uint32_t>& fingerprints,
-    std::vector<Hash128>& hashes,
-    std::uint32_t bucket_count) {
-    const std::uint32_t mask = bucket_count - 1U;
-    const std::uint32_t fingerprint = hash128_fingerprint32(hash);
-    const std::uint32_t buckets[2]{
-        static_cast<std::uint32_t>(hash128_bucket_key_0(hash)) & mask,
-        static_cast<std::uint32_t>(hash128_bucket_key_1(hash)) & mask,
-    };
-    for (std::uint32_t b = 0; b < 2U; ++b) {
-        const std::uint32_t base = buckets[b] * SOLVED_NEIGHBORHOOD_BUCKET_SIZE;
-        for (std::uint32_t i = 0; i < SOLVED_NEIGHBORHOOD_BUCKET_SIZE; ++i) {
-            const std::uint32_t index = base + i;
-            if (fingerprints[index] == 0U) {
-                fingerprints[index] = fingerprint;
-                hashes[index] = hash;
-                return true;
+bool assign_neighborhood_slots(const SolvedBuildOrder& order, std::uint32_t bucket_count) {
+    static_assert(SOLVED_NEIGHBORHOOD_BUCKET_SIZE <= std::numeric_limits<std::uint8_t>::max());
+    std::vector<std::uint8_t> used(bucket_count);
+    const auto mask = bucket_count - 1U;
+    for (auto* entry : order) {
+        const auto hash = entry->first;
+        auto b = static_cast<std::uint32_t>(hash128_bucket_key_0(hash)) & mask;
+        if (used[b] == SOLVED_NEIGHBORHOOD_BUCKET_SIZE) {
+            b = static_cast<std::uint32_t>(hash128_bucket_key_1(hash)) & mask;
+            if (used[b] == SOLVED_NEIGHBORHOOD_BUCKET_SIZE) return false;
+        }
+        entry->second.builder_index = b * SOLVED_NEIGHBORHOOD_BUCKET_SIZE + used[b]++;
+    }
+    return true;
+}
+
+HostSolvedNeighborhood build_solved_neighborhood_host(
+    const State128& central_state,
+    const std::vector<std::uint8_t>& generators,
+    const ZobristTable& zobrist,
+    std::uint32_t radius,
+    std::uint64_t max_entries,
+    std::uint32_t fixed_bucket_count = 0,
+    std::uint64_t max_table_bytes = std::numeric_limits<std::uint64_t>::max()) {
+    HostSolvedNeighborhood host;
+    host.radius = radius;
+    if (!radius) return host;
+    validate_suffix_radius(radius);
+    validate_suffix_generators(generators);
+    if (fixed_bucket_count && (fixed_bucket_count & (fixed_bucket_count - 1U)))
+        throw std::invalid_argument("fixed solved neighborhood bucket count must be a power of two");
+
+    // The kernel uses a uint32 slot index, including the offset within a bucket.
+    constexpr std::uint64_t slots_per_bucket = SOLVED_NEIGHBORHOOD_BUCKET_SIZE;
+    constexpr std::uint64_t slot_bytes = sizeof(std::uint32_t) + sizeof(Hash128);
+    constexpr std::uint64_t addressable =
+        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) + 1ULL;
+    const auto max_slots = std::min<std::uint64_t>({
+        addressable, max_table_bytes / slot_bytes, host.hashes.max_size(), host.fingerprints.max_size()});
+    const auto max_buckets = max_slots / slots_per_bucket;
+    if (!max_buckets || fixed_bucket_count > max_buckets)
+        throw SuffixCapacityError("solved neighborhood exceeds slot or table byte budget");
+
+    // Dynamic packing starts at bit_ceil(entry_count) buckets. A fixed
+    // preallocated arena instead admits up to four keys per bucket.
+    const auto entry_capacity = fixed_bucket_count
+        ? fixed_bucket_count * slots_per_bucket : next_power_of_two_u64(max_buckets + 1ULL) / 2ULL;
+    SolvedBuildOrder order;
+    {
+        std::deque<State128> states;
+        const auto insert = [&](const State128& state, Hash128 hash, PackedSuffix suffix) {
+            if (max_entries && states.size() >= max_entries)
+                throw SuffixCapacityError("solved neighborhood exceeded BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES");
+            if (states.size() >= entry_capacity || states.size() >= states.max_size() ||
+                order.size() >= order.max_size() || order.size() >= host.suffix_by_hash.max_size())
+                throw SuffixCapacityError("solved neighborhood exceeds its addressable capacity");
+            const IndexedSolvedSuffix value{
+                suffix.moves, static_cast<std::uint32_t>(states.size()), suffix.len};
+            const auto entry = host.suffix_by_hash.emplace(hash, value);
+            states.push_back(state);
+            order.push_back(&*entry.first);
+        };
+        insert(central_state, hash_state(central_state, zobrist), {});
+        for (std::size_t i = 0; i < states.size(); ++i) {
+            const auto suffix = order[i]->second.suffix();
+            if (suffix.len == radius) break;
+            for (std::uint8_t move = 0; move < MOVE_COUNT; ++move) {
+                const auto predecessor = apply_inverse_move_flat_host(states[i], generators, move);
+                const auto hash = hash_state(predecessor, zobrist);
+                const auto found = host.suffix_by_hash.find(hash);
+                if (found != host.suffix_by_hash.end()) {
+                    if (!states_equal_storage(predecessor, states[found->second.builder_index]))
+                        throw SolvedNeighborhoodCollision("distinct K1 states share one Hash128");
+                    continue;
+                }
+                insert(predecessor, hash, prepend_suffix_move(suffix, move));
             }
         }
     }
-    return false;
+
+    host.entry_count = order.size();
+    std::uint64_t buckets = fixed_bucket_count
+        ? fixed_bucket_count : next_power_of_two_u64(host.entry_count);
+    // Retry only the small occupancy pass. The two large arrays are built once.
+    for (;;) {
+        if (buckets > max_buckets)
+            throw SuffixCapacityError("solved neighborhood exceeds slot or table byte budget");
+        host.bucket_count = static_cast<std::uint32_t>(buckets);
+        if (assign_neighborhood_slots(order, host.bucket_count)) break;
+        if (fixed_bucket_count)
+            throw SuffixCapacityError("solved neighborhood does not fit stable fixed bucket arena");
+        buckets *= 2ULL;
+    }
+    host.slot_count = buckets * slots_per_bucket;
+    host.device_bytes = host.slot_count * slot_bytes;
+    host.fingerprints.resize(host.slot_count);
+    host.hashes.resize(host.slot_count);
+    for (const auto* entry : order) {
+        const auto slot = entry->second.builder_index;
+        host.fingerprints[slot] = hash128_fingerprint32(entry->first);
+        host.hashes[slot] = entry->first;
+    }
+    return host;
 }
 
 HostSolvedNeighborhood build_solved_neighborhood_host(
@@ -1211,88 +1327,16 @@ HostSolvedNeighborhood build_solved_neighborhood_host(
     const std::vector<std::uint8_t>& generators,
     const ZobristTable& zobrist,
     std::uint32_t fixed_bucket_count = 0) {
-    HostSolvedNeighborhood host;
-    host.radius = env_u32("BEAM_SOLVED_NEIGHBORHOOD_RADIUS", 0);
-    if (host.radius == 0U) {
-        return host;
-    }
-    if (host.radius > 12U) {
-        throw std::runtime_error("BEAM_SOLVED_NEIGHBORHOOD_RADIUS must be <= 12");
-    }
-    if (generators.size() != MOVE_COUNT * STATE_STORAGE_LEN) {
-        throw std::runtime_error("solved neighborhood builder requires flat p900 generators");
-    }
-    const std::uint64_t max_entries = env_u64("BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES", 0);
-    std::vector<SolvedNeighborhoodNode> all_nodes;
-    std::vector<SolvedNeighborhoodNode> frontier;
-    const Hash128 central_hash = hash_state(central_state, zobrist);
-    all_nodes.push_back(SolvedNeighborhoodNode{central_state, central_hash, PackedSuffix{}});
-    frontier.push_back(all_nodes.front());
-    host.suffix_by_hash.emplace(central_hash, PackedSuffix{});
-
-    for (std::uint32_t depth = 0; depth < host.radius && !frontier.empty(); ++depth) {
-        std::vector<SolvedNeighborhoodNode> next;
-        next.reserve(frontier.size() * MOVE_COUNT);
-        for (const SolvedNeighborhoodNode& node : frontier) {
-            for (std::uint8_t move = 0; move < MOVE_COUNT; ++move) {
-                State128 predecessor = apply_inverse_move_flat_host(node.state, generators, move);
-                const Hash128 hash = hash_state(predecessor, zobrist);
-                if (host.suffix_by_hash.find(hash) != host.suffix_by_hash.end()) {
-                    continue;
-                }
-                const PackedSuffix suffix = prepend_suffix_move(node.suffix, move);
-                if (max_entries != 0ULL && host.suffix_by_hash.size() >= max_entries) {
-                    throw std::runtime_error("solved neighborhood exceeded BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES");
-                }
-                host.suffix_by_hash.emplace(hash, suffix);
-                next.push_back(SolvedNeighborhoodNode{predecessor, hash, suffix});
-            }
-        }
-        all_nodes.insert(all_nodes.end(), next.begin(), next.end());
-        frontier = std::move(next);
-    }
-
-    host.entry_count = all_nodes.size();
-    if (fixed_bucket_count != 0U && (fixed_bucket_count & (fixed_bucket_count - 1U)) != 0U) {
-        throw std::runtime_error("fixed solved neighborhood bucket count must be a power of two");
-    }
-    std::uint64_t bucket_count64 =
-        fixed_bucket_count == 0U
-            ? next_power_of_two_u64(std::max<std::uint64_t>(1ULL, host.entry_count))
-            : static_cast<std::uint64_t>(fixed_bucket_count);
-    while (true) {
-        if (bucket_count64 > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
-            throw std::runtime_error("solved neighborhood bucket count exceeds uint32 range");
-        }
-        const std::uint32_t bucket_count = static_cast<std::uint32_t>(bucket_count64);
-        std::vector<std::uint32_t> fingerprints(
-            bucket_count64 * SOLVED_NEIGHBORHOOD_BUCKET_SIZE,
-            0U);
-        std::vector<Hash128> hashes(bucket_count64 * SOLVED_NEIGHBORHOOD_BUCKET_SIZE);
-        bool packed = true;
-        for (const SolvedNeighborhoodNode& node : all_nodes) {
-            if (!place_solved_neighborhood_entry(node.hash, fingerprints, hashes, bucket_count)) {
-                packed = false;
-                break;
-            }
-        }
-        if (!packed) {
-            if (fixed_bucket_count != 0U) {
-                throw std::runtime_error("solved neighborhood does not fit stable fixed bucket arena");
-            }
-            bucket_count64 *= 2ULL;
-            continue;
-        }
-        host.bucket_count = bucket_count;
-        host.slot_count = fingerprints.size();
-        host.device_bytes = host.slot_count * (sizeof(std::uint32_t) + sizeof(Hash128));
-        host.fingerprints = std::move(fingerprints);
-        host.hashes = std::move(hashes);
-        return host;
-    }
+    const auto radius = env_u32("BEAM_SOLVED_NEIGHBORHOOD_RADIUS", 0);
+    const auto max_entries = radius ? env_u64("BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES", 0) : 0ULL;
+    return build_solved_neighborhood_host(
+        central_state, generators, zobrist, radius, max_entries, fixed_bucket_count);
 }
 
-SolvedNeighborhoodRuntime upload_solved_neighborhood_runtime(HostSolvedNeighborhood&& host) {
+SolvedNeighborhoodRuntime upload_solved_neighborhood_runtime(HostSolvedNeighborhood&& source) {
+    // Own the staging arrays here so they are released immediately after H2D,
+    // even when the caller's moved-from host object outlives the search.
+    auto host = std::move(source);
     SolvedNeighborhoodRuntime runtime;
     runtime.radius = host.radius;
     runtime.bucket_count = host.bucket_count;
@@ -1303,18 +1347,23 @@ SolvedNeighborhoodRuntime upload_solved_neighborhood_runtime(HostSolvedNeighborh
     if (!host.enabled()) {
         return runtime;
     }
-    BEAM_CUDA_CHECK(cudaMalloc(&runtime.device_fingerprints, host.fingerprints.size() * sizeof(std::uint32_t)));
-    BEAM_CUDA_CHECK(cudaMalloc(&runtime.device_hashes, host.hashes.size() * sizeof(Hash128)));
-    BEAM_CUDA_CHECK(cudaMemcpy(
-        runtime.device_fingerprints,
-        host.fingerprints.data(),
-        host.fingerprints.size() * sizeof(std::uint32_t),
-        cudaMemcpyHostToDevice));
-    BEAM_CUDA_CHECK(cudaMemcpy(
-        runtime.device_hashes,
-        host.hashes.data(),
-        host.hashes.size() * sizeof(Hash128),
-        cudaMemcpyHostToDevice));
+    try {
+        BEAM_CUDA_CHECK(cudaMalloc(&runtime.device_fingerprints, host.fingerprints.size() * sizeof(std::uint32_t)));
+        BEAM_CUDA_CHECK(cudaMalloc(&runtime.device_hashes, host.hashes.size() * sizeof(Hash128)));
+        BEAM_CUDA_CHECK(cudaMemcpy(
+            runtime.device_fingerprints,
+            host.fingerprints.data(),
+            host.fingerprints.size() * sizeof(std::uint32_t),
+            cudaMemcpyHostToDevice));
+        BEAM_CUDA_CHECK(cudaMemcpy(
+            runtime.device_hashes,
+            host.hashes.data(),
+            host.hashes.size() * sizeof(Hash128),
+            cudaMemcpyHostToDevice));
+    } catch (...) {
+        runtime.destroy();
+        throw;
+    }
     return runtime;
 }
 
@@ -1437,7 +1486,8 @@ struct Stream2SuffixRuntime {
     std::string backend_name = "base_generators";
     std::uint64_t entry_count = 0;
     std::uint64_t device_bytes = 0;
-    std::vector<PackedSuffix> suffixes;
+    std::vector<std::uint64_t> packed_moves;
+    std::vector<std::uint8_t> lengths;
     std::uint64_t* device_packed_moves = nullptr;
     std::uint8_t* device_lengths = nullptr;
     std::uint8_t* device_composed_permutations = nullptr;
@@ -1446,7 +1496,7 @@ struct Stream2SuffixRuntime {
         return radius != 0U &&
             device_packed_moves != nullptr &&
             device_lengths != nullptr &&
-            !suffixes.empty();
+            !lengths.empty();
     }
 
     Stream2SuffixDeviceTable device_table() const {
@@ -1454,23 +1504,21 @@ struct Stream2SuffixRuntime {
         table.packed_moves = device_packed_moves;
         table.lengths = device_lengths;
         table.composed_permutations = device_composed_permutations;
-        table.suffix_count = static_cast<std::uint32_t>(suffixes.size());
+        table.suffix_count = static_cast<std::uint32_t>(lengths.size());
         table.backend = backend;
         table.enabled = enabled() ? 1U : 0U;
         return table;
     }
 
     PackedSuffix suffix_for(std::uint32_t suffix_id) const {
-        if (suffix_id >= suffixes.size()) {
+        if (suffix_id == 0U && lengths.empty()) return {};
+        if (suffix_id >= lengths.size()) {
             throw std::runtime_error("stream2 suffix id exceeds suffix table");
         }
-        return suffixes[suffix_id];
+        return {packed_moves[suffix_id], lengths[suffix_id]};
     }
 
     std::uint8_t suffix_len(std::uint32_t suffix_id) const {
-        if (suffix_id == 0U && suffixes.empty()) {
-            return 0U;
-        }
         return suffix_for(suffix_id).len;
     }
 
@@ -1489,7 +1537,8 @@ struct Stream2SuffixRuntime {
         device_composed_permutations = nullptr;
         device_bytes = 0;
         entry_count = 0;
-        suffixes.clear();
+        packed_moves.clear();
+        lengths.clear();
     }
 };
 
@@ -1504,117 +1553,96 @@ std::uint32_t parse_stream2_suffix_backend(const std::string& backend) {
         "BEAM_STREAM2_SUFFIX_BACKEND must be base_generators or composed_permutations");
 }
 
-std::vector<PackedSuffix> build_stream2_suffix_list(std::uint32_t radius, std::uint64_t max_count) {
-    std::vector<PackedSuffix> suffixes;
-    std::vector<PackedSuffix> frontier;
-    suffixes.push_back(PackedSuffix{});
-    frontier.push_back(PackedSuffix{});
+// The empty suffix is ID zero. In breadth-first generator order the children
+// of ID i occupy [i*M+1, i*M+M], so N(r+1)=M*N(r)+1 including the root.
+std::uint64_t checked_stream2_suffix_count(std::uint32_t radius, std::uint64_t max_count) {
+    if (!radius) return 0;
+    validate_suffix_radius(radius);
+    std::uint64_t limit = std::numeric_limits<std::uint32_t>::max();
+    if (max_count) limit = std::min(limit, max_count);
+    std::uint64_t count = 1;
     for (std::uint32_t depth = 0; depth < radius; ++depth) {
-        std::vector<PackedSuffix> next;
-        next.reserve(frontier.size() * MOVE_COUNT);
-        for (const PackedSuffix& suffix : frontier) {
-            for (std::uint8_t move = 0; move < MOVE_COUNT; ++move) {
-                const PackedSuffix child = append_suffix_move(suffix, move);
-                if (max_count != 0ULL && suffixes.size() >= max_count) {
-                    throw std::runtime_error("stream2 suffix table exceeded BEAM_STREAM2_SUFFIX_MAX_COUNT");
-                }
-                suffixes.push_back(child);
-                next.push_back(child);
-            }
-        }
-        frontier = std::move(next);
+        if (count > (limit - 1ULL) / MOVE_COUNT)
+            throw SuffixCapacityError("stream2 suffix table exceeds uint32 or BEAM_STREAM2_SUFFIX_MAX_COUNT");
+        count = count * MOVE_COUNT + 1ULL;
     }
-    return suffixes;
+    return count;
 }
 
-std::vector<std::uint8_t> build_stream2_composed_permutations(
-    const std::vector<PackedSuffix>& suffixes,
-    const std::vector<std::uint8_t>& generators) {
-    std::vector<std::uint8_t> permutations(
-        static_cast<std::uint64_t>(suffixes.size()) * STATE_STORAGE_LEN);
-    for (std::size_t suffix_id = 0; suffix_id < suffixes.size(); ++suffix_id) {
-        std::uint8_t perm[STATE_STORAGE_LEN]{};
-        for (std::uint32_t p = 0; p < STATE_STORAGE_LEN; ++p) {
-            perm[p] = static_cast<std::uint8_t>(p);
-        }
-        const PackedSuffix suffix = suffixes[suffix_id];
-        for (std::uint32_t step = 0; step < suffix.len; ++step) {
-            const std::uint8_t move = packed_suffix_move_host(suffix, step);
-            std::uint8_t next_perm[STATE_STORAGE_LEN]{};
-            const std::uint64_t base = static_cast<std::uint64_t>(move) * STATE_STORAGE_LEN;
-            for (std::uint32_t p = 0; p < STATE_STORAGE_LEN; ++p) {
-                next_perm[p] = perm[generators[base + p]];
-            }
-            for (std::uint32_t p = 0; p < STATE_STORAGE_LEN; ++p) {
-                perm[p] = next_perm[p];
-            }
-        }
-        for (std::uint32_t p = 0; p < STATE_STORAGE_LEN; ++p) {
-            permutations[static_cast<std::uint64_t>(suffix_id) * STATE_STORAGE_LEN + p] = perm[p];
+Stream2SuffixRuntime build_stream2_suffix_runtime(
+    const std::vector<std::uint8_t>& generators,
+    std::uint32_t radius,
+    const std::string& backend_name,
+    std::uint64_t max_count) {
+    Stream2SuffixRuntime runtime;
+    runtime.radius = radius;
+    runtime.backend_name = backend_name;
+    runtime.backend = parse_stream2_suffix_backend(backend_name);
+    if (!radius) return runtime;
+    validate_suffix_generators(generators);
+    const bool composed = runtime.backend == STREAM2_SUFFIX_BACKEND_COMPOSED_PERMUTATIONS;
+    std::vector<std::uint8_t> permutations;
+    const auto count = checked_stream2_suffix_count(radius, max_count);
+    const auto row_bytes = sizeof(std::uint64_t) + sizeof(std::uint8_t) +
+        (composed ? STATE_STORAGE_LEN : 0U);
+    if (count > runtime.packed_moves.max_size() || count > runtime.lengths.max_size() ||
+        count > std::numeric_limits<std::size_t>::max() / row_bytes ||
+        (composed && count > permutations.max_size() / STATE_STORAGE_LEN))
+        throw SuffixCapacityError("stream2 suffix table byte size exceeds host address space");
+
+    runtime.entry_count = count;
+    runtime.device_bytes = count * row_bytes;
+    runtime.packed_moves.resize(count);
+    runtime.lengths.resize(count);
+    if (composed) {
+        permutations.resize(count * STATE_STORAGE_LEN);
+        for (std::size_t p = 0; p < STATE_STORAGE_LEN; ++p)
+            permutations[p] = static_cast<std::uint8_t>(p);
+    }
+    // Write each word straight to the two resident columns. A composed
+    // permutation extends its parent's gather by just the appended move.
+    for (std::size_t id = 1; id < count; ++id) {
+        const auto parent = (id - 1U) / MOVE_COUNT;
+        const auto move = static_cast<std::uint8_t>((id - 1U) % MOVE_COUNT);
+        const auto suffix = append_suffix_move(
+            {runtime.packed_moves[parent], runtime.lengths[parent]}, move);
+        runtime.packed_moves[id] = suffix.moves;
+        runtime.lengths[id] = suffix.len;
+        if (composed) {
+            const auto* previous = permutations.data() + parent * STATE_STORAGE_LEN;
+            const auto* generator = generators.data() + move * STATE_STORAGE_LEN;
+            auto* row = permutations.data() + id * STATE_STORAGE_LEN;
+            for (std::size_t p = 0; p < STATE_STORAGE_LEN; ++p)
+                row[p] = previous[generator[p]];
         }
     }
-    return permutations;
+
+    try {
+        const auto move_bytes = runtime.packed_moves.size() * sizeof(std::uint64_t);
+        BEAM_CUDA_CHECK(cudaMalloc(&runtime.device_packed_moves, move_bytes));
+        BEAM_CUDA_CHECK(cudaMalloc(&runtime.device_lengths, runtime.lengths.size()));
+        BEAM_CUDA_CHECK(cudaMemcpy(runtime.device_packed_moves, runtime.packed_moves.data(),
+                                   move_bytes, cudaMemcpyHostToDevice));
+        BEAM_CUDA_CHECK(cudaMemcpy(runtime.device_lengths, runtime.lengths.data(),
+                                   runtime.lengths.size(), cudaMemcpyHostToDevice));
+        if (composed) {
+            BEAM_CUDA_CHECK(cudaMalloc(&runtime.device_composed_permutations, permutations.size()));
+            BEAM_CUDA_CHECK(cudaMemcpy(runtime.device_composed_permutations, permutations.data(),
+                                       permutations.size(), cudaMemcpyHostToDevice));
+        }
+    } catch (...) {
+        runtime.destroy();
+        throw;
+    }
+    return runtime;
 }
 
 Stream2SuffixRuntime build_stream2_suffix_runtime(const std::vector<std::uint8_t>& generators) {
-    Stream2SuffixRuntime runtime;
-    runtime.radius = env_u32("BEAM_STREAM2_SUFFIX_RADIUS", 0);
-    const char* backend_env = std::getenv("BEAM_STREAM2_SUFFIX_BACKEND");
-    runtime.backend_name =
-        (backend_env == nullptr || backend_env[0] == '\0') ? "base_generators" : backend_env;
-    runtime.backend = parse_stream2_suffix_backend(runtime.backend_name);
-    if (runtime.radius == 0U) {
-        return runtime;
-    }
-    if (runtime.radius > 3U) {
-        throw std::runtime_error("BEAM_STREAM2_SUFFIX_RADIUS must be <= 3 for direct Stream2 suffix scan");
-    }
-    if (generators.size() != MOVE_COUNT * STATE_STORAGE_LEN) {
-        throw std::runtime_error("stream2 suffix builder requires flat p900 generators");
-    }
-    const std::uint64_t max_count = env_u64("BEAM_STREAM2_SUFFIX_MAX_COUNT", 0);
-    runtime.suffixes = build_stream2_suffix_list(runtime.radius, max_count);
-    runtime.entry_count = runtime.suffixes.size();
-    if (runtime.entry_count > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
-        throw std::runtime_error("stream2 suffix table exceeds uint32 range");
-    }
-    std::vector<std::uint64_t> packed_moves(runtime.suffixes.size());
-    std::vector<std::uint8_t> lengths(runtime.suffixes.size());
-    for (std::size_t i = 0; i < runtime.suffixes.size(); ++i) {
-        packed_moves[i] = runtime.suffixes[i].moves;
-        lengths[i] = runtime.suffixes[i].len;
-    }
-    BEAM_CUDA_CHECK(cudaMalloc(
-        &runtime.device_packed_moves,
-        packed_moves.size() * sizeof(std::uint64_t)));
-    BEAM_CUDA_CHECK(cudaMalloc(&runtime.device_lengths, lengths.size() * sizeof(std::uint8_t)));
-    BEAM_CUDA_CHECK(cudaMemcpy(
-        runtime.device_packed_moves,
-        packed_moves.data(),
-        packed_moves.size() * sizeof(std::uint64_t),
-        cudaMemcpyHostToDevice));
-    BEAM_CUDA_CHECK(cudaMemcpy(
-        runtime.device_lengths,
-        lengths.data(),
-        lengths.size() * sizeof(std::uint8_t),
-        cudaMemcpyHostToDevice));
-    runtime.device_bytes =
-        packed_moves.size() * sizeof(std::uint64_t) +
-        lengths.size() * sizeof(std::uint8_t);
-    if (runtime.backend == STREAM2_SUFFIX_BACKEND_COMPOSED_PERMUTATIONS) {
-        const std::vector<std::uint8_t> permutations =
-            build_stream2_composed_permutations(runtime.suffixes, generators);
-        BEAM_CUDA_CHECK(cudaMalloc(
-            &runtime.device_composed_permutations,
-            permutations.size() * sizeof(std::uint8_t)));
-        BEAM_CUDA_CHECK(cudaMemcpy(
-            runtime.device_composed_permutations,
-            permutations.data(),
-            permutations.size() * sizeof(std::uint8_t),
-            cudaMemcpyHostToDevice));
-        runtime.device_bytes += permutations.size() * sizeof(std::uint8_t);
-    }
-    return runtime;
+    const auto radius = env_u32("BEAM_STREAM2_SUFFIX_RADIUS", 0);
+    const char* backend = std::getenv("BEAM_STREAM2_SUFFIX_BACKEND");
+    const auto max_count = radius ? env_u64("BEAM_STREAM2_SUFFIX_MAX_COUNT", 0) : 0ULL;
+    return build_stream2_suffix_runtime(generators, radius,
+        backend && *backend ? backend : "base_generators", max_count);
 }
 
 const char* track_location_name(std::uint32_t location) {
@@ -2400,12 +2428,27 @@ SolvedSnapshotHeader read_solved_snapshot_header(const StaticDeviceMemory& memor
 
 #include "solution_pages.cuh"
 
+template<class Filter = std::nullptr_t>
 SolvedSnapshot select_from_pages(
     const SolvedPages& pages,
     const SolvedNeighborhoodRuntime& neighborhood,
-    const Stream2SuffixRuntime& suffix) {
+    const Stream2SuffixRuntime& suffix, Filter filter = nullptr) {
     SolvedSnapshot best;
     const auto count = pages.visit([&](SolvedSnapshot& page) {
+        if constexpr (!std::is_same_v<Filter, std::nullptr_t>) {
+            std::size_t keep = 0;
+            for (std::size_t i = 0; i < page.meta.size(); ++i) {
+                if (!filter(page.meta[i], page.suffix[i])) continue;
+                page.meta[keep] = page.meta[i];
+                page.depth[keep] = page.depth[i];
+                page.suffix[keep] = page.suffix[i];
+                ++keep;
+            }
+            if (!keep) return;
+            page.meta.resize(keep);
+            page.depth.resize(keep);
+            page.suffix.resize(keep);
+        }
         if (best.found) {
             page.meta.push_back(best.meta.front());
             page.depth.push_back(best.depth.front());
@@ -2416,6 +2459,76 @@ SolvedSnapshot select_from_pages(
     best.count = count;
     best.overflow = pages.header.overflow;
     return best;
+}
+
+// Stream2 uses a local logical parent handle, even when its backpointer
+// chain crosses ranks. Read the same slot as the kernel before finalization
+// can overwrite it in a single-frontier arena.
+State128 solved_parent(const SolvedPages& pages, const CandidateMeta& meta) {
+    if (unpack_source_rank(meta.route_packed) != pages.rank ||
+        meta.parent_idx >= pages.dispatched || pages.dispatched > pages.plan.frontier_states)
+        throw std::logic_error("invalid parent of a Stream2 goal hit");
+    auto physical = meta.parent_idx;
+    if (const auto* mapping = pages.memory.frontier_logical_to_physical) {
+        std::uint32_t slot = 0;
+        BEAM_CUDA_CHECK(cudaMemcpy(&slot, mapping + meta.parent_idx, sizeof(slot), cudaMemcpyDeviceToHost));
+        physical = slot;
+    }
+    if (physical >= pages.plan.frontier_states)
+        throw std::logic_error("invalid physical slot of a Stream2 goal hit");
+    State128 state{};
+    BEAM_CUDA_CHECK(cudaMemcpy(&state, pages.memory.current_frontier_states + physical,
+                               sizeof(state), cudaMemcpyDeviceToHost));
+    return state;
+}
+
+SolvedSnapshot select_confirmed_first(
+    const SolvedPages& pages, const SolvedNeighborhoodRuntime& neighborhood,
+    const Stream2SuffixRuntime& suffix, const State128& goal,
+    const std::vector<std::uint8_t>& generators, const ZobristTable& table, bool canonical) {
+    auto best = select_from_pages(pages, neighborhood, suffix);
+    if (!best.found) return best;
+
+    const auto confirm = [&](CandidateMeta& meta, std::uint32_t& id) {
+        const auto parent = solved_parent(pages, meta);
+        const auto child = apply_move_flat_host(parent, generators, unpack_move(meta.route_packed));
+        const auto match = goal_suffix::confirm(child, goal, table, meta.hash, id,
+            suffix.enabled() ? suffix.entry_count : 1ULL, canonical,
+            [&](std::uint32_t i) { return i ? suffix.suffix_for(i) : PackedSuffix{}; },
+            [&](Hash128 key) -> std::optional<PackedSuffix> {
+                if (!neighborhood.enabled()) return PackedSuffix{};
+                if (neighborhood.suffix_by_hash.find(key) == neighborhood.suffix_by_hash.end())
+                    return std::nullopt;
+                return neighborhood.suffix_for(key);
+            },
+            [&](State128 state, PackedSuffix word) {
+                for (std::uint32_t i = 0; i < word.len; ++i)
+                    state = apply_move_flat_host(state, generators, packed_suffix_move_host(word, i));
+                return state;
+            });
+        if (!match) return false;
+        meta.hash = match->endpoint;
+        id = match->id;
+        return true;
+    };
+
+    // Every reported distance is a lower bound for this candidate: the
+    // reported front is no longer than the first exact front, which, if
+    // nonempty, must end at distance K1. There is at most one report per
+    // (source, parent, move), so a changed suffix cannot break a tie between
+    // reports. Normally only this rank's minimum needs a parent read.
+    auto& meta = best.meta.front();
+    auto& id = best.suffix.front();
+    const auto distance = solved_total_depth(neighborhood, suffix, meta, 0, id);
+    if (confirm(meta, id)) {
+        if (best.count == 1 || solved_total_depth(neighborhood, suffix, meta, 0, id) == distance)
+            return best;
+    } else if (best.count == 1) {
+        return {};
+    }
+    // A false hit either disappeared or exposed a longer path. Recover
+    // every page, including overflow, before selecting the exact minimum.
+    return select_from_pages(pages, neighborhood, suffix, confirm);
 }
 
 void reset_solved_buffers(const StaticDeviceMemory& memory) {
@@ -3915,6 +4028,18 @@ int run_production_runner(int argc, char** argv) {
             score_mode, plan_only, component_only, is_ensemble, !blend_dir.empty(), cold_torch);
         for (const auto& row : votes.gather(request))
             if (row != request) throw std::runtime_error("cluster ranks disagree on the search request");
+        // The same suffix ID and final hash must denote the same path at
+        // every rank, including when a remote rank reports the first hit.
+        const auto goal_request = native_capacity::fields(
+            env_u32("BEAM_SOLVED_NEIGHBORHOOD_RADIUS", 0),
+            env_u64("BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES", 0),
+            env_u32("BEAM_STREAM2_SUFFIX_RADIUS", 0),
+            env_u64("BEAM_STREAM2_SUFFIX_MAX_COUNT", 0),
+            env_present("BEAM_STREAM2_SUFFIX_BACKEND") ?
+                1U + parse_stream2_suffix_backend(std::getenv("BEAM_STREAM2_SUFFIX_BACKEND")) : 0U,
+            env_bool("BEAM_AUTO_GOAL", false), env_bool("BEAM_CANONICAL_GOAL_SUFFIX", false));
+        for (const auto& peer : votes.gather(goal_request))
+            if (peer != goal_request) throw std::runtime_error("cluster goal policies disagree");
         const auto identity = native_capacity::problem<STATE_LEN>(
             loaded_graph_hash, host_initial.v, host_target.v);
         for (const auto& row : votes.gather(identity))
@@ -3976,36 +4101,58 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "repair_k1_radius=" << repair_k1_radius << "\n";
         std::cout << "repair_search_depth=" << repair_search_depth << "\n";
     }
-    HostSolvedNeighborhood initial_solved_neighborhood =
-        build_solved_neighborhood_host(host_target, host_generators, host_zobrist);
-    if (repair_resident_mode && initial_solved_neighborhood.enabled()) {
-        const std::uint64_t stable_bucket_scale_ppm =
-            env_u64("BEAM_REPAIR_K1_STABLE_BUCKET_SCALE_PPM", 2'000'000ULL);
-        const std::uint64_t scaled_bucket_count = next_power_of_two_u64(
-            std::max<std::uint64_t>(
-                initial_solved_neighborhood.bucket_count,
-                (static_cast<std::uint64_t>(initial_solved_neighborhood.bucket_count) *
-                     stable_bucket_scale_ppm +
-                 999'999ULL) /
-                    1'000'000ULL));
-        if (scaled_bucket_count > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::runtime_error("resident K1 stable bucket count exceeds uint32 range");
-        }
-        if (scaled_bucket_count != initial_solved_neighborhood.bucket_count) {
-            initial_solved_neighborhood = build_solved_neighborhood_host(
-                host_target,
-                host_generators,
-                host_zobrist,
-                static_cast<std::uint32_t>(scaled_bucket_count));
-        }
-        std::cout << "repair_k1_stable_bucket_count=" << initial_solved_neighborhood.bucket_count << "\n";
-        std::cout << "repair_k1_stable_bucket_scale_ppm=" << stable_bucket_scale_ppm << "\n";
-    }
-    SolvedNeighborhoodRuntime solved_neighborhood =
-        upload_solved_neighborhood_runtime(std::move(initial_solved_neighborhood));
+    SolvedNeighborhoodRuntime solved_neighborhood;
+    Stream2SuffixRuntime stream2_suffix;
     beam::native::ScopeExit neighborhood_owner([&] { solved_neighborhood.destroy(); });
-    Stream2SuffixRuntime stream2_suffix = build_stream2_suffix_runtime(host_generators);
     beam::native::ScopeExit suffix_owner([&] { stream2_suffix.destroy(); });
+    const auto table_start = std::chrono::steady_clock::now();
+    std::exception_ptr table_error;
+    try {
+        HostSolvedNeighborhood initial_solved_neighborhood =
+            build_solved_neighborhood_host(host_target, host_generators, host_zobrist);
+        if (repair_resident_mode && initial_solved_neighborhood.enabled()) {
+            const std::uint64_t stable_bucket_scale_ppm =
+                env_u64("BEAM_REPAIR_K1_STABLE_BUCKET_SCALE_PPM", 2'000'000ULL);
+            if (stable_bucket_scale_ppm > (UINT64_MAX - 999'999ULL) / initial_solved_neighborhood.bucket_count)
+                throw std::overflow_error("resident K1 stable bucket scale overflow");
+            const std::uint64_t scaled_bucket_count = next_power_of_two_u64(
+                std::max<std::uint64_t>(
+                    initial_solved_neighborhood.bucket_count,
+                    (static_cast<std::uint64_t>(initial_solved_neighborhood.bucket_count) *
+                         stable_bucket_scale_ppm +
+                     999'999ULL) /
+                        1'000'000ULL));
+            if (scaled_bucket_count > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::runtime_error("resident K1 stable bucket count exceeds uint32 range");
+            }
+            if (scaled_bucket_count != initial_solved_neighborhood.bucket_count) {
+                initial_solved_neighborhood = build_solved_neighborhood_host(
+                    host_target,
+                    host_generators,
+                    host_zobrist,
+                    static_cast<std::uint32_t>(scaled_bucket_count));
+            }
+            std::cout << "repair_k1_stable_bucket_count=" << initial_solved_neighborhood.bucket_count << "\n";
+            std::cout << "repair_k1_stable_bucket_scale_ppm=" << stable_bucket_scale_ppm << "\n";
+        }
+        solved_neighborhood =
+            upload_solved_neighborhood_runtime(std::move(initial_solved_neighborhood));
+        stream2_suffix = build_stream2_suffix_runtime(host_generators);
+    } catch (...) {
+        table_error = std::current_exception();
+    }
+    if (world_size > 1U) {
+        const auto ready = native_capacity::fields(static_cast<bool>(table_error),
+            solved_neighborhood.entry_count, solved_neighborhood.bucket_count,
+            stream2_suffix.entry_count, stream2_suffix.backend);
+        for (const auto& peer : votes.gather(ready)) {
+            if (peer != ready && !table_error)
+                throw std::runtime_error("cluster goal tables failed or disagree");
+        }
+    }
+    if (table_error) std::rethrow_exception(table_error);
+    const auto table_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - table_start).count();
     const auto configured_history = parse_history_mode();
     const auto history_mode = grow_copy_only ? CandidateHistoryMode::CopySlots : configured_history;
     const auto history_slot_count = env_u32("BEAM_HISTORY_SLOT_COUNT", 3);
@@ -4547,6 +4694,13 @@ int run_production_runner(int argc, char** argv) {
         throw std::runtime_error("unsupported Stream1 backend in production runner");
     }
     DispatcherDeviceTables tables{generators, central_state, zobrist};
+    // A ball lookup is provisional. Keep issuing parents until this depth
+    // drains so that a rejected hash hit can resume ordinary finalization.
+    const bool first_goal = !solve_bucket_mode && !repair_resident_mode &&
+                            !benchmark_grow_steps && benchmark_frontier.empty();
+    const bool provisional_ball = first_goal && solved_neighborhood.enabled();
+    const bool canonical_goal = first_goal && stream2_suffix.enabled() &&
+                                env_bool("BEAM_CANONICAL_GOAL_SUFFIX", false);
     Stream2SolvedBuffers solved{
         memory.solved_flag,
         memory.stop_flag,
@@ -4559,7 +4713,7 @@ int run_production_runner(int argc, char** argv) {
         solved_neighborhood.device_table(),
         stream2_suffix.device_table(),
         memory.solved_suffix_list,
-        solve_bucket_mode ? 0U : 1U};
+        (solve_bucket_mode || provisional_ball) ? 0U : 1U};
     solved.changes = stream2_delta;
     solved.central_hash = hash_state(host_target, host_zobrist);
     std::cout << "STREAM2_SHARE_PARENT_HASH=" << (stream2_delta ? 1 : 0) << "\n";
@@ -5107,12 +5261,10 @@ int run_production_runner(int argc, char** argv) {
         total_threshold_updates += state.threshold_updates;
         ++completed_depths;
 
-        const std::uint32_t global_stop_value = solve_bucket_mode
-            ? 0U
-            : propagate_stop_flag(memory, streams, nccl_runtime.comm, world_size);
-        const std::uint32_t global_solved_value = solve_bucket_mode
+        const std::uint32_t global_solved_value = (solve_bucket_mode || provisional_ball)
             ? propagate_solved_flag(memory, streams, nccl_runtime.comm, world_size)
-            : global_stop_value;
+            : propagate_stop_flag(memory, streams, nccl_runtime.comm, world_size);
+        std::uint32_t global_stop_value = solve_bucket_mode ? 0U : global_solved_value;
         // This isolated probe records a stop signal, never a solution.
         // All ranks have observed the same flag. No parent archive exists
         // from which to reconstruct or replay a path.
@@ -5123,10 +5275,34 @@ int run_production_runner(int argc, char** argv) {
         const SolvedPages solved_pages{
             global_solved_value != 0U ? read_solved_snapshot_header(memory) : SolvedSnapshotHeader{},
             solved, plan, memory, tables, streams.stream5, state.frontier_cursor, rank, current_solution_depth};
-        const SolvedSnapshot selected_solved_snapshot =
-            !solve_bucket_mode && global_solved_value != 0U
-                ? select_from_pages(solved_pages, solved_neighborhood, stream2_suffix)
-                : SolvedSnapshot{};
+        SolvedSnapshot selected_solved_snapshot;
+        if (global_stop_value && (provisional_ball || canonical_goal)) {
+            std::exception_ptr error;
+            try {
+                if (provisional_ball && (state.stop_requested || state.frontier_cursor != frontier_size))
+                    throw std::logic_error("provisional Stream2 hit interrupted a depth");
+                selected_solved_snapshot = select_confirmed_first(
+                    solved_pages, solved_neighborhood, stream2_suffix,
+                    host_target, host_generators, host_zobrist, canonical_goal);
+                if (!provisional_ball && solved_pages.header.found && !selected_solved_snapshot.found)
+                    throw std::logic_error("exact Stream2 goal failed replay");
+            } catch (...) {
+                error = std::current_exception();
+            }
+            // A local verification failure must not leave peers entering
+            // traceback. Max orders failure above a verified hit, then miss.
+            constexpr std::uint32_t failed = 2;
+            const auto vote = error ? failed : static_cast<std::uint32_t>(selected_solved_snapshot.found);
+            global_stop_value = world_size == 1U ? vote :
+                propagate_host_stop_value(vote, memory, streams, nccl_runtime.comm, world_size);
+            if (global_stop_value == failed) {
+                if (error) std::rethrow_exception(error);
+                throw std::runtime_error("peer failed Stream2 goal verification");
+            }
+            if (!global_stop_value) reset_solved_buffers(memory);
+        } else if (global_stop_value) {
+            selected_solved_snapshot = select_from_pages(solved_pages, solved_neighborhood, stream2_suffix);
+        }
         if (solve_bucket_mode) {
             if (global_solved_value != 0U) {
                 history.finish_all();
@@ -6009,15 +6185,16 @@ int run_production_runner(int argc, char** argv) {
             current.required = build.estimated_required_device_bytes;
             if (cluster_search) {
                 const auto verdict = native_capacity::fields(host_refused, device_refused,
-                    static_cast<bool>(failure), current.peak, current.required);
-                for (const auto& row : votes.gather(verdict)) {
+                    static_cast<bool>(failure), current.local_setup, current.required, free_before);
+                const auto ranks = votes.gather(verdict);
+                for (const auto& row : ranks) {
                     host_refused |= row[0] != 0;
                     device_refused |= row[1] != 0;
                     if (row[2] && !failure)
                         failure = std::make_exception_ptr(std::runtime_error("peer failed native admission"));
-                    current.peak = std::max(current.peak, row[3]);
-                    current.required = std::max(current.required, row[4]);
                 }
+                if (selecting && upload && !host_refused && !device_refused && !failure)
+                    current.price(ranks, planning_free, rank);
             }
             if (failure) std::rethrow_exception(failure);
             if (host_refused) {

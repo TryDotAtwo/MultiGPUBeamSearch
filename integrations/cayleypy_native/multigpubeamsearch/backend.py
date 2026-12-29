@@ -159,6 +159,10 @@ def touch_bfs_worst_case_entries(move_count: int, radius: int, max_entries: int)
 
 def validate_touch_bfs_contract(contract, radius: int, max_entries: int) -> int:
     """Reject graph/radius combinations before any CUDA or model preparation."""
+    from .goal_budget import EXPLICIT_DEFAULT_ENTRIES, fixed
+    radius = fixed(radius)
+    if max_entries is None:
+        max_entries = EXPLICIT_DEFAULT_ENTRIES
     if radius and contract.move_count > 32:
         raise NativeUnavailable("native touch-BFS suffix packing supports at most 32 generators")
     return touch_bfs_worst_case_entries(contract.move_count, radius, max_entries)
@@ -167,7 +171,8 @@ def validate_touch_bfs_contract(contract, radius: int, max_entries: int) -> int:
 def prepare_runtime(contract, model, options, run_dir, devices, *,
                     touch_bfs_radius: int | None = None, nccl_digest_cache=None, cohort=None) -> PreparedRuntime:
     """Resolve/build before dispatch closes its capability fallback window."""
-    radius = options.touch_bfs_radius if touch_bfs_radius is None else touch_bfs_radius
+    from .goal_budget import fixed
+    radius = fixed(options.touch_bfs_radius) if touch_bfs_radius is None else touch_bfs_radius
     if type(radius) is not int or radius < 0:
         raise ValueError("effective touch_bfs_radius must be a nonnegative integer")
     validate_touch_bfs_contract(contract, radius, options.touch_bfs_max_entries)
@@ -532,7 +537,7 @@ def parse_terminal(log_path: Path, contract, *,
     return records[0][0], next(iter(effective), None), metadata
 
 
-def native_depth_budget(max_steps: int, touch_bfs_radius: int) -> tuple[int, int]:
+def native_depth_budget(max_steps: int, touch_bfs_radius: int | str) -> tuple[int, int]:
     """Reserve room in max_steps for the suffix returned by touch-BFS.
 
     The solved start is handled before launch. The runner probes its solved
@@ -541,6 +546,8 @@ def native_depth_budget(max_steps: int, touch_bfs_radius: int) -> tuple[int, int
     """
     if type(max_steps) is not int or max_steps < 0:
         raise ValueError("max_steps must be a nonnegative integer")
+    if type(touch_bfs_radius) is str and touch_bfs_radius == "auto":
+        touch_bfs_radius = 0
     if type(touch_bfs_radius) is not int or touch_bfs_radius < 0:
         raise ValueError("touch_bfs_radius must be a nonnegative integer")
     try:
@@ -624,8 +631,8 @@ def search_environment(contract, model, options, run_dir, devices, world,
     env.update({"BEAM_GENERATOR_PATH": str(puzzle), "BEAM_PUZZLE_INFO_JSON": str(puzzle),
                 "BEAM_TEST_CSV": str(inputs), "BEAM_WEIGHT_DIR": str(model.weights_dir),
                 "BEAM_RUNTIME_CONFIG_MODE": "auto", "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": str(effective_touch_bfs_radius),
-                "BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES": str(options.touch_bfs_max_entries),
-                "BEAM_STREAM2_SUFFIX_RADIUS": "0", "BEAM_SOLVE_BUCKET_MODE": "0", "BEAM_HISTORY_MODE": "disk",
+                "BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES": str(options.touch_bfs_max_entries or 0),
+                "BEAM_SOLVE_BUCKET_MODE": "0", "BEAM_HISTORY_MODE": "disk",
                 "BEAM_HISTORY_DIR": str(run_dir / "history"), "BEAM_HISTORY_DISK_PATH": str(run_dir / "history")})
     return env
 
@@ -678,7 +685,9 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         return NativeOutcome(None, 0.0, None, None, {"budget_exhausted": True})
     run_dir = Path(run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
-    forward_depth_limit, effective_touch_bfs_radius = native_depth_budget(max_steps, options.touch_bfs_radius)
+    from .goal_budget import budget
+    goal = budget(options, contract, max_steps)
+    forward_depth_limit, effective_touch_bfs_radius = goal.forward, goal.k1
     touch_bfs_worst_case = validate_touch_bfs_contract(
         contract, effective_touch_bfs_radius, options.touch_bfs_max_entries
     )
@@ -693,6 +702,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     build_metadata = runtime.build_metadata
     env = search_environment(contract, model, options, run_dir, devices, len(devices),
                              effective_touch_bfs_radius, maximum_requested)
+    goal.bind(env, options)
     from .persistent import current_session
     from .model_snapshot import requires_mlp_host_binding
     resident_session = current_session()
@@ -750,11 +760,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             contract, model, beam_width, len(devices), row_limit=row_limit,
             inference_backend=build_metadata.get("inference_backend", runtime.profile.get("inference_backend")))
         env.update(microbatch_env)
-    search_budget = {"requested_max_steps": max_steps, "native_forward_depth_limit": forward_depth_limit,
-                     "configured_touch_bfs_radius": options.touch_bfs_radius,
-                     "effective_touch_bfs_radius": effective_touch_bfs_radius,
-                     "touch_bfs_max_entries": options.touch_bfs_max_entries,
-                     "touch_bfs_worst_case_entries": touch_bfs_worst_case}
+    search_budget = goal.metadata(options)
+    search_budget["touch_bfs_worst_case_entries"] = touch_bfs_worst_case
     (run_dir / "runtime-config.json").write_text(json.dumps(
         {"mode": "auto", "profile": runtime.profile, "microbatch": microbatch_metadata, "search_budget": search_budget}, indent=2
     ) + "\n", encoding="utf-8")
@@ -1040,6 +1047,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     args = [str(runner), "0", str(forward_depth_limit), str(beam_width)]
     # Apply search policy only after calibration: probes must not collect solutions.
     bind_solution_mode(env, options)
+    goal.execution(env, options)
     if calibrate:
         # A working-maximum comparison may have changed K, and a measured
         # geometry can change the dispatched outer batch. Attribute only the

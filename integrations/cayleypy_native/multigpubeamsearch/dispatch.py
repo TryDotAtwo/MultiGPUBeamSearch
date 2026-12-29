@@ -228,6 +228,8 @@ def _search_impl(original, graph, kwargs, options, mode, *, scheduled=None):
     native_fields = {"bfs_radius": "touch_bfs_radius", "bfs_max_entries": "touch_bfs_max_entries",
                      "solution_mode": "solution_mode", "collect_extra_depths": "collect_extra_depths",
                      "max_collected_solutions": "max_collected_solutions"}
+    native_fields.update(stream2_suffix_radius="stream2_suffix_radius",
+                         stream2_suffix_backend="stream2_suffix_backend")
     supplied = {name: kwargs[name] for name in native_fields if name in kwargs}
     if supplied:
         if mode != "native":
@@ -247,7 +249,8 @@ def _search_impl(original, graph, kwargs, options, mode, *, scheduled=None):
         devices, model, runtime = (), None, None
         lengths = None
         if not trivial:
-            _, effective_touch_bfs_radius = native_depth_budget(params["max_steps"], options.touch_bfs_radius)
+            from .goal_budget import budget
+            effective_touch_bfs_radius = budget(options, contract, params["max_steps"]).k1
             validate_touch_bfs_contract(contract, effective_touch_bfs_radius, options.touch_bfs_max_entries)
             from .goal_depths import goal_depths
             # A returned solution includes any touch-BFS suffix. Excluding

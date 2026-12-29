@@ -46,8 +46,8 @@ class NativeOptions:
     inference_backend: str = "auto"
     timeout_seconds: float = 3600.0
     build_timeout_seconds: float = 1800.0
-    touch_bfs_radius: int = 0
-    touch_bfs_max_entries: int = 1_048_576
+    touch_bfs_radius: int | str = "auto"
+    touch_bfs_max_entries: int | None = None
     solution_mode: str = "first"
     collect_extra_depths: int = 1
     max_collected_solutions: int = 2000
@@ -77,7 +77,14 @@ class NativeOptions:
     cluster_shared_dir: Path | None = None
     cluster_run_id: str | None = None
 
+    # Numeric radii freeze a split. Omitting both delegates the complete
+    # (K, K1, K2, representation) decision to the running search.
+    stream2_suffix_radius: int | str = "auto"
+    stream2_suffix_backend: str = "auto"
+
     def __post_init__(self):
+        from .goal_budget import validate_request
+        validate_request(self)
         if self.cluster_run_id is not None and self.cluster_shared_dir is None:
             raise ValueError("cluster_run_id requires cluster_shared_dir")
         for name in ("source_dir", "cache_dir", "cutlass_dir", "runner_path", "cluster_shared_dir"):
@@ -138,11 +145,7 @@ class NativeOptions:
             raise ValueError(f"calibration_max_batch must be None or in [1, {MAX_PROBE_BATCH}]")
         if self.calibration_frontier_max_states is not None and (type(self.calibration_frontier_max_states) is not int or self.calibration_frontier_max_states<=0):
             raise ValueError('calibration_frontier_max_states must be positive')
-        if type(self.touch_bfs_radius) is not int or not 0 <= self.touch_bfs_radius <= 12:
-            raise ValueError("touch_bfs_radius must be an integer in [0, 12]")
-        if (type(self.touch_bfs_max_entries) is not int
-                or not 0 < self.touch_bfs_max_entries < 2**64):
-            raise ValueError("touch_bfs_max_entries must be a positive uint64")
+        # The goal contract is validated before any Rust or Python dispatch.
         if type(self.build_jobs) is not int or self.build_jobs <= 0:
             raise ValueError("build_jobs must be a positive integer")
 
