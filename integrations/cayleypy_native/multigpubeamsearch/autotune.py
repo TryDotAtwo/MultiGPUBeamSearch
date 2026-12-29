@@ -138,8 +138,9 @@ def graph_samples(contract, count=None):
 def calibration_signature(contract,model,runtime,devices,beam_width):
     import torch
     try:
-        topology=subprocess.run(['nvidia-smi','topo','-m'],capture_output=True,text=True,timeout=10).stdout
-    except (OSError,subprocess.TimeoutExpired):topology='unavailable'
+        topology=subprocess.run(['nvidia-smi','topo','-m'],capture_output=True,text=True,timeout=10,check=True).stdout
+        if not topology.strip():topology='unavailable'
+    except (OSError,subprocess.SubprocessError):topology='unavailable'
     try:
         hardware=subprocess.run(['nvidia-smi','--query-gpu=uuid,driver_version,power.limit',
             '--format=csv,noheader'],capture_output=True,text=True,timeout=10,check=True).stdout
@@ -150,6 +151,8 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             'runner':runtime.build_metadata['binary_sha256'],
             'probe':runtime.build_metadata.get('calibration_binary_sha256'),
             'probe_protocol':runtime.build_metadata.get('calibration_protocol','oneshot'),
+            **({'growth_depth_protocol':runtime.build_metadata['growth_depth_protocol']}
+               if 'growth_depth_protocol' in runtime.build_metadata else {}),
             'gpu_properties':[str(torch.cuda.get_device_properties(d)) for d in devices],
             'device_indices':list(devices),'world_size':len(devices),'torch':torch.__version__,
             'cuda':torch.version.cuda,'topology_sha256':hashlib.sha256(topology.encode()).hexdigest(),

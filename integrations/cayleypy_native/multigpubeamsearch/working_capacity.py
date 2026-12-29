@@ -4,6 +4,8 @@ import json
 import math
 from pathlib import Path
 
+from .pipeline_probe import FULL_STEP_REPEATS
+
 
 # ARCHITECTURE_NEED.md, FrontierCalibration. This legacy working-width
 # contract sets the throughput floor and the comparison count. Neither is
@@ -39,7 +41,7 @@ def record_width_observation(capacity, rows):
                         full_step_source='live_search')
 
 
-def verification_cost(beam,inference,seconds,*,repeats=6,include_reference=True):
+def verification_cost(beam,inference,seconds,*,repeats=FULL_STEP_REPEATS,include_reference=True):
     """Conservative planning estimate, never a full-step performance receipt.
 
     A baseline and a half-width reference are mandatory. Use the optimistic
@@ -120,11 +122,11 @@ def record_evidence(capacity,pipeline,inference,cache_dir):
 
 
 def measure_reference(contract,model,runtime,options,devices,runner,environment,
-                      pipeline,beam,run_dir,*,deadline=None):
+                      pipeline,beam,run_dir,*,deadline=None,forward_depth_limit=None):
     """One smaller-width cohort; no profile grid or inference retuning."""
     import time
     from dataclasses import asdict,replace
-    from .pipeline_probe import NativePipelineProbe
+    from .pipeline_probe import NativePipelineProbe, natural_growth
     from .pipeline_profiles import rank_frontier_counts
     from .calibration_frontier import write_frontiers
     from .calibration_stats import estimate
@@ -137,13 +139,13 @@ def measure_reference(contract,model,runtime,options,devices,runner,environment,
     storage=runtime.build_metadata['shape']['storage_len'];world=len(devices)
     env=dict(environment,BEAM_SOLVED_NEIGHBORHOOD_RADIUS='0',
              BEAM_STREAM2_SUFFIX_RADIUS='0',BEAM_SOLVE_BUCKET_MODE='0')
-    grow=runtime.build_metadata.get('frontier_calibration_protocol')=='natural-growth-v1'
+    grow=natural_growth(runtime.build_metadata, forward_depth_limit)
     fixtures=[directory/'frontiers'/f'frontier-rank-{rank}.bin' for rank in range(world)]
     def verify(texts,plans):
         verify_prepared_model(model,contract)
         for text,count in zip(texts,rank_frontier_counts(plans)):
             fields=dict(line.split('=',1) for line in text.splitlines() if '=' in line and ' ' not in line)
-            if fields.get('calibration_saturated_steps' if grow else 'completed_depths')!='6' or int(fields.get('last_final_frontier_size','-1'))!=count:return False
+            if fields.get('calibration_saturated_steps' if grow else 'completed_depths')!=str(FULL_STEP_REPEATS) or int(fields.get('last_final_frontier_size','-1'))!=count:return False
             if 'production_runner_error=' in text:return False
         return True
     probe=NativePipelineProbe(runner,env,beam,world,directory/'probe',fixtures,
@@ -152,7 +154,7 @@ def measure_reference(contract,model,runtime,options,devices,runner,environment,
     probe.telemetry_signature = dict(calibration.get('signature', {}), world_size=world,
                                      device_indices=list(devices))
     profile=dict(pipeline['environment']);plans=probe.admit(profile)
-    fixture=dict(kind='native-natural-growth-v1', requested_beam=beam) if grow else write_frontiers(contract,rank_frontier_counts(plans),storage,
+    fixture=grow.receipt(beam, probe.repeats) if grow else write_frontiers(contract,rank_frontier_counts(plans),storage,
         directory/'frontiers',deadline=deadline,max_states=beam)
     samples=[replace(row,profile='working-reference') for row in probe.measure(profile,plans)]
     measured=estimate('working-reference',samples)

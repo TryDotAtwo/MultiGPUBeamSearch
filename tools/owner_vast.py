@@ -434,6 +434,8 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=4
 export NCCL_SOCKET_IFNAME=lo NCCL_DEBUG=WARN
 python -m pip install --disable-pip-version-check --no-index --find-links "$PWD/wheelhouse" \
   torch==2.7.1+cu128 cayleypy==0.2.0 nvidia-ml-py==12.575.51
+python -m pip install --no-index --no-deps source/beam-wheel/*.whl
+python -I -c "from multigpubeamsearch import _beam_runtime as r; assert r.CLUSTER_RANK_VERSION==1"
 rm -rf wheelhouse cuda-debs
 touch .session-ready
 """

@@ -10,6 +10,8 @@ import subprocess
 import time
 
 
+# Shared-file supervision cadence, also used by the scheduled adapter.
+SUPERVISOR_POLL = .2
 MAX_WORLD_SIZE = 128  # Fixed host control arrays in the native final exchange.
 
 
@@ -113,6 +115,17 @@ def scheduler_rank(environ=None):
     return ScheduledRank(rank, node, local, world, local_size)
 
 
+def launch_identity(env, run_id):
+    if run_id is None:
+        run_id = env.get("TORCHELASTIC_RUN_ID")
+        if run_id in (None, "", "none") and env.get("SLURM_JOB_ID") and env.get("SLURM_STEP_ID"):
+            run_id = f"slurm-{env['SLURM_JOB_ID']}-{env['SLURM_STEP_ID']}"
+    if not isinstance(run_id, str) or run_id == "none" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id):
+        raise ValueError("supply a unique --run-id shared by all nodes")
+    attempt = _number(env, "TORCHELASTIC_RESTART_COUNT") if "TORCHELASTIC_RESTART_COUNT" in env else 0
+    return run_id, attempt
+
+
 def run_cluster_rank(command, *, shared_dir, run_id=None, timeout=3600, environ=None, engine="python"):
     """Run this scheduler-assigned worker. Return its log and artifact directory.
 
@@ -129,13 +142,7 @@ def run_cluster_rank(command, *, shared_dir, run_id=None, timeout=3600, environ=
     rank = scheduler_rank(env)
     if not command or isinstance(command, (str, bytes)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("a native argument vector and a positive finite timeout are required")
-    if run_id is None:
-        run_id = env.get("TORCHELASTIC_RUN_ID")
-        if not run_id and env.get("SLURM_JOB_ID") and env.get("SLURM_STEP_ID"):
-            run_id = f"slurm-{env['SLURM_JOB_ID']}-{env['SLURM_STEP_ID']}"
-    if not isinstance(run_id, str) or run_id == "none" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id):
-        raise ValueError("supply a unique --run-id shared by all nodes")
-    attempt = _number(env, "TORCHELASTIC_RESTART_COUNT") if "TORCHELASTIC_RESTART_COUNT" in env else 0
+    run_id, attempt = launch_identity(env, run_id)
     root = Path(shared_dir).resolve() / run_id / f"attempt-{attempt}"
     root.mkdir(parents=True, exist_ok=True)
     directory = root / f"rank-{rank.global_rank}"
@@ -191,7 +198,7 @@ def run_cluster_rank(command, *, shared_dir, run_id=None, timeout=3600, environ=
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise RuntimeError(f"native rank {rank.global_rank} timed out; see {log_path}")
-                time.sleep(min(.2, remaining))
+                time.sleep(min(SUPERVISOR_POLL, remaining))
     except BaseException as error:
         try:
             with failed.open("x", encoding="utf-8") as marker:

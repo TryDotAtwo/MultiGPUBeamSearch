@@ -25,6 +25,9 @@ pub struct ResidentWorkers {
     parent_cancel: Option<Arc<AtomicBool>>,
 }
 impl ResidentWorkers {
+    /// Graceful shutdown window. Reaping can take longer on escalation.
+    pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
     pub fn launch(
         command: &[String],
         world: u32,
@@ -228,7 +231,7 @@ impl ResidentWorkers {
         if let Err(e) = File::create(self.directory.join("stop")) {
             errors.push(e.to_string());
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Self::CLOSE_GRACE;
         loop {
             let mut running = false;
             for child in &mut self.children {

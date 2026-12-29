@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import threading
+import time
 import uuid
 import warnings
 from dataclasses import replace
@@ -186,6 +187,17 @@ def _discard_fallback_run(run_dir: Path | None) -> None:
 def _search(original, graph, kwargs, options, mode):
     from .persistent import current_session
     mode = _mode(mode)
+    if mode != "torch" and getattr(options, "cluster_shared_dir", None) is not None:
+        from contextlib import nullcontext
+        from .scheduled_search import ScheduledSearch, supervisor_engine
+        # Each reflected search needs its own one-use rendezvous.
+        if 'reflect_mode' in kwargs or 'reflection_source' in kwargs:
+            from .reflection import reflected_search
+            return reflected_search(lambda values: _search(original, graph, values, options, mode), graph, kwargs, mode)
+        session = current_session()
+        engine = supervisor_engine(session)
+        with (session.search_scope() if session else nullcontext()), ScheduledSearch(options, engine) as scheduled:
+            return _search_impl(original, graph, kwargs, options, mode, scheduled=scheduled)
     if mode != "torch":
         # Even option validation can trigger auto fallback before device discovery.
         _require_local_launch()
@@ -208,7 +220,7 @@ def _rust_resident_available():
     return available()
 
 
-def _search_impl(original, graph, kwargs, options, mode):
+def _search_impl(original, graph, kwargs, options, mode, *, scheduled=None):
     mode = _mode(mode)
     if 'reflect_mode' in kwargs or 'reflection_source' in kwargs:
         from .reflection import reflected_search
@@ -228,16 +240,31 @@ def _search_impl(original, graph, kwargs, options, mode):
     run_dir = None
     model_snapshot_info = None
     try:
+        adapter_started = time.monotonic()
         params = _parameters(kwargs)
         contract = GraphContract.from_graph(graph, params["start_state"])
         trivial = contract.start == contract.center or params["max_steps"] == 0
         devices, model, runtime = (), None, None
+        lengths = None
         if not trivial:
             _, effective_touch_bfs_radius = native_depth_budget(params["max_steps"], options.touch_bfs_radius)
             validate_touch_bfs_contract(contract, effective_touch_bfs_radius, options.touch_bfs_max_entries)
-            devices = runtime_devices(graph, options)
+            from .goal_depths import goal_depths
+            # A returned solution includes any touch-BFS suffix. Excluding
+            # a forward-only horizon could lose a valid complete solution.
+            began = time.monotonic()
+            lengths = goal_depths(contract, params["max_steps"])
+            lengths['analysis_seconds'] = time.monotonic() - began
+        if scheduled is not None:
+            devices = scheduled.request(contract, params, options, trivial or lengths["excluded"])
+        if lengths is not None and not lengths["excluded"]:
             from .bootstrap import prepare_sources
-            options = prepare_sources(options)
+            if scheduled is None:
+                devices = runtime_devices(graph, options)
+                options = prepare_sources(options)
+            else:
+                with scheduled.build(options):
+                    options = prepare_sources(options)
             run_dir = _create_run_dir(options)
             from .persistent import current_session
             session = current_session()
@@ -255,14 +282,18 @@ def _search_impl(original, graph, kwargs, options, mode):
                 raise NativeUnavailable("native Q models require use_child_scores=True")
             digest_cache = None if session is None else session.nccl_digest_cache
             runtime_kwargs = {"touch_bfs_radius": effective_touch_bfs_radius}
-            if digest_cache is None:
+            if scheduled is not None:
+                with scheduled.build(options):
+                    runtime = prepare_runtime(contract, model, options, run_dir, devices,
+                                              cohort=scheduled.cohort, **runtime_kwargs)
+            elif digest_cache is None:
                 runtime = prepare_runtime(contract, model, options, run_dir, devices, **runtime_kwargs)
             else:
                 with session.prepare_nccl_identity() as digest_cache:
                     runtime_kwargs["nccl_digest_cache"] = digest_cache
                     runtime = prepare_runtime(contract, model, options, run_dir, devices, **runtime_kwargs)
     except NativeUnavailable as exc:
-        if mode == "native":
+        if mode == "native" or scheduled is not None:
             raise
         _discard_fallback_run(run_dir)
         predictor = kwargs.get("predictor")
@@ -277,6 +308,12 @@ def _search_impl(original, graph, kwargs, options, mode):
             outcome = NativeOutcome((), 0.0, None, run_dir, {"execution": "already_at_goal"})
         elif params["max_steps"] == 0:
             outcome = NativeOutcome(None, 0.0, None, run_dir, {"execution": "zero_depth_budget"})
+        elif lengths["excluded"]:
+            outcome = NativeOutcome(None, lengths['analysis_seconds'], None, None,
+                                    {"execution": "excluded_by_goal_invariant"})
+        elif scheduled is not None:
+            outcome = scheduled.launch(contract, model, options, params["beam_width"], params["max_steps"],
+                                       run_dir, devices, runtime)
         else:
             outcome = run_native(contract, model, options, params["beam_width"], params["max_steps"], run_dir, devices,
                                  runtime=runtime)
@@ -285,7 +322,7 @@ def _search_impl(original, graph, kwargs, options, mode):
             raise NativeBackendError("native solution failed independent graph replay")
         metadata = dict(outcome.metadata)
         # Resident preparation can be reused across different starting states.
-        metadata["state_identity"] = state_identity(run_dir, len(devices))
+        metadata["state_identity"] = state_identity(run_dir, scheduled.world if scheduled else len(devices))
         if model_snapshot_info is not None:
             metadata["model_snapshot"] = dict(session.model_snapshot_cache.last)
         metadata.update({"backend": "native", "graph_hash": contract.graph_hash,
@@ -299,6 +336,9 @@ def _search_impl(original, graph, kwargs, options, mode):
                          "scoring": "not_evaluated" if model is None else (
                              "scalar_children" if model.manifest["output_dim"] == 1 else "parent_q"),
                          "status": "found" if found else "not_found_within_budget"})
+        if lengths is not None:
+            metadata["goal_depths"] = lengths
+        metadata["adapter_to_result_seconds"] = time.monotonic() - adapter_started
         if run_dir is not None:
             _write_metadata(run_dir / "adapter-result.json", metadata)
         path = list(outcome.path) if found and (params["return_path"] or not outcome.path) else None

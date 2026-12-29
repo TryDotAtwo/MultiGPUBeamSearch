@@ -163,21 +163,37 @@ def size_regular(upper, *, admit, deadline, try_ceiling=False, confirm=None):
 
     # Ordinary bisection is arithmetic. Only a failed terminal allocation
     # warrants a physical search: the arithmetic boundary is then insufficient.
+    def predicted(k):
+        try:
+            return status(k, admit(k, {})) == 'admitted'
+        except CapacityRejected:
+            return False
+
     physical_search = False
     while True:
         while high-low>1 and time.monotonic()<deadline:
             k=upper if try_ceiling and not checks else (low+high)//2
+            recovery = physical_search
             try:
                 plans=admit(k,{})
                 reason=status(k, plans)
-                if physical_search and reason=='admitted':
+                if recovery and reason=='admitted':
+                    before=plans[0].get('gpu_headroom_bytes')
                     plans=confirm(k, {}, plans)
                     reason=status(k, plans)
+                    # A later, successful upload may reveal the missing
+                    # charge. Revisit the refused width under that budget.
+                    # No inference from neighbouring K can certify a fit.
+                    if (reason=='admitted' and before is not None
+                            and plans[0]['gpu_headroom_bytes'] > before and high-k>1):
+                        physical_search=predicted(high)
             except CapacityRejected:
                 reason='capacity'
             receipt=dict(beam=k,status=reason)
-            if physical_search:
+            if recovery:
                 receipt['recovery']=True
+                if not physical_search:
+                    receipt['recovery_repriced_upper']=high
             checks.append(receipt)
             if reason=='admitted':
                 low,winner=k,plans
@@ -198,10 +214,7 @@ def size_regular(upper, *, admit, deadline, try_ceiling=False, confirm=None):
         # In that case another batch of allocations would only re-measure
         # the same charge. Fall back to physical bisection only if the
         # actual failed K would still be accepted by the updated model.
-        try:
-            physical_search = status(low, admit(low, {})) == 'admitted'
-        except CapacityRejected:
-            physical_search = False
+        physical_search=predicted(low)
         checks.append(dict(beam=low, status=result, terminal_rejection=True,
                            physical_recovery=physical_search))
         high,low,winner=low,0,None

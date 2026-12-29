@@ -126,7 +126,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation", "collect", "ordinal", "ordinal-pair"], required=True)
+    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation", "collect", "ordinal", "ordinal-pair", "ordinal-fast", "scheduled"], required=True)
     parser.add_argument("--width", type=int)
     parser.add_argument("--shards", type=int)
     parser.add_argument("--sort-slots", type=int)
@@ -135,14 +135,20 @@ def main():
     parser.add_argument("--search-timeout", type=int, required=True)
     parser.add_argument("--build-jobs", type=int, default=NativeOptions.build_jobs)
     args = parser.parse_args()
-    args.hamming, args.observe_auto, args.runner = True, True, None
+    args.hamming, args.observe_auto, args.runner = args.session_case != "scheduled", True, None
+    begin = time.monotonic()
     exp = Experiment(args.root.resolve(), args)
     path = exp.output / "report.json"
     report = dict(status="running", source_sha=os.environ["SOURCE_SHA"], case=args.session_case,
                   depth=args.depth, scorer="untrained native Hamming")
-    begin = time.monotonic()
     try:
         report["graph"] = configure_graph(exp, args.graph)
+        if args.session_case == "scheduled":
+            from benchmark_scheduled import run
+            report["input_export_seconds"] = time.monotonic() - begin
+            run(exp, args, report)
+            report.update(search_status=report["status"], status="passed")
+            return
         prepared = prepare(exp, args, report)
         write_json(path, report)
         if args.session_case == "storage":
@@ -151,6 +157,11 @@ def main():
         elif args.session_case == "ordinal":
             from benchmark_ordinal import check_ordinal
             check_ordinal(exp, prepared, report, path)
+        elif args.session_case == "ordinal-fast":
+            from benchmark_final_storage import run_storage
+            run_storage(exp, prepared, report, path, single=True)
+            if not all(rank["ordinal"]["packet_capacity"] > 0 for rank in report["ranks"]):
+                raise ValueError("direct compact packets were not deployed")
         elif args.session_case == "ordinal-pair":
             from benchmark_ordinal import paired
             paired(exp, prepared, report, path)

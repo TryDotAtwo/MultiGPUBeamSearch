@@ -173,19 +173,22 @@ def matches_reference(observation, batch, expected):
 
 
 def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_limit=None,
-            cached=None, accepted=None, known_targets=None, control_available=None):
+            cached=None, accepted=None, known_targets=None, control_available=None,
+            restart_seconds=None, prepared_admission=None, refused=()):
     """Use exact hits first. Re-price from execution history after each response.
 
     A measurement does not supply a completed search on its winner. Keep
     history specific to the plan and never transfer work to a new shape.
+    Supplying the cost of replacing live workers requests a quote only.
+    Never call a probe, admit a candidate or follow speculative hops then.
     """
     from .autotune import valid_comparison
     from .errors import NativeBackendError
     from .inference_admission import measured_candidates
-    from .inference_purchase import workload_forecast
+    from .inference_purchase import exposure_bound, workload_forecast
     trace = []
     current = control
-    visited = {current['parent_batch']}
+    visited = {current['parent_batch'], *refused}
     outcomes, costs = [], []
 
     def incremental_admission():
@@ -202,8 +205,10 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         b = current['parent_batch']
         work = work_for(current)
         history = work.read()
-        previous = (work.observed_cost(include_partial=True)
-                    if history and history.completed else None)
+        previous = None
+        if history and history.completed:
+            previous = (work.observed_cost(include_partial=True) if prepared_admission is None else
+                        work.observed_cost(include_partial=True, prepared_admission=prepared_admission))
         selector, facts = exposure(width, moves, depth, history, previous,
                                    current['signature']['world_size'])
         if 'reason' in facts:
@@ -213,6 +218,19 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
                               selection_seconds=time.monotonic() - started,
                               workload_forecast=dict(facts, selected_batch=b, direction=0)))
             break
+        if restart_seconds is not None:
+            # The current job can run with no new admission. Replacing it
+            # costs a shutdown, another preparation (with its first control)
+            # and the incremental readmission after a comparison.
+            charge = previous['admission_seconds'] + restart_seconds
+            upper = exposure_bound(selector, previous)
+            if upper <= charge or time.monotonic() + charge >= deadline:
+                trace.append(dict(facts, incumbent=b, alternatives_considered=0,
+                                  exposed_seconds_bound=upper, admission_seconds=charge,
+                                  reason=('restart_cost_exceeds_exposure' if upper <= charge
+                                          else 'insufficient_time_for_admission')))
+                break
+            previous = dict(previous, admission_seconds=charge)
         prefix = previous.get('prefix', ())
         # A prospectively unpriced shape can still have matched evidence.
         # Cache names are hints only. Require the same ABI, bounds, keys,
@@ -314,6 +332,9 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
                 break
             decision['trial_seconds'] = min(decision['trial_seconds'], room)
             target = decision['proposal']
+            if restart_seconds is not None:
+                decision['resident_action'] = 'reopen_for_comparison'
+                break
             try:
                 measured = probe((b, target), domain(target), decision['trial_seconds'])
                 if time.monotonic() > min(deadline, issued+decision['trial_seconds']):
@@ -355,6 +376,9 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         # Even a cache hit can require closing the admitted control.
         if time.monotonic() + previous['admission_seconds'] > deadline:
             decision['result'] = 'insufficient_time_for_admission'
+            break
+        if restart_seconds is not None:
+            decision['resident_action'] = 'reopen_for_cached_pair'
             break
         decision['result'] = 'faster_inference'
         # The signed pair answers the full-width question. Admission needs

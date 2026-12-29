@@ -165,7 +165,7 @@ def validate_touch_bfs_contract(contract, radius: int, max_entries: int) -> int:
 
 
 def prepare_runtime(contract, model, options, run_dir, devices, *,
-                    touch_bfs_radius: int | None = None, nccl_digest_cache=None) -> PreparedRuntime:
+                    touch_bfs_radius: int | None = None, nccl_digest_cache=None, cohort=None) -> PreparedRuntime:
     """Resolve/build before dispatch closes its capability fallback window."""
     radius = options.touch_bfs_radius if touch_bfs_radius is None else touch_bfs_radius
     if type(radius) is not int or radius < 0:
@@ -180,7 +180,8 @@ def prepare_runtime(contract, model, options, run_dir, devices, *,
     import torch
     from .inference_backend import inference_plan
 
-    plan, architectures = inference_plan(contract, model, options, devices, _NATIVE_DEFAULT_ROWS)
+    extra = {} if cohort is None else {"cohort": cohort}
+    plan, architectures = inference_plan(contract, model, options, devices, _NATIVE_DEFAULT_ROWS, **extra)
     executor = plan["backend"]
     options = replace(options, inference_backend=executor)
     from .build import ensure_runner
@@ -604,6 +605,65 @@ def _verify_mlp_host_binding(run_dir, artifact_hash, world):
             raise NativeBackendError(f'MLP host binding receipt missing for rank {rank}')
 
 
+def search_environment(contract, model, options, run_dir, devices, world,
+                       effective_touch_bfs_radius, maximum_requested):
+    puzzle = run_dir / "puzzle_info.json"
+    inputs = run_dir / "test.csv"
+    from . import rust_control
+    if not rust_control.write_search_inputs(contract, run_dir):
+        puzzle.write_text(json.dumps(contract.to_puzzle_info()) + "\n", encoding="utf-8")
+        # The native CSV reader requires a bare numeric ID and a quoted state cell.
+        inputs.write_text('initial_state_id,initial_state\n0,"' + ",".join(map(str, contract.start)) + '"\n', encoding="utf-8")
+    env = child_environment(tuple(devices), run_dir)
+    # Bind before inference admission, maximum-width discovery and downstream
+    # tuning. All of them derive the native process environment from this one.
+    env.update(owner_environment(options, world))
+    if maximum_requested or getattr(options, "calibration_discover_capacity", False):
+        from .maximum_beam import capacity_environment
+        env.update(capacity_environment())
+    env.update({"BEAM_GENERATOR_PATH": str(puzzle), "BEAM_PUZZLE_INFO_JSON": str(puzzle),
+                "BEAM_TEST_CSV": str(inputs), "BEAM_WEIGHT_DIR": str(model.weights_dir),
+                "BEAM_RUNTIME_CONFIG_MODE": "auto", "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": str(effective_touch_bfs_radius),
+                "BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES": str(options.touch_bfs_max_entries),
+                "BEAM_STREAM2_SUFFIX_RADIUS": "0", "BEAM_SOLVE_BUCKET_MODE": "0", "BEAM_HISTORY_MODE": "disk",
+                "BEAM_HISTORY_DIR": str(run_dir / "history"), "BEAM_HISTORY_DISK_PATH": str(run_dir / "history")})
+    return env
+
+
+def bind_ensemble(env, model, runtime):
+    if model.backend == "ensemble":
+        env["BEAM_BLEND_DIR"] = str(model.weights_dir)
+        if runtime.build_metadata.get('inference_backend'):
+            env["BEAM_ENSEMBLE_BACKEND"] = runtime.build_metadata['inference_backend']
+        first = model.manifest["ensemble"]["models"][0]
+        env["BEAM_WEIGHT_DIR"] = str(model.weights_dir / first["weights_dir"])
+
+
+def activate_runner(runtime, model, run_dir, env):
+    nccl_library = snapshot_runtime_nccl(runtime, run_dir)
+    # LD_LIBRARY_PATH takes precedence over CMake's build RUNPATH. The runner
+    # therefore loads only the verified private NCCL snapshot under its SONAME.
+    inherited_ld = env.get("LD_LIBRARY_PATH", "")
+    nccl_dir = str(nccl_library.parent)
+    env["LD_LIBRARY_PATH"] = nccl_dir + (os.pathsep + inherited_ld if inherited_ld else "")
+    if runtime.build_metadata.get("inference_backend") == "libtorch" or model.backend in ("piece_transformer", "ensemble"):
+        env["BEAM_STREAM1_EXECUTOR"] = "libtorch_eager"
+    # Legacy production_runner writes its solution/no-solution logs here.
+    legacy_results = run_dir / "test_results"
+    legacy_results.mkdir(exist_ok=True)
+    if legacy_results.is_symlink() or not legacy_results.resolve().is_relative_to(run_dir):
+        raise NativeBackendError("native result directory must remain inside the private run directory")
+    runner = snapshot_runtime_runner(runtime, run_dir)
+    return runner
+
+
+def bind_solution_mode(env, options):
+    env.update(BEAM_SOLVE_BUCKET_MODE=str(int(options.solution_mode == 'collect')),
+               BEAM_SOLVE_BUCKET_EXTRA_DEPTHS=str(options.collect_extra_depths),
+               BEAM_SOLVE_BUCKET_MAX_SOLUTIONS=str(options.max_collected_solutions),
+               BEAM_SOLVE_BUCKET_RESULT_TSV='collected-solutions.tsv')
+
+
 def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, devices, *, runtime=None) -> NativeOutcome:
     maximum_requested=type(beam_width) is str and beam_width=='max'
     if (not maximum_requested and (type(beam_width) is not int or beam_width <= 0)) or type(max_steps) is not int or max_steps < 0:
@@ -631,26 +691,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 or runtime.build_metadata.get("backend") != model.backend):
             raise NativeBackendError("prepared native runner does not match graph/model")
     build_metadata = runtime.build_metadata
-    puzzle = run_dir / "puzzle_info.json"
-    inputs = run_dir / "test.csv"
-    from . import rust_control
-    if not rust_control.write_search_inputs(contract, run_dir):
-        puzzle.write_text(json.dumps(contract.to_puzzle_info()) + "\n", encoding="utf-8")
-        # The native CSV reader requires a bare numeric ID and a quoted state cell.
-        inputs.write_text('initial_state_id,initial_state\n0,"' + ",".join(map(str, contract.start)) + '"\n', encoding="utf-8")
-    env = child_environment(tuple(devices), run_dir)
-    # Bind before inference admission, maximum-width discovery and downstream
-    # tuning. All of them derive the native process environment from this one.
-    env.update(owner_environment(options, len(devices)))
-    if maximum_requested or getattr(options, "calibration_discover_capacity", False):
-        from .maximum_beam import capacity_environment
-        env.update(capacity_environment())
-    env.update({"BEAM_GENERATOR_PATH": str(puzzle), "BEAM_PUZZLE_INFO_JSON": str(puzzle),
-                "BEAM_TEST_CSV": str(inputs), "BEAM_WEIGHT_DIR": str(model.weights_dir),
-                "BEAM_RUNTIME_CONFIG_MODE": "auto", "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": str(effective_touch_bfs_radius),
-                "BEAM_SOLVED_NEIGHBORHOOD_MAX_ENTRIES": str(options.touch_bfs_max_entries),
-                "BEAM_STREAM2_SUFFIX_RADIUS": "0", "BEAM_SOLVE_BUCKET_MODE": "0", "BEAM_HISTORY_MODE": "disk",
-                "BEAM_HISTORY_DIR": str(run_dir / "history"), "BEAM_HISTORY_DISK_PATH": str(run_dir / "history")})
+    env = search_environment(contract, model, options, run_dir, devices, len(devices),
+                             effective_touch_bfs_radius, maximum_requested)
     from .persistent import current_session
     from .model_snapshot import requires_mlp_host_binding
     resident_session = current_session()
@@ -664,12 +706,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     if mlp_host_binding:
         env.update(BEAM_MLP_GRAPH_HASH=contract.graph_hash,
                    BEAM_MLP_ARTIFACT_HASH=model.artifact_hash)
-    if model.backend == "ensemble":
-        env["BEAM_BLEND_DIR"] = str(model.weights_dir)
-        if runtime.build_metadata.get('inference_backend'):
-            env["BEAM_ENSEMBLE_BACKEND"] = runtime.build_metadata['inference_backend']
-        first = model.manifest["ensemble"]["models"][0]
-        env["BEAM_WEIGHT_DIR"] = str(model.weights_dir / first["weights_dir"])
+    bind_ensemble(env, model, runtime)
     calibrate=options.autotune and (model.backend=='ensemble' or
         (model.backend=='mlp' and runtime.build_metadata.get('calibration_binary_name') in
             ('stream1_native_mlp_benchmark','stream1_libtorch_mlp_benchmark')))
@@ -721,20 +758,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     (run_dir / "runtime-config.json").write_text(json.dumps(
         {"mode": "auto", "profile": runtime.profile, "microbatch": microbatch_metadata, "search_budget": search_budget}, indent=2
     ) + "\n", encoding="utf-8")
-    nccl_library = snapshot_runtime_nccl(runtime, run_dir)
-    # LD_LIBRARY_PATH takes precedence over CMake's build RUNPATH. The runner
-    # therefore loads only the verified private NCCL snapshot under its SONAME.
-    inherited_ld = env.get("LD_LIBRARY_PATH", "")
-    nccl_dir = str(nccl_library.parent)
-    env["LD_LIBRARY_PATH"] = nccl_dir + (os.pathsep + inherited_ld if inherited_ld else "")
-    if runtime.build_metadata.get("inference_backend") == "libtorch" or model.backend in ("piece_transformer", "ensemble"):
-        env["BEAM_STREAM1_EXECUTOR"] = "libtorch_eager"
-    # Legacy production_runner writes its solution/no-solution logs here.
-    legacy_results = run_dir / "test_results"
-    legacy_results.mkdir(exist_ok=True)
-    if legacy_results.is_symlink() or not legacy_results.resolve().is_relative_to(run_dir):
-        raise NativeBackendError("native result directory must remain inside the private run directory")
-    runner = snapshot_runtime_runner(runtime, run_dir)
+    runner = activate_runner(runtime, model, run_dir, env)
     # Start after the initial inference sweep. Admission, maximum-width
     # refinement, full trials and working comparisons share this clock.
     if calibrate:
@@ -918,6 +942,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     contract, model, runtime, options, devices, beam_width, recheck,
                     env, runner, calibration, retain_session=True, deadline=pipeline_deadline,
                     challenger=challenger, capacity=capacity if sized else None,
+                    previous_admission=calibration["inference_admission"],
                     preserve_parallel=maximum_requested)
                 plan_admission_seconds = time.monotonic() - readmit_started
                 admission_seconds += plan_admission_seconds
@@ -940,8 +965,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         applied=selected or downstream.get('phase')=='admitted_control'
         if applied:
             env.update(downstream['environment'])
-            if measured and objective!='working':
-                env.update(downstream.get('owner_environment',{}))
+            if objective!='working':
+                if measured:
+                    env.update(downstream.get('owner_environment',{}))
+                elif downstream.get("wire_decision", {}).get("selected") == "compact":
+                    # Only this storage-invariant intervention can transfer
+                    # separately from a measured, complete pipeline profile.
+                    env["BEAM_STREAM5_COMPACT_WIRE"] = "1"
             microbatch_metadata['configured_row_budget']=int(env['BEAM_B_MICRO'])
             microbatch_metadata['derived_parent_batch']=int(env['BEAM_B_MICRO'])//rows_per_parent
             microbatch_metadata['derived_candidates_per_slot']=microbatch_metadata['derived_parent_batch']*contract.move_count
@@ -966,7 +996,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 selected_width,downstream,working=choose_working_capacity(
                     capacity,downstream,calibration,options.cache_dir,objective=objective,
                     measure=lambda width,profile:measure_reference(contract,model,runtime,
-                        options,devices,runner,env,profile,width,run_dir,deadline=pipeline_deadline))
+                        options,devices,runner,env,profile,width,run_dir,deadline=pipeline_deadline,
+                        forward_depth_limit=forward_depth_limit))
                 capacity['full_step_boundary_beam']=beam_width
                 capacity['effective_beam']=selected_width
                 capacity['working_capacity']=working
@@ -1005,10 +1036,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
              'search_budget':search_budget},indent=2)+'\n',encoding='utf-8')
     args = [str(runner), "0", str(forward_depth_limit), str(beam_width)]
     # Apply search policy only after calibration: probes must not collect solutions.
-    env.update(BEAM_SOLVE_BUCKET_MODE=str(int(options.solution_mode == 'collect')),
-               BEAM_SOLVE_BUCKET_EXTRA_DEPTHS=str(options.collect_extra_depths),
-               BEAM_SOLVE_BUCKET_MAX_SOLUTIONS=str(options.max_collected_solutions),
-               BEAM_SOLVE_BUCKET_RESULT_TSV='collected-solutions.tsv')
+    bind_solution_mode(env, options)
     if calibrate:
         # A working-maximum comparison may have changed K, and a measured
         # geometry can change the dispatched outer batch. Attribute only the

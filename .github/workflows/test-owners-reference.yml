@@ -1,4 +1,4 @@
-name: Compare matched ordinal frontiers and deployed max on one reused host
+name: Installed scheduler and cold model admission on one retained dual GPU host
 on:
   push:
     branches: [codex/owner-terminal-history-20261228]
@@ -8,12 +8,13 @@ permissions:
   contents: read
 env:
   PROJECT_BUDGET_USD: '30'
-  PROJECT_COMMITTED_USD: '2.681'
+  PROJECT_COMMITTED_USD: '2.765'
   BUDGET_USD: '2'
   SESSION_REGIME: 'compatible-dual-release-revisions'
   SESSION_CONTINUE: '1'
-  SESSION_ARGUMENTS: '["--session-case","ordinal","--graph","lrx","--depth","3"]'
-  COMPATIBLE_RECEIPTS: '["READY_HISTORY_ID","READY_STRIPE_ID","READY_STARTUP_ID","READY_NATIVE_ID","READY_SERIES_ID","READY_FRONTIER_ID","READY_SOLUTIONS_ID"]'
+  SESSION_ARGUMENTS: '["--session-case","scheduled","--graph","cube","--depth","5","--width","65536"]'
+  COMPATIBLE_RECEIPTS: '["READY_HISTORY_ID","READY_STRIPE_ID","READY_STARTUP_ID","READY_NATIVE_ID","READY_SERIES_ID","READY_FRONTIER_ID","READY_SOLUTIONS_ID","READY_ORDINAL_ID"]'
+  READY_ORDINAL_ID: '18128156438'
   READY_SOLUTIONS_ID: '18120263348'
   READY_FRONTIER_ID: '18119510325'
   READY_SERIES_ID: '18115021895'
@@ -22,9 +23,9 @@ env:
   READY_NATIVE_ID: '18111627034'
   MAX_HOURLY_USD: '0.30'
   LEASE_MINUTES: '95'
-  BENCH: hamming
-  WIDTH_GRAPH: lrx
-  DEPTH: '3'
+  BENCH: cube
+  WIDTH_GRAPH: cube
+  DEPTH: '5'
   SEARCH_TIMEOUT_SECONDS: '2200'
   FRONTIER_CUDA_ARTIFACT_ID: '18096308917'
   PREVIOUS_ACCESS: '17929663911'
@@ -41,7 +42,7 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 jobs:
   acceptance:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '099419bb5f4da26a2b6ce264f8b1cf8c538abca5'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '9e609bc325b338c733a1d80d3570e35a69a98942'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -49,10 +50,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Check supplied benchmark and controller
-        run: python3 -m py_compile tools/benchmark_working_width.py tools/benchmark_history_transfer.py tools/benchmark_native_admission.py tools/benchmark_final_storage.py tools/benchmark_solution_pages.py tools/benchmark_ordinal.py tools/benchmark_deployment.py tools/owner_session_transport.py tools/owner_vast.py
-      - name: Package only tracked build sources
+        run: python3 -m py_compile tools/benchmark_scheduled.py tools/benchmark_working_width.py tools/benchmark_history_transfer.py tools/benchmark_native_admission.py tools/benchmark_final_storage.py tools/benchmark_solution_pages.py tools/benchmark_ordinal.py tools/benchmark_deployment.py tools/owner_session_transport.py tools/owner_vast.py
+      - name: Attach the tested installed wheel from hosted CI
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git archive --format=tar.gz HEAD CMakeLists.txt cmake third_party src cuda tests tools integrations native rust Cargo.toml Cargo.lock > "$RUNNER_TEMP/source.tar.gz"
+          gh run download 52499856546 --name installed-beam-wheel --dir "$RUNNER_TEMP/beam-wheel"
+          git archive --format=tar HEAD CMakeLists.txt cmake third_party src cuda tests tools integrations native rust Cargo.toml Cargo.lock > "$RUNNER_TEMP/source.tar"
+          tar -rf "$RUNNER_TEMP/source.tar" -C "$RUNNER_TEMP" beam-wheel
+          gzip -1 "$RUNNER_TEMP/source.tar"
           tar tzf "$RUNNER_TEMP/source.tar.gz" third_party/nlohmann/json.hpp
           ls -lh "$RUNNER_TEMP/source.tar.gz"
       - uses: actions/upload-artifact@v4
@@ -62,7 +68,7 @@ jobs:
           path: ${{ runner.temp }}/source.tar.gz
           retention-days: 1
           compression-level: 0
-      - name: Check saturated retirement, two history strides and staged path replay
+      - name: Run the installed public scheduler and one native group with trained weights
         env:
           OWNER_SOURCE_ID: ${{ steps.src.outputs.artifact-id }}
           OWNER_SOURCE_HASH: ${{ steps.src.outputs.artifact-digest }}
@@ -82,7 +88,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: ordinal-cycle-and-replay-${{ steps.outcome.outputs.cases }}
+          name: scheduled-trained-${{ steps.outcome.outputs.cases }}
           path: ${{ runner.temp }}/owner
           retention-days: 30
           if-no-files-found: error
@@ -105,7 +111,7 @@ jobs:
           echo "::stop-commands::$mark"
           for file in remote.log */remote.log; do
             if [[ -s "$file" ]]; then
-              grep -E '(^HISTORY_PREPARED|^FINAL_STORAGE|^SESSION_MAX|^ordinal devices|Error:|error:|FAILED:|Assertion|terminate called|failed with exit)' "$file" | tail -16 || true
+              grep -E '(^SCHEDULED|^HISTORY_PREPARED|^FINAL_STORAGE|^SESSION_MAX|^ordinal devices|Error:|error:|FAILED:|Assertion|terminate called|failed with exit)' "$file" | tail -16 || true
             fi
           done
           if [ -s report.json ] && [ "$BENCH" != partition ]; then head -c 55000 report.json; fi
@@ -124,7 +130,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   watchdog:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '099419bb5f4da26a2b6ce264f8b1cf8c538abca5'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '9e609bc325b338c733a1d80d3570e35a69a98942'
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:

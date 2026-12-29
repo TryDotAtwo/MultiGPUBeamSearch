@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 
 from .errors import NativeBackendError, NativeUnavailable
 from .model_snapshot import requires_mlp_host_binding
@@ -37,7 +38,9 @@ class NativeSession:
     """Keep compatible native workers alive inside ``with NativeSession():``.
 
     Graph/model/runner/topology/beam/depth/options changes release the old
-    worker group before recalibration. Concurrent or nested use is rejected.
+    worker group before recalibration. On a compatible request, reprice
+    optional batch changes against the full cost of replacing the group.
+    Concurrent or nested use is rejected.
     The default selects the Rust owner when its matching runtime and worker
     are installed; otherwise it retains the Python owner. Pass
     ``engine="python"`` to force the compatibility owner or
@@ -81,6 +84,7 @@ class NativeSession:
         self._identity = None
         self._metadata = None
         self._history_tracker = None
+        self._resident_review = None
         self._rust_metadata_owned = False
         self._resolved_beam_width = None
         self._prepared_geometry = None
@@ -187,6 +191,7 @@ class NativeSession:
         self._identity = None
         self._metadata = None
         self._history_tracker = None
+        self._resident_review = None
         self._rust_metadata_owned = False
         self._resolved_beam_width = None
         self._prepared_geometry = None
@@ -430,6 +435,20 @@ class NativeSession:
                 # Release GPU arenas before fresh admission sees free memory.
                 self._release()
                 identity_changed = True
+            from . import resident_review
+            quote = shutdown = None
+            if not identity_changed and self._workers is not None:
+                quote = resident_review.review(self._resident_review, self._history_tracker,
+                                               contract, devices, options, self._workers)
+                if quote and quote['action'] != 'retain':
+                    # The quote never owns GPUs. Close before any new memory
+                    # snapshot and run the normal cold path for live admission.
+                    self._cancel_if_requested()
+                    before_close = time.monotonic()
+                    self._release()
+                    shutdown = time.monotonic() - before_close
+                    quote['observed_shutdown_seconds'] = shutdown
+                    identity_changed = True
             preserve_rust_owner = (identity_changed and self._engine == 'rust'
                 and self._workers is not None
                 and callable(getattr(self._workers, 'configure', None)))
@@ -438,6 +457,7 @@ class NativeSession:
             observation = None
             remember_preparation = False
             if self._workers is None or identity_changed:
+                prepare_started = time.monotonic()
                 if (self.model_snapshot_cache is not None
                         and self.model_snapshot_cache.needs_fresh_worker_snapshot(model, contract)):
                     model = self.model_snapshot_cache.refresh_for_worker(model, contract, run_dir)
@@ -532,6 +552,12 @@ class NativeSession:
                 self._metadata = (None if rust_owns_metadata
                                   else deepcopy(outcome.metadata))
                 self._resolved_beam_width = outcome.effective_beam_width
+                prepared_wall = time.monotonic() - prepare_started
+                self._resident_review = resident_review.ResidentReview.prepared(
+                    outcome, observation, prepared_wall, shutdown=shutdown,
+                    working=beam_width == 'max' and getattr(options, 'maximum_objective', None) == 'working')
+                if quote is not None:
+                    quote['observed_preparation_and_search_seconds'] = prepared_wall
                 from .resident_geometry import ResidentGeometry
                 self._prepared_geometry = ResidentGeometry.prepared(
                     contract, outcome, len(devices), automatic=beam_width == 'max')
@@ -550,6 +576,7 @@ class NativeSession:
             if observation is not None:
                 tracker, reports, complete, admission_seconds = observation
                 tracker.commit(contract.start, reports, complete, admission_seconds)
+            resident_review.record(run_dir, quote, outcome)
             return outcome
         except BaseException:
             self._release()

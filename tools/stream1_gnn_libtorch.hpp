@@ -8,17 +8,21 @@ struct PancakeGnnNative {
     torch::jit::script::Module backbone;
     torch::Tensor output_weight,output_bias;
     std::int64_t max_state_batch=0;
-    explicit PancakeGnnNative(const fs::path& directory,const torch::Device& device,bool cutlass) {
+    std::string loaded_scorer;
+    explicit PancakeGnnNative(const fs::path& directory,const torch::Device& device,bool cutlass,
+                              bool identify=false) {
         const auto metadata=nlohmann::json::parse(read_text_exact(directory/"gnn.json"));
         if(metadata.at("schema_version")!=1||metadata.at("family")!="pancake_gnn"||
            metadata.at("n")!=STATE_LEN||MOVE_COUNT!=STATE_LEN-1)
             throw std::runtime_error("GNN graph shape mismatch");
         max_state_batch=metadata.at("max_state_batch").get<std::int64_t>();
         if(max_state_batch<1) throw std::runtime_error("invalid GNN state batch limit");
-        const auto bytes=read_text_exact(directory/"backbone.pt");
-        if(picosha2::hash256_hex_string(bytes)!=metadata.at("files").at("backbone.pt").get<std::string>())
+        auto bytes=read_text_exact(directory/"backbone.pt");
+        const auto checksum=scorer::digest(bytes);
+        if(checksum!=metadata.at("files").at("backbone.pt").get<std::string>())
             throw std::runtime_error("GNN backbone checksum mismatch");
-        backbone=torch::jit::load((directory/"backbone.pt").string(),device);
+        std::istringstream archive(std::move(bytes),std::ios::in|std::ios::binary);
+        backbone=torch::jit::load(archive,device);
         backbone.eval();
         for(auto module:backbone.modules())
             if(module.hasattr("use_cutlass")) module.setattr("use_cutlass",cutlass);
@@ -31,6 +35,10 @@ struct PancakeGnnNative {
         if(!output_weight.defined()||!output_bias.defined()||output_weight.dim()!=2||
            output_weight.size(0)!=1||output_weight.size(1)!=metadata.at("d_model").get<int>())
             throw std::runtime_error("GNN output head mismatch");
+        scorer::Fields fields(identify);
+        fields.shape("gnn",STATE_LEN,MOVE_COUNT,max_state_batch,output_weight.size(1),cutlass);
+        fields.put("backbone",checksum);
+        loaded_scorer=fields.finish();
     }
     torch::Tensor features(const torch::Tensor& states) const {
         // Root-independent deterministic expansion makes this bound exact;

@@ -137,10 +137,11 @@ not a measured complete step or a global optimum. Small finite graphs or an earl
 the requested beam for optional complete-step measurement.
 
 `plan_cluster([8] * 16, beam_width)` computes a 128-rank layout, the exact
-global top-k, and the per-rank frontier capacity. Use the external worker to
-launch the native solver with torchrun or Slurm across hosts. See the
-[two-node, 16-GPU example](CLUSTER.md). The hardware evidence linked below
-covers two and eight RTX 3060 GPUs.
+global top-k, and the per-rank frontier capacity. Under torchrun or Slurm,
+set `NativeOptions(cluster_shared_dir=...)` on every rank for one
+[scheduled CayleyPy search](CLUSTER.md#scheduled-cayleypy). An existing
+runner can also use the [external worker](CLUSTER.md#two-nodes-with-eight-gpus-each).
+The hardware evidence linked below covers two and eight RTX 3060 GPUs.
 
 Raw receipts and SHA256-verified archives are on
 [`codex/fast-autotune-evidence-20261009`](https://github.com/TryDotAtwo/MultiGPUBeamSearch/tree/codex/fast-autotune-evidence-20261009/test_results/fast_autotune_20261009).
@@ -395,7 +396,7 @@ solution was found within this run's budget, not that the state is unreachable.
 | Model runtime | Native MLP artifact, scalar or one output per move, FP16/BF16, supported BatchNorm-folded/LayerNorm schema. FP16 requires SM75+, BF16 SM80+. Only the standalone CUTLASS Q GEMM requires the move count divisible by 8. LibTorch accepts the exact move count. |
 | MLP dimensions | `num_classes >= max(state_len, max_label+1)`, 1–1024 residual blocks, hidden widths divisible by 8, hidden1 >= hidden2, and square hidden2 residual blocks. This can rule out an otherwise supported colored graph. |
 | Search options | Simple mode, global beam width, strict maximum path length, return path. Native touch-BFS uses `NativeOptions(touch_bfs_radius=..., touch_bfs_max_entries=...)`; its suffix stays inside `max_steps` and host expansion has a finite entry cap. |
-| Device placement | The CayleyPy adapter manages local Linux CUDA devices. The [external rank worker](CLUSTER.md) runs an existing native binary on 1–128 scheduler-assigned GPUs across nodes. |
+| Device placement | The CayleyPy adapter manages local Linux CUDA devices or joins one [scheduled search](CLUSTER.md) across up to 128 GPU ranks with a shared rendezvous directory. |
 | Not yet supported by this CayleyPy adapter | Matrix graphs, arbitrary models/tokenizers, PieceTransformer artifacts, custom destination, advanced/history taboo policy, reusing an upstream BfsResult, invoking local `graph.beam_search` inside a running torchrun worker. |
 
 There is no puzzle-name whitelist. Representation/model/runtime capabilities
@@ -994,8 +995,16 @@ Native execution supports permutation graphs with state length up to 150 and mod
 
 ### Owner transport format
 
-Use `NativeOptions(stream5_compact_wire=True)` for 24-byte remote candidates.
-The direct runner accepts `BEAM_STREAM5_COMPACT_WIRE=1`. The receiver recovers
+Pin `NativeOptions(stream5_compact_wire=True)` for 24-byte remote candidates
+or pass `False` for 32. The direct runner accepts `BEAM_STREAM5_COMPACT_WIRE=1`.
+The default `None` can buy a full-layer comparison as part of requested
+full-frontier calibration. A regular call can reuse a measured pair at the
+same root, hardware, topology, inference and admitted geometry. It accounts
+for the observed time outside the saturated cohort and the expected number
+of full layers. Absent usable evidence, the ordinary encoding stays active.
+See `profile.pipeline_calibration.wire_decision` for a replayed decision.
+
+The receiver recovers
 the sender from the current NCCL receive intervals. Hash128, score keys, moves,
 parent links and order are unchanged. This is independent of the number of
 send slots. The final materialization protocol is unaffected.

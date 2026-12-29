@@ -29,6 +29,7 @@ struct StaticMemoryPlan {
     std::uint32_t final_materialize_slot_count = 0;
     std::uint64_t final_materialize_chunk_capacity = 0;
     std::uint64_t final_materialize_exchange_capacity = 0;
+    std::uint32_t ordinal_packet_capacity = 0;
     std::uint64_t final_selected_candidate_capacity = 0;
     // The strides can differ when the caller requests a wide donor or legacy wire.
     std::size_t final_selected_entry_bytes = sizeof(CandidateMeta);

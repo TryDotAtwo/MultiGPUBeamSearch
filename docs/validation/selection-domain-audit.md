@@ -1,5 +1,12 @@
 # Automatic beam width and the cost of choosing a schedule
 
+[The matched single-arena series](../../test_results/owner-ordinal-20261229/README.md)
+retained 215,000,638 ordered links in all three storage runs. Both
+ordinary max calls expanded 111,466,308 parents using one arena and
+the admitted concurrency. Allocation recovery took 24 startup observations.
+At the smaller paired K the pre-existing bank overlay made two arenas
+cheaper by 144 MiB per device.
+
 [Fixed-width storage and a subsequent public max](../../test_results/owner-frontier-20261229/README.md)
 reported a 638 MiB lower sampled peak per GPU at K = 37,481,794 with
 matching ordered history. A separate public call expanded 90,594,610
@@ -991,8 +998,8 @@ Re-establish the decision in that case. Old device reservations must be
 released before fresh admission. This does not destroy the shared build,
 compiled kernels on disk or validated comparison measurements. The cost
 is another preparation for those incompatible inputs. Reused profiles
-describe their original preparation. A compatible warm request never
-pays for an extra timing run.
+describe their original preparation. A compatible warm request can
+reconsider its plan before submitting work as described below.
 
 ## Eager launches on unequal ranks
 
@@ -1102,3 +1109,384 @@ gave [256,768] for b=512 with 435 structural candidates. Cold and
 insufficiently exposed calls skipped enumeration. No such GPU frontier
 was allocated. The eager stopping reason was corrected and
 [checked separately](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471817747).
+
+## Dependent position orbits
+
+After merging positions that have equal labels after every common word,
+take orbits of positions under the supplied permutations. For two such
+orbits U and V, look for a surjection q from U to V commuting with each
+gather g, and a function f on labels such that
+
+    q(g(i)) = g(q(i))
+    start[q(i)] = f(start[i]).
+
+Induction gives x[q(i)] = f(x[i]) for every reachable x. One retained
+orbit U therefore determines all of V in the capacity calculation.
+The labels of V may be permuted or coarser than those of U. No physical
+row, model input, move number, state key or history entry is changed.
+
+Choose one point i in U. For each possible image in V, propagate q and f
+along the generators. A disagreement on a position or label rejects that
+image. The image of any total equivariant map is a nonempty invariant
+subset of V and so equals V. All fibers have equal size by transitivity.
+Thus V's size divides U's and V cannot have more colors. Visit orbits
+in decreasing order of size, then distinct colors, then increasing least
+index. A later orbit could determine an earlier one only at equal sizes
+and color counts, when both maps are invertible. Composition lets just
+the retained orbits serve as possible sources.
+
+For this kind of dependence the test is complete after the equal-label
+refinement. If for every word the label at j is given by a fixed function
+of the label at i, two words sending i to a common position send j to
+positions agreeing in color under every continuation. Those positions
+were already merged. The position map is therefore well-defined.
+This does not find dependencies on a tuple of several independent orbits.
+
+Restriction to a retained union of orbits removes whole factors of the
+arrangement product. Each discarded position can be reconstructed, and
+the action on a discarded orbit follows from q. Thus restriction keeps
+word relations even when colors repeat. Use it on both the last published
+layer and the parent horizon. With n positions and m generators, trying
+all images of one point per ordered orbit pair costs O(m n²), independent
+of the number of reachable states.
+
+The [installed and native check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52480376570)
+used simultaneous adjacent swaps with an identity move. The Python
+witness included a reversed copy and a coarser labeling. It gave a
+ceiling of 12 and a two-rank parent bound of 6. Moving the marker so it split
+a pair of equal labels broke the dependence and restored the ceiling of 24
+without changing the color multiplicities. The C++ check exercised both
+outcomes directly. These bounds concern the unrestricted action, with
+no claim of having physically executed a frontier of that size.
+
+## Recovery after a failed startup
+
+The two [physical sizing traces](../../test_results/owner-ordinal-20261229/ordinal_sizing.jsonl)
+each recorded 24 successful observations, including the first setup.
+The failed K was still predicted to fit. The first implementation then
+loaded every admissible interior proposal until the bracket closed.
+The recorded final high-water mark does not say which upload established it.
+
+During recovery a successful interior upload may raise a rank's high-water
+mark. Revisit the refused width at the new charge. If arithmetic now
+rejects that width or reduces required concurrency, use arithmetic for
+the rest of the bracket, confirming the proposed deployment on all ranks.
+When the refusal remains unexplained, keep the physical checks. The
+planner never treats another K as evidence of a successful setup.
+An invalid peer reply is an error in both branches.
+
+[The installed adapter and native checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670)
+exercise both cases. The Python fixture starts at 45, observes an OOM at
+60, measures a new maximum at 30, and next uploads 50. Rust checks two
+child processes and the C++ test checks the native selector. This is a
+change in allocation count under known conditions, with no measured GPU
+speedup yet.
+
+## Horizon of an explicit full-frontier trial
+
+A caller with H forward expansions can first publish K at expansion H.
+Use H plus the requested number of complete measurements, capped at the
+uint32 runner ABI. Keep normal history and early termination. The extra
+work belongs to the requested comparison only. It cannot change the search
+depth or projected exposure used to price an optional trial.
+
+An isolated calibration without H can use the caller's time budget,
+requested saturated step count and the full uint32 depth range when the
+runner advertises `caller-or-copy-slots-v2`. The protocol keeps pinned
+D2H slots and stream events, skips the replay archive and reports
+`calibration_history=copy_slots`. A stop signal ends the measurement.
+This mode cannot publish a search result. Its timings exclude the CPU
+archive writer. Legacy runners retain their actual depth limit of 64,
+and the original fixed-fixture reader retains its 16-repeat ABI.
+
+[Release compilation and the installed launch test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52483502003)
+exercised an odd cycle with moves +1 and −1. The 75th distinct position
+at a single depth first appears after 74 expansions. The test calls
+the native launcher with a CPU executable implementing that action.
+The three other checks in that run hit an outdated test double. The
+[updated fixture](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670)
+verifies the actual forward horizon at both inference and the explicit
+working reference. No CUDA history timing was inferred from the CPU run.
+
+## Disagreement between native rank plans
+
+Common residency and memory bounds do not force CUB temporary sizes to
+match across devices. A vote over independent local winners could reject
+a width even when a different schedule fit every rank. A pinned or already
+single frontier left no further retry.
+
+[Admission](../../src/native_capacity.hpp) retains the single vote for
+identical plans, the existing shared-slot retry and the joint failure
+rules. With distinct local plans for the same arena and inference geometry,
+each [native planner](../../cuda/runtime_config.cpp) can now name its
+first feasible key at or above a lower bound. The order prefers complete
+concurrency and then a private receive slot. The existing work score at
+the preferred lane count precedes the remaining schedule fields. For one
+shape, a larger feasible number of sort lanes comes first. Those lanes
+repeat the same scratch allocation. The feasible lane interval and the
+order cutoff can both be found by bisection. A fixed-width fallback keeps
+the original concurrency target visible to max.
+
+Begin without a lower bound. If the proposals differ, their maximum
+is a lower bound for the first common member. At least one rank advances
+and no common key is skipped. Retain the other nominations until passed.
+The finite lists need not be materialized. Exhaustion is conclusive for
+the generated sets, with no optimality claim over ungenerated shapes.
+The same K, inference partition, explicit pins and any already agreed
+logical shard count remain binding. Check the full layout protocol again
+before returning an intersection. An unexpected peer error stays fatal.
+
+[Two CPU processes and the release compile](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52485765757)
+used the production planner, [synthetic rank scratch requirements](../../tests/native_schedule_intersection.cpp)
+and a socket pair. The local staging sets {1,4} and {1,2} reached 1
+while retaining the required resident wave, two rings and four logical
+shards. The disjoint case refused the width. Lane limits 3 and 2 agreed
+on 2 and retained a target of 4. Identical proposals cost one vote.
+The exercise also injected a planning failure on only one rank. These
+checks do not measure physical NCCL progress or cross-node performance.
+
+## Repricing a compatible resident search
+
+The [resident session](../../integrations/cayleypy_native/multigpubeamsearch/persistent.py)
+used to record completed work and then call submit without consulting
+those observations. A long sequence with the same resource identity could
+therefore never amortize a new batch decision. Before submission both
+owners now ask the [same selector](../../integrations/cayleypy_native/multigpubeamsearch/inference_extension.py)
+for a quote. A quote cannot run a comparison or change an admission.
+
+The unit of remaining work is the next requested search. Unknown future
+calls get no credit. Use that root's posterior number of full steps and
+mean total service at smaller widths, with unchanged runner, model,
+devices, layout and stop policy. Another root that only used a prepared
+group can use the observed price of that group's admission. It receives
+no depth observations or service times from the first root.
+
+Without new work the current allocation is ready. A replacement pays
+for closing the group, preparing another control and admitting the
+new choice. Estimate preparation from elapsed time minus the slowest
+rank's terminal search time, excluding identifiable optional comparison
+and extra admission charges. Use the transport's shutdown grace initially
+and the measured close time after replacement. The grace estimates normal
+shutdown and does not bound escalation. A paid comparison additionally
+needs its process, warmup, measurement and key validation allowance.
+The same rented cohort serves both actions.
+
+If all exposed time could not cover replacement, skip even the pair
+lookup. Otherwise prefer evidence compatible with the control's projection.
+Keep a capacity refusal for the lifetime of that admission. Charge selection
+wall time, retain live workers on missing evidence and check live memory
+and score compatibility again through ordinary preparation on a positive
+decision. An estimate does not authorize direct mutation of worker state.
+The optional resident-decision.json lists the quote and deployed batch.
+
+The [installed package](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52487583493)
+kept a group after one full layer. A second call supplied two thousand
+more full layers through the timing parser. The third reused the recorded
+8 versus 6 pair at K=17 and released the old group before preparing the
+new one. Both Python and Rust identities took this route. These are
+scripted process receipts and times. They check the decision, its cost
+and cache binding without demonstrating a GPU speedup.
+
+## Necessary solution lengths before device discovery
+
+For each position block B from the relative-action partition every gather
+maps B onto the same successor block σ(B). Thus after d steps the multiset
+at B is exactly the initial multiset at σ^d(B). On each cycle this is a
+rotation of a finite word of multisets. The rotations giving the target
+are empty or one residue class modulo the word's least period. Intersect
+these classes, including shared factors of the periods. A word of length d
+must work on all cycles at once.
+
+The union of blocks on each cycle is invariant under every move. If its
+labels are distinct, the target determines a unique gather on this union
+and hence its sign. Repetition can make either sign possible, so omit
+that component. Write s(g) for the vector of odd-permutation indicators
+over the retained components, and a for any one generator. Composition
+adds signs modulo two. At length d the required sign vector must belong to
+
+    (d mod 2) s(a) + span { s(g) XOR s(a) | g is a move }.
+
+One binary basis handles both parities. Intersect the remaining parity
+condition with the rotation class. Test the positive interval ending at
+the caller's max_steps, including any reverse suffix. The calculation
+depends on positions, generators and label repetitions. It neither
+enumerates states nor loops over the requested horizon.
+
+The [dispatcher](../../integrations/cayleypy_native/multigpubeamsearch/dispatch.py)
+handles zero depth and an already solved root first. An empty intersection
+yields a negative result with the reason in goal_depths and no device
+allocation or predictor call. A nonempty set only passes a necessary test.
+It leaves the search depth, numerical scores, all original move labels,
+the frontier width and replay unchanged. This analysis is for validated
+permutation gathers, independent of the CNOT matrix engine.
+
+The [installed check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52488842245)
+covered a transitive action with incompatible block colors even at the
+uint32 horizon, a two-step solution using a one-step touch suffix at
+fixed K, coupled signs with and without repeated labels, and periods four
+and six. Native launch was scripted. The public dispatcher, constraint
+calculation and original-graph replay came from the installed package.
+
+## Topology-specific candidate record choice
+
+The [24-byte record](../../src/owner_wire.hpp) preserves the full hash,
+local parent index, score and move. NCCL receive offsets determine the
+sender. The decoded record and the allocated send and receive slots
+remain 32-byte CandidateMeta. The byte reduction concerns only remote
+candidate payload. It has no effect on the number of peers, counts or
+the final request and response protocol.
+
+During an explicit full-frontier comparison, the [owner selector](../../integrations/cayleypy_native/multigpubeamsearch/owner_calibration.py)
+can price the compact format where every rank reports its support.
+For measured transport T at fixed volume, the proportional-byte scenario
+saves T × (32−24)/32. Shared-slot service uses the changed payload size.
+This forecast does not establish the cost of packing, contention or
+overlap. Keep the unresolved and adverse scenarios, price the complete
+comparison and require separated whole-layer timings to switch.
+The earlier [two-rank experiment](stable-owner-exchange.md#compact-transport-at-fixed-placement)
+saved 25% of candidate payload but showed no layer speedup.
+
+For a change to the wire alone, check equality of the actual allocated
+bytes and execution geometry on every rank. A [separate pair](../../integrations/cayleypy_native/multigpubeamsearch/wire_evidence.py)
+can outlive a decision to stop comparing unrelated schedules. Only store
+a live reference and challenger with the same natural growth, approved
+workload and all-rank timing coverage. Never load a winner flag or a
+different topology as evidence. A component-only request performs no
+additional search or fixture generation.
+
+For each arm, subtract the sum of the slowest-rank layer times from
+the observed measurement wall, clipped at zero. This estimates remaining
+wall, including setup, growth and the first saturated warmup. It is not a
+measurement of an isolated phase. Debit any increase without credit for
+a decrease. Multiply the gap between the bottom of the raw timing range
+and the top of the compact range by the predicted full layers for the
+admitted raw plan. Require a positive balance after the debit and the
+lookup cost. This economic transfer is conditional on the recorded
+cohort. The current request still owns its native memory admission.
+
+The [installed comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52491001490)
+exercised the new choice on a scripted two-rank backend. The recorded
+gain was 0.2 seconds per full layer and the extra time outside measured
+layers was 3 seconds. One previous full layer retained raw, 201 over
+two calls selected compact. Another topology, a different root and an
+explicit raw pin did not inherit the switch. An incorrect record size
+on a single rank invalidated the trial. These figures test selection
+and the actual launch environment. They are synthetic timings.
+
+## Stop a losing full-step pilot without truncating an eligible result
+
+With a complete current control and a common K, let b be the smallest
+slowest-rank time of its timed layers. The selection rule requires the
+largest timed rank value of a challenger, divided by K, to be strictly
+below b/K. A single reported t >= b rules this out under every extension
+of the prefix. Monotone floating-point division preserves the exclusion.
+The [native comparison](../../src/calibration_range.hpp) uses the same
+decimal token as the log. It skips the warmup. Its vote dominates both
+liveness values in the existing MAX. The final timed step needs no vote.
+
+Only optional service and owner trials during isolated natural growth
+use this bound. Reference refresh and successful comparisons still
+require complete cohorts. A ring-only trial retains its signed evidence
+model and runs the original protocol. On a stop, validate every rank,
+the prefix, final sizes, telemetry, model and the actual crossing before
+recording an exclusion. A failed timing never supplies evidence. A new
+compact-wire exclusion supersedes a cached positive wire comparison.
+
+Censoring can hide the distinction between an overlap and a slowdown.
+Group service comparisons by the sign of the proposed proxy change.
+Within that group, start with the same three Jeffreys half-masses for
+proportional change, overlap and reversal. Every purchased observation
+adds one sample of transaction cost and attainable switching value.
+The cost includes setup and growth. For an excluded prefix the value is
+zero against the reference or any already admitted faster incumbent.
+No unobserved timing or direction is filled in. The price still reserves
+a whole cohort in the initial scenarios. These are conditional estimates.
+All measured winners need the same strict separation as before.
+
+[Release compilation and the installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52492878485)
+exercised a two-process CPU fixture with the actual C++ token and vote
+functions. Only rank one reached the boundary at receipt precision.
+Reference, loss and win consumed 6, 2 and 6 saturated steps including
+warmup. A missing vote was rejected. This establishes neither a physical
+NCCL timing nor the frequency of those exclusions on a particular job.
+
+## Rank agreement on the scorer
+
+Equal graph, start, target and model dimensions permit different
+functions on different ranks. Even an independently valid local
+artifact binding can describe different weights. A global cutoff
+requires the same scoring task on every rank.
+
+The native permutation [runner](../../tools/production_runner.cu)
+includes the resolved mode (uniform or model), plan versus execution
+branches and ensemble presence in the initial vote. The ordinary
+ensemble readout applies the intersection of supported and permitted
+implementations. A rank can restrict it with an explicit pin. The
+current ensemble interface promises a complete CUTLASS executor on
+SM80 or later, including the aligned final head. A scalar head alone
+uses a different specialization. If any rank requires the general
+LibTorch readout, automatic peers take that same path. A conflicting
+pin produces an error. One machine can expose different local ordinals.
+
+For a real multi-rank execution, compare one [scorer identity](../../src/scorer_identity.hpp)
+after all launchers load and before the first job. Do this once per
+resident group. Setup probes can fail on a subset of ranks and must
+reach their outer recovery vote without an inner scorer collective.
+Uniform scores need no weight equality. A single rank makes no new
+digest pass. No operation or state key is replaced by this identity.
+
+- Native MLP uses the existing owned-tensor digest with the loaded
+  graph. Native transformers bind the parsed manifest and every loaded
+  tensor, including previously unbound legacy inputs.
+- LibTorch MLP and transformer record shapes, roles, tensor bytes,
+  transpositions and semantic settings. The blend verifies the table
+  and tensors from the bytes used for parsing and conversion. For
+  archives, feed the checked bytes directly to TorchScript. Reopening
+  a verified filename can load different contents.
+- Ensemble heads are ordered, with the bit pattern of each effective
+  float coefficient, member identity, family, output arity, selected
+  readout and inference grouping. A filesystem prefix or a decision
+  to share identical loaded members does not define a new model.
+
+The agreement relies on standard SHA-256 artifact identity. Byte-distinct
+archives or native manifests may be rejected conservatively. Matching
+inputs do not prove bit-identical floating-point reductions on different
+devices. This check covers the native permutation path, independently
+of the CNOT scorer protocol.
+
+[The hosted test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52495506042)
+loaded one FP16 network in native C++ and CPU LibTorch in two
+independent directories. Changing one finite bias byte and recomputing
+valid local bindings was detected, as were a mode mismatch, a changed
+coefficient and swapped members. The common-readout test used simulated
+capabilities and contradictory pins. The CUDA rank and Torch launcher
+compiled. The peer gather in this test was simulated. There was no NCCL
+transport or heterogeneous physical GPU measurement.
+
+### Scheduled search from the public API
+
+An assigned scheduler process used to have two choices. The local
+adapter rejected distributed invocations to avoid independent beams.
+The external supervisor took an already constructed runner command.
+CayleyPy can now join one scheduled job with
+[`cluster_shared_dir`](../../integrations/cayleypy_native/CLUSTER.md#scheduled-cayleypy).
+The native group owns K and the admission decision, including the
+initial batch and available sort and staging lanes. No rank starts an
+independent local tuning session or falls back to an isolated search.
+Explicit full-frontier calibration remains local.
+
+The scheduler supplies each placement. The inference planner receives
+the whole cohort while the build targets the local architecture.
+A request disagreement fails before compilation. A common source and
+scorer are checked at distinct boundaries. Each worker has to show
+the correct communicator coordinates and live width. The terminal may
+come from a nonzero rank. Every rank independently checks a returned
+solution against its graph. A no-solution result requires all workers.
+
+[Installed test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52497246168)
+used three Python processes, Slurm variables for two placements (2+1),
+the PyO3 decision and Rust subprocess supervision. It exercised K=17,
+a second call with automatic width, and conflicting widths before build.
+The test supplied synthetic GPU properties and replaced compilation and
+the native worker with a controlled executable. This establishes the
+dispatcher contract, not physical NCCL, capacity, or inter-node speed.

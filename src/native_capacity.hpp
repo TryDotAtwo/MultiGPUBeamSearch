@@ -88,13 +88,62 @@ inline bool capacity_error(const std::runtime_error& error) {
     return std::string(error.what()).rfind("no runtime config fits GPU/final-layout budget:", 0) == 0;
 }
 
+// A disagreement between local winners is not a capacity failure. Seek
+// the first common member of finite, rank-local ordered schedule sets.
+// Reuse the existing layout packet for the ordered keys. No candidate
+// list or per-candidate collective is needed on the consensus path.
+struct ScheduleCursor {
+    PlanVote lower{};
+    PlanVote selected{};
+};
+
+template<class Build>
+using ScheduleSearch = std::function<Build(bool, std::uint32_t, const FrontierFloor*, ScheduleCursor&)>;
+
+template<class Build, class Next>
+std::optional<Build> common_schedule(const PlanGather& gather, Next&& next) {
+    ScheduleCursor cursor;
+    std::optional<Build> local;
+    for (;;) {
+        std::exception_ptr failure;
+        if (!local || cursor.selected < cursor.lower) {
+            local.reset();
+            try {
+                local = next(cursor);
+                if (cursor.selected[0] != static_cast<std::uint64_t>(PlanState::admitted)
+                    || cursor.selected < cursor.lower)
+                    throw std::logic_error("invalid ordered schedule response");
+            } catch (const std::runtime_error& error) {
+                if (!capacity_error(error)) failure = std::current_exception();
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (!local || failure)
+                cursor.selected[0] = static_cast<std::uint64_t>(failure ? PlanState::failure : PlanState::capacity);
+        }
+        const auto rows = gather(cursor.selected);
+        if (rows.empty()) throw std::logic_error("empty ordered schedule cohort");
+        const auto ends = std::minmax_element(rows.begin(), rows.end());
+        const auto& high = *ends.second;
+        if (failure) std::rethrow_exception(failure);
+        if (high[0] == static_cast<std::uint64_t>(PlanState::failure))
+            throw std::runtime_error("peer failed common schedule planning");
+        if (high[0] == static_cast<std::uint64_t>(PlanState::capacity)) return {};
+        if (*ends.first == high) return local;
+        // No common key can be below the largest local successor. At
+        // least one rank must advance, including on disjoint sets.
+        if (high <= cursor.lower) throw std::logic_error("ordered schedule did not advance");
+        cursor.lower = high;
+    }
+}
+
 // The same state machine runs for a standalone arithmetic query, a planner
 // session and direct execution. An unpinned slot gets its usual rescue first.
 // The second arena policy is only tried under actual pressure. No process
 // environment is changed, so the next width starts from the original policy.
 template<class Build, class Make>
 Build admit_layout(bool may_share, bool may_reuse, Make&& make, const PlanGather& gather,
-                   const Build* failed = nullptr) {
+                   const Build* failed = nullptr, const ScheduleSearch<Build>& search = {}) {
     if (failed && (!may_reuse || failed->config.single_frontier))
         throw std::invalid_argument("cannot retry a pinned or already single frontier");
     bool single = failed != nullptr;
@@ -117,8 +166,8 @@ Build admit_layout(bool may_share, bool may_reuse, Make&& make, const PlanGather
         }
         if (!candidate)
             local[0] = static_cast<std::uint64_t>(failure ? PlanState::failure : PlanState::capacity);
-        const auto vote = agree_layout(gather ? gather(local) : std::vector<PlanVote>{local},
-                                       may_share && !shared && !failed);
+        const auto rows = gather ? gather(local) : std::vector<PlanVote>{local};
+        auto vote = agree_layout(rows, may_share && !shared && !failed);
         if (vote.action == LayoutAction::fail) {
             if (failure) std::rethrow_exception(failure);
             throw std::runtime_error("peer failed native layout planning");
@@ -128,6 +177,26 @@ Build admit_layout(bool may_share, bool may_reuse, Make&& make, const PlanGather
             if (!single && vote.floor.shards) floor = vote.floor;
             if (vote.floor.shards) shards = vote.floor.shards;
             continue;
+        }
+        // A capacity miss on any rank has no local set to intersect.
+        // Resolve only genuine disagreements within the same arena pass.
+        if (vote.action == LayoutAction::reject && gather && search &&
+            std::all_of(rows.begin(), rows.end(), [&](const auto& row) {
+                return row[0] == static_cast<std::uint64_t>(PlanState::admitted)
+                    && row[7] == rows.front()[7] && row[11] == rows.front()[11]
+                    && row[12] == rows.front()[12];
+            })) {
+            const auto fixed = shards ? shards : vote.floor.shards;
+            auto common = common_schedule<Build>(gather, [&](ScheduleCursor& cursor) {
+                return search(shared, fixed, single ? &floor : nullptr, cursor);
+            });
+            if (common) {
+                // Confirm the actual rank ABI including the original targets.
+                vote = agree_layout(gather(proposal(*common)), false);
+                if (vote.action != LayoutAction::accept)
+                    throw std::runtime_error("ordered schedules disagree on the native protocol");
+                candidate = std::move(common);
+            }
         }
         if (vote.action == LayoutAction::accept) {
             if (single || !may_reuse || !vote.shortfall) return std::move(*candidate);
@@ -243,7 +312,7 @@ inline std::uint64_t local_quota(std::uint64_t width, std::uint32_t world) {
 template<class Probe>
 Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial_batch,
                  bool automatic_width, bool automatic_batch, bool graph_limited,
-                 std::uint64_t reserved, Probe&& probe) {
+                 std::uint64_t reserved, Probe&& probe, bool unpriced_inference = false) {
     if (!world || !upper || !initial_batch ||
         local_quota(upper, world) > std::numeric_limits<std::uint32_t>::max())
         throw std::invalid_argument("invalid native search capacity domain");
@@ -267,6 +336,18 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
                 out.headroom = status.setup_bytes;
             }
         };
+        // For a cold eager scorer, pricing at the arithmetic VRAM edge can
+        // leave no space even to observe the forward peak. Try the smallest
+        // equal quota carrying one full batch first. If infeasible, recover
+        // batch before trading away K. The width still needs its own vote.
+        const auto wave = std::min(upper, static_cast<std::uint64_t>(world) * scale);
+        const bool cold_wave = unpriced_inference && automatic_width && automatic_batch && scale > 1;
+        if (cold_wave && !fits(wave, true)) {
+            // The measured charge belonged to the discarded batch.
+            out.headroom = reserved;
+            scale = scale / 2 + scale % 2;
+            continue;
+        }
         if (!automatic_width) {
             if (fits(upper, true)) {
                 out.width = upper;
@@ -274,15 +355,23 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
                 return out;
             }
         } else {
-            std::uint64_t lo = 0, hi = upper + 1;
+            std::uint64_t lo = cold_wave ? wave : 0, hi = upper + 1;
             bool ceiling_first = graph_limited, physical = false;
             std::uint64_t confirmed_floor = 0;
             while (hi - lo > 1) {
                 const auto k = ceiling_first ? upper : lo + (hi - lo) / 2;
                 ceiling_first = false;
+                const auto charge = out.headroom;
                 if (fits(k, physical)) {
                     lo = k;
-                    if (physical) confirmed_floor = out.headroom;
+                    if (physical) {
+                        confirmed_floor = out.headroom;
+                        // An OOM without a price can be explained by the
+                        // next successful upload. Resume arithmetic only
+                        // if the current refusal now follows from its cost.
+                        if (hi - lo > 1 && out.headroom > charge)
+                            physical = fits(hi, false);
+                    }
                 } else hi = k;
                 // A later rejection can raise the common setup charge and
                 // change the geometry even at a previously confirmed K.
@@ -292,9 +381,14 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
                     // at startup need not have been part of the byte model.
                     // When the new measured floor alone explains the
                     // failure, arithmetic can locate the next boundary.
-                    physical = fits(lo, false);
                     hi = lo;
-                    lo = 0;
+                    if (cold_wave && lo == wave) {
+                        lo = 0;
+                        break;
+                    }
+                    physical = fits(lo, false);
+                    lo = cold_wave && fits(wave, true) ? wave : 0;
+                    if (cold_wave && !lo) break;
                 }
             }
             if (lo) {
@@ -308,6 +402,7 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
             throw std::runtime_error("no native control admitted on every rank");
         // Feasibility recovery only. Keep a numerical width fixed and
         // cover the larger half of an odd dispatch down to one parent.
+        if (unpriced_inference) out.headroom = reserved;
         scale = scale / 2 + scale % 2;
     }
 }

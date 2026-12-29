@@ -40,6 +40,34 @@ int main() {
         config.shard_count = UINT32_MAX;
         config.stream4_batch_alignment = UINT32_MAX;
         rejects([&] { derive_config(config); }, "beam alignment multiplication must not wrap");
+        RuntimeConfig exchange;
+        exchange.world_size = 128;
+        exchange.final_materialize_exchange_scale_ppm = exchange.world_size * 1'000'000U;
+        exchange.stream3_batch_candidates = 1U << 25;
+        constexpr auto first_over = 1U << 24; // 128 * 2^24 = INT_MAX + 1
+        require(!final_request_sort_fits(exchange, first_over), "reject signed count overflow");
+        require(final_materialize_extent(exchange, UINT32_MAX).exchange == (1ULL << 32) &&
+                !final_request_sort_fits(exchange, UINT32_MAX), "reject before narrowing to uint32");
+        require(final_request_sort_fits(exchange, first_over - 1), "honor the smaller rank quota");
+        exchange.stream3_batch_candidates = first_over / 2;
+        require(final_request_sort_fits(exchange, UINT32_MAX), "smaller staging survives overload");
+        exchange.stream3_batch_candidates = first_over;
+        exchange.final_materialize_chunk_candidates = first_over - 1;
+        require(final_request_sort_fits(exchange, UINT32_MAX), "honor an explicit smaller chunk");
+        exchange.final_materialize_chunk_candidates = std::numeric_limits<int>::max();
+        exchange.final_materialize_exchange_scale_ppm = 1'000'000;
+        require(final_request_sort_fits(exchange, UINT32_MAX), "allow exactly INT_MAX at caller scale");
+        // At 1 extra ppm the quotient still floors to INT_MAX, but has a remainder.
+        exchange.final_materialize_chunk_candidates -= exchange.final_materialize_chunk_candidates / 1'000'000;
+        ++exchange.final_materialize_exchange_scale_ppm;
+        require(!final_request_sort_fits(exchange, UINT32_MAX), "round fractional credits up");
+        exchange.single_frontier = exchange.compact_history_storage = exchange.compact_final_selection = true;
+        exchange.direct_ordinal = true;
+        require(final_request_sort_fits(exchange, UINT32_MAX), "direct packets bypass request sort");
+        exchange.direct_ordinal = exchange.compact_final_selection = false;
+        exchange.world_size = 1;
+        require(final_request_sort_fits(exchange, UINT32_MAX), "local finalization has no request sort");
+
         RuntimeConfig scheduled;
         scheduled.world_size = 128;
         scheduled.b_micro = 7;

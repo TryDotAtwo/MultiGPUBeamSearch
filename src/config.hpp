@@ -115,7 +115,37 @@ struct RuntimeConfig {
     bool compact_history_storage = false;
     // Multi-rank donor packing additionally requires a negotiated direct wire.
     bool compact_final_selection = false;
+    // Negotiated by the caller. All selected words already have the
+    // exact layout consumed by ordinal history on this rank.
+    bool direct_ordinal = false;
+    bool automatic_ordinal_packets = false;
 };
+
+struct FinalMaterializeExtent {
+    std::uint64_t chunk;
+    std::uint64_t exchange;
+};
+
+// Both admission and arena sizing use the actual per-rank quota and the
+// caller's scale. The default world * batch can exceed even uint32.
+constexpr FinalMaterializeExtent final_materialize_extent(
+    const RuntimeConfig& c, std::uint64_t frontier) {
+    const auto requested = c.final_materialize_chunk_candidates
+        ? c.final_materialize_chunk_candidates : c.stream3_batch_candidates;
+    const std::uint64_t bounded = frontier < requested ? frontier : requested;
+    const auto chunk = bounded ? bounded : 1ULL;
+    const auto scaled = (chunk * c.final_materialize_exchange_scale_ppm + 999'999ULL) / 1'000'000ULL;
+    return {chunk, scaled < chunk ? chunk : scaled};
+}
+
+constexpr bool uses_final_request_sort(const RuntimeConfig& c) {
+    return c.world_size > 1U && !c.direct_ordinal;
+}
+
+constexpr bool final_request_sort_fits(const RuntimeConfig& c, std::uint64_t frontier) {
+    return !uses_final_request_sort(c) ||
+        final_materialize_extent(c, frontier).exchange <= std::numeric_limits<int>::max();
+}
 
 // All ranks agree on L in the startup protocol. Every peer sends at
 // most L rows. One wave is additionally limited by partition scratch

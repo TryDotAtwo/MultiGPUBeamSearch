@@ -1,4 +1,5 @@
 #include "../src/native_capacity.hpp"
+#include "../src/startup_footprint.hpp"
 #include "../src/folded_residency.hpp"
 #include "../src/transport_probe_plan.hpp"
 
@@ -202,6 +203,45 @@ int main() {
         });
     assert(repriced.width == 13 && repriced.headroom == 3);
     assert(observed.size() == 2 && std::get<0>(observed[0]) == 16 && std::get<0>(observed[1]) == 13);
+
+    // OOM at 16 reports no size. At 8 we learn a charge of 3, which
+    // explains the refusal. Widths 12, 14 and 15 now need no upload.
+    observed.clear();
+    const auto delayed = choose(16, 1, 1, true, true, true, 0,
+        [&](Count k, unsigned, Count reserve, bool physical) {
+            if (physical) observed.emplace_back(k, reserve);
+            return Admission{k + reserve <= 16 && (!physical || k <= 13), physical ? 3U : 0U};
+        });
+    assert(delayed.width == 13 && delayed.headroom == 3 && delayed.rejected_above == 14);
+    assert((observed == std::vector<std::tuple<Count, Count>>{{16, 0}, {8, 0}, {8, 3}, {13, 3}}));
+
+    // A cold eager model can be infeasible at its first wave even on an
+    // empty arena. Reprice a smaller batch before inferring a K boundary.
+    observed.clear();
+    const auto cold = choose(1000, 3, 11, true, true, false, 0,
+        [&](Count k, unsigned batch, Count reserve, bool physical) {
+            if (physical) observed.emplace_back(k, batch);
+            if (batch > 6) return Admission{false, 0};
+            return Admission{k + reserve <= 1000, physical ? 150U : 0U};
+        }, true);
+    assert(cold.width == 850 && cold.batch == 6 && cold.headroom == 150);
+    assert(observed.front() == std::make_tuple(Count{33}, Count{11}));
+    assert(observed.back() == std::make_tuple(Count{850}, Count{6}));
+    const auto bounded = choose(17, 2, 9, true, true, true, 0,
+        [](Count, unsigned batch, Count, bool) { return Admission{batch <= 5, 0}; }, true);
+    assert(bounded.width == 17 && bounded.batch == 5);
+    // 500 native, 80 loader, 50 still resident after the forward, 20
+    // returned by the allocator, 70 unrelated. Credit only observed Torch.
+    static_assert(beam::startup_footprint(1000, 300, 500, 150, 500, 420, 50, 20) == 70);
+    static_assert(beam::startup_footprint(1000, 300, 500, 250, 500, 420, 50, 20) == 70);
+    static_assert(beam::startup_footprint(1000, 300, 500, 0, 500, 420, 50, 20) == 220);
+    // No automatic repricing of a caller's numeric K.
+    const auto fixed_torch = choose(17, 2, 9, false, true, true, 2,
+        [](Count k, unsigned batch, Count reserve, bool physical) {
+            assert(k == 17 && physical && reserve == 2);
+            return Admission{batch <= 5, 0};
+        }, true);
+    assert(fixed_torch.width == 17 && fixed_torch.batch == 5);
 
     // A mathematical ceiling can settle both choices in one setup.
     const auto tiny = choose(23, 5, 200, true, true, true, 0,

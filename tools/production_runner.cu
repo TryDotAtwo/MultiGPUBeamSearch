@@ -3,6 +3,7 @@
 #include "../native/history_bridge.hpp"
 #include "../src/history_backpointer.hpp"
 #include "../src/startup_footprint.hpp"
+#include "../src/calibration_range.hpp"
 #include "../src/native_layer_domain.hpp"
 #include "../src/native_capacity.hpp"
 #include "../src/state_identity.hpp"
@@ -82,6 +83,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace beam;
@@ -1668,7 +1670,7 @@ struct TrackedSolutionPrefix {
     bool stop_after_path = false;
     std::uint32_t missing_stop_extra_depths = UINT32_MAX;
     bool has_first_missing_depth = false;
-    std::uint32_t first_missing_depth = UINT32_MAX;
+    std::uint64_t first_missing_depth = UINT32_MAX;
     std::uint32_t last_match_count = 0;
     std::uint64_t last_first_index = 0;
     std::uint64_t last_best_index = 0;
@@ -2261,7 +2263,7 @@ struct SolvedSnapshot {
 struct SolveBucketRecord {
     std::uint32_t owner_rank = 0;
     std::uint32_t found_depth = 0;
-    std::uint32_t total_depth = 0;
+    std::uint64_t total_depth = 0;
     CandidateMeta meta{};
     std::uint32_t suffix_id = 0;
     std::string path;
@@ -2285,7 +2287,9 @@ struct SolveBucketRecordBatch {
     bool may_have_more = false;
 };
 
-std::uint32_t solved_total_depth(
+// The prefix fits the CLI depth field. Appending a goal suffix can
+// cross UINT32_MAX even when the last legal expansion still fits.
+std::uint64_t solved_total_depth(
     const SolvedNeighborhoodRuntime& solved_neighborhood,
     const Stream2SuffixRuntime& stream2_suffix,
     const CandidateMeta& meta,
@@ -2294,7 +2298,7 @@ std::uint32_t solved_total_depth(
     const std::uint32_t stream2_suffix_depth =
         static_cast<std::uint32_t>(stream2_suffix.suffix_len(suffix_id));
     const PackedSuffix suffix = solved_neighborhood.suffix_for(meta.hash);
-    return prefix_depth + stream2_suffix_depth + static_cast<std::uint32_t>(suffix.len);
+    return static_cast<std::uint64_t>(prefix_depth) + stream2_suffix_depth + suffix.len;
 }
 
 SolvedSnapshot select_best_solved_snapshot(
@@ -2307,7 +2311,7 @@ SolvedSnapshot select_best_solved_snapshot(
     std::uint32_t best = 0;
     const std::uint32_t first_suffix_id =
         snapshot.suffix.empty() ? 0U : snapshot.suffix[0];
-    std::uint32_t best_total_depth =
+    auto best_total_depth =
         solved_total_depth(
             solved_neighborhood,
             stream2_suffix,
@@ -2317,7 +2321,7 @@ SolvedSnapshot select_best_solved_snapshot(
     for (std::uint32_t i = 1U; i < snapshot.meta.size() && i < snapshot.depth.size(); ++i) {
         const std::uint32_t suffix_id =
             i < snapshot.suffix.size() ? snapshot.suffix[i] : 0U;
-        const std::uint32_t total_depth =
+        const auto total_depth =
             solved_total_depth(
                 solved_neighborhood,
                 stream2_suffix,
@@ -2601,8 +2605,9 @@ SolveBucketRecordBatch gather_solve_bucket_record_batch_distributed(
 // Stop only when every rank has exhausted its frontier.
 std::uint32_t propagate_frontier_live(
     std::uint64_t frontier_size, const StaticDeviceMemory& memory,
-    const DispatcherStreams& streams, ncclComm_t comm, std::uint32_t world_size) {
-    std::uint32_t local = frontier_size != 0ULL ? 1U : 0U;
+    const DispatcherStreams& streams, ncclComm_t comm, std::uint32_t world_size,
+    bool exclude_trial) {
+    std::uint32_t local = beam::calibration::frontier_vote(frontier_size, exclude_trial);
     if (world_size <= 1U) return local;
     if (memory.final.post_depth_scratch == nullptr)
         throw std::runtime_error("frontier live allreduce scratch buffer is unavailable");
@@ -2743,7 +2748,7 @@ DistributedReconstructionResult reconstruct_solution_distributed(
 
     DistributedReconstructionResult result;
     bool best_found = false;
-    std::uint32_t best_total_depth = 0;
+    std::uint64_t best_total_depth = 0;
     std::uint32_t best_owner = 0;
     for (std::uint32_t peer = 0; peer < world_size; ++peer) {
         const std::uint64_t* packet = packets.data() + static_cast<std::uint64_t>(peer) * packet_words;
@@ -2757,7 +2762,7 @@ DistributedReconstructionResult reconstruct_solution_distributed(
         candidate.score_key = GOAL_SCORE_KEY;
         const std::uint32_t candidate_depth = static_cast<std::uint32_t>(packet[2]);
         const std::uint32_t candidate_suffix_id = static_cast<std::uint32_t>(packet[7]);
-        const std::uint32_t candidate_total_depth =
+        const auto candidate_total_depth =
             solved_total_depth(
                 solved_neighborhood,
                 stream2_suffix,
@@ -3214,11 +3219,16 @@ struct NcclRuntime {
         return *this;
     }
 
-    ~NcclRuntime() {
+    void abort() noexcept {
         if (comm != nullptr) {
-            if (std::uncaught_exceptions() > 0) ncclCommAbort(comm);
-            else ncclCommDestroy(comm);
+            ncclCommAbort(comm);
+            comm = nullptr;
         }
+    }
+
+    ~NcclRuntime() {
+        if (std::uncaught_exceptions() > 0) abort();
+        else if (comm != nullptr) ncclCommDestroy(comm);
     }
 };
 
@@ -3291,51 +3301,83 @@ NcclRuntime create_nccl_runtime(std::uint32_t world_size, std::uint32_t rank) {
     return runtime;
 }
 
-// Startup only. A common memory floor keeps the automatic profile search
-// deterministic across nodes. Compare its result before any depth collective.
-template<std::size_t N>
-std::vector<std::array<std::uint64_t, N>> gather_cluster_fields(
-    const std::array<std::uint64_t, N>& local, std::uint32_t world, ncclComm_t comm,
-    std::uint32_t open_peer_channels_for = UINT32_MAX) {
-    std::vector<std::array<std::uint64_t, N>> rows(world);
+// An allocation failure in the vote itself cannot be a vote against K.
+// Reserve one sender and one packet per rank before measuring free VRAM.
+// The synchronous D2H below retires the exchange before the next use.
+template<std::size_t RowBytes>
+class ClusterVotes {
+    NcclRuntime& owner;
+    const std::uint32_t world;
     std::uint64_t* scratch = nullptr;
-    BEAM_CUDA_CHECK(cudaMalloc(&scratch, (world + 1) * N * sizeof(std::uint64_t)));
-    try {
-        BEAM_CUDA_CHECK(cudaMemcpy(scratch, local.data(), sizeof(local), cudaMemcpyHostToDevice));
-        if (open_peer_channels_for < world) {
-            // Send the initial placement/ABI agreement over the same peer
-            // links that exchange counts in the first search round. Connect
-            // them before the free-memory snapshot, not at a full frontier.
-            require_nccl(ncclGroupStart(), "ncclGroupStart placement");
-            ncclResult_t status = ncclSuccess;
-            for (std::uint32_t peer=0; peer<world && status==ncclSuccess; ++peer) {
-                if (peer == open_peer_channels_for) continue;
-                status = ncclSend(scratch, N, ncclUint64, peer, comm, nullptr);
-                if (status == ncclSuccess)
-                    status = ncclRecv(scratch + N * (1U + peer), N, ncclUint64, peer, comm, nullptr);
-            }
-            const auto end = ncclGroupEnd();
-            require_nccl(status, "placement peer negotiation");
-            require_nccl(end, "ncclGroupEnd placement");
-            // Depth zero and a previously empty rank must not be the first
-            // users of reduction channels after the arena has filled VRAM.
-            require_nccl(ncclAllReduce(scratch, scratch + N * (1U + open_peer_channels_for),
-                                       1, ncclUint64, ncclMax, comm, nullptr),
-                         "ncclAllReduce placement");
-            BEAM_CUDA_CHECK(cudaMemcpy(scratch + N * (1U + open_peer_channels_for),
-                                       scratch, sizeof(local), cudaMemcpyDeviceToDevice));
-        } else {
-            require_nccl(ncclAllGather(scratch, scratch + N, N, ncclUint64, comm, nullptr),
-                         "ncclAllGather cluster admission");
-        }
-        BEAM_CUDA_CHECK(cudaMemcpy(rows.data(), scratch + N, rows.size() * sizeof(local), cudaMemcpyDeviceToHost));
-    } catch (...) {
-        cudaFree(scratch);
-        throw;
+
+public:
+    ClusterVotes(NcclRuntime& runtime, std::uint32_t size) : owner(runtime), world(size) {
+        if (world <= 1U) return;
+        const auto packets = static_cast<std::uint64_t>(world) + 1U;
+        if (packets > std::numeric_limits<std::size_t>::max() / RowBytes)
+            throw std::overflow_error("cluster admission buffer size overflow");
+        BEAM_CUDA_CHECK(cudaMalloc(&scratch, static_cast<std::size_t>(packets) * RowBytes));
     }
-    BEAM_CUDA_CHECK(cudaFree(scratch));
-    return rows;
-}
+    ClusterVotes(const ClusterVotes&) = delete;
+    ClusterVotes& operator=(const ClusterVotes&) = delete;
+    ~ClusterVotes() {
+        if (std::uncaught_exceptions() > 0) owner.abort();
+        if (scratch) cudaFree(scratch);
+    }
+
+    template<std::size_t N>
+    std::vector<std::array<std::uint64_t, N>> gather(
+        const std::array<std::uint64_t, N>& local,
+        std::uint32_t open_peer_channels_for = UINT32_MAX) const {
+        static_assert(sizeof(local) == N * sizeof(std::uint64_t) && sizeof(local) <= RowBytes,
+                      "include this packet in the cluster admission reservation");
+        if (world <= 1U) return {local};
+        const auto comm = owner.comm;
+        try {
+            std::vector<std::array<std::uint64_t, N>> rows(world);
+            BEAM_CUDA_CHECK(cudaMemcpy(scratch, local.data(), sizeof(local), cudaMemcpyHostToDevice));
+            if (open_peer_channels_for < world) {
+                // Send the initial placement/ABI agreement over the same peer
+                // links that exchange counts in the first search round. Connect
+                // them before the free-memory snapshot, not at a full frontier.
+                require_nccl(ncclGroupStart(), "ncclGroupStart placement");
+                ncclResult_t status = ncclSuccess;
+                for (std::uint32_t peer=0; peer<world && status==ncclSuccess; ++peer) {
+                    if (peer == open_peer_channels_for) continue;
+                    status = ncclSend(scratch, N, ncclUint64, peer, comm, nullptr);
+                    if (status == ncclSuccess)
+                        status = ncclRecv(scratch + N * (1U + peer), N, ncclUint64, peer, comm, nullptr);
+                }
+                const auto end = ncclGroupEnd();
+                require_nccl(status, "placement peer negotiation");
+                require_nccl(end, "ncclGroupEnd placement");
+                // Depth zero and a previously empty rank must not be the first
+                // users of reduction channels after the arena has filled VRAM.
+                require_nccl(ncclAllReduce(scratch, scratch + N * (1U + open_peer_channels_for),
+                                           1, ncclUint64, ncclMax, comm, nullptr),
+                             "ncclAllReduce placement");
+                BEAM_CUDA_CHECK(cudaMemcpy(scratch + N * (1U + open_peer_channels_for),
+                                           scratch, sizeof(local), cudaMemcpyDeviceToDevice));
+            } else {
+                require_nccl(ncclAllGather(scratch, scratch + N, N, ncclUint64, comm, nullptr),
+                             "ncclAllGather cluster admission");
+            }
+            BEAM_CUDA_CHECK(cudaMemcpy(rows.data(), scratch + N, rows.size() * sizeof(local), cudaMemcpyDeviceToHost));
+            return rows;
+        } catch (...) {
+            // A peer may already be waiting. Abort before any CUDA cleanup
+            // or caller can enter the next vote with another packet type.
+            owner.abort();
+            throw;
+        }
+    }
+};
+
+// Only emitted after the whole cohort has voted on a disposable upload.
+// A raw DeviceCapacityError outside that upload is an infrastructure error.
+struct RejectedSetup : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 // A deployment can supply its physical host identity even when ranks
 // have different hostnames or kernel boot IDs (for example in guests).
@@ -3588,15 +3630,25 @@ int run_production_runner(int argc, char** argv) {
     const State128 host_central = load_central_state(puzzle_info_path);
     const auto* control = beam::native::current_control();
     const bool bound_session = control && !control->expected_graph_hash.empty();
-    if (bound_session &&
-        beam::input::loaded_permutation_graph_sha256(host_central, host_generators) !=
-            control->expected_graph_hash)
+    const auto loaded_graph_hash = (bound_session || world_size > 1U) ?
+        beam::input::loaded_permutation_graph_sha256(host_central, host_generators) : std::string{};
+    if (bound_session && loaded_graph_hash != control->expected_graph_hash)
         throw std::runtime_error("native loaded graph hash mismatch");
     const bool repair_resident_mode = env_present("BEAM_REPAIR_SOLUTIONS_CSV");
     if (bound_session && repair_resident_mode)
         throw std::runtime_error("bound session cannot use repair mode");
     const bool solve_bucket_mode = env_bool("BEAM_SOLVE_BUCKET_MODE", false);
     const bool publish_rank_status = env_present("BEAM_RANK_STATUS_DIR");
+    const auto benchmark_grow_steps = env_u32("BEAM_BENCHMARK_GROW_STEPS", 0);
+    const auto grow_protocol = env_u32("BEAM_BENCHMARK_GROW_DEPTH_V2", 0);
+    const bool grow_copy_only = grow_protocol == 1U;
+    const bool isolated_growth = benchmark_grow_steps && !publish_rank_status && !env_present("BEAM_SESSION_DIR") &&
+        !env_bool("BEAM_CALIBRATION_PLAN_SESSION", false) && !env_bool("BEAM_BENCHMARK_PLAN_ONLY", false) &&
+        !env_bool("BEAM_CALIBRATION_COMPONENT_ONLY", false);
+    const double beat_seconds = beam::calibration::beat_seconds(
+        std::getenv("BEAM_BENCHMARK_BEAT_SECONDS"), isolated_growth);
+    if (grow_protocol > 1U || (grow_copy_only && !isolated_growth))
+        throw std::invalid_argument("BEAM_BENCHMARK_GROW_DEPTH_V2=1 requires an isolated natural calibration");
     if (publish_rank_status && (repair_resident_mode || solve_bucket_mode)) {
         throw std::invalid_argument("rank status currently supports single-puzzle first-solution mode only");
     }
@@ -3638,6 +3690,12 @@ int run_production_runner(int argc, char** argv) {
             : std::string(stream1_executor_env);
     const auto resolved_stream1_executor = resolve_stream1_executor(stream1_executor_env);
     const bool use_libtorch_stream1_executor = resolved_stream1_executor == Stream1Executor::LibTorchEager;
+    const auto score_mode = scorer::mode(std::getenv("BEAM_STREAM1_MODE"));
+    const bool stream1_uniform_score = score_mode == scorer::Mode::uniform;
+    const bool plan_only = env_bool("BEAM_BENCHMARK_PLAN_ONLY", false);
+    const bool component_only = env_bool("BEAM_CALIBRATION_COMPONENT_ONLY", false);
+    const bool identify_scorer = world_size > 1U && !stream1_uniform_score && !plan_only &&
+        !component_only && !env_bool("BEAM_CALIBRATION_PLAN_SESSION", false);
     const bool use_native_eager_stream1_executor =
         resolved_stream1_executor == Stream1Executor::NativeEager;
 #if !BEAM_HAS_LIBTORCH_STREAM1
@@ -3662,9 +3720,11 @@ int run_production_runner(int argc, char** argv) {
     stream1_weights::HostWeightBytes host_weights;
     Stream1ModelConfig stream1_manifest_only{};
     bool ensemble_cube=false;
+    std::string ensemble_manifest, model_manifest;
+    std::optional<bool> common_cutlass;
     if(is_ensemble) {
-        std::ifstream in(blend_dir/"ensemble.json");
-        auto identity=nlohmann::json::parse(in);
+        ensemble_manifest=stream1_weights::read_text_exact(blend_dir/"ensemble.json");
+        auto identity=nlohmann::json::parse(ensemble_manifest);
         const auto family=identity.at("models").at(0).at("family").get<std::string>();
         ensemble_cube=family=="cube444_mlp"||family=="cube444_transformer";
         std::cout<<"stream1_scorer=native_ensemble_fp16\n"
@@ -3689,9 +3749,11 @@ int run_production_runner(int argc, char** argv) {
         stream1_manifest_only.head_dim=32; stream1_manifest_only.transformer_layers=4;
         stream1_manifest_only.ff_dim=1024; stream1_manifest_only.activation=STREAM1_ACTIVATION_RELU;
     } else if (use_libtorch_stream1_executor) {
-        stream1_manifest_only = stream1_weights::load_stream1_manifest(weight_dir);
+        model_manifest = stream1_weights::read_text_exact(weight_dir / "manifest.json");
+        stream1_manifest_only = stream1_weights::parse_stream1_manifest(model_manifest, weight_dir / "manifest.json");
     } else {
-        host_weights = stream1_weights::load_stream1_weights(weight_dir);
+        host_weights = stream1_weights::load_stream1_weights(
+            weight_dir, identify_scorer ? loaded_graph_hash : std::string{});
         if (!host_weights.verified_mlp_artifact.empty())
             std::cout << "BEAM_MLP_ARTIFACT_VERIFIED=" << host_weights.verified_mlp_artifact << std::endl;
     }
@@ -3717,12 +3779,17 @@ int run_production_runner(int argc, char** argv) {
         !env_bool("BEAM_BENCHMARK_PLAN_ONLY", false) &&
         !env_bool("BEAM_CALIBRATION_COMPONENT_ONLY", false) &&
         !env_present("BEAM_BENCHMARK_FRONTIER_FILE") &&
-        !env_u32("BEAM_BENCHMARK_GROW_STEPS", 0U);
+        !benchmark_grow_steps;
+    // A legacy standalone blend has its own benchmark-only protocol.
+    // Installed scorers with compatible calibration already supply a peak.
+    const bool cold_torch = regular_root && use_libtorch_stream1_executor &&
+        (blend_dir.empty() || is_ensemble) && !env_present("BEAM_ENSEMBLE_RESERVE_BYTES");
     const bool automatic_batch = regular_root && !env_present("BEAM_B_MICRO") &&
-        (automatic_width || env_bool("BEAM_CLUSTER_LAUNCH", false) || !env_present("BEAM_RUNTIME_CONFIG_MODE"));
+        (automatic_width || cold_torch || env_bool("BEAM_CLUSTER_LAUNCH", false) ||
+         !env_present("BEAM_RUNTIME_CONFIG_MODE"));
     // A direct fixed-K/fixed-B call can still need physical arena recovery.
     // A controller that already bound the arena keeps its one-shot launch.
-    const bool selecting = automatic_width || automatic_batch ||
+    const bool selecting = automatic_width || automatic_batch || cold_torch ||
         (regular_root && env_present("BEAM_B_MICRO") && !env_present("BEAM_SINGLE_FRONTIER"));
     const int device_local_rank = distributed::select_cuda_device(placement.local_rank);
     std::cout << "communicator_rank=" << rank << " world_size=" << world_size
@@ -3743,6 +3810,35 @@ int run_production_runner(int argc, char** argv) {
         ;
     bool compact_storage = request_compact;
     bool direct_history = false;
+    bool packed_ordinal = false;
+    const auto execution_protocol = [&](std::uint64_t k, const RuntimeConfig& config,
+                                        const StaticMemoryPlan& plan, std::uint32_t stream1_transformer_micro) {
+        return native_capacity::fields(
+            cli_puzzle_id, cli_depth_limit, k, plan.derived.global_beam_width_effective,
+            config.shard_count, config.stream4_batch_alignment, config.b_micro, config.ring_count,
+            config.stream3_batch_candidates, config.stream4_batch_candidates,
+            config.stream4_active_sort_slots, config.global_threshold_update_period_shards,
+            plan.stream5_slot_count, plan.stream5_send_slot_capacity, plan.stream5_recv_slot_capacity,
+            config.stream3_owner_tiled, config.stream5_shared_slot, config.stream5_compact_wire,
+            config.reuse_retired_survivors, config.single_frontier,
+            config.direct_ordinal,
+            config.direct_ordinal ? 0ULL : plan.final_materialize_chunk_capacity,
+            config.direct_ordinal ? 0ULL : plan.final_materialize_exchange_capacity,
+            static_cast<std::uint64_t>(solve_bucket_mode), static_cast<std::uint64_t>(repair_resident_mode),
+            solve_bucket_extra_depths, solve_bucket_stop_depth, solve_bucket_max_solutions,
+            plan.final_history_entry_bytes, plan.frontier_states, MOVE_COUNT, direct_history,
+            config.inference_parallelism, stream1_transformer_micro, solve_bucket_known_length);
+    };
+    using ExecutionPacket = decltype(execution_protocol(beam, std::declval<const RuntimeConfig&>(),
+                                                         std::declval<const StaticMemoryPlan&>(), 0U));
+    using ProblemPacket = decltype(native_capacity::problem<STATE_LEN>(
+        std::declval<const std::string&>(), host_initial.v, host_target.v));
+    // The graph packet grows with the compiled state, and visibility with
+    // the rank ABI. Every gather, including the smaller setup and host
+    // votes, is checked against this reservation at compile time.
+    constexpr auto vote_row_bytes = std::max({sizeof(ExecutionPacket), sizeof(ProblemPacket),
+        sizeof(distributed::locality::Visibility), sizeof(native_capacity::PlanVote)});
+    ClusterVotes<vote_row_bytes> votes(nccl_runtime, world_size);
     if (world_size > 1U) {
         const bool enabled = env_bool("BEAM_FINAL_BIRTH_PLACEMENT", false);
         const auto single_frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U);
@@ -3751,16 +3847,21 @@ int run_production_runner(int argc, char** argv) {
         const auto inventory = discover ? visible_cuda_devices() : std::vector<locality::Device>{};
         const auto device = static_cast<std::size_t>(device_local_rank) < inventory.size()
                                 ? inventory[device_local_rank] : locality::Device{};
-        const auto rows = gather_cluster_fields<10>(
+        const auto rows = votes.gather<11>(
             {static_cast<std::uint64_t>(enabled), enabled ? read_final_node_id() : unknown_final_node,
              static_cast<std::uint64_t>(single_frontier), static_cast<std::uint64_t>(request_compact),
              static_cast<std::uint64_t>(env_bool("BEAM_DIRECT_HISTORY", true)),
              static_cast<std::uint64_t>(discover), device[0], device[1],
-             placement.local_world_size, placement.local_rank},
-            world_size, nccl_runtime.comm, rank);
+             placement.local_world_size, placement.local_rank,
+             static_cast<std::uint64_t>(env_u32("BEAM_COMPACT_FINAL_SELECTION", 1U) != 0U)},
+            rank);
         compact_storage = std::all_of(rows.begin(), rows.end(), [](const auto& row){ return row[3] != 0; });
         direct_history = compact_storage &&
             std::all_of(rows.begin(), rows.end(), [](const auto& row){ return row[4] != 0; });
+        // A wide reference donor can still use the compact wire but it
+        // needs packing. Only switch the collective sequence unanimously.
+        packed_ordinal = direct_history && !enabled &&
+            std::all_of(rows.begin(), rows.end(), [](const auto& row) { return row[10] != 0; });
         if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row[0] != enabled; })) {
             throw std::runtime_error("BEAM_FINAL_BIRTH_PLACEMENT differs across ranks");
         }
@@ -3782,8 +3883,7 @@ int run_production_runner(int argc, char** argv) {
                 for (const auto& row : rows)
                     peers.push_back({{row[6], row[7]}, static_cast<std::uint32_t>(row[8]),
                                      static_cast<std::uint32_t>(row[9])});
-                const auto masks = gather_cluster_fields(locality::visible_peers(peers, inventory),
-                                                         world_size, nccl_runtime.comm);
+                const auto masks = votes.gather(locality::visible_peers(peers, inventory));
                 collective.final_node_ids = locality::groups(peers, masks);
                 collective.final_cuda_groups = !collective.final_node_ids.empty();
             }
@@ -3806,20 +3906,24 @@ int run_production_runner(int argc, char** argv) {
         const auto request = native_capacity::fields(automatic_width, beam, automatic_batch,
             regular_root, cli_depth_limit, cli_puzzle_id, requested_rows, requested_charge, manual_layout,
             env_present("BEAM_STREAM5_SHARED_SLOT"), env_u32("BEAM_STREAM5_SHARED_SLOT", 0),
-            env_present("BEAM_SINGLE_FRONTIER"), selecting,
+            env_present("BEAM_SINGLE_FRONTIER"), selecting, benchmark_grow_steps, grow_copy_only,
             env_bool("BEAM_CALIBRATION_PLAN_SESSION", false), env_u32("BEAM_STREAM1_CONCURRENCY", 1),
             env_u32("BEAM_STREAM1_TRANSFORMER_MICRO", 0), env_u32("BEAM_ENSEMBLE_INFERENCE_MICRO", 0),
             stream1_model.backend, stream1_model.output_dim, stream1_model.num_classes,
             stream1_model.hidden1, stream1_model.hidden2, stream1_model.normalization,
-            stream1_model.dtype, resolved_stream1_executor, STATE_LEN, STATE_STORAGE_LEN, MOVE_COUNT);
-        for (const auto& row : gather_cluster_fields(request, world_size, nccl_runtime.comm))
+            stream1_model.dtype, resolved_stream1_executor, STATE_LEN, STATE_STORAGE_LEN, MOVE_COUNT,
+            score_mode, plan_only, component_only, is_ensemble, !blend_dir.empty(), cold_torch);
+        for (const auto& row : votes.gather(request))
             if (row != request) throw std::runtime_error("cluster ranks disagree on the search request");
         const auto identity = native_capacity::problem<STATE_LEN>(
-            beam::input::loaded_permutation_graph_sha256(host_central, host_generators),
-            host_initial.v, host_target.v);
-        for (const auto& row : gather_cluster_fields(identity, world_size, nccl_runtime.comm))
+            loaded_graph_hash, host_initial.v, host_target.v);
+        for (const auto& row : votes.gather(identity))
             if (row != identity) throw std::runtime_error("cluster graph, root or target mismatch");
     }
+    if (score_mode == scorer::Mode::invalid)
+        throw std::runtime_error("BEAM_STREAM1_MODE must be model or uniform");
+    if (use_libtorch_stream1_executor && stream1_uniform_score)
+        throw std::runtime_error("BEAM_STREAM1_MODE=uniform is incompatible with BEAM_STREAM1_EXECUTOR=libtorch_eager");
     if (automatic_width && !regular_root)
         throw std::invalid_argument("max requires one regular search root with the automatic planner");
     const DispatcherCollective* collective_ptr = world_size > 1U ? &collective : nullptr;
@@ -3902,11 +4006,13 @@ int run_production_runner(int argc, char** argv) {
     beam::native::ScopeExit neighborhood_owner([&] { solved_neighborhood.destroy(); });
     Stream2SuffixRuntime stream2_suffix = build_stream2_suffix_runtime(host_generators);
     beam::native::ScopeExit suffix_owner([&] { stream2_suffix.destroy(); });
-    const auto history_mode = parse_history_mode();
+    const auto configured_history = parse_history_mode();
+    const auto history_mode = grow_copy_only ? CandidateHistoryMode::CopySlots : configured_history;
     const auto history_slot_count = env_u32("BEAM_HISTORY_SLOT_COUNT", 3);
     if (!history_slot_count) throw std::invalid_argument("empty history slot ring");
     using HostMode = history_host::Mode;
-    const auto host_mode = history_mode == CandidateHistoryMode::StaticHybrid ? HostMode::StaticHybrid :
+    const auto host_mode = grow_copy_only ? HostMode::CopySlots :
+                           history_mode == CandidateHistoryMode::StaticHybrid ? HostMode::StaticHybrid :
                            history_mode == CandidateHistoryMode::Disk ? HostMode::Disk : HostMode::Ram;
     const auto host_snapshot = host_inputs.snapshot();
     const auto cohort = host_memory::HistoryCohort::agree(placement,
@@ -3915,7 +4021,7 @@ int run_production_runner(int argc, char** argv) {
         [&](const auto& fields) {
             using Packet = std::decay_t<decltype(fields)>;
             if (world_size == 1U) return std::vector<Packet>{fields};
-            return gather_cluster_fields(fields, world_size, nccl_runtime.comm);
+            return votes.gather(fields);
         });
     const auto host_admission = [&](const StaticMemoryPlan& p) {
         const auto check = cohort.check(p.frontier_states, MOVE_COUNT, host_snapshot);
@@ -3927,8 +4033,8 @@ int run_production_runner(int argc, char** argv) {
         // Only live ranks with an agreed execution plan may vote here.
         const auto check = cohort.check(p.frontier_states, MOVE_COUNT, host_inputs.snapshot());
         if (!measurement && world_size > 1U) {
-            const auto rows = gather_cluster_fields(native_capacity::fields(check.fits,
-                check.required, check.headroom, check.available), world_size, nccl_runtime.comm);
+            const auto rows = votes.gather(native_capacity::fields(check.fits,
+                check.required, check.headroom, check.available));
             for (const auto& row : rows) {
                 if (!row[0]) {
                     auto peer = check;
@@ -3958,9 +4064,11 @@ int run_production_runner(int argc, char** argv) {
         !env_present("BEAM_STREAM1_PACK_FOLDED_ROWS") &&
         env_path("BEAM_STREAM1_MODE", "model") != "uniform";
     FoldedResidency projection_caps{};
-    if (automatic_batch || cold_projection) {
+    std::uint64_t readouts = scorer::either;
+    if (automatic_batch || cold_projection || is_ensemble) {
         cudaDeviceProp info{};
         BEAM_CUDA_CHECK(cudaGetDeviceProperties(&info, device_local_rank));
+        if (is_ensemble) readouts = scorer::readouts(info.major, std::getenv("BEAM_ENSEMBLE_BACKEND"));
         cohort_thread_rows = static_cast<std::uint64_t>(info.multiProcessorCount) *
                              info.maxThreadsPerMultiProcessor;
         if (cold_projection)
@@ -3973,8 +4081,11 @@ int run_production_runner(int argc, char** argv) {
     if(!blend_dir.empty() || (use_libtorch_stream1_executor && env_present("BEAM_ENSEMBLE_RESERVE_BYTES"))) {
         // Calibrated ATen/model reserve applies to ordinary LibTorch MLPs too.
         const bool calibrated_torch=is_ensemble || blend_dir.empty();
+        // Keep the runner's minimum reservation. The cold path physically
+        // prices the model and forward before accepting any larger frontier.
+        const auto initial_reserve = cold_torch ? (512ULL << 20) : (4ULL << 30);
         const std::size_t blend_reserve=calibrated_torch
-            ? env_u64("BEAM_ENSEMBLE_RESERVE_BYTES",4ULL*1024*1024*1024)
+            ? env_u64("BEAM_ENSEMBLE_RESERVE_BYTES",initial_reserve)
             : env_u64("BEAM_BENCHMARK_BLEND_RESERVE_BYTES",4ULL*1024*1024*1024);
         if(blend_reserve<(512ULL<<20) ||
            (!calibrated_torch && blend_reserve!=(4ULL<<30) && !env_present("BEAM_BENCHMARK_PLAN_ONLY") && !env_present("BEAM_BENCHMARK_FRONTIER_FILE")))
@@ -3987,31 +4098,33 @@ int run_production_runner(int argc, char** argv) {
     std::size_t planning_free = free_before;
     auto mark_candidates = rank_mark_candidates;
     if (cluster_search) {
-        for (const auto& row : gather_cluster_fields<5>(
-                 {free_before, rank_mark_candidates, rank_sort.blocks_per_wave,
-                  rank_sort.concurrent_blocks, cohort_thread_rows},
-                 world_size, nccl_runtime.comm)) {
+        for (const auto& row : votes.gather(native_capacity::fields(
+                 free_before, rank_mark_candidates, rank_sort.blocks_per_wave,
+                 rank_sort.concurrent_blocks, cohort_thread_rows, readouts))) {
             planning_free = std::min(planning_free, static_cast<std::size_t>(row[0]));
             mark_candidates = std::max(mark_candidates, row[1]);
             sort_residency.blocks_per_wave = std::min(sort_residency.blocks_per_wave, row[2]);
             sort_residency.concurrent_blocks = std::max(sort_residency.concurrent_blocks, row[3]);
             cohort_thread_rows = std::max(cohort_thread_rows, row[4]);
+            readouts &= row[5];
         }
     }
+    if (is_ensemble) common_cutlass = scorer::use_cutlass(readouts);
     // This is the common entry to arithmetic planning, not a collective
     // inside run_plan. A failed startup allocation may leave only a subset
     // of workers in run_plan. Every proposal is made by the full cohort.
     native_capacity::PlanGather gather_plans;
     if (cluster_search) gather_plans = [&](const native_capacity::PlanVote& local) {
-        return gather_cluster_fields(local, world_size, nccl_runtime.comm);
+        return votes.gather(local);
     };
     const auto cohort_build = [&](std::uint64_t k, std::uint32_t rows = 0,
                                   std::uint64_t charge = 0,
                                   const RuntimeConfigBuild* failed = nullptr) {
         return build_runtime_config_from_budget(k, world_size, rank, stream1_model,
             planning_free, mark_candidates, compact_storage, sort_residency,
-            rows, charge, false, 0, direct_history, gather_plans, failed);
+            rows, charge, false, 0, direct_history, gather_plans, failed, packed_ordinal);
     };
+    std::uint64_t cold_forwards = 0, cold_reserved_growth = 0;
     // Allocation and graph capture use the production implementation. A
     // startup measurement returns before any search, history or output.
     const auto run_plan = [&](std::uint64_t beam, const RuntimeConfigBuild& config_build,
@@ -4050,27 +4163,15 @@ int run_production_runner(int argc, char** argv) {
               << "survivor_overlap_bytes=" << plan.survivor_overlap_bytes << "\n"
               << "single_frontier=" << static_cast<unsigned>(plan.config.single_frontier) << "\n"
               << "single_frontier_binding=1\n"
+              << "ordinal_packet_capacity=" << plan.ordinal_packet_capacity << "\n"
               << "final_birth_placement=" << static_cast<unsigned>(collective.final_placement_control != nullptr) << "\n";
     if (cluster_search && !startup_overhead) {
-        const auto protocol = native_capacity::fields(
-            cli_puzzle_id, cli_depth_limit, beam, plan.derived.global_beam_width_effective,
-            config.shard_count, config.stream4_batch_alignment, config.b_micro, config.ring_count,
-            config.stream3_batch_candidates, config.stream4_batch_candidates,
-            config.stream4_active_sort_slots, config.global_threshold_update_period_shards,
-            plan.stream5_slot_count, plan.stream5_send_slot_capacity, plan.stream5_recv_slot_capacity,
-            config.stream3_owner_tiled, config.stream5_shared_slot, config.stream5_compact_wire,
-            config.reuse_retired_survivors, config.single_frontier,
-            plan.final_materialize_chunk_capacity, plan.final_materialize_exchange_capacity,
-            static_cast<std::uint64_t>(solve_bucket_mode), static_cast<std::uint64_t>(repair_resident_mode),
-            solve_bucket_extra_depths, solve_bucket_stop_depth, solve_bucket_max_solutions,
-            plan.final_history_entry_bytes, plan.frontier_states, MOVE_COUNT, direct_history,
-            config.inference_parallelism, stream1_transformer_micro, solve_bucket_known_length);
-        for (const auto& row : gather_cluster_fields(protocol, world_size, nccl_runtime.comm))
+        const auto protocol = execution_protocol(beam, config, plan, stream1_transformer_micro);
+        for (const auto& row : votes.gather(protocol))
             if (row != protocol) throw std::runtime_error("cluster ranks disagree on search or exchange geometry");
         std::cout << "cluster_plan_admitted=1 planning_free_bytes=" << planning_free
                   << " global_beam=" << plan.derived.global_beam_width_effective << '\n';
     }
-    const auto benchmark_grow_steps=env_u32("BEAM_BENCHMARK_GROW_STEPS",0);
     if (BEAM_ENABLE_DEBUG_LOGS || benchmark_grow_steps || env_bool("BEAM_BENCHMARK_PLAN_ONLY", false)) {
         std::cout << "ring_depth_tuning=1\n";
         std::cout << "puzzle_id=" << cli_puzzle_id << "\n";
@@ -4137,8 +4238,9 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "benchmark_plan_only=1 admitted_global_beam=" << plan.derived.global_beam_width_effective << "\n";
         return 0;
     }
-    if(benchmark_grow_steps && (benchmark_grow_steps>16 || cli_depth_limit>64 || cli_depth_limit<benchmark_grow_steps || !benchmark_frontier.empty() || repair_resident_mode || solve_bucket_mode))
-        throw std::runtime_error("natural calibration requires bounded ordinary search without fixture/repair/collection");
+    if (benchmark_grow_steps && (cli_depth_limit < benchmark_grow_steps ||
+        !benchmark_frontier.empty() || repair_resident_mode || solve_bucket_mode))
+        throw std::invalid_argument("natural calibration requires depth >= steps without fixture/repair/collection");
     const auto benchmark_repeats=env_u32("BEAM_BENCHMARK_FRONTIER_REPEATS",1);
     if(!benchmark_frontier.empty() && (benchmark_repeats==0 || benchmark_repeats>16 || cli_depth_limit!=benchmark_repeats || repair_resident_mode || solve_bucket_mode))
         throw std::runtime_error("benchmark frontier requires bounded repeats without repair/solution collection");
@@ -4305,10 +4407,7 @@ int run_production_runner(int argc, char** argv) {
     DispatcherEvents events;
     CudaGraphJobTemplates graphs;
     beam::native::ScopeExit dispatch_owner([&] {
-        if(!startup_overhead && std::uncaught_exceptions() && nccl_runtime.comm) {
-            ncclCommAbort(nccl_runtime.comm);
-            nccl_runtime.comm = nullptr;
-        }
+        if (!startup_overhead && std::uncaught_exceptions()) nccl_runtime.abort();
         cudaDeviceSynchronize();
         destroy_cuda_graph_job_templates(graphs);
         destroy_dispatcher_events(events);
@@ -4316,17 +4415,6 @@ int run_production_runner(int argc, char** argv) {
     });
     create_dispatcher_streams(streams);
     create_dispatcher_events(events);
-    const char* stream1_mode_env = std::getenv("BEAM_STREAM1_MODE");
-    const bool stream1_uniform_score =
-        stream1_mode_env != nullptr && std::strcmp(stream1_mode_env, "uniform") == 0;
-    if (stream1_mode_env != nullptr &&
-        !stream1_uniform_score &&
-        std::strcmp(stream1_mode_env, "model") != 0) {
-        throw std::runtime_error("BEAM_STREAM1_MODE must be model or uniform");
-    }
-    if (use_libtorch_stream1_executor && stream1_uniform_score) {
-        throw std::runtime_error("BEAM_STREAM1_MODE=uniform is incompatible with BEAM_STREAM1_EXECUTOR=libtorch_eager");
-    }
     std::cout << "stream1_mode=" << (stream1_uniform_score ? "uniform" : "model") << "\n";
     std::cout << "stream1_executor=" << stream1_executor << "\n";
     const std::uint64_t runtime_ring_slot_physical_jobs =
@@ -4494,6 +4582,10 @@ int run_production_runner(int argc, char** argv) {
 #if BEAM_HAS_LIBTORCH_STREAM1
         stream1_libtorch::RingSlotLauncherConfig launcher_config{};
         launcher_config.weight_dir = weight_dir;
+        launcher_config.identify_scorer = identify_scorer && !startup_overhead;
+        launcher_config.common_cutlass = common_cutlass;
+        launcher_config.ensemble_manifest = ensemble_manifest;
+        if (blend_dir.empty()) launcher_config.model_manifest = model_manifest;
         launcher_config.blend_dir = blend_dir;
         launcher_config.numeric_error = stream1_scratch.transformer_numeric_error;
         launcher_config.device_index = static_cast<int>(device_local_rank);
@@ -4557,7 +4649,11 @@ int run_production_runner(int argc, char** argv) {
             copy_slots.gpu_layout = HistoryBackpointerLayout::select(plan.frontier_states, world_size, MOVE_COUNT);
         copy_slots.initialize_copy_slots(static_cast<std::uint32_t>(plan.frontier_states),
             history_slot_count, env_u32("BEAM_PROFILE_HISTORY_COPY", 0) != 0);
-        if (world_size > 1U) {
+        if (config.direct_ordinal) {
+            // This path has no request sort. Load the kernels in the same
+            // context before pricing startup, without entering NCCL.
+            prepare_ordinal_kernels();
+        } else if (world_size > 1U) {
             // Finalization is outside the captured graphs. Touch its short
             // and largest permitted transactions in the disposable arena.
             // Neither branch reads a frontier or enters a collective.
@@ -4583,11 +4679,50 @@ int run_production_runner(int argc, char** argv) {
             touch_sort(1U);
             if (count > 1U) touch_sort(count);
         }
+        std::uint64_t before_score = 0, released_peak = 0;
+#if BEAM_HAS_LIBTORCH_STREAM1
+        if (cold_torch) {
+            // Every lane reads the same legal root. Even ranks without the
+            // first live parent must exercise the selected scorer and size.
+            const auto count = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(plan.frontier_states, config.b_micro));
+            auto* base = memory.current_frontier_states;
+            BEAM_CUDA_CHECK(cudaMemcpy(base, &host_initial, sizeof(State128), cudaMemcpyHostToDevice));
+            if (memory.frontier_logical_to_physical) {
+                BEAM_CUDA_CHECK(cudaMemset(memory.frontier_logical_to_physical, 0,
+                                          sizeof(std::uint32_t) * count));
+            } else {
+                for (std::uint32_t filled = 1; filled < count;) {
+                    const auto n = std::min(filled, count - filled);
+                    BEAM_CUDA_CHECK(cudaMemcpy(base + filled, base, n * sizeof(State128),
+                                               cudaMemcpyDeviceToDevice));
+                    filled += n;
+                }
+            }
+            before_score = free_at_boundary();
+            ++cold_forwards;
+            released_peak = libtorch_stream1_launcher->observe_forward(streams, count);
+        }
+#endif
         const auto after_upload = free_at_boundary();
+        const auto forward_growth = before_score > after_upload ? before_score - after_upload : 0;
+        cold_reserved_growth = std::max<std::uint64_t>(cold_reserved_growth, forward_growth + released_peak);
         *startup_overhead = startup_footprint(rank_free_at_startup, after_upload,
             config_build.estimated_required_device_bytes, rank_free_at_startup - free_before,
-            free_before_launcher, free_after_launcher);
+            free_before_launcher, free_after_launcher, forward_growth, released_peak);
         return 0;
+    }
+    // Never enter this collective from a per-rank setup trial: another
+    // rank can run out of memory before constructing a launcher. The live
+    // scorer covers the whole resident session and precedes its first job.
+    if (identify_scorer) {
+        auto loaded = host_weights.loaded_scorer;
+#if BEAM_HAS_LIBTORCH_STREAM1
+        if (use_libtorch_stream1_executor)
+            loaded = libtorch_stream1_launcher->scorer_identity();
+#endif
+        scorer::agree(votes, score_mode, loaded);
+        std::cout << "cluster_scorer_agreed=1" << std::endl;
     }
     std::cout << "runtime_ring_slot_graph_windowed=" << (graphs.ring_slot_windowed ? 1 : 0) << "\n";
     std::cout << "runtime_ring_slot_graph_window_rings=" << graphs.ring_slot_window_rings << "\n";
@@ -4738,7 +4873,7 @@ int run_production_runner(int argc, char** argv) {
             ? std::filesystem::path{}
             : env_path("BEAM_HISTORY_DISK_PATH", "");
     const std::uint32_t depth_log_every = env_u32("BEAM_DEPTH_LOG_EVERY", 1);
-    history.dir = make_history_dir(puzzle_id, depth_limit, beam, rank, world_size);
+    if (!grow_copy_only) history.dir = make_history_dir(puzzle_id, depth_limit, beam, rank, world_size);
     const std::filesystem::path history_disk_path =
         history_disk_root.empty()
             ? std::filesystem::path{}
@@ -4853,15 +4988,17 @@ int run_production_runner(int argc, char** argv) {
     }
     [[maybe_unused]] std::uint64_t last_final_frontier_size = frontier_size;
     [[maybe_unused]] std::uint32_t last_final_threshold = UINT32_THRESHOLD_MAX;
-    std::uint32_t total_threshold_updates = 0;
+    std::uint64_t total_threshold_updates = 0;
     std::uint32_t completed_depths = 0;
     std::uint32_t calibration_saturated_steps = 0;
+    bool calibration_goal_hit = false;
+    if (grow_copy_only) std::cout << "calibration_history=copy_slots" << std::endl;
     bool calibration_global_full = plan.derived.global_beam_width_effective == 1ULL;
     bool solution_found = false;
     std::string task_solution_path;
     std::int64_t task_solution_length = -1;
     std::uint64_t solve_bucket_record_count = 0ULL;
-    std::map<std::uint32_t, std::uint64_t> solve_bucket_counts_by_length;
+    std::map<std::uint64_t, std::uint64_t> solve_bucket_counts_by_length;
     std::set<std::string> solve_bucket_unique_paths;
     bool solve_bucket_found_any = false;
     std::uint32_t solve_bucket_first_found_depth_index = 0;
@@ -4976,6 +5113,13 @@ int run_production_runner(int argc, char** argv) {
         const std::uint32_t global_solved_value = solve_bucket_mode
             ? propagate_solved_flag(memory, streams, nccl_runtime.comm, world_size)
             : global_stop_value;
+        // This isolated probe records a stop signal, never a solution.
+        // All ranks have observed the same flag. No parent archive exists
+        // from which to reconstruct or replay a path.
+        if (grow_copy_only && global_stop_value != 0U) {
+            calibration_goal_hit = true;
+            break;
+        }
         const SolvedPages solved_pages{
             global_solved_value != 0U ? read_solved_snapshot_header(memory) : SolvedSnapshotHeader{},
             solved, plan, memory, tables, streams.stream5, state.frontier_cursor, rank, current_solution_depth};
@@ -5087,7 +5231,7 @@ int run_production_runner(int argc, char** argv) {
                                     "solve bucket CPU solution validation failed");
                             }
                             record.path = moves_to_path_text(solution.moves, host_move_names);
-                            record.total_depth = static_cast<std::uint32_t>(solution.moves.size());
+                            record.total_depth = solution.moves.size();
                             const std::int64_t delta =
                                 solve_bucket_known_length == 0U
                                     ? 0
@@ -5511,6 +5655,7 @@ int run_production_runner(int argc, char** argv) {
                       << " depth_sec=" << depth_sec
                       << " next_frontier_size=" << frontier_size << std::endl;
         }
+        bool exclude_trial = false;
         if(benchmark_grow_steps) {
             // The global keep count is shared by every rank. Local fullness
             // alone must never decide when ranks stop collective execution.
@@ -5518,9 +5663,11 @@ int run_production_runner(int argc, char** argv) {
             if(calibration_input_full) {
                 if(calibration_input_parents != benchmark_parent_count)
                     throw std::runtime_error("natural calibration rank frontier mismatch");
+                const auto token = beam::calibration::depth_token(depth_sec);
+                exclude_trial = beam::calibration::excludes_gain(beat_seconds, calibration_saturated_steps, token);
                 std::cout << "calibration_depth=" << calibration_saturated_steps++
                           << " rank=" << rank << " parents=" << calibration_input_parents
-                          << " depth_sec=" << depth_sec << " search_depth=" << depth
+                          << " depth_sec=" << token << " search_depth=" << depth
                           << " next_frontier_size=" << frontier_size << std::endl;
             }
         }
@@ -5625,8 +5772,10 @@ int run_production_runner(int argc, char** argv) {
         } else if (calibration_limit_reached) {
             break;
         }
-        const bool frontier_live = propagate_frontier_live(
-            frontier_size, memory, streams, nccl_runtime.comm, world_size) != 0U;
+        const auto frontier_vote = propagate_frontier_live(
+            frontier_size, memory, streams, nccl_runtime.comm, world_size, exclude_trial);
+        const bool range_excluded = frontier_vote == beam::calibration::range_excluded;
+        const bool frontier_live = frontier_vote != 0U && !range_excluded;
         std::uint32_t tracked_path_stop = 0U;
 #if BEAM_DEBUG_PATH_TRACE
         if (tracked_solution.should_stop_after_missing(depth)) {
@@ -5646,6 +5795,10 @@ int run_production_runner(int argc, char** argv) {
                 tracked_path_stop);
         } else {
             continue_depths = frontier_live && tracked_path_stop == 0U;
+        }
+        if (range_excluded) {
+            std::cout << "calibration_range_excluded=1" << std::endl;
+            break;
         }
         if (!continue_depths) {
 #if BEAM_DEBUG_PATH_TRACE
@@ -5670,6 +5823,10 @@ int run_production_runner(int argc, char** argv) {
     const auto end = std::chrono::steady_clock::now();
     const double elapsed_sec = std::chrono::duration<double>(end - start).count();
     const auto history_flush_start = std::chrono::steady_clock::now();
+    // The Python verifier also consumes these fields from release builds.
+    if (BEAM_ENABLE_DEBUG_LOGS || benchmark_grow_steps || !benchmark_frontier.empty())
+        std::cout << "completed_depths=" << completed_depths
+                  << "\nlast_final_frontier_size=" << last_final_frontier_size << std::endl;
     if(benchmark_grow_steps)
         std::cout << "calibration_saturated_steps=" << calibration_saturated_steps << std::endl;
     history.finish_all();
@@ -5679,8 +5836,7 @@ int run_production_runner(int argc, char** argv) {
 #if BEAM_ENABLE_DEBUG_LOGS
     std::cout << "elapsed_sec=" << elapsed_sec << "\n";
     std::cout << "avg_depth_sec=" << avg_depth_sec << "\n";
-    std::cout << "completed_depths=" << completed_depths << "\n";
-    std::cout << "last_final_frontier_size=" << last_final_frontier_size << "\n";
+
     std::cout << "last_final_threshold=" << last_final_threshold << "\n";
     std::cout << "threshold_updates=" << total_threshold_updates << "\n";
     std::cout << "solution_found=" << (solution_found ? 1 : 0) << "\n";
@@ -5693,6 +5849,14 @@ int run_production_runner(int argc, char** argv) {
     std::cout << "history_bytes_pruned=" << history.bytes_pruned << "\n";
     std::cout << "history_flush_sec=" << history_flush_sec << "\n";
 #endif
+    if (grow_copy_only) {
+        history.destroy();
+        std::cout << "calibration_goal_hit=" << static_cast<unsigned>(calibration_goal_hit)
+                  << "\ncalibration_completed_depths=" << completed_depths
+                  << "\ncalibration_copy_bytes_overflow=" << static_cast<unsigned>(history.copy_bytes_overflow)
+                  << std::endl;
+        return 0;
+    }
     if (solve_bucket_mode) solution_found = solve_bucket_found_any;
     if (solve_bucket_mode && rank == 0U) {
         std::cout << "solve_bucket_summary=1"
@@ -5815,6 +5979,9 @@ int run_production_runner(int argc, char** argv) {
                     std::ostringstream startup_log;
                     auto* previous = std::cout.rdbuf(startup_log.rdbuf());
                     beam::native::ScopeExit restore([&] { std::cout.rdbuf(previous); });
+#if BEAM_HAS_LIBTORCH_STREAM1
+                    if (cold_torch) stream1_libtorch::RingSlotLauncher::begin_observation(device_local_rank);
+#endif
                     run_plan(k, build, &current.local_setup);
                 }
             } catch (const host_memory::HistoryCapacityError&) {
@@ -5829,12 +5996,21 @@ int run_production_runner(int argc, char** argv) {
             } catch (...) {
                 failure = std::current_exception();
             }
+#if BEAM_HAS_LIBTORCH_STREAM1
+            if (upload && cold_torch) {
+                try {
+                    stream1_libtorch::RingSlotLauncher::release_observation();
+                } catch (...) {
+                    if (!failure) failure = std::current_exception();
+                }
+            }
+#endif
             current.peak = current.local_setup;
             current.required = build.estimated_required_device_bytes;
             if (cluster_search) {
                 const auto verdict = native_capacity::fields(host_refused, device_refused,
                     static_cast<bool>(failure), current.peak, current.required);
-                for (const auto& row : gather_cluster_fields(verdict, world_size, nccl_runtime.comm)) {
+                for (const auto& row : votes.gather(verdict)) {
                     host_refused |= row[0] != 0;
                     device_refused |= row[1] != 0;
                     if (row[2] && !failure)
@@ -5850,8 +6026,12 @@ int run_production_runner(int argc, char** argv) {
             }
             if (!device_refused) return current;
             if (!upload || manual_layout || env_present("BEAM_SINGLE_FRONTIER") || build.config.single_frontier) {
-                if (device) std::rethrow_exception(device);
-                throw std::runtime_error("no runtime config fits GPU/final-layout budget: peer CUDA setup allocation");
+                if (!device) throw RejectedSetup("peer CUDA setup allocation");
+                try {
+                    std::rethrow_exception(device);
+                } catch (const DeviceCapacityError& error) {
+                    throw RejectedSetup(error.what());
+                }
             }
             current = Startup{cohort_build(k, rows, charge, &build)};
             current.recovered = true;
@@ -5916,7 +6096,7 @@ int run_production_runner(int argc, char** argv) {
                     request.value("prepare_component", false),
                     env_present("BEAM_SINGLE_FRONTIER"), env_u32("BEAM_SINGLE_FRONTIER", 0),
                     env_present("BEAM_STREAM5_SHARED_SLOT"), env_u32("BEAM_STREAM5_SHARED_SLOT", 0));
-                for (const auto& peer : gather_cluster_fields(policy, world_size, nccl_runtime.comm))
+                for (const auto& peer : votes.gather(policy))
                     if (policy != peer) throw std::runtime_error("cluster ranks disagree on planner request");
             }
             try {
@@ -5984,11 +6164,7 @@ int run_production_runner(int argc, char** argv) {
             } catch(const host_memory::HistoryCapacityError& error) {
                 std::cout<<nlohmann::json({{"admitted",false},{"capacity_rejected",true},
                     {"reason",error.what()}}).dump()<<std::endl;
-            } catch(const DeviceCapacityError& error) {
-                if (!request.value("measure_startup", false)) throw;
-                const auto pending = cudaGetLastError();
-                if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation)
-                    BEAM_CUDA_CHECK(pending);
+            } catch(const RejectedSetup& error) {
                 std::cout<<nlohmann::json({{"admitted",false},{"capacity_rejected",true},
                     {"reason",std::string("CUDA setup allocation: ")+error.what()}}).dump()<<std::endl;
             } catch(const std::runtime_error& error) {
@@ -6046,18 +6222,22 @@ int run_production_runner(int argc, char** argv) {
                 return native_capacity::Admission{true, peak};
             } catch (const host_memory::HistoryCapacityError& error) {
                 std::cout << "history_capacity_rejection=" << error.what() << '\n';
-            } catch (const DeviceCapacityError&) {
-                // The common verdict has already exhausted the arena choices.
+            } catch (const RejectedSetup&) {
+                // Only a completed vote can reject this K for a setup OOM.
             } catch (const std::runtime_error& error) {
                 if (!native_capacity::capacity_error(error)) throw;
             }
             return native_capacity::Admission{false, 0};
         };
         const auto selected = native_capacity::choose(upper, world_size, initial_batch,
-            automatic_width, automatic_batch, upper < physical_ceiling, requested_charge, probe);
+            automatic_width, automatic_batch, upper < physical_ceiling, requested_charge, probe, cold_torch);
         if (!confirmed || !confirmed->reprice(selected.width, selected.batch, selected.headroom, planning_free))
             throw std::logic_error("native selection lost the confirmed executable");
         const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        if (cold_torch) {
+            std::cout << "native_cold_forwards=" << cold_forwards << "\n"
+                      << "native_cold_forward_growth_bytes=" << cold_reserved_growth << "\n";
+        }
         std::cout << "native_control_width=" << selected.width << "\n"
                   << "native_control_batch=" << selected.batch << "\n"
                   << "native_control_width_upper=" << upper << "\n"
