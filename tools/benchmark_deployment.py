@@ -146,6 +146,8 @@ def main():
             from benchmark_final_storage import check_arena
             from benchmark_native_admission import run_native_admission
             run_native_admission(exp, prepared, report, path, placed=True)
+            report["search_status"] = "replayed"
+            write_json(path, report)
             check_arena(exp, prepared, report, path)
             report["status"] = "arena_and_replay"
         elif args.session_case == "projection":
