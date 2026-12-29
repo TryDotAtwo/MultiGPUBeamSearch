@@ -20,6 +20,7 @@
 #include "../cuda/dispatcher.hpp"
 #include "../cuda/runtime_config.hpp"
 #include "../cuda/stream3.hpp"
+#include "../cuda/stream4.hpp"
 #include "native_cuda_device.hpp"
 #include "../src/hash.hpp"
 #include "../src/owner_wire.hpp"
@@ -3845,6 +3846,8 @@ int run_production_runner(int argc, char** argv) {
     // Query the loaded kernel before charging free memory, including lazy
     // module setup. The same collective already agrees on the device budget.
     const auto rank_mark_candidates = stream3_mark_resident_candidates();
+    const auto rank_sort = stream4_mark_residency();
+    auto sort_residency = rank_sort;
     std::size_t free_before = 0;
     std::size_t total_before = 0;
     BEAM_CUDA_CHECK(cudaMemGetInfo(&free_before, &total_before));
@@ -3866,10 +3869,13 @@ int run_production_runner(int argc, char** argv) {
     std::size_t planning_free = free_before;
     auto mark_candidates = rank_mark_candidates;
     if (cluster_search) {
-        for (const auto& row : gather_cluster_fields<2>({free_before, rank_mark_candidates},
-                                                        world_size, nccl_runtime.comm)) {
+        for (const auto& row : gather_cluster_fields<4>(
+                 {free_before, rank_mark_candidates, rank_sort.blocks_per_wave, rank_sort.concurrent_blocks},
+                 world_size, nccl_runtime.comm)) {
             planning_free = std::min(planning_free, static_cast<std::size_t>(row[0]));
             mark_candidates = std::max(mark_candidates, row[1]);
+            sort_residency.blocks_per_wave = std::min(sort_residency.blocks_per_wave, row[2]);
+            sort_residency.concurrent_blocks = std::max(sort_residency.concurrent_blocks, row[3]);
         }
     }
     // Allocation and graph capture use the production implementation. A
@@ -3893,6 +3899,7 @@ int run_production_runner(int argc, char** argv) {
               << "\nSTREAM5_RECORD_BYTES=" << owner_record_bytes << "\n";
     // This is a result contract, including release CLI/torchrun launches.
     std::cout << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << plan.derived.global_beam_width_effective << "\n";
+    std::cout << "RING_COUNT=" << config.ring_count << "\n";
     std::cout << "reuse_retired_survivors=" << static_cast<unsigned>(plan.config.reuse_retired_survivors) << "\n"
               << "survivor_overlap_bytes=" << plan.survivor_overlap_bytes << "\n"
               << "single_frontier=" << static_cast<unsigned>(plan.config.single_frontier) << "\n"
@@ -3915,77 +3922,77 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "cluster_plan_admitted=1 planning_free_bytes=" << planning_free
                   << " global_beam=" << plan.derived.global_beam_width_effective << '\n';
     }
-#if BEAM_ENABLE_DEBUG_LOGS
-    std::cout << "puzzle_id=" << cli_puzzle_id << "\n";
-    std::cout << "depth_limit=" << cli_depth_limit << "\n";
-    std::cout << "RUNTIME_CONFIG_MODE=" << (config_build.manual_config ? "manual" : "auto") << "\n";
-    std::cout << "USER_GLOBAL_BEAM_WIDTH=" << beam << "\n";
-    std::cout << "WORLD_SIZE=" << config.world_size << "\n";
-    std::cout << "LOCAL_RANK=" << config.local_rank << "\n";
-    std::cout << "CUDA_DEVICE_LOCAL_RANK=" << device_local_rank << "\n";
-    std::cout << "B_MICRO=" << config.b_micro << "\n";
-    std::cout << "STREAM1_ROWS_PER_JOB=" << stream1_inference_rows(config.b_micro, stream1_model) << "\n";
-    std::cout << "STREAM1_CONCURRENCY=" << config.inference_parallelism << "\n";
-    std::cout << "STREAM3_RING_SLOTS=" << config_build.stream3_ring_slots << "\n";
-    std::cout << "RING_COUNT=" << config.ring_count << "\n";
-    std::cout << "RING_SLOT_COUNT=" << plan.derived.ring_slot_count << "\n";
-    std::cout << "STREAM3_BATCH_CANDIDATES=" << config.stream3_batch_candidates << "\n";
-    std::cout << "STREAM5_BATCH_CANDIDATES=" << config.stream3_batch_candidates << "\n";
-    std::cout << "SHARD_COUNT=" << config.shard_count << "\n";
-    std::cout << "SHARD_BUFFER_COUNT=" << config.shard_buffer_count << "\n";
-    std::cout << "STORAGE_SHARD_COUNT=" << plan.storage_shard_count << "\n";
-    std::cout << "STREAM4_BATCH_CANDIDATES=" << config.stream4_batch_candidates << "\n";
-    std::cout << "STREAM4_TRIGGER_CANDIDATES=" << config.stream4_trigger_candidates << "\n";
-    std::cout << "STREAM4_BATCH_ALIGNMENT=" << config.stream4_batch_alignment << "\n";
-    std::cout << "STREAM4_ACTIVE_SORT_SLOTS=" << config.stream4_active_sort_slots << "\n";
-    std::cout << "SHARD_CAPACITY_CANDIDATES=" << config.shard_capacity_candidates << "\n";
-    std::cout << "SHARD_CAPACITY_SCALE_PPM=" << config.shard_capacity_scale_ppm << "\n";
-    std::cout << "GLOBAL_SPILL_CAPACITY=" << config.global_spill_capacity << "\n";
-    std::cout << "GLOBAL_SPILL_SCALE_PPM=" << config.global_spill_scale_ppm << "\n";
-    std::cout << "STREAM5_RECV_CAPACITY_SCALE_PPM=" << config.stream5_recv_capacity_scale_ppm << "\n";
-    std::cout << "FINAL_MATERIALIZE_CHUNK_CANDIDATES=" << config.final_materialize_chunk_candidates << "\n";
-    std::cout << "FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM=" << config.final_materialize_exchange_scale_ppm << "\n";
-    std::cout << "STREAM5_SLOT_COUNT=" << plan.stream5_slot_count << "\n";
-    std::cout << "STREAM3_OWNER_TILED=" << static_cast<unsigned>(config.stream3_owner_tiled) << "\n";
-    std::cout << "STREAM5_SHARED_SLOT=" << static_cast<unsigned>(config.stream5_shared_slot) << "\n";
-    std::cout << "STREAM5_SEND_SLOT_CANDIDATES=" << plan.stream5_send_slot_capacity << "\n";
-    std::cout << "STREAM5_RECV_SLOT_CANDIDATES=" << plan.stream5_recv_slot_capacity << "\n";
-    std::cout << "FINAL_MATERIALIZE_EXCHANGE_CANDIDATES=" << plan.final_materialize_exchange_capacity << "\n";
-    std::cout << "N_LOCAL=" << local_frontier_capacity(config) << "\n";
-    std::cout << "LOGICAL_SHARD_SIZE=" << logical_shard_size_for(config) << "\n";
-    std::cout << "GROSS_CANDIDATES_PER_DEPTH_EST=" << config_build.gross_candidates_per_depth_est << "\n";
-    std::cout << "STREAM3_JOBS_PER_DEPTH_EST=" << config_build.stream3_jobs_per_depth_est << "\n";
-    std::cout << "STREAM3_SORT_WORK_UNITS_EST=" << config_build.stream3_sort_work_units_est << "\n";
-    std::cout << "STREAM4_FLOW_SCALE_PPM=" << config_build.stream4_flow_scale_ppm << "\n";
-    std::cout << "STREAM4_INPUT_CANDIDATES_PER_DEPTH_EST=" << config_build.stream4_input_candidates_per_depth_est << "\n";
-    std::cout << "STREAM4_JOBS_PER_SHARD_EST=" << config_build.stream4_jobs_per_shard_est << "\n";
-    std::cout << "STREAM4_JOBS_PER_DEPTH_EST=" << config_build.stream4_jobs_per_depth_est << "\n";
-    std::cout << "STREAM4_WAVES_PER_DEPTH_EST=" << config_build.stream4_waves_per_depth_est << "\n";
-    std::cout << "STREAM4_SORT_WORK_UNITS_EST=" << config_build.stream4_sort_work_units_est << "\n";
-    std::cout << "GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS=" << config.global_threshold_update_period_shards << "\n";
-    std::cout << "BEAM_WIDTH_ALIGNMENT=" << plan.derived.beam_width_alignment << "\n";
-    std::cout << "SCORE_SCALE=" << SCORE_SCALE << "\n";
-    std::cout << "SCORE_MAX_KEY=" << SCORE_MAX_KEY << "\n";
-    std::cout << "SCORE_BIN_COUNT=" << SCORE_BIN_COUNT << "\n";
-    std::cout << "SOLVED_RESULT_CAPACITY=" << config.solved_result_capacity << "\n";
-    std::cout << "gpu_total_bytes=" << total_before << "\n";
-    std::cout << "gpu_free_before_bytes=" << free_before << "\n";
-    std::cout << "gpu_headroom_bytes=" << config_build.gpu_headroom_bytes << "\n";
-    std::cout << "gpu_budget_bytes=" << config_build.gpu_budget_bytes << "\n";
-    std::cout << "static_allocation_bytes=" << plan.total_device_bytes << "\n";
-    std::cout << "estimated_non_static_device_bytes=" << config_build.estimated_non_static_device_bytes << "\n";
-    std::cout << "estimated_required_device_bytes=" << config_build.estimated_required_device_bytes << "\n";
-    std::cout << "current_frontier_bytes=" << plan.current_frontier_bytes << "\n";
-    std::cout << "solved_bytes=" << plan.solved_bytes << "\n";
-    std::cout << "scratch_pool_bytes=" << plan.scratch_pool_bytes << "\n";
-    std::cout << "layout_phase1_streams_bytes=" << plan.layout_phase1_streams_bytes << "\n";
-    std::cout << "layout_phase2_select_bytes=" << plan.layout_phase2_select_bytes << "\n";
-    std::cout << "layout_phase3_materialize_bytes=" << plan.layout_phase3_materialize_bytes << "\n";
-    std::cout << "layout_streams_bytes=" << plan.layout_streams_bytes << "\n";
-    std::cout << "layout_final_budget_bytes=" << plan.layout_final_budget_bytes << "\n";
-    std::cout << "layout_final_bytes=" << plan.layout_final_bytes << "\n";
-    std::cout << "frontier_state_capacity=" << plan.frontier_states << "\n";
-#endif
+    if (BEAM_ENABLE_DEBUG_LOGS || env_bool("BEAM_BENCHMARK_PLAN_ONLY", false)) {
+        std::cout << "ring_depth_tuning=1\n";
+        std::cout << "puzzle_id=" << cli_puzzle_id << "\n";
+        std::cout << "depth_limit=" << cli_depth_limit << "\n";
+        std::cout << "RUNTIME_CONFIG_MODE=" << (config_build.manual_config ? "manual" : "auto") << "\n";
+        std::cout << "USER_GLOBAL_BEAM_WIDTH=" << beam << "\n";
+        std::cout << "WORLD_SIZE=" << config.world_size << "\n";
+        std::cout << "LOCAL_RANK=" << config.local_rank << "\n";
+        std::cout << "CUDA_DEVICE_LOCAL_RANK=" << device_local_rank << "\n";
+        std::cout << "B_MICRO=" << config.b_micro << "\n";
+        std::cout << "STREAM1_ROWS_PER_JOB=" << stream1_inference_rows(config.b_micro, stream1_model) << "\n";
+        std::cout << "STREAM1_CONCURRENCY=" << config.inference_parallelism << "\n";
+        std::cout << "STREAM3_RING_SLOTS=" << config_build.stream3_ring_slots << "\n";
+        std::cout << "RING_SLOT_COUNT=" << plan.derived.ring_slot_count << "\n";
+        std::cout << "STREAM3_BATCH_CANDIDATES=" << config.stream3_batch_candidates << "\n";
+        std::cout << "STREAM5_BATCH_CANDIDATES=" << config.stream3_batch_candidates << "\n";
+        std::cout << "SHARD_COUNT=" << config.shard_count << "\n";
+        std::cout << "SHARD_BUFFER_COUNT=" << config.shard_buffer_count << "\n";
+        std::cout << "STORAGE_SHARD_COUNT=" << plan.storage_shard_count << "\n";
+        std::cout << "STREAM4_BATCH_CANDIDATES=" << config.stream4_batch_candidates << "\n";
+        std::cout << "STREAM4_TRIGGER_CANDIDATES=" << config.stream4_trigger_candidates << "\n";
+        std::cout << "STREAM4_BATCH_ALIGNMENT=" << config.stream4_batch_alignment << "\n";
+        std::cout << "STREAM4_ACTIVE_SORT_SLOTS=" << config.stream4_active_sort_slots << "\n";
+        std::cout << "SHARD_CAPACITY_CANDIDATES=" << config.shard_capacity_candidates << "\n";
+        std::cout << "SHARD_CAPACITY_SCALE_PPM=" << config.shard_capacity_scale_ppm << "\n";
+        std::cout << "GLOBAL_SPILL_CAPACITY=" << config.global_spill_capacity << "\n";
+        std::cout << "GLOBAL_SPILL_SCALE_PPM=" << config.global_spill_scale_ppm << "\n";
+        std::cout << "STREAM5_RECV_CAPACITY_SCALE_PPM=" << config.stream5_recv_capacity_scale_ppm << "\n";
+        std::cout << "FINAL_MATERIALIZE_CHUNK_CANDIDATES=" << config.final_materialize_chunk_candidates << "\n";
+        std::cout << "FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM=" << config.final_materialize_exchange_scale_ppm << "\n";
+        std::cout << "STREAM5_SLOT_COUNT=" << plan.stream5_slot_count << "\n";
+        std::cout << "STREAM3_OWNER_TILED=" << static_cast<unsigned>(config.stream3_owner_tiled) << "\n";
+        std::cout << "STREAM5_SHARED_SLOT=" << static_cast<unsigned>(config.stream5_shared_slot) << "\n";
+        std::cout << "STREAM5_SEND_SLOT_CANDIDATES=" << plan.stream5_send_slot_capacity << "\n";
+        std::cout << "STREAM5_RECV_SLOT_CANDIDATES=" << plan.stream5_recv_slot_capacity << "\n";
+        std::cout << "FINAL_MATERIALIZE_EXCHANGE_CANDIDATES=" << plan.final_materialize_exchange_capacity << "\n";
+        std::cout << "N_LOCAL=" << local_frontier_capacity(config) << "\n";
+        std::cout << "LOGICAL_SHARD_SIZE=" << logical_shard_size_for(config) << "\n";
+        std::cout << "GROSS_CANDIDATES_PER_DEPTH_EST=" << config_build.gross_candidates_per_depth_est << "\n";
+        std::cout << "STREAM3_JOBS_PER_DEPTH_EST=" << config_build.stream3_jobs_per_depth_est << "\n";
+        std::cout << "STREAM3_SORT_WORK_UNITS_EST=" << config_build.stream3_sort_work_units_est << "\n";
+        std::cout << "STREAM4_FLOW_SCALE_PPM=" << config_build.stream4_flow_scale_ppm << "\n";
+        std::cout << "STREAM4_INPUT_CANDIDATES_PER_DEPTH_EST=" << config_build.stream4_input_candidates_per_depth_est << "\n";
+        std::cout << "STREAM4_JOBS_PER_SHARD_EST=" << config_build.stream4_jobs_per_shard_est << "\n";
+        std::cout << "STREAM4_JOBS_PER_DEPTH_EST=" << config_build.stream4_jobs_per_depth_est << "\n";
+        std::cout << "STREAM4_WAVES_PER_DEPTH_EST=" << config_build.stream4_waves_per_depth_est << "\n";
+        std::cout << "STREAM4_SORT_WORK_UNITS_EST=" << config_build.stream4_sort_work_units_est << "\n";
+        std::cout << "GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS=" << config.global_threshold_update_period_shards << "\n";
+        std::cout << "BEAM_WIDTH_ALIGNMENT=" << plan.derived.beam_width_alignment << "\n";
+        std::cout << "SCORE_SCALE=" << SCORE_SCALE << "\n";
+        std::cout << "SCORE_MAX_KEY=" << SCORE_MAX_KEY << "\n";
+        std::cout << "SCORE_BIN_COUNT=" << SCORE_BIN_COUNT << "\n";
+        std::cout << "SOLVED_RESULT_CAPACITY=" << config.solved_result_capacity << "\n";
+        std::cout << "gpu_total_bytes=" << total_before << "\n";
+        std::cout << "gpu_free_before_bytes=" << free_before << "\n";
+        std::cout << "gpu_headroom_bytes=" << config_build.gpu_headroom_bytes << "\n";
+        std::cout << "gpu_budget_bytes=" << config_build.gpu_budget_bytes << "\n";
+        std::cout << "static_allocation_bytes=" << plan.total_device_bytes << "\n";
+        std::cout << "estimated_non_static_device_bytes=" << config_build.estimated_non_static_device_bytes << "\n";
+        std::cout << "estimated_required_device_bytes=" << config_build.estimated_required_device_bytes << "\n";
+        std::cout << "current_frontier_bytes=" << plan.current_frontier_bytes << "\n";
+        std::cout << "solved_bytes=" << plan.solved_bytes << "\n";
+        std::cout << "scratch_pool_bytes=" << plan.scratch_pool_bytes << "\n";
+        std::cout << "layout_phase1_streams_bytes=" << plan.layout_phase1_streams_bytes << "\n";
+        std::cout << "layout_phase2_select_bytes=" << plan.layout_phase2_select_bytes << "\n";
+        std::cout << "layout_phase3_materialize_bytes=" << plan.layout_phase3_materialize_bytes << "\n";
+        std::cout << "layout_streams_bytes=" << plan.layout_streams_bytes << "\n";
+        std::cout << "layout_final_budget_bytes=" << plan.layout_final_budget_bytes << "\n";
+        std::cout << "layout_final_bytes=" << plan.layout_final_bytes << "\n";
+        std::cout << "frontier_state_capacity=" << plan.frontier_states << "\n";
+    }
 
     const auto benchmark_frontier=env_path("BEAM_BENCHMARK_FRONTIER_FILE", "");
     if(!startup_overhead && env_bool("BEAM_BENCHMARK_PLAN_ONLY",false)) {
@@ -4077,10 +4084,16 @@ int run_production_runner(int argc, char** argv) {
     BEAM_CUDA_CHECK(cudaMemcpy(zobrist, &host_zobrist[0][0], STATE_STORAGE_LEN * STATE_VALUE_PAD * sizeof(Hash128), cudaMemcpyHostToDevice));
     stream1_weights::DeviceWeights device_weights;
     stream1_weights::ScratchAllocation stream1_scratch;
+    State128* frontier_gather = nullptr;
     beam::native::ScopeExit scorer_owner([&] {
+        if (frontier_gather) cudaFree(frontier_gather);
         stream1_weights::free_stream1_scratch(stream1_scratch);
         stream1_weights::free_weights(device_weights);
     });
+    if (use_libtorch_stream1_executor && memory.frontier_logical_to_physical) {
+        // Acquired before launcher accounting and released after dispatch sync.
+        BEAM_CUDA_CHECK(cudaMalloc(&frontier_gather, mapped_gather_bytes(config)));
+    }
     if(!blend_dir.empty()) {
         BEAM_CUDA_CHECK(cudaMalloc(&stream1_scratch.transformer_numeric_error,sizeof(std::uint32_t)));
         BEAM_CUDA_CHECK(cudaMemset(stream1_scratch.transformer_numeric_error,0,sizeof(std::uint32_t)));
@@ -4340,6 +4353,7 @@ int run_production_runner(int argc, char** argv) {
         launcher_config.move_count = static_cast<std::uint32_t>(MOVE_COUNT);
         launcher_config.current_frontier_states = memory.current_frontier_states;
         launcher_config.frontier_logical_to_physical = memory.frontier_logical_to_physical;
+        launcher_config.frontier_gather_scratch = frontier_gather;
         launcher_config.parent_base = memory.streams.parent_base;
         launcher_config.count = memory.streams.count;
         launcher_config.score_ring = memory.streams.score_ring;
@@ -5583,7 +5597,7 @@ int run_production_runner(int argc, char** argv) {
     if(env_bool("BEAM_CALIBRATION_PLAN_SESSION",false)) {
         // One context/NCCL owner and one model manifest for all capacity queries.
         // Only a requested setup observation allocates graphs. No depth is run.
-        const std::vector<std::string> allowed={"BEAM_B_MICRO","BEAM_STREAM3_RING_SLOTS",
+        const std::vector<std::string> allowed={"BEAM_B_MICRO","BEAM_STREAM3_RING_SLOTS","BEAM_RING_COUNT",
             "BEAM_SHARD_COUNT","BEAM_STREAM4_BATCH_CANDIDATES","BEAM_STREAM4_ACTIVE_SORT_SLOTS",
             "BEAM_GPU_HEADROOM_BYTES"};
         std::map<std::string,std::string> original;
@@ -5592,7 +5606,7 @@ int run_production_runner(int argc, char** argv) {
         std::optional<StaticMemoryPlan> component_plan;
         std::cout<<nlohmann::json({{"ready",true},{"rank",rank},{"free_bytes_snapshot",free_before},
             {"component_protocol","persistent-exact-capacity-v1"},
-            {"startup_protocol","cuda-setup-v1"}}).dump()<<std::endl;
+            {"ring_depth_tuning",1},{"startup_protocol","cuda-setup-v1"}}).dump()<<std::endl;
         std::string line;
         while(std::getline(std::cin,line)) {
             const auto request=nlohmann::json::parse(line);
@@ -5625,7 +5639,7 @@ int run_production_runner(int argc, char** argv) {
             }
             const auto requested=request.at("beam").get<std::uint64_t>();
             try {
-                const auto build=build_runtime_config_from_budget(requested,world_size,rank,stream1_model,planning_free,mark_candidates,compact_storage);
+                const auto build=build_runtime_config_from_budget(requested,world_size,rank,stream1_model,planning_free,mark_candidates, compact_storage, sort_residency);
                 const auto& c=build.config;const auto& p=build.plan;
                 if(request.value("prepare_component",false)) {
                     if(component_memory) throw std::runtime_error("component session allocation is already owned");
@@ -5647,8 +5661,12 @@ int run_production_runner(int argc, char** argv) {
                     {"final_birth_placement", static_cast<unsigned>(collective.final_placement_control != nullptr)},
                     {"STREAM4_BATCH_ALIGNMENT",c.stream4_batch_alignment},
                     {"STREAM3_RING_SLOTS",build.stream3_ring_slots},{"RING_COUNT",c.ring_count},
+                    {"ring_depth_tuning",1},
                     {"STREAM1_CONCURRENCY",c.inference_parallelism},
                     {"preferred_sort_slots",build.preferred_sort_slots},
+                    {"rank_sort_blocks",rank_sort.blocks_per_wave},
+                    {"cohort_sort_blocks",sort_residency.blocks_per_wave},
+                    {"concurrent_sort_blocks",sort_residency.concurrent_blocks},
                     {"preferred_ring_count",build.preferred_ring_count},
                     {"preferred_staging_slots",build.preferred_staging_slots},
                     {"resident_staging_slots",build.resident_staging_slots},
@@ -5692,7 +5710,7 @@ int run_production_runner(int argc, char** argv) {
         return 0;
     }
     const RuntimeConfigBuild config_build =
-        build_runtime_config_from_budget(beam, world_size, rank, stream1_model, planning_free, mark_candidates, compact_storage);
+        build_runtime_config_from_budget(beam, world_size, rank, stream1_model, planning_free, mark_candidates, compact_storage, sort_residency);
     return run_plan(beam, config_build, nullptr);
 }
 

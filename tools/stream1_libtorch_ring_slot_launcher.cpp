@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -111,6 +112,9 @@ struct RingSlotLauncher::Impl {
             throw std::runtime_error("LibTorch Stream1 launcher state_len must match compile-time STATE_LEN");
         }
         require_not_null(config.current_frontier_states, "current_frontier_states");
+        if (config.frontier_logical_to_physical != nullptr) {
+            require_not_null(config.frontier_gather_scratch, "frontier_gather_scratch");
+        }
         require_not_null(config.parent_base, "parent_base");
         require_not_null(config.count, "count");
         require_not_null(config.score_ring, "score_ring");
@@ -193,11 +197,14 @@ struct RingSlotLauncher::Impl {
             static_cast<std::int64_t>(context.count), static_cast<std::int64_t>(STATE_STORAGE_LEN)};
         torch::Tensor states;
         if (config.frontier_logical_to_physical != nullptr) {
-            states = torch::empty(state_shape, state_options);
+            // The dispatcher reuses a lane on the same stream. All reads of this
+            // non-owning view precede the next gather into the lane's slice.
+            auto* gathered = config.frontier_gather_scratch +
+                static_cast<std::size_t>(context.lane) * config.b_micro;
             gather_frontier_states_cuda(
                 config.current_frontier_states, config.frontier_logical_to_physical,
-                context.parent_base, context.count,
-                reinterpret_cast<State128*>(states.data_ptr<std::uint8_t>()), context.stream1_lane);
+                context.parent_base, context.count, gathered, context.stream1_lane);
+            states = torch::from_blob(gathered, state_shape, state_options);
         } else {
             states = torch::from_blob(
                 const_cast<State128*>(config.current_frontier_states) + context.parent_base,

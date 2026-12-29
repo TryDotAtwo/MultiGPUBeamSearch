@@ -3,7 +3,7 @@ use crate::{
     artifacts,
     calibration::Environment,
     component_tuning::{ComponentEvaluator, ComponentProbe},
-    planning::PlanningSession,
+    planning::{PlanningSession, StartupMeasurement},
     telemetry::Telemetry,
     Error, Result,
 };
@@ -69,6 +69,33 @@ impl NativeComponents {
             closed: false,
         })
     }
+    /// The cache supplies a proposal only. Its original model and scheduler
+    /// receipts cannot prove that this worker actually loaded that layout.
+    pub(crate) fn confirm_cached(
+        &mut self,
+        prior: &mut StartupMeasurement,
+        environment: &Environment,
+        plans: &mut Vec<Value>,
+    ) -> Result<bool> {
+        self.check()?;
+        if prior.covers(self.beam, plans) {
+            return Ok(true);
+        }
+        self.planner.resume_startup(prior)?;
+        let result = self.planner.confirm(self.beam, environment, plans.clone());
+        match result {
+            Ok(actual) if crate::pipeline_cache::same_geometry(&actual, plans) => {
+                *plans = actual;
+                *prior = self.planner.startup.take().expect("resumed startup");
+                Ok(true)
+            }
+            // A failed speculative alternative leaves the loaded control
+            // and its charge intact. Never let an unrelated error shrink K.
+            Ok(_) | Err(Error::CapacityRejected(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn check(&self) -> Result<()> {
         if self.closed || self.cancel.load(Ordering::Acquire) {
             return Err(Error::Message(

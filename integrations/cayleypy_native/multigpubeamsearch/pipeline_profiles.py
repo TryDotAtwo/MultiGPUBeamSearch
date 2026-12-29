@@ -5,7 +5,33 @@ import json
 
 
 TUNABLE_KEYS=frozenset({'BEAM_B_MICRO','BEAM_STREAM3_RING_SLOTS','BEAM_SHARD_COUNT',
-    'BEAM_STREAM4_BATCH_CANDIDATES','BEAM_STREAM4_ACTIVE_SORT_SLOTS'})
+    'BEAM_STREAM4_BATCH_CANDIDATES','BEAM_STREAM4_ACTIVE_SORT_SLOTS','BEAM_RING_COUNT'})
+
+
+def supports_ring_depth(plans):
+    """Older or heterogeneous planner cohorts must never receive a new knob."""
+    return bool(plans) and all(type(p.get('ring_depth_tuning')) is int and
+                               p['ring_depth_tuning'] == 1 for p in plans)
+
+
+def validate_ring_depth(plans, environment):
+    """Verify the actual admitted depth, including a final partial group."""
+    if 'BEAM_RING_COUNT' not in environment:
+        return
+    if not supports_ring_depth(plans):
+        raise ValueError("native planner does not support physical ring tuning")
+    requested = int(environment['BEAM_RING_COUNT'])
+    if not 0 < requested < 2**32:
+        raise ValueError("invalid physical ring request")
+    local = (plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] - 1) // len(plans) + 1
+    staging = plans[0].get('STREAM3_RING_SLOTS', 0)
+    group = plans[0]['B_MICRO'] * staging
+    if group <= 0:
+        raise ValueError("invalid physical ring geometry")
+    depth = min(requested, (local - 1) // group + 1)
+    if depth * staging >= 2**32 or any(p.get('RING_COUNT') != depth or
+            p.get('STREAM3_RING_SLOTS') != staging for p in plans):
+        raise ValueError("runner did not admit the requested physical ring depth")
 
 
 def preserves_forward_batches(outer, micro, largest_rank=None, *, may_group=True):

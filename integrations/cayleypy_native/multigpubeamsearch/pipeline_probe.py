@@ -11,7 +11,8 @@ import time
 import uuid
 
 from .calibration_stats import Measurement
-from .pipeline_profiles import validate_forward_batches, validate_rank_plans, rank_frontier_counts
+from .pipeline_profiles import (validate_forward_batches, validate_rank_plans, rank_frontier_counts,
+                                supports_ring_depth, validate_ring_depth)
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
 
@@ -223,9 +224,13 @@ class NativePipelineProbe:
         return rows
 
     def admit(self, environment):
+        if 'BEAM_RING_COUNT' in environment and not getattr(self, '_ring_depth', False):
+            raise ValueError('physical ring tuning was not negotiated')
         plans = (self.planning_session.admit(self.beam, environment) if self.planning_session is not None else
                  [parse_plan(text) for text in self._run(environment, planning=True)])
         validate_rank_plans(plans)
+        self._ring_depth = supports_ring_depth(plans)
+        validate_ring_depth(plans, environment)
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != self.beam:
             raise ValueError('native admission changes requested logical beam')
         self._check_forwards(environment, plans)
@@ -251,6 +256,12 @@ class NativePipelineProbe:
         with CalibrationTelemetry() as telemetry:
             texts = self._run(environment, planning=False)
         self._check_telemetry(telemetry, 'full-step')
+        if 'BEAM_RING_COUNT' in environment:
+            validate_ring_depth(plans, environment)
+            for text, plan in zip(texts, plans):
+                actual = {int(v) for v in re.findall(r"^RING_COUNT=(\d+)$", text, re.MULTILINE)}
+                if actual != {plan["RING_COUNT"]}:
+                    raise ValueError("full trial ran with a different physical ring depth")
         if self.verify(texts, plans) is not True:
             raise ValueError('full-pipeline correctness verification failed')
         if self.grow and any(f'calibration_saturated_steps={self.repeats}' not in text.splitlines() for text in texts):

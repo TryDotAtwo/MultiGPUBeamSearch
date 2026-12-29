@@ -100,6 +100,28 @@ impl ComponentEvaluator for Engine {
     }
 }
 #[test]
+fn ring_depth_is_pinned_only_when_every_rank_supports_it() {
+    use beam_core::{planning::RING_COUNT, profile_policy::validate_environment};
+    use beam_runtime::component_tuning::normalized_environment;
+
+    let mut plans = Engine::default().admit(&baseline()).unwrap();
+    for plan in &mut plans {
+        plan["RING_COUNT"] = json!(3);
+    }
+    let normalize = |plans: &[Value]| normalized_environment(&config(), plans);
+    assert_eq!(normalize(&plans).unwrap(), baseline());
+    plans[0]["ring_depth_tuning"] = json!(1);
+    assert!(normalize(&plans).is_err());
+    plans[1]["ring_depth_tuning"] = json!(1);
+    let mut env = normalize(&plans).unwrap();
+    assert_eq!(env[RING_COUNT], "3");
+    env.remove("BEAM_STREAM3_RING_SLOTS");
+    assert!(validate_environment(&env, 16).is_err());
+    plans[1]["RING_COUNT"] = json!(4);
+    assert!(normalize(&plans).is_err());
+}
+
+#[test]
 fn bounded_component_tuning_keeps_exact_admission_raw_receipts_and_no_full_step_claim() {
     let mut engine = Engine::default();
     let result = tune_components(

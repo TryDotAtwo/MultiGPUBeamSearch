@@ -2,7 +2,7 @@
 use crate::{Error, Result};
 use beam_core::{
     calibration::{select_separated, Estimate, Measurement},
-    planning::{preserves_forward_batches, validate_rank_plans, RankPlan, TUNABLE_KEYS},
+    planning::{preserves_forward_batches, scheduling_key, validate_rank_plans, RankPlan},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -151,7 +151,7 @@ pub fn tune_profiles(
             ));
         }
         for key in profile.environment.keys() {
-            if key != "BEAM_ENSEMBLE_INFERENCE_MICRO" && !TUNABLE_KEYS.contains(&key.as_str()) {
+            if key != "BEAM_ENSEMBLE_INFERENCE_MICRO" && !scheduling_key(key) {
                 return Err(Error::Message(format!(
                     "profile cannot change semantic/capacity policy {key}"
                 )));

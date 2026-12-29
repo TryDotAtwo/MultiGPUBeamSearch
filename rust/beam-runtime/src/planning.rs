@@ -1,6 +1,8 @@
 //! Persistent exact-capacity planner; no rank enters NCCL before all are ready.
 use crate::{probes::ProbeCohort, Error, Result};
-use beam_core::planning::{validate_rank_plans, RankPlan, TUNABLE_KEYS};
+use beam_core::planning::{
+    scheduling_key, validate_rank_plans, RankPlan, RING_COUNT, TUNABLE_KEYS,
+};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -14,11 +16,72 @@ use std::{
 
 pub(crate) const HEADROOM: &str = "BEAM_GPU_HEADROOM_BYTES";
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct StartupMeasurement {
     pub beam: u64,
     pub overhead_by_rank: Vec<u64>,
+    pub final_by_rank: Vec<u64>,
     pub headroom_bytes: u64,
+    // All ranks, including the actual K, pool dimensions, receiver stride,
+    // routing policy and allocations. A new native field is significant by
+    // default. Ignore accounting and scheduler targets: pinning a proven
+    // shape can change targets while all executed dimensions stay fixed.
+    layout: Vec<Value>,
+}
+
+fn layout(plans: &[Value]) -> Vec<Value> {
+    let mut identity = plans.to_vec();
+    for plan in &mut identity {
+        if let Some(fields) = plan.as_object_mut() {
+            for field in [
+                "startup_overhead_bytes",
+                "gpu_headroom_bytes",
+                "gpu_budget_bytes",
+                "preferred_ring_count",
+                "preferred_sort_slots",
+                "preferred_staging_slots",
+                "resident_staging_slots",
+            ] {
+                fields.remove(field);
+            }
+        }
+    }
+    identity
+}
+
+impl StartupMeasurement {
+    pub(crate) fn covers(&self, beam: u64, plans: &[Value]) -> bool {
+        self.beam == beam && self.layout == layout(plans)
+    }
+}
+
+fn ring_capability(rows: &[Value]) -> Result<bool> {
+    let mut supported = 0;
+    for row in rows {
+        match row.get("ring_depth_tuning").map(Value::as_u64) {
+            None | Some(Some(0)) => {}
+            Some(Some(1)) => supported += 1,
+            _ => return Err(Error::Message("invalid ring depth capability".into())),
+        }
+    }
+    if supported != 0 && supported != rows.len() {
+        return Err(Error::Message("mixed ring depth capabilities".into()));
+    }
+    Ok(supported != 0)
+}
+
+pub(crate) fn ring_depth(plans: &[Value]) -> Result<Option<u64>> {
+    if !ring_capability(plans)? {
+        return Ok(None);
+    }
+    let depth = plans[0]["RING_COUNT"]
+        .as_u64()
+        .filter(|n| (1..=u32::MAX as u64).contains(n))
+        .ok_or_else(|| Error::Message("invalid native ring count".into()))?;
+    if plans.iter().any(|plan| plan["RING_COUNT"] != depth) {
+        return Err(Error::Message("rank ring counts disagree".into()));
+    }
+    Ok(Some(depth))
 }
 
 fn startup_supported(ready: &[Value]) -> Result<bool> {
@@ -125,6 +188,7 @@ pub struct PlanningSession {
     inference_micro: Option<String>,
     components: bool,
     can_measure_startup: bool,
+    ring_depth_tuning: bool,
     inherited_headroom: Option<u64>,
     pub(crate) startup: Option<StartupMeasurement>,
     world: usize,
@@ -249,11 +313,13 @@ impl PlanningSession {
                 "mixed native component service cohort".into(),
             ));
         }
+        let ring_depth_tuning = ring_capability(&ready)?;
         Ok(Self {
             group,
+            ring_depth_tuning,
             inference_micro: environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO").cloned(),
             components,
-            can_measure_startup: startup_supported(&ready)? && !environment.contains_key(HEADROOM),
+            can_measure_startup: startup_supported(&ready)?,
             inherited_headroom: environment.get(HEADROOM).and_then(|s| s.parse().ok()),
             startup: None,
             world: world as usize,
@@ -290,8 +356,13 @@ impl PlanningSession {
                 ));
             }
         }
+        if env.contains_key(RING_COUNT) && !self.ring_depth_tuning {
+            // Profiles cached on a newer worker are ineligible here. Never
+            // send an unrecognized field to a legacy planning session.
+            return Err(beam_core::ContractError::Invalid("unsupported ring depth").into());
+        }
         for (key, value) in &env {
-            if !TUNABLE_KEYS.contains(&key.as_str()) || !value.parse::<u64>().is_ok_and(|n| n > 0) {
+            if !scheduling_key(key) || !value.parse::<u32>().is_ok_and(|n| n > 0) {
                 return Err(Error::Message(format!(
                     "invalid planning override {key}; cannot change semantic/capacity policy"
                 )));
@@ -308,6 +379,16 @@ impl PlanningSession {
         self.group
             .collect(self.deadline.saturating_duration_since(Instant::now()))
     }
+    // Only the owner of the same model, kernels and rank cohort can pass a
+    // previous observation. An external headroom is a policy, not evidence.
+    pub(crate) fn resume_startup(&mut self, prior: &StartupMeasurement) -> Result<()> {
+        if !self.can_measure_startup || self.inherited_headroom != Some(prior.headroom_bytes) {
+            return Err(Error::Message("incompatible startup measurement".into()));
+        }
+        self.startup = Some(prior.clone());
+        Ok(())
+    }
+
     /// The same frozen model is used throughout one width discovery.
     /// An arithmetic rejection or setup OOM leaves the measurement pending.
     pub(crate) fn admit_for_search(
@@ -315,11 +396,59 @@ impl PlanningSession {
         beam: u64,
         environment: &BTreeMap<String, String>,
     ) -> Result<Vec<Value>> {
-        if self.can_measure_startup && self.startup.is_none() {
+        if self.can_measure_startup && self.inherited_headroom.is_none() && self.startup.is_none() {
             self.request_admission(beam, environment, true)?;
             // Re-admit this same K under the new cohort-wide budget.
         }
         self.admit(beam, environment)
+    }
+
+    pub(crate) fn admit_selected(
+        &mut self,
+        beam: u64,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<Vec<Value>> {
+        let plans = self.admit_for_search(beam, environment)?;
+        self.confirm(beam, environment, plans)
+    }
+
+    /// Width proposals are cheap arithmetic. At commitment the setup must
+    /// cover the selected layout, even if charging the first observation
+    /// selected a different configuration at the very same width.
+    pub(crate) fn confirm(
+        &mut self,
+        beam: u64,
+        environment: &BTreeMap<String, String>,
+        mut plans: Vec<Value>,
+    ) -> Result<Vec<Value>> {
+        // During recovery a later rejected width can increase the charge
+        // after the previous lower bound was accepted.
+        if let Some(prior) = &self.startup {
+            if plans.iter().any(|row| {
+                row["gpu_headroom_bytes"].as_u64() != Some(prior.headroom_bytes)
+            }) {
+                plans = self.admit(beam, environment)?;
+            }
+        }
+        while let Some(previous) = &self.startup {
+            if previous.covers(beam, &plans) {
+                break;
+            }
+            let charge = previous.headroom_bytes;
+            let measured = self.request_admission(beam, environment, true)?;
+            if layout(&plans) != layout(&measured) {
+                return Err(Error::Message(
+                    "native startup changed layout on the same charged request".into(),
+                ));
+            }
+            if self.startup.as_ref().unwrap().headroom_bytes == charge {
+                break;
+            }
+            // The charge only increases. If the new arithmetic plan is
+            // different we must observe it too, within the same deadline.
+            plans = self.admit(beam, environment)?;
+        }
+        Ok(plans)
     }
 
     pub fn admit(
@@ -350,9 +479,24 @@ impl PlanningSession {
             .as_ref()
             .map(|m| m.headroom_bytes)
             .or(self.inherited_headroom);
-        let (values, overhead_by_rank) = decode_admission(&rows, beam, measure_startup, charged)?;
+        let (values, final_by_rank) = decode_admission(&rows, beam, measure_startup, charged)?;
+        let rings = ring_depth(&values)?;
+        if rings.is_some() != self.ring_depth_tuning
+            || environment
+                .get(RING_COUNT)
+                .is_some_and(|requested| requested.parse::<u64>().ok() != rings)
+        {
+            return Err(Error::Message("native ring depth contract changed".into()));
+        }
         if measure_startup {
-            // Native reports only the residual beyond model reserve and arena.
+            // Keep per-device high water when a measured charge changes
+            // deployment. Never sum costs of mutually exclusive layouts.
+            let mut overhead_by_rank = final_by_rank.clone();
+            if let Some(prior) = &self.startup {
+                for (peak, &old) in overhead_by_rank.iter_mut().zip(&prior.overhead_by_rank) {
+                    *peak = (*peak).max(old);
+                }
+            }
             let headroom_bytes = overhead_by_rank
                 .iter()
                 .copied()
@@ -361,7 +505,9 @@ impl PlanningSession {
             self.startup = Some(StartupMeasurement {
                 beam,
                 overhead_by_rank,
+                final_by_rank,
                 headroom_bytes,
+                layout: layout(&values),
             });
         }
         Ok(values)
