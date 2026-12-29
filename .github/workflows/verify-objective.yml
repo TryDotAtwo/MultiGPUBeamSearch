@@ -1,40 +1,19 @@
-name: Bind rank-complete timing to the live inference protocol
+name: Identify existing reverse-ball measurements and consumer contracts
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  installed:
+  inventory:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Restore CayleyPy and run the installed deployment comparison
-        working-directory: integrations/cayleypy_native
+      - name: Find existing measurements before buying any test
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip install -q --no-deps .
-          python -I ../../rust/beam-python/tests/inference.py "$(python -I -c 'from multigpubeamsearch import _beam_runtime as r; print(r.__file__)')"
-          python -m py_compile ../../tools/benchmark_deployment.py ../../tools/benchmark_trained_local.py
-          cp tests/test_inference_admission.py tests/test_inference_extension.py "$RUNNER_TEMP/"
-          cd "$RUNNER_TEMP"
-          python -I -c "from multigpubeamsearch import _beam_runtime as r; assert r.INFERENCE_SAMPLE_PROTOCOL=='observed-range-v1'"
-          python -I -m pytest -q test_inference_extension.py test_inference_admission.py -k 'range_is_complete or installed_versioned_range or probe_actual_cohort_keys or cached_scorer'
-  native:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Apply the same scorer and pair at measurement, load and recovery
-        run: cargo test --locked -p beam-runtime --lib --test inference_tuning --test profile_cache -- declared_samples paired_cache recovery_uses_complete
+          git ls-files | grep -Ei '(^|[_/.-])(k1|k2|k1k2|neighborhood|suffix|touch.?bfs|reverse.?ball)([_/.-]|$)' || true
+          git grep -nE 'touch_bfs_radius|STREAM2_SUFFIX_RADIUS|native_depth_budget|SOLVED_NEIGHBORHOOD_RADIUS' -- 'integrations/**/*.py' 'rust/**/*.rs' | cut -c1-210 || true
+          git grep -IlE 'K1(=|\+|/|, | and |[ _-]+K2)|K2=|solved_neighborhood|stream2_suffix_radius' -- test_results docs | grep -v -E '(^|/)(Cargo.lock|vendor|third_party)/' || true
