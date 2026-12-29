@@ -113,11 +113,13 @@ inline nlohmann::json run(const StaticMemoryPlan& p,StaticDeviceMemory& m,ncclCo
         for(unsigned j=0;j<jobs;++j) {
             const auto offset=static_cast<std::uint64_t>(j)*capacity;
             const auto blocks=static_cast<std::uint64_t>(j)*((capacity+255)/256);
+            const HistogramAfterHash hist_a(v.stream4_key_a+offset,capacity), hist_b(v.stream4_key_b+offset,capacity);
             BEAM_CUDA_CHECK(cudaStreamWaitEvent(job_streams[j],ready,0));
             stream4_shard_job_cuda(v.survivor_shard+offset,v.clean_count+j,v.dirty_count+j,v.processing_flag+j,
                 SCORE_MAX_KEY,capacity,v.stream4_key_a+offset,v.stream4_key_b+offset,
-                v.stream4_val_a+offset,v.stream4_val_b+offset,v.stream4_score_key_a+offset,v.stream4_score_key_b+offset,
-                v.stream4_score_count_a+offset,v.stream4_score_count_b+offset,v.stream4_keep_flags+offset,
+                v.stream4_val_a+offset,v.stream4_val_b+offset,
+                hist_a.keys,hist_b.keys,hist_a.counts,hist_b.counts,
+                v.stream4_keep_flags+offset,
                 v.stream4_block_counts+blocks,v.stream4_block_offsets+blocks,v.stream4_count+j,
                 v.shard_score_hist_a+static_cast<std::uint64_t>(j)*SCORE_BIN_COUNT,
                 v.shard_score_hist_b+static_cast<std::uint64_t>(j)*SCORE_BIN_COUNT,v.shard_score_hist_active_index+j,

@@ -510,8 +510,7 @@ std::size_t bytes_union(const RuntimeConfig& config) {
     LayoutSizeCursor c;
     c.take<Hash128>(capacity); c.take<Hash128>(capacity);
     c.take<CandidateMeta>(capacity); c.take<CandidateMeta>(capacity);
-    c.take<std::uint32_t>(capacity); c.take<std::uint32_t>(capacity);
-    c.take<std::uint64_t>(capacity); c.take<std::uint64_t>(capacity);
+    // The sequential logical union reuses its two hash arrays for scores.
     c.take<std::uint32_t>(capacity);
     c.take<std::uint32_t>((capacity + 255ULL) / 256ULL);
     c.take<std::uint32_t>((capacity + 255ULL) / 256ULL);
@@ -597,10 +596,7 @@ std::size_t bytes_streams(const RuntimeConfig& config, const DerivedConfig& deri
     cursor.take<Hash128>(stream4_slot_items);
     cursor.take<CandidateMeta>(stream4_slot_items);
     cursor.take<CandidateMeta>(stream4_slot_items);
-    cursor.take<std::uint32_t>(stream4_slot_items);
-    cursor.take<std::uint32_t>(stream4_slot_items);
-    cursor.take<std::uint64_t>(stream4_slot_items);
-    cursor.take<std::uint64_t>(stream4_slot_items);
+    // Each lane's histogram scratch overlays only that lane's hash keys.
     const std::uint64_t stream4_blocks = (stream4_capacity + 255ULL) / 256ULL;
     cursor.take<std::uint32_t>(stream4_slot_items);
     cursor.take<std::uint32_t>(stream4_slots * stream4_blocks);
@@ -924,8 +920,11 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
         auto& v = memory.final_union;
         v.key_a = u.take<Hash128>(capacity); v.key_b = u.take<Hash128>(capacity);
         v.value_a = u.take<CandidateMeta>(capacity); v.value_b = u.take<CandidateMeta>(capacity);
-        v.score_a = u.take<std::uint32_t>(capacity); v.score_b = u.take<std::uint32_t>(capacity);
-        v.score_count_a = u.take<std::uint64_t>(capacity); v.score_count_b = u.take<std::uint64_t>(capacity);
+        // Both physical histograms are published in order after the final
+        // unique gather, including when the shard jobs use dirty merge.
+        const HistogramAfterHash a(v.key_a, capacity), b(v.key_b, capacity);
+        v.score_a = a.keys; v.score_count_a = a.counts;
+        v.score_b = b.keys; v.score_count_b = b.counts;
         v.keep = u.take<std::uint32_t>(capacity);
         v.blocks = u.take<std::uint32_t>((capacity + 255ULL) / 256ULL);
         v.offsets = u.take<std::uint32_t>((capacity + 255ULL) / 256ULL);
@@ -1009,10 +1008,13 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
     memory.streams.stream4_key_b = streams.take<Hash128>(stream4_slot_items);
     memory.streams.stream4_val_a = streams.take<CandidateMeta>(stream4_slot_items);
     memory.streams.stream4_val_b = streams.take<CandidateMeta>(stream4_slot_items);
-    memory.streams.stream4_score_key_a = streams.take<std::uint32_t>(stream4_slot_items);
-    memory.streams.stream4_score_key_b = streams.take<std::uint32_t>(stream4_slot_items);
-    memory.streams.stream4_score_count_a = streams.take<std::uint64_t>(stream4_slot_items);
-    memory.streams.stream4_score_count_b = streams.take<std::uint64_t>(stream4_slot_items);
+    // Pressure union borrows the counts in slot zero after sorting drains.
+    const HistogramAfterHash a(memory.streams.stream4_key_a, stream4_capacity);
+    const HistogramAfterHash b(memory.streams.stream4_key_b, stream4_capacity);
+    memory.streams.stream4_score_key_a = a.keys;
+    memory.streams.stream4_score_count_a = a.counts;
+    memory.streams.stream4_score_key_b = b.keys;
+    memory.streams.stream4_score_count_b = b.counts;
     memory.streams.stream4_keep_flags = streams.take<std::uint32_t>(stream4_slot_items);
     memory.streams.stream4_block_counts = streams.take<std::uint32_t>(stream4_slots * stream4_blocks_per_slot);
     memory.streams.stream4_block_offsets = streams.take<std::uint32_t>(stream4_slots * stream4_blocks_per_slot);

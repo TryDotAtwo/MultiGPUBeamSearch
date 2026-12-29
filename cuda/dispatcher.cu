@@ -1765,6 +1765,8 @@ void instantiate_cuda_graph_job_templates(
             const std::uint64_t graph_idx = static_cast<std::uint64_t>(shard) * stream4_slot_count + slot;
             const std::uint64_t slot_candidate_offset = static_cast<std::uint64_t>(slot) * stream4_capacity;
             const std::uint64_t slot_block_offset = static_cast<std::uint64_t>(slot) * stream4_block_count;
+            const HistogramAfterHash hist_a(memory.streams.stream4_key_a + slot_candidate_offset, stream4_capacity);
+            const HistogramAfterHash hist_b(memory.streams.stream4_key_b + slot_candidate_offset, stream4_capacity);
             auto* slot_cub_temp =
                 static_cast<std::byte*>(memory.streams.stream4_cub_temp) +
                 static_cast<std::uint64_t>(slot) * memory.streams.stream4_cub_temp_bytes;
@@ -1781,10 +1783,7 @@ void instantiate_cuda_graph_job_templates(
                 memory.streams.stream4_key_b + slot_candidate_offset,
                 memory.streams.stream4_val_a + slot_candidate_offset,
                 memory.streams.stream4_val_b + slot_candidate_offset,
-                memory.streams.stream4_score_key_a + slot_candidate_offset,
-                memory.streams.stream4_score_key_b + slot_candidate_offset,
-                memory.streams.stream4_score_count_a + slot_candidate_offset,
-                memory.streams.stream4_score_count_b + slot_candidate_offset,
+                hist_a.keys, hist_b.keys, hist_a.counts, hist_b.counts,
                 memory.streams.stream4_keep_flags + slot_candidate_offset,
                 memory.streams.stream4_block_counts + slot_block_offset,
                 memory.streams.stream4_block_offsets + slot_block_offset,

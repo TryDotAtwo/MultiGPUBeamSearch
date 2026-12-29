@@ -62,6 +62,21 @@ struct StaticMemoryPlan {
     std::size_t total_device_bytes = 0;
 };
 
+// The score sort follows the last hash read on the same stream. Take
+// the hash slice for one slot first, then partition its bytes. This also
+// works for odd capacities and independently scheduled adjacent slots.
+struct HistogramAfterHash {
+    std::uint64_t* counts;
+    std::uint32_t* keys;
+
+    HistogramAfterHash(Hash128* hashes, std::uint64_t items)
+        : counts(reinterpret_cast<std::uint64_t*>(hashes)),
+          keys(reinterpret_cast<std::uint32_t*>(counts + items)) {
+        static_assert(alignof(Hash128) >= alignof(std::uint64_t));
+        static_assert(sizeof(Hash128) >= sizeof(std::uint64_t) + sizeof(std::uint32_t));
+    }
+};
+
 struct LayoutStreamsView {
     std::uint32_t* score_ring = nullptr;
     Hash128* hash_ring = nullptr;
@@ -120,6 +135,7 @@ struct LayoutStreamsView {
     Hash128* stream4_key_b = nullptr;
     CandidateMeta* stream4_val_a = nullptr;
     CandidateMeta* stream4_val_b = nullptr;
+    // Only the base slot. Slice the hashes before looking up other slots.
     std::uint32_t* stream4_score_key_a = nullptr;
     std::uint32_t* stream4_score_key_b = nullptr;
     std::uint64_t* stream4_score_count_a = nullptr;

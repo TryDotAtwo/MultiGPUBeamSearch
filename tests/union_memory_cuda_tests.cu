@@ -19,14 +19,12 @@ int main() {
         config.user_global_beam_width = 2;
         config.global_spill_capacity = 0;
         const auto plan = make_static_memory_plan(config);
-        // Live union arrays alone: two Hash128, two CandidateMeta, two score
-        // keys, two uint64 counts and flags. CUB temp/metadata add more.
+        // Each hash array also holds a histogram key/count pair after sort.
         const std::size_t array_floor = 2ULL * config.shard_capacity_candidates *
-            (2 * sizeof(Hash128) + 2 * sizeof(CandidateMeta) + 3 * sizeof(std::uint32_t) +
-             2 * sizeof(std::uint64_t));
+            (2 * sizeof(Hash128) + 2 * sizeof(CandidateMeta) + sizeof(std::uint32_t));
         std::cout << "union_array_floor=" << array_floor
                   << " phase_budget=" << plan.layout_final_budget_bytes << '\n';
-        if (plan.layout_final_budget_bytes < array_floor) {
+        if (plan.layout_union_bytes < array_floor + plan.union_cub_temp_bytes) {
             std::cerr << "FAIL: final-phase budget does not reserve logical union scratch\n";
             return 1;
         }
@@ -40,6 +38,16 @@ int main() {
                               static_cast<void*>(memory.streams.shard_score_hist_b)}) {
             if (reinterpret_cast<std::uintptr_t>(p) < end) throw std::runtime_error("union overlaps persistent state");
         }
+        auto check_overlay = [](Hash128* h, std::uint32_t* k, std::uint64_t* c, std::size_t n) {
+            auto* begin = reinterpret_cast<std::byte*>(h);
+            if (reinterpret_cast<std::byte*>(c) != begin ||
+                reinterpret_cast<std::byte*>(k) < reinterpret_cast<std::byte*>(c + n) ||
+                reinterpret_cast<std::byte*>(k + n) > begin + n * sizeof(Hash128))
+                throw std::runtime_error("histogram pair would exceed its hash slot");
+        };
+        const auto& view = memory.final_union;
+        check_overlay(view.key_a, view.score_a, view.score_count_a, 2ULL * config.shard_capacity_candidates);
+        check_overlay(view.key_b, view.score_b, view.score_count_b, 2ULL * config.shard_capacity_candidates);
         const auto temp_end = reinterpret_cast<std::uintptr_t>(memory.final_union.cub_temp) + plan.union_cub_temp_bytes;
         if (temp_end > end || !memory.final_union.count) throw std::runtime_error("bad union scratch allocation");
         auto check = [](cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); };

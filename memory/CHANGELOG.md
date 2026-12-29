@@ -1,3 +1,8 @@
+## 2026-12-29 - Share the retired hash sort storage with score histograms
+
+- Address each Stream4 lane independently in the graph and the component launcher. Use the retired hash arrays for score keys and counts, including both publications of the final A/B union. Keep pressure work after the drain. Move the experimental dirty indices’ counters into unused space after both index arrays.
+- Account for 100 simultaneously live named bytes per row before CUB temp and alignment. Keep expansion and final union as alternative peaks. Update the Python lower bound and the 3-billion/128-rank fixture for the compact donor stride.
+
 ## 2026-12-29 - Use the negotiated backpointer stride after exact selection
 
 - Write compact donor links only after the global prefix and tie decision. Preserve the rank, owner, move and local parent through both ordinal and locality placements. Wide history exports and diagnostic modes keep the complete record. BEAM_COMPACT_FINAL_SELECTION=0 selects wide donor storage with the same direct wire.
