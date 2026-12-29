@@ -125,6 +125,8 @@ pub fn run(
         timeout,
         cancel,
     )?;
+    owner.bind_standalone_growth(&request.inference["signature"]);
+    let history = owner.history_scope();
     let path = request
         .options
         .cache_dir
@@ -228,6 +230,7 @@ pub fn run(
         ("estimate", json!(winner)),
         ("environment", json!(record.selection.environment)),
         ("measurement_scope", json!("full_requested_frontier")),
+        ("calibration_history", json!(history)),
         ("full_grid_complete", json!(record.full_grid_complete)),
         ("full_tested", json!(record.full_tested)),
         (

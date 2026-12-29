@@ -5,7 +5,8 @@
 enum class CandidateHistoryMode : std::uint8_t {
     Ram,
     Disk,
-    StaticHybrid
+    StaticHybrid,
+    CopySlots // Isolated grow calibration only. Never selected by BEAM_HISTORY_MODE.
 };
 
 CandidateHistoryMode parse_history_mode() {
@@ -30,6 +31,8 @@ const char* history_mode_name(CandidateHistoryMode mode) {
         return "disk";
     case CandidateHistoryMode::StaticHybrid:
         return "static_hybrid";
+    case CandidateHistoryMode::CopySlots:
+        return "copy_slots";
     }
     return "unknown";
 }
@@ -114,6 +117,8 @@ struct CpuCandidateHistory {
     std::vector<bool> prune_dirty;
     std::vector<PruneJob> prune_jobs;
     std::uint64_t bytes_received = 0;
+    std::uint64_t copied_depths = 0;
+    bool copy_bytes_overflow = false;
     std::uint64_t bytes_stored = 0;
     std::uint64_t bytes_stored_ram = 0;
     std::uint64_t bytes_stored_disk = 0;
@@ -183,7 +188,7 @@ struct CpuCandidateHistory {
         // A v1 owner borrows CandidateMeta. A v2 owner borrows the actual GPU layout.
         gpu_layout = rust_history.accepts_compact() ? requested_layout : HistoryBackpointerLayout{};
         worker_count = selected_worker_count;
-        std::filesystem::create_directories(dir);
+        if (mode != CandidateHistoryMode::CopySlots) std::filesystem::create_directories(dir);
 
         const std::uint64_t capacity_entries = static_cast<std::uint64_t>(capacity);
         const std::uint64_t slot_entries = static_cast<std::uint64_t>(slot_count);
@@ -192,6 +197,13 @@ struct CpuCandidateHistory {
             throw std::overflow_error("candidate history pinned slot bytes overflow");
         }
         bytes_pinned_slots = slot_entries * capacity_entries * gpu_entry_bytes();
+        if (mode == CandidateHistoryMode::CopySlots) {
+            // Keep the ordinary D2H destination, stream and events. There
+            // is no replay consumer, including when a Rust owner is installed.
+            prune_enabled = false;
+            initialize_copy_slots(capacity, slot_count, profile_copy);
+            return;
+        }
         const std::uint64_t staging_entries_per_slot =
             std::min<std::uint64_t>(capacity_entries, kWriteChunkEntries);
         if (slot_entries > std::numeric_limits<std::uint64_t>::max() / staging_entries_per_slot ||
@@ -652,6 +664,13 @@ struct CpuCandidateHistory {
                                       << " bytes=" << static_cast<std::uint64_t>(slot.count) * gpu_entry_bytes()
                                       << " ms=" << elapsed_ms << '\n';
                         }
+                        if (mode == CandidateHistoryMode::CopySlots) {
+                            // Even a discarded layer owns its host slot until
+                            // the copy event completes and profiling has read it.
+                            slot.free = true;
+                            progressed = true;
+                            continue;
+                        }
                         const CandidateHistoryMode selected_mode = mode;
                         const std::filesystem::path path = slot.path;
                         const HistoryInput host{slot.host, gpu_layout};
@@ -762,11 +781,24 @@ struct CpuCandidateHistory {
         }
         slot.count = count;
         slot.depth_index = depth_index;
+        slot.copy_pending = true;
+        slot.free = false;
+        if (mode == CandidateHistoryMode::CopySlots) {
+            if (depth_index != copied_depths)
+                throw std::runtime_error("calibration history copies must be depth-ordered");
+            ++copied_depths;
+            const auto bytes = static_cast<std::uint64_t>(count) * gpu_entry_bytes();
+            if (bytes > UINT64_MAX - bytes_received) {
+                bytes_received = UINT64_MAX;
+                copy_bytes_overflow = true;
+            } else {
+                bytes_received += bytes;
+            }
+            return;
+        }
         slot.path = dir / ("depth_" + std::to_string(depth_index) + ".candidate_meta.bin");
         slot.location = HistoryStorageLocation::None;
         slot.offset_entries = 0;
-        slot.copy_pending = true;
-        slot.free = false;
         if (depth_index != depth_counts.size()) {
             throw std::runtime_error("candidate history commits must be depth-ordered");
         }

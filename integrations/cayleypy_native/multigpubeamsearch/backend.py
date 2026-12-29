@@ -967,7 +967,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 selected_width,downstream,working=choose_working_capacity(
                     capacity,downstream,calibration,options.cache_dir,objective=objective,
                     measure=lambda width,profile:measure_reference(contract,model,runtime,
-                        options,devices,runner,env,profile,width,run_dir,deadline=pipeline_deadline))
+                        options,devices,runner,env,profile,width,run_dir,deadline=pipeline_deadline,
+                        forward_depth_limit=forward_depth_limit))
                 capacity['full_step_boundary_beam']=beam_width
                 capacity['effective_beam']=selected_width
                 capacity['working_capacity']=working

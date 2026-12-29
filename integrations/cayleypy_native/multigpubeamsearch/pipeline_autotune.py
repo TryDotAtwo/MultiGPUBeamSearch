@@ -6,7 +6,7 @@ import time
 
 from .calibration_frontier import write_frontiers
 from .models import verify_prepared_model
-from .pipeline_probe import NativePipelineProbe, trial_window
+from .pipeline_probe import FULL_STEP_REPEATS, NativePipelineProbe, natural_growth, trial_window
 from .pipeline_profiles import rank_frontier_counts, single_frontier, supports_ring_depth
 from .full_step_only import tune_pipeline
 from .errors import NativeBackendError
@@ -55,7 +55,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     native_single=model.backend=='mlp' if model is not None else False
     if native_single:
         baseline['BEAM_B_MICRO']=str(micro*(contract.move_count if model.manifest['output_dim']==1 else 1))
-    grow=runtime.build_metadata.get('frontier_calibration_protocol')=='natural-growth-v1'
+    grow=natural_growth(runtime.build_metadata, forward_depth_limit)
     fixtures=[directory/'frontiers'/f'frontier-rank-{i}.bin' for i in range(world)]
     # The calibration fixture has no solved-neighborhood shortcut. Ordinary
     # execution retains its original touch-BFS settings and requested beam.
@@ -68,7 +68,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             for line in text.splitlines():
                 if '=' in line and ' ' not in line:
                     key,value=line.split('=',1);fields[key]=value
-            if fields.get('calibration_saturated_steps' if grow else 'completed_depths')!='6':return False
+            if fields.get('calibration_saturated_steps' if grow else 'completed_depths')!=str(FULL_STEP_REPEATS):return False
             if int(fields.get('last_final_frontier_size','-1'))!=count:return False
             if 'production_runner_error=' in text:return False
         return inference.get('phase')=='inference_verified'
@@ -156,6 +156,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             from hashlib import sha256
             root = json.dumps(list(map(int, contract.start)), separators=(",", ":")).encode()
             adaptive_context['natural_start'] = sha256(root).hexdigest()
+            adaptive_context['natural_growth'] = grow.receipt(beam_width, FULL_STEP_REPEATS)
         def choose_route(data,cached=False):
             # The baseline and its profile identity remain separate from the
             # exact full-step routing comparison. Never accept flags from disk.
@@ -379,7 +380,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             base=next(r for r in eligible if r['name']=='baseline')
             final_plans=base['plans']
             actual.deadline=deadline
-            receipt=dict(kind='native-natural-growth-v1', requested_beam=beam_width) if grow else write_frontiers(contract,rank_frontier_counts(final_plans),
+            receipt=grow.receipt(beam_width, FULL_STEP_REPEATS) if grow else write_frontiers(contract,rank_frontier_counts(final_plans),
                 storage,directory/'frontiers',deadline=deadline,
                 max_states=options.calibration_frontier_max_states or final_plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'])
             samples=[];completed=[]
@@ -546,7 +547,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         actual.planning_session=None
     plans=initial_plans
     try:
-        receipt=dict(kind='native-natural-growth-v1', requested_beam=beam_width) if grow else write_frontiers(contract,rank_frontier_counts(plans),
+        receipt=grow.receipt(beam_width, FULL_STEP_REPEATS) if grow else write_frontiers(contract,rank_frontier_counts(plans),
             storage,directory/'frontiers',deadline=deadline,
             max_states=options.calibration_frontier_max_states or plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'])
     except ValueError as error:

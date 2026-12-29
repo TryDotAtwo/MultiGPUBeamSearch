@@ -280,9 +280,17 @@ Selection choose(std::uint64_t upper, std::uint32_t world, std::uint32_t initial
             while (hi - lo > 1) {
                 const auto k = ceiling_first ? upper : lo + (hi - lo) / 2;
                 ceiling_first = false;
+                const auto charge = out.headroom;
                 if (fits(k, physical)) {
                     lo = k;
-                    if (physical) confirmed_floor = out.headroom;
+                    if (physical) {
+                        confirmed_floor = out.headroom;
+                        // An OOM without a price can be explained by the
+                        // next successful upload. Resume arithmetic only
+                        // if the current refusal now follows from its cost.
+                        if (hi - lo > 1 && out.headroom > charge)
+                            physical = fits(hi, false);
+                    }
                 } else hi = k;
                 // A later rejection can raise the common setup charge and
                 // change the geometry even at a previously confirmed K.

@@ -419,6 +419,8 @@ impl<'a> Owner<'a> {
             budget,
             self.cancel.clone(),
         )?;
+        owner.bind_standalone_growth(&inference["signature"]);
+        let history = owner.history_scope();
         let profile = Profile {
             name: "baseline".into(),
             environment: serde_json::from_value(pipeline["environment"].clone())?,
@@ -429,6 +431,7 @@ impl<'a> Owner<'a> {
         cleanup?;
         self.verify()?;
         let data = json!({"phase":"pipeline_measured","pipeline_verified":true,"measurement_scope":"full_requested_frontier",
+            "calibration_history":history,
             "requested_beam_width":width,"requested_beam_effective":width,"selection":selected.estimate.profile,
             "environment":selected.environment,"estimate":selected.estimate,"measurements":selected.measurements,
             "cache_hit":false,"policy":"fresh same-profile working-width comparison"});

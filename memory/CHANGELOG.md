@@ -1,3 +1,8 @@
+## 2026-12-29 - Price a later recovered setup and grow natural trials to the caller's horizon
+
+- When an interior upload raises the common charge, ask whether the failed proposal is now excluded. Resume arithmetic when supported, and always physically confirm the selected deployment. [Installed Python, C++ and two Rust rank workers](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670) cover delayed repricing and unexplained failures.
+- Bound a natural full-frontier trial by its actual horizon and measurement count. The standalone v2 protocol uses D2H slots without a path archive under the caller deadline. Release binaries report final rank size for verification. [Compilation and installed cyclic action](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52483502003) passed, then [the updated depth propagation checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670) passed. [Scope and limits](../docs/validation/selection-domain-audit.md#recovery-after-a-failed-startup).
+
 ## 2026-12-29 - Record the physical ordinal comparison and public sizing trace
 
 - [Six tasks on one reused pair](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52476472953) passed. Confirmed teardown and a single attributed bill of $0.084. [Measurements](../test_results/owner-ordinal-20261229/README.md) distinguish fixed width, max, recovery cost and independent solution replay. Conserved decoded ancestry and reported the unfavorable small-width memory delta.
