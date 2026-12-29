@@ -75,6 +75,9 @@ def worker_executable():
 def options_descriptor(options):
     from .options import _CUDA_FLAGS
     values = asdict(options)
+    # The scheduled adapter passes the rendezvous to run_cluster_rank.
+    values.pop("cluster_shared_dir", None)
+    values.pop("cluster_run_id", None)
     if values.get("calibration_max_batch") is None:
         values.pop("calibration_max_batch", None)
     # The strict beam-core options schema predates these CUDA runtime switches.

@@ -1409,3 +1409,56 @@ functions. Only rank one reached the boundary at receipt precision.
 Reference, loss and win consumed 6, 2 and 6 saturated steps including
 warmup. A missing vote was rejected. This establishes neither a physical
 NCCL timing nor the frequency of those exclusions on a particular job.
+
+## Rank agreement on the scorer
+
+Equal graph, start, target and model dimensions permit different
+functions on different ranks. Even an independently valid local
+artifact binding can describe different weights. A global cutoff
+requires the same scoring task on every rank.
+
+The native permutation [runner](../../tools/production_runner.cu)
+includes the resolved mode (uniform or model), plan versus execution
+branches and ensemble presence in the initial vote. The ordinary
+ensemble readout applies the intersection of supported and permitted
+implementations. A rank can restrict it with an explicit pin. The
+current ensemble interface promises a complete CUTLASS executor on
+SM80 or later, including the aligned final head. A scalar head alone
+uses a different specialization. If any rank requires the general
+LibTorch readout, automatic peers take that same path. A conflicting
+pin produces an error. One machine can expose different local ordinals.
+
+For a real multi-rank execution, compare one [scorer identity](../../src/scorer_identity.hpp)
+after all launchers load and before the first job. Do this once per
+resident group. Setup probes can fail on a subset of ranks and must
+reach their outer recovery vote without an inner scorer collective.
+Uniform scores need no weight equality. A single rank makes no new
+digest pass. No operation or state key is replaced by this identity.
+
+- Native MLP uses the existing owned-tensor digest with the loaded
+  graph. Native transformers bind the parsed manifest and every loaded
+  tensor, including previously unbound legacy inputs.
+- LibTorch MLP and transformer record shapes, roles, tensor bytes,
+  transpositions and semantic settings. The blend verifies the table
+  and tensors from the bytes used for parsing and conversion. For
+  archives, feed the checked bytes directly to TorchScript. Reopening
+  a verified filename can load different contents.
+- Ensemble heads are ordered, with the bit pattern of each effective
+  float coefficient, member identity, family, output arity, selected
+  readout and inference grouping. A filesystem prefix or a decision
+  to share identical loaded members does not define a new model.
+
+The agreement relies on standard SHA-256 artifact identity. Byte-distinct
+archives or native manifests may be rejected conservatively. Matching
+inputs do not prove bit-identical floating-point reductions on different
+devices. This check covers the native permutation path, independently
+of the CNOT scorer protocol.
+
+[The hosted test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52495506042)
+loaded one FP16 network in native C++ and CPU LibTorch in two
+independent directories. Changing one finite bias byte and recomputing
+valid local bindings was detected, as were a mode mismatch, a changed
+coefficient and swapped members. The common-readout test used simulated
+capabilities and contradictory pins. The CUDA rank and Torch launcher
+compiled. The peer gather in this test was simulated. There was no NCCL
+transport or heterogeneous physical GPU measurement.

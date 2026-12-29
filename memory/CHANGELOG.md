@@ -1,3 +1,13 @@
+## 2026-12-29 - Deliver the native scoring agreement through setup_sources
+
+- [Hosted archive validation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52495801137) matched the CMake and complete source digests of the native and LibTorch scorers.
+
+## 2026-12-29 - Check the actual scorer before distributed selection
+
+- Agree on mode and protocol, intersect the existing ensemble readout choices and compare loaded scorer digests on the live path. Keep the collective outside recoverable startup probes and charge no extra digest pass to one rank.
+- Use the verified buffers for TorchScript and head loading. Capture named views and ordered ensemble members without embedding local mount points. Share the graph and tensor hashes already computed during native input binding.
+- [Hosted loader and compile checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52495506042) covered real CPU LibTorch and native models, a valid but different locally re-bound bias, reordered ensemble heads, conflicting backend constraints and both launcher translation units. The rank transport was simulated.
+
 ## 2026-12-29 - Publish the natural trial range bound
 
 - [Installed source setup](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52493266054) accepted the immutable release, including the production comparison header. Both the complete and CMake input digests matched.
