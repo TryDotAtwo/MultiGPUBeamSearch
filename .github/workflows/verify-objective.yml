@@ -1,4 +1,4 @@
-name: Verify the new native source archive with the actual adapter
+name: Preserve CMake output and inspect new controller ABI before reuse
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -15,13 +15,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Identify the consumers of the complete source provenance and of CMake artifacts
-        run: |
-          git grep -nE 'source_digest|native_build_key|build_key' -- integrations/cayleypy_native/multigpubeamsearch integrations/cayleypy_native/tests rust | cut -c1-200
-          git grep -nEi 'cargo|(^|[/ ])rust[/ .:]|[.]rs([ ")]|$)' -- CMakeLists.txt '*.cmake' '*.h' '*.hpp' '*.cu' '*.cuh' '*.cpp' ':!third_party' | cut -c1-150 | head -60 || true
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: 0f0ff21188939d59c4109b22add4516436cc86d8
+          REV: 932adf26647f1adb43fc224fd71d19e7a94da061
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail
@@ -53,5 +49,12 @@ jobs:
           opts=sources.setup_sources(cache_dir=cache,cutlass_dir=cutlass,offline=True)
           assert opts.source_dir==folder/"tree"
           assert source_digest(opts.source_dir)==source_digest(Path.cwd())
+          assert source_digest(opts.source_dir,cmake_only=True)==source_digest(Path.cwd(),cmake_only=True)
           print("VERIFIED_PUBLIC_SOURCE",rev,src.sha256)
           PY
+      - name: Exercise managed runner, library and worker invalidation
+        working-directory: integrations/cayleypy_native/tests
+        run: |
+          python -m pip install -q pytest
+          PYTHONPATH=.. python -m pytest -q test_public_index_sort_build.py::test_managed_builds_separate_index_mode_and_reject_tampered_receipt test_native_library.py::test_controller_replacement_reuses_library_and_rechecks_abi test_native_library.py::test_wrong_abi_layout_or_changed_source_is_rejected test_backend.py::test_runtime_preparation_rechecks_cached_nccl_bytes test_build.py::test_abi_and_rust_changes_invalidate_native_cache
+          git grep -nE 'native-library-build[.]json|source_scope|source_digest\(' -- ../multigpubeamsearch | cut -c1-210

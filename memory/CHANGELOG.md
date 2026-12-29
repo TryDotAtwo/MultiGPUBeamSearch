@@ -1,3 +1,8 @@
+## 2026-12-29 - Separate CMake compilation inputs from the inspected Rust worker
+
+- The [source and consumer trace](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52456190757) shows the managed runner and shared library build from CMake inputs. Cargo compiles the controller separately. Include C++ ABI headers, CUDA, CMake, toolchain, shape and options in the compiled artifact key. Older trees keep the complete source key. The public source archive still binds the full native suite.
+- Keep the on-disk compiled library record independent of the active controller. Re-inspect the loaded library when the full suite, the worker or the library changes. Keep strict matching for legacy records. Scope remains a compatible worker with the same build locations.
+
 ## 2026-12-29 - Use reachable calibration rows and screen eager timing transfers before purchase
 
 - Replace the fixed sample count and walk stride in Python and Rust. Each additional legal row witnesses a new reachable position and label. Bind the cache to the sample policy and actual rows. A paired comparison uses the smaller dispatch as its limit. This is no certificate for unseen joint neural inputs.

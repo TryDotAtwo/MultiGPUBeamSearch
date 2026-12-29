@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from .backend import child_environment, run_process
-from .build import (_validate_index_sort, configuration_identity, configure_command, discover_nccl, file_sha256, prerequisites, source_digest,
+from .build import (CMAKE_SCOPE, _validate_index_sort, configuration_identity, configure_command, discover_nccl, file_sha256, prerequisites, source_digest,
                     toolchain_identity, validate_runner)
 from .errors import NativeBackendError, NativeUnavailable
 from .rust_control import worker_executable
@@ -21,7 +21,10 @@ from .rust_control import worker_executable
 def _check_inputs(options, metadata, programs, worker):
     if options.source_dir is None or options.cutlass_dir is None:
         raise NativeUnavailable('native library build requires matching source and CUTLASS directories')
-    if source_digest(options.source_dir) != metadata.get('source_digest'):
+    scope = metadata.get('source_scope')
+    if scope not in (None, CMAKE_SCOPE):
+        raise NativeBackendError('unrecognized native source scope')
+    if source_digest(options.source_dir, cmake_only=scope == CMAKE_SCOPE) != metadata.get('source_digest'):
         raise NativeBackendError('native source changed since the runner was built')
     if source_digest(options.cutlass_dir, cutlass=True) != metadata.get('cutlass_digest'):
         raise NativeBackendError('CUTLASS source changed since the runner was built')
@@ -38,6 +41,9 @@ def _check_inputs(options, metadata, programs, worker):
             raise NativeBackendError('PyTorch changed since the runner was built')
     if not worker.is_file() or not os.access(worker, os.X_OK):
         raise NativeUnavailable('matching Rust worker is missing or not executable')
+    # Paired inspections remain specific to this full suite, even on a
+    # CMake cache hit across consecutive versions of the controller.
+    return source_digest(options.source_dir) if scope else metadata['source_digest']
 
 
 def _inspect(worker, library, shape, run_dir):
@@ -96,7 +102,7 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
         raise NativeUnavailable('native runner has no managed CMake build directory')
     programs = prerequisites(options)
     worker = worker_executable().resolve()
-    _check_inputs(options, metadata, programs, worker)
+    suite = _check_inputs(options, metadata, programs, worker)
     env = child_environment((), run_dir)
     env["CXX"], env["CUDACXX"] = programs["cxx"], programs["nvcc"]
     env["TORCH_CUDA_ARCH_LIST"] = ";".join(
@@ -122,6 +128,21 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
     if options.experimental_index_sort:
         specification['experimental_index_sort'] = True
 
+    # A library and a running library/worker pair have different inputs.
+    # The on-disk record v2 binds the compiled library alone. Return the
+    # complete, freshly checked pair in the existing caller format.
+    if metadata.get('source_scope') == CMAKE_SCOPE:
+        specification.update(source_scope=CMAKE_SCOPE, suite_source_digest=suite)
+        compiled = {k: v for k, v in specification.items()
+                    if k not in ('worker_sha256', 'suite_source_digest')}
+        disk_schema = 2
+    else:
+        compiled, disk_schema = specification, 1
+
+    def binding(receipt, history):
+        return library, dict(receipt, schema_version=1, specification=specification,
+                             history_callback_abi=history)
+
     def inspect_pair(library_sha256):
         # The resident owner can retain the last live observation across K
         # changes. Both image digests have just been computed from the files.
@@ -140,14 +161,15 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
             receipt = json.loads(sidecar.read_text(encoding='utf-8'))
         except (OSError, ValueError) as error:
             raise NativeBackendError(f'native library metadata is missing or invalid: {error}') from error
-        if not isinstance(receipt, dict) or receipt.get('schema_version') != 1 or receipt.get('specification') != specification:
+        if (not isinstance(receipt, dict) or receipt.get('schema_version') != disk_schema
+                or receipt.get('specification') != compiled):
             raise NativeBackendError('native library metadata does not match the requested build')
         if not library.is_file() or receipt.get('library_sha256') != file_sha256(library):
             raise NativeBackendError('native library SHA256 differs from its build metadata')
         layout, history = inspect_pair(receipt['library_sha256'])
         if layout != receipt.get('layout'):
             raise NativeBackendError('native library layout differs from its build metadata')
-        return library, dict(receipt, history_callback_abi=history)
+        return binding(receipt, history)
 
     if sidecar.exists():
         return validated()
@@ -165,17 +187,18 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
         run_process([programs['cmake'], '--build', str(build_dir), '--target', target,
                      '--parallel', str(options.build_jobs)], cwd=run_dir, env=env,
                     timeout=options.build_timeout_seconds, log_path=run_dir / 'native-library-build.log')
-        _check_inputs(options, metadata, programs, worker)
+        if _check_inputs(options, metadata, programs, worker) != suite:
+            raise NativeBackendError('controller source changed during native library build')
         if file_sha256(worker) != specification['worker_sha256'] or file_sha256(runner) != specification['runner_sha256']:
             raise NativeBackendError('worker or runner changed during native library build')
         if not library.is_file():
             raise NativeBackendError('native build did not produce the requested shared library')
         digest = file_sha256(library)
         layout, history = inspect_pair(digest)
-        receipt = dict(schema_version=1, specification=specification, library_sha256=digest, layout=layout)
+        receipt = dict(schema_version=disk_schema, specification=compiled, library_sha256=digest, layout=layout)
         temporary = build_dir / 'native-library-build.json.tmp'
         temporary.write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
         temporary.replace(sidecar)
-        return library, dict(receipt, history_callback_abi=history)
+        return binding(receipt, history)
     finally:
         lock.rmdir()
