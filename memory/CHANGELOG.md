@@ -1,3 +1,8 @@
+## 2026-12-29 - Recover solutions from the dispatched parent prefix on capture overflow
+
+- Use the existing Stream 2 predicate after drain, with disjoint borrowed Stream 3 arrays, a saturated initial count, a 64-bit recovered total and the original first/collect orders. Bound multi-rank exchange by actual results. Derive the direct default from invertibility and move count.
+- [Hosted CUDA translation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52461667862) compiled the changed runner, configurations, Stream 2 and static arena test. The rotation comparison incorporates d51e5dc4bedab57fa0c68c5e3a4e4fb9ee9555c8 plus single-frontier and multiple-page cases. This compile supplies no physical result.
+
 ## 2026-12-29 - Condition the running worker on silence and retain exact comparison counterexamples
 
 - Model the original predictive distribution once and price the actual decision after a missed return. Separate connection and transfer time, work, tariff, exit and price contingency. Keep the original budget and controller lifetime across jobs. Integrates 93293d3ac5021e92d56f3a27d74ce465aa3fae78 with the forecast and import adjustment.
