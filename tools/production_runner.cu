@@ -3630,9 +3630,9 @@ int run_production_runner(int argc, char** argv) {
     const State128 host_central = load_central_state(puzzle_info_path);
     const auto* control = beam::native::current_control();
     const bool bound_session = control && !control->expected_graph_hash.empty();
-    if (bound_session &&
-        beam::input::loaded_permutation_graph_sha256(host_central, host_generators) !=
-            control->expected_graph_hash)
+    const auto loaded_graph_hash = (bound_session || world_size > 1U) ?
+        beam::input::loaded_permutation_graph_sha256(host_central, host_generators) : std::string{};
+    if (bound_session && loaded_graph_hash != control->expected_graph_hash)
         throw std::runtime_error("native loaded graph hash mismatch");
     const bool repair_resident_mode = env_present("BEAM_REPAIR_SOLUTIONS_CSV");
     if (bound_session && repair_resident_mode)
@@ -3690,6 +3690,12 @@ int run_production_runner(int argc, char** argv) {
             : std::string(stream1_executor_env);
     const auto resolved_stream1_executor = resolve_stream1_executor(stream1_executor_env);
     const bool use_libtorch_stream1_executor = resolved_stream1_executor == Stream1Executor::LibTorchEager;
+    const auto score_mode = scorer::mode(std::getenv("BEAM_STREAM1_MODE"));
+    const bool stream1_uniform_score = score_mode == scorer::Mode::uniform;
+    const bool plan_only = env_bool("BEAM_BENCHMARK_PLAN_ONLY", false);
+    const bool component_only = env_bool("BEAM_CALIBRATION_COMPONENT_ONLY", false);
+    const bool identify_scorer = world_size > 1U && !stream1_uniform_score && !plan_only &&
+        !component_only && !env_bool("BEAM_CALIBRATION_PLAN_SESSION", false);
     const bool use_native_eager_stream1_executor =
         resolved_stream1_executor == Stream1Executor::NativeEager;
 #if !BEAM_HAS_LIBTORCH_STREAM1
@@ -3743,7 +3749,8 @@ int run_production_runner(int argc, char** argv) {
     } else if (use_libtorch_stream1_executor) {
         stream1_manifest_only = stream1_weights::load_stream1_manifest(weight_dir);
     } else {
-        host_weights = stream1_weights::load_stream1_weights(weight_dir);
+        host_weights = stream1_weights::load_stream1_weights(
+            weight_dir, identify_scorer ? loaded_graph_hash : std::string{});
         if (!host_weights.verified_mlp_artifact.empty())
             std::cout << "BEAM_MLP_ARTIFACT_VERIFIED=" << host_weights.verified_mlp_artifact << std::endl;
     }
@@ -3896,15 +3903,19 @@ int run_production_runner(int argc, char** argv) {
             env_u32("BEAM_STREAM1_TRANSFORMER_MICRO", 0), env_u32("BEAM_ENSEMBLE_INFERENCE_MICRO", 0),
             stream1_model.backend, stream1_model.output_dim, stream1_model.num_classes,
             stream1_model.hidden1, stream1_model.hidden2, stream1_model.normalization,
-            stream1_model.dtype, resolved_stream1_executor, STATE_LEN, STATE_STORAGE_LEN, MOVE_COUNT);
+            stream1_model.dtype, resolved_stream1_executor, STATE_LEN, STATE_STORAGE_LEN, MOVE_COUNT,
+            score_mode, plan_only, component_only);
         for (const auto& row : votes.gather(request))
             if (row != request) throw std::runtime_error("cluster ranks disagree on the search request");
         const auto identity = native_capacity::problem<STATE_LEN>(
-            beam::input::loaded_permutation_graph_sha256(host_central, host_generators),
-            host_initial.v, host_target.v);
+            loaded_graph_hash, host_initial.v, host_target.v);
         for (const auto& row : votes.gather(identity))
             if (row != identity) throw std::runtime_error("cluster graph, root or target mismatch");
     }
+    if (score_mode == scorer::Mode::invalid)
+        throw std::runtime_error("BEAM_STREAM1_MODE must be model or uniform");
+    if (use_libtorch_stream1_executor && stream1_uniform_score)
+        throw std::runtime_error("BEAM_STREAM1_MODE=uniform is incompatible with BEAM_STREAM1_EXECUTOR=libtorch_eager");
     if (automatic_width && !regular_root)
         throw std::invalid_argument("max requires one regular search root with the automatic planner");
     const DispatcherCollective* collective_ptr = world_size > 1U ? &collective : nullptr;
@@ -4388,17 +4399,6 @@ int run_production_runner(int argc, char** argv) {
     });
     create_dispatcher_streams(streams);
     create_dispatcher_events(events);
-    const char* stream1_mode_env = std::getenv("BEAM_STREAM1_MODE");
-    const bool stream1_uniform_score =
-        stream1_mode_env != nullptr && std::strcmp(stream1_mode_env, "uniform") == 0;
-    if (stream1_mode_env != nullptr &&
-        !stream1_uniform_score &&
-        std::strcmp(stream1_mode_env, "model") != 0) {
-        throw std::runtime_error("BEAM_STREAM1_MODE must be model or uniform");
-    }
-    if (use_libtorch_stream1_executor && stream1_uniform_score) {
-        throw std::runtime_error("BEAM_STREAM1_MODE=uniform is incompatible with BEAM_STREAM1_EXECUTOR=libtorch_eager");
-    }
     std::cout << "stream1_mode=" << (stream1_uniform_score ? "uniform" : "model") << "\n";
     std::cout << "stream1_executor=" << stream1_executor << "\n";
     const std::uint64_t runtime_ring_slot_physical_jobs =
@@ -4566,6 +4566,7 @@ int run_production_runner(int argc, char** argv) {
 #if BEAM_HAS_LIBTORCH_STREAM1
         stream1_libtorch::RingSlotLauncherConfig launcher_config{};
         launcher_config.weight_dir = weight_dir;
+        launcher_config.identify_scorer = identify_scorer && !startup_overhead;
         launcher_config.blend_dir = blend_dir;
         launcher_config.numeric_error = stream1_scratch.transformer_numeric_error;
         launcher_config.device_index = static_cast<int>(device_local_rank);
@@ -4664,6 +4665,18 @@ int run_production_runner(int argc, char** argv) {
             config_build.estimated_required_device_bytes, rank_free_at_startup - free_before,
             free_before_launcher, free_after_launcher);
         return 0;
+    }
+    // Never enter this collective from a per-rank setup trial: another
+    // rank can run out of memory before constructing a launcher. The live
+    // scorer covers the whole resident session and precedes its first job.
+    if (identify_scorer) {
+        auto loaded = host_weights.loaded_scorer;
+#if BEAM_HAS_LIBTORCH_STREAM1
+        if (use_libtorch_stream1_executor)
+            loaded = libtorch_stream1_launcher->scorer_identity();
+#endif
+        scorer::agree(votes, score_mode, loaded);
+        std::cout << "cluster_scorer_agreed=1" << std::endl;
     }
     std::cout << "runtime_ring_slot_graph_windowed=" << (graphs.ring_slot_windowed ? 1 : 0) << "\n";
     std::cout << "runtime_ring_slot_graph_window_rings=" << graphs.ring_slot_window_rings << "\n";

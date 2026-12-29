@@ -1,30 +1,11 @@
-name: Stop excluded pilots at the first definitive global rank vote
+name: Agree on loaded scorer inputs across native ranks
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  installed:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
-        run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip install -q --no-deps ..
-          cp ../../../tests/native_range_rank.cpp ../../../src/calibration_range.hpp test_range_trial.py test_wire_evidence.py test_owner_calibration.py "$RUNNER_TEMP/"
-          cd "$RUNNER_TEMP"
-          python -I -c 'from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)'
-          python -I -m pytest -q test_range_trial.py test_wire_evidence.py test_owner_calibration.py
-
-  nvcc:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -43,12 +24,37 @@ jobs:
           sudo apt-get -qq update
           sudo apt-get -qq install --no-install-recommends -y cuda-nvcc-12-8 cuda-cccl-12-8 cuda-cudart-dev-12-8 cuda-nvtx-12-8
           python -m pip install --no-deps -q nvidia-nccl-cu12==2.26.2
-      - name: Compile the release CUDA rank with the global exclusion vote
+          python -m pip install -q --no-deps --index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+      - name: Compare separately loaded models, including local re-attestation
+        run: |
+          set -euo pipefail
+          site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          torch="$site/torch"
+          echo "TORCH_ROOT=$torch" >> "$GITHUB_ENV"
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'tests')
+          from mlp_artifact_binding_cpu import fixture
+          for name in ('a','b'):
+              fixture(Path(os.environ['RUNNER_TEMP'])/name,dtype='fp16',norm='layernorm',blocks=1)
+          PY
+          clang++ -std=c++20 -Isrc -Icuda -Itools -Ithird_party -I. -Inative \
+              -DBEAM_STATE_LOGICAL_BYTES=8 -DBEAM_STATE_PHYSICAL_BYTES=16 -DBEAM_STATE_ALIGNMENT=16 \
+              -DBEAM_ENABLE_DEBUG=0 -DBEAM_MOVE_COUNT=3 -I"$torch/include" -I"$torch/include/torch/csrc/api/include" \
+              tests/native_scorer_agreement.cpp src/native_input.cpp -L"$torch/lib" -Wl,-rpath,"$torch/lib" \
+              -ltorch -ltorch_cpu -lc10 -o "$RUNNER_TEMP/agree"
+          "$RUNNER_TEMP/agree" "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"
+      - name: Compile live CUDA and Torch paths with production headers
+        if: always()
         run: |
           set -euo pipefail
           root=/usr/local/cuda-12.8
           args=(-std=c++17 -Isrc -Icuda -Itools -Ithird_party -I. -Inative -I"$root/include"
                 -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16
-                -DBEAM_ENABLE_DEBUG=0 -DBEAM_MOVE_COUNT=3 -DBEAM_HAS_LIBTORCH_STREAM1=0 -DBEAM_HAS_CUTLASS=0)
+                -DBEAM_ENABLE_DEBUG=0 -DBEAM_MOVE_COUNT=3 -DBEAM_HAS_LIBTORCH_STREAM1=1 -DBEAM_HAS_CUTLASS=0)
           site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           "$root/bin/nvcc" "${args[@]}" -I"$site/nvidia/nccl/include" --expt-relaxed-constexpr -arch=sm_86 -c tools/production_runner.cu -o "$RUNNER_TEMP/runner.o"
+          clang++ "${args[@]}" -std=c++20 -I"$site/nvidia/nccl/include" -DC10_CUDA_NO_CMAKE_CONFIGURE_FILE \
+            -I"$TORCH_ROOT/include" -I"$TORCH_ROOT/include/torch/csrc/api/include" \
+            -c tools/stream1_libtorch_ring_slot_launcher.cpp -o "$RUNNER_TEMP/launcher.o"

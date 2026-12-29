@@ -1,3 +1,13 @@
+## 2026-12-29 - Publish the natural trial range bound
+
+- [Installed source setup](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52493266054) accepted the immutable release, including the production comparison header. Both the complete and CMake input digests matched.
+
+## 2026-12-29 - Stop a full-layer pilot when a rank already excludes a gain
+
+- Carry the first decisive loss after warmup in the existing frontier MAX. Validate the complete observed prefix on every rank. Keep reference, ring evidence, eligible challengers and ordinary searches on their full paths.
+- Price the actual purchase and switching outcome by service sign, without imputing the rest of an excluded cohort. Retire a superseded positive wire pair on a confirmed matching loss.
+- [Release NVCC compilation and four installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52492878485) included a scripted two-process receipt tie in the second rank, a missing vote and a successful full challenger. Physical CUDA timings were not measured.
+
 ## 2026-12-29 - Price and reuse the Stream 5 wire choice at matching topology
 
 - Include 24-byte transport in the paid full-step routing proposals when the planner advertises it. Price against measured transport, require the record width on every rank and preserve the admitted geometry, original parent order and local 32-byte slot ABI.

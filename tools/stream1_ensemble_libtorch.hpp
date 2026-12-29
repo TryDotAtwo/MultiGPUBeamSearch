@@ -36,10 +36,12 @@ struct NativeEnsemble {
     std::uint32_t inference_micro=0,max_parents=0;
     torch::Device device;
     std::uint32_t state_len,output_dim,padded_output;
+    std::string loaded_scorer;
     NativeEnsemble(const fs::path& directory,const torch::Device& target,
-                   std::uint32_t max_batch=256,std::uint32_t lanes=1)
+                   std::uint32_t max_batch=256,std::uint32_t lanes=1,bool identify=false)
         :device(target),state_len(STATE_LEN),output_dim(MOVE_COUNT),padded_output(MOVE_COUNT) {
         auto manifest=nlohmann::json::parse(read_text_exact(directory/"ensemble.json"));
+        scorer::Fields fields(identify);
         cudaDeviceProp properties{};
         if(cudaGetDeviceProperties(&properties,target.index())!=cudaSuccess)
             throw std::runtime_error("cannot inspect ensemble GPU");
@@ -64,29 +66,29 @@ struct NativeEnsemble {
             auto path=fs::path(entry.at("weights_dir").get<std::string>());
             if(path.is_relative()) path=directory/path;
             if(head.family=="mlp") {
-                head.mlp=std::make_unique<MlpLibTorch>(path,target);
+                head.mlp=std::make_unique<MlpLibTorch>(path,target,identify);
                 if(head.mlp->state_len!=state_len||(head.mlp->output_dim!=output_dim&&head.mlp->output_dim!=1)||head.mlp->dtype!=torch::kFloat16)
                     throw std::runtime_error("ensemble MLP requires matching Q head and FP16");
                 head.weight=head.mlp->output.weight.transpose(0,1).contiguous();
                 head.bias=head.mlp->output.bias.to(torch::kFloat32).contiguous();
             } else if(head.family=="piece_transformer") {
-                head.transformer=std::make_unique<PieceTransformerLibTorch>(path,target);
+                head.transformer=std::make_unique<PieceTransformerLibTorch>(path,target,identify);
                 if(head.transformer->state_len!=state_len||(head.transformer->output_dim!=output_dim&&head.transformer->output_dim!=1)||head.transformer->dtype!=torch::kFloat16)
                     throw std::runtime_error("ensemble transformer requires matching Q head and FP16");
                 head.weight=head.transformer->output_weight_kxh.contiguous();
                 head.bias=head.transformer->output_bias.to(torch::kFloat32).contiguous();
             } else if(head.family=="pancake_gnn") {
-                head.gnn=std::make_unique<PancakeGnnNative>(path,target,use_cutlass);
+                head.gnn=std::make_unique<PancakeGnnNative>(path,target,use_cutlass,identify);
                 head.weight=head.gnn->output_weight.transpose(0,1).contiguous();
                 head.bias=head.gnn->output_bias.to(torch::kFloat32).contiguous();
             } else if(head.family=="cube555_mlp"||head.family=="cube555_transformer") {
-                head.cube555=std::make_unique<Cube555Native>(path,target,head.family);
+                head.cube555=std::make_unique<Cube555Native>(path,target,head.family,identify);
                 head.weight=head.cube555->weight;
                 head.bias=head.cube555->bias;
             } else if(head.family=="cube444_mlp"||head.family=="cube444_transformer") {
                 if(state_len!=96||output_dim!=24) throw std::runtime_error("cube adapter requires state96/moves24");
                 auto canonical=fs::canonical(path).string();
-                if(!shared_cube.count(canonical)) shared_cube[canonical]=std::make_shared<Cube444Blend>(path,target);
+                if(!shared_cube.count(canonical)) shared_cube[canonical]=std::make_shared<Cube444Blend>(path,target,torch::kFloat16,identify);
                 head.cube=shared_cube.at(canonical);
                 auto prefix=head.family=="cube444_mlp"?"mlp/out":"s3/output_layer";
                 head.weight=head.cube->at(std::string(prefix)+"_w").contiguous();
@@ -100,6 +102,13 @@ struct NativeEnsemble {
                 auto b=torch::zeros({padded_output},head.bias.options());
                 b.narrow(0,0,output_dim).copy_(head.bias);head.bias=b;
             }
+            if(identify) {
+                const auto& member=head.mlp ? head.mlp->loaded_scorer :
+                    head.transformer ? head.transformer->loaded_scorer :
+                    head.gnn ? head.gnn->loaded_scorer :
+                    head.cube555 ? head.cube555->loaded_scorer : head.cube->loaded_scorer;
+                fields.head(heads.size(),head.family,head.coefficient,head.output_dim,member);
+            }
             heads.push_back(std::move(head));
         }
         if(!max_batch||!lanes) throw std::runtime_error("ensemble batch and lanes must be positive");
@@ -110,6 +119,8 @@ struct NativeEnsemble {
             if(!parsed||parsed>UINT32_MAX) throw std::runtime_error("invalid ensemble inference microbatch");
             inference_micro=std::min<std::uint32_t>(parsed,max_batch);
         }
+        fields.shape("ensemble",state_len,output_dim,padded_output,inference_micro,use_cutlass);
+        loaded_scorer=fields.finish();
         auto options=torch::TensorOptions().device(device).dtype(torch::kFloat32);
         for(std::uint32_t i=0;i<lanes;++i) workspaces.push_back({
             torch::empty({inference_micro,padded_output},options),

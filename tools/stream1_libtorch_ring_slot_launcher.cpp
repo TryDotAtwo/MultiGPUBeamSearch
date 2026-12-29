@@ -65,7 +65,7 @@ struct RingSlotLauncher::Impl {
             if(!config.numeric_error) throw std::runtime_error("ensemble requires sticky numeric error flag");
             cudaDeviceProp properties{};
             BEAM_CUDA_CHECK(cudaGetDeviceProperties(&properties,config.device_index));
-            ensemble=std::make_unique<NativeEnsemble>(config.blend_dir,device,config.b_micro,config.inference_parallelism);
+            ensemble=std::make_unique<NativeEnsemble>(config.blend_dir,device,config.b_micro,config.inference_parallelism,config.identify_scorer);
             std::cout<<"ensemble_model_count="<<ensemble->heads.size()
                      <<" ensemble_schedule=serial execution_precision=fp16 accumulation_precision=fp32"<<std::endl;
         } else if (!config.blend_dir.empty()) {
@@ -80,7 +80,7 @@ struct RingSlotLauncher::Impl {
             transformer_only=std::getenv("BEAM_BENCHMARK_TRANSFORMER_ONLY") && std::string(std::getenv("BEAM_BENCHMARK_TRANSFORMER_ONLY"))=="1";
             if(transformer_only && !std::getenv("BEAM_BENCHMARK_FRONTIER_FILE"))
                 throw std::runtime_error("Transformer-only comparison requires explicit benchmark frontier");
-            blend=std::make_unique<Cube444Blend>(config.blend_dir,device);
+            blend=std::make_unique<Cube444Blend>(config.blend_dir,device,torch::kFloat16,config.identify_scorer);
             std::cout << "blend_execution_precision=fp16 blend_accumulation_precision=fp32 blend_launch_order=transformer_first" << std::endl;
             if(std::getenv("BEAM_BENCHMARK_FRONTIER_FILE")) {
                 auto input=torch::zeros({config.b_micro,96},torch::TensorOptions().device(device).dtype(torch::kLong));
@@ -92,9 +92,9 @@ struct RingSlotLauncher::Impl {
                 }
             }
         } else if (manifest.find("piece_transformer") != std::string::npos) {
-            transformer = std::make_unique<PieceTransformerLibTorch>(config.weight_dir, device);
+            transformer = std::make_unique<PieceTransformerLibTorch>(config.weight_dir, device, config.identify_scorer, &manifest);
         } else {
-            mlp = std::make_unique<MlpLibTorch>(config.weight_dir, device);
+            mlp = std::make_unique<MlpLibTorch>(config.weight_dir, device, config.identify_scorer, &manifest);
         }
         if (config.inference_parallelism == 0U) {
             throw std::invalid_argument("LibTorch Stream1 launcher requires nonzero inference_parallelism");
@@ -307,6 +307,19 @@ RingSlotLauncher::RingSlotLauncher(RingSlotLauncherConfig config)
 RingSlotLauncher::~RingSlotLauncher() = default;
 RingSlotLauncher::RingSlotLauncher(RingSlotLauncher&&) noexcept = default;
 RingSlotLauncher& RingSlotLauncher::operator=(RingSlotLauncher&&) noexcept = default;
+
+std::string RingSlotLauncher::scorer_identity() const {
+    if (!impl_ || !impl_->config.identify_scorer)
+        throw std::logic_error("missing loaded LibTorch scorer identity");
+    if (impl_->ensemble) return impl_->ensemble->loaded_scorer;
+    if (impl_->blend) {
+        scorer::Fields fields(true);
+        fields.put("blend", impl_->blend->loaded_scorer);
+        fields.shape("transformer_only", impl_->transformer_only);
+        return fields.finish();
+    }
+    return impl_->transformer ? impl_->transformer->loaded_scorer : impl_->mlp->loaded_scorer;
+}
 
 const DispatcherRingSlotLauncher& RingSlotLauncher::dispatcher_launcher() const {
     if (!impl_) {
