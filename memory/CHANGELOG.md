@@ -1,3 +1,8 @@
+## 2026-12-29 - Isolate control setup, warm reuse and stripe coverage on one build
+
+- [Installed control checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52430776304) passed 76 Python and 19 Rust cases including the real control path with stubbed GPU workers, actual workload history and repeated use of a verified pair.
+- [CUDA compilation and archived source check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431097668) accepted the revised dispatcher and pinned native f8a03ce. The optional physical check uses a single runner and helper build. The ordinary requests run independently of the fixed-geometry boundary test.
+
 ## 2026-12-29 - Require the same paid comparison boundary in native adapters
 
 - [Host and source verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52430416991) accepted the stripe regression and 43 inference checks. A cold control is an observation, not a permanent cutoff on future comparisons.

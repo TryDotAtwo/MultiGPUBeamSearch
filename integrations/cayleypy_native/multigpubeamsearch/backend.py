@@ -870,6 +870,15 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                                   recovery_batch=batch, recovery_base=signature,
                                   trial_deadline=pipeline_deadline)
 
+        reused = bool(calibration.get('cache_hit') or calibration.get('probe_reuse'))
+        control_receipt = dict(batch=calibration['parent_batch'],
+            cache_hit=bool(calibration.get('cache_hit')), live_reuse='probe_reuse' in calibration,
+            process_starts=0 if reused else calibration.get('probe_process_starts'),
+            measurement_seconds=0. if reused else calibration.get('calibration_wall_seconds'),
+            timings={} if reused else calibration.get('probe_times', {}),
+            warmups_by_rank={} if reused else {
+                str(row['device']): row.get('graph_warmups')
+                for row in calibration.get('records', ()) if row['batch'] == calibration['parent_batch']})
         admission_started = time.monotonic()
         sized = maximum_requested or getattr(options, 'calibration_discover_capacity', False)
         calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
@@ -877,7 +886,7 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             deadline=pipeline_deadline,challenger=challenger, recovery_probe=recovery_probe,
             capacity=capacity if sized else None, preserve_parallel=maximum_requested)
         admission_seconds = time.monotonic() - admission_started
-        runtime.profile['inference_exploration'] = dict(decisions=trace,
+        runtime.profile['inference_exploration'] = dict(decisions=trace, control=control_receipt,
             elapsed_admission_seconds=admission_seconds,
             deployed_batch=calibration['parent_batch'])
         try:
