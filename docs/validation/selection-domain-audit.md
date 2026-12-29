@@ -129,6 +129,22 @@ latency or a bound on a finite receive queue.
 
 ## Which choices reach the selector
 
+### Semantic limit on timing comparisons
+
+Native admission may choose any feasible initial logical shard count S. Both
+[pressure](../../cuda/stream4.cu) and [final selection](../../cuda/threshold.cu)
+consume the last equal-score seats in donor and shard order. At W = 2, hashes
+{lo = 5, hi = 0} and {lo = 17, hi = 0} both map to rank 0. Their shard
+indices are (0, 1) for S = 2 and (2, 1) for S = 4. With one tie seat the
+winner reverses. A final re-sort cannot restore an earlier discarded row.
+
+A timing comparison keeps the admitted S. The [adapter](../../integrations/cayleypy_native/multigpubeamsearch/adaptive_profiles.py)
+and Rust controller still vary the physical sort slots, staging, queue length
+and aligned flush. A cached result must match the current control. This
+preserves the existing ordering given the same ranks, placement, exact
+candidate keys and inference partition. It gives no proof that a hash
+identifies an arbitrary state injectively.
+
 The Python [candidate builder](../../integrations/cayleypy_native/multigpubeamsearch/adaptive_profiles.py)
 uses signed CUB lengths, row and index widths, live banks, histograms,
 pending and transport storage. It includes joint shard, lane, staging

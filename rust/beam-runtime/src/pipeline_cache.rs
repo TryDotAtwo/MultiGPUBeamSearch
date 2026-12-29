@@ -7,7 +7,7 @@ use crate::{
 use beam_core::{
     calibration::select_separated,
     components::{service_envelope, ComponentReceipt},
-    planning::preserves_forward_batches,
+    planning::{preserves_forward_batches, SHARD_COUNT},
     profile_policy::{self, Environment},
 };
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,11 @@ pub fn validate_components(config: &TuneConfig, data: &Selection) -> Result<()> 
         }
         if trial.rejected.is_some() {
             continue;
+        }
+        if trial.environment.get(SHARD_COUNT) != data.environment.get(SHARD_COUNT) {
+            // Every measured trial can reach the full-step shortlist, even
+            // when the component winner alone matches the live shard count.
+            return Err(invalid());
         }
         samples.extend(validate_trial(config, trial)?);
         let plans = checked_plans(config, &trial.plans)?;
@@ -206,7 +211,7 @@ const PUBLIC_PROFILE_ENV_KEYS: &[&str] = &[
     "BEAM_B_MICRO",
     "BEAM_STREAM3_RING_SLOTS",
     beam_core::planning::RING_COUNT,
-    "BEAM_SHARD_COUNT",
+    SHARD_COUNT,
     "BEAM_STREAM4_BATCH_CANDIDATES",
     "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
     "BEAM_ENSEMBLE_INFERENCE_MICRO",
@@ -387,6 +392,26 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
         return false;
     };
     if !public_rank_plans_valid(plans) || plans.len() as u64 != world {
+        return false;
+    }
+    // Older public receipts can omit a pin. A supplied pin and any
+    // recorded baseline must agree with the selected native plan.
+    let Some(shards) = plans[0]["SHARD_COUNT"].as_u64().filter(|n| *n > 0) else {
+        return false;
+    };
+    let different = |s: &Value| s.as_str().and_then(|v| v.parse::<u64>().ok()) != Some(shards);
+    if environment.get(SHARD_COUNT).is_some_and(different)
+        || identity
+            .get("policy_environment")
+            .and_then(|env| env.get(SHARD_COUNT))
+            .is_some_and(different)
+        || tested.iter().any(|row| {
+            row["name"] == "baseline"
+                && row["plans"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|plan| plan["SHARD_COUNT"].as_u64() != Some(shards))
+                })
+        })
+    {
         return false;
     }
     if let Some(depth) = environment.get(beam_core::planning::RING_COUNT) {

@@ -3900,6 +3900,7 @@ int run_production_runner(int argc, char** argv) {
     // This is a result contract, including release CLI/torchrun launches.
     std::cout << "GLOBAL_BEAM_WIDTH_EFFECTIVE=" << plan.derived.global_beam_width_effective << "\n";
     std::cout << "RING_COUNT=" << config.ring_count << "\n";
+    std::cout << "SHARD_COUNT=" << config.shard_count << "\n";
     std::cout << "reuse_retired_survivors=" << static_cast<unsigned>(plan.config.reuse_retired_survivors) << "\n"
               << "survivor_overlap_bytes=" << plan.survivor_overlap_bytes << "\n"
               << "single_frontier=" << static_cast<unsigned>(plan.config.single_frontier) << "\n"
@@ -3938,7 +3939,6 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "RING_SLOT_COUNT=" << plan.derived.ring_slot_count << "\n";
         std::cout << "STREAM3_BATCH_CANDIDATES=" << config.stream3_batch_candidates << "\n";
         std::cout << "STREAM5_BATCH_CANDIDATES=" << config.stream3_batch_candidates << "\n";
-        std::cout << "SHARD_COUNT=" << config.shard_count << "\n";
         std::cout << "SHARD_BUFFER_COUNT=" << config.shard_buffer_count << "\n";
         std::cout << "STORAGE_SHARD_COUNT=" << plan.storage_shard_count << "\n";
         std::cout << "STREAM4_BATCH_CANDIDATES=" << config.stream4_batch_candidates << "\n";

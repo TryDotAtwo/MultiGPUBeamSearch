@@ -226,14 +226,23 @@ class NativePipelineProbe:
     def admit(self, environment):
         if 'BEAM_RING_COUNT' in environment and not getattr(self, '_ring_depth', False):
             raise ValueError('physical ring tuning was not negotiated')
+        fixed = getattr(self, '_logical_shards', None)
+        requested = environment.get('BEAM_SHARD_COUNT', self.environment.get('BEAM_SHARD_COUNT'))
+        if fixed is not None and requested is not None and int(requested) != fixed:
+            raise ValueError('proposal changes the cutoff tie order')
         plans = (self.planning_session.admit(self.beam, environment) if self.planning_session is not None else
                  [parse_plan(text) for text in self._run(environment, planning=True)])
         validate_rank_plans(plans)
+        actual = plans[0]["SHARD_COUNT"]
+        if ((requested is not None and int(requested) != actual) or
+                (fixed is not None and fixed != actual)):
+            raise ValueError('native admission changed the cutoff tie order')
         self._ring_depth = supports_ring_depth(plans)
         validate_ring_depth(plans, environment)
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != self.beam:
             raise ValueError('native admission changes requested logical beam')
         self._check_forwards(environment, plans)
+        self._logical_shards = actual
         return plans
 
     def _check_forwards(self, environment, plans):
@@ -256,6 +265,14 @@ class NativePipelineProbe:
         with CalibrationTelemetry() as telemetry:
             texts = self._run(environment, planning=False)
         self._check_telemetry(telemetry, 'full-step')
+        if 'BEAM_SHARD_COUNT' in environment:
+            for text, plan in zip(texts, plans):
+                actual = {int(v) for v in re.findall(r"^SHARD_COUNT=(\d+)$", text, re.MULTILINE)}
+                # Legacy release runners logged S only in their planning
+                # response. For those, retain the pinned, admitted control.
+                if (int(environment['BEAM_SHARD_COUNT']) != plan["SHARD_COUNT"]
+                        or (actual and actual != {plan["SHARD_COUNT"]})):
+                    raise ValueError('full trial ran with a different cutoff tie order')
         if 'BEAM_RING_COUNT' in environment:
             validate_ring_depth(plans, environment)
             for text, plan in zip(texts, plans):
