@@ -114,7 +114,7 @@ int main(int argc,char** argv) {
     BEAM_CUDA_CHECK(cudaEventCreate(&start));
     BEAM_CUDA_CHECK(cudaEventCreate(&end));
     nlohmann::json samples=nlohmann::json::array();
-    for(int repeat=0;repeat<7;++repeat) {
+    for(unsigned repeat=0;repeat<beam::calibration::timing_range_size;++repeat) {
         BEAM_CUDA_CHECK(cudaEventRecord(start,stream));
         for(unsigned offset=0;offset<parents;offset+=batch) run(std::min(batch,parents-offset),full_frontier?offset:0);
         BEAM_CUDA_CHECK(cudaEventRecord(end,stream));
@@ -132,7 +132,8 @@ int main(int argc,char** argv) {
     nlohmann::json output={{"batch",batch},{"parents",parents},{"device",device},
         {"seconds",samples},{"numeric_error",error},{"model_count",model.heads.size()},
         {"readout_oracle_max_key_error",max_key_error},{"correctness_passed",true},
-        {"key_protocol","scorer-keys-v1"},{"executor","libtorch_eager"},
+        {"sample_protocol",beam::calibration::timing_protocol},{"repeats",beam::calibration::timing_range_size},
+            {"key_protocol","scorer-keys-v1"},{"executor","libtorch_eager"},
         {"readout",model.use_cutlass?"cutlass":"libtorch"},
         {"torch_allocated_peak_bytes",stats.allocated_bytes[0].peak},
         {"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},

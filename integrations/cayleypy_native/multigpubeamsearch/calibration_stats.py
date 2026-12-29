@@ -37,6 +37,10 @@ class Measurement:
         return max(self.seconds_by_rank) / self.parents
 
 
+class InferenceRange(Measurement):
+    """One rank-aligned observation after validating the scorer timing contract."""
+
+
 class FullStepRange(Measurement):
     """One live or revalidated observation from a versioned full-step trial."""
 
@@ -70,7 +74,7 @@ def estimate(profile: str, samples: Sequence[Measurement], *, min_repeats=None,
              bootstrap_repeats=None, seed=0, max_relative_mad=None) -> Estimate:
     """Summarize complete repeats without turning timing noise into a failed search.
 
-    Legacy receipts require five observations. Versioned natural full steps
+    Legacy receipts require five observations. Versioned inference, full steps
     and explicitly validated components can use the paired minimum.
     With no requested tolerance, report the observed support.
     These are the extreme medians obtainable by reweighting this cohort.
@@ -79,7 +83,7 @@ def estimate(profile: str, samples: Sequence[Measurement], *, min_repeats=None,
     selected = [x for x in samples if x.profile == profile]
     if min_repeats is None:
         min_repeats = (RANGE_MINIMUM if selected and all(
-            isinstance(x, FullStepRange) for x in selected) else LEGACY_MINIMUM)
+            isinstance(x, (FullStepRange, InferenceRange)) for x in selected) else LEGACY_MINIMUM)
     if type(min_repeats) is not int or min_repeats < 1:
         raise ValueError("insufficient statistical repeats")
     if len(selected) < min_repeats:
@@ -118,8 +122,9 @@ def select(samples: Sequence[Measurement], *, baseline: str,
     """
     if not 0 <= min_improvement < 1:
         raise ValueError("invalid improvement threshold")
-    if len({isinstance(x, FullStepRange) for x in samples}) > 1:
-        raise ValueError("mixed full-step timing protocols")
+    if len({type(x) if isinstance(x, (FullStepRange, InferenceRange)) else Measurement
+            for x in samples}) > 1:
+        raise ValueError("mixed timing protocols")
     cohorts = {(x.parents, len(x.seconds_by_rank)) for x in samples}
     if len(cohorts) != 1:
         raise ValueError("all candidates must share workload and rank cohort")

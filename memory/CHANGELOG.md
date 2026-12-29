@@ -1,3 +1,8 @@
+## 2026-12-29 - Bind inference evidence to the measured scorer and the requested comparison
+
+- Compare exact keys on identical inputs and dispatches. Check eager raw logits, graph replay and the actual ensemble readout. Separate arithmetic differences against independent implementations from executable substitutions. Bind measured and cached rank cohorts, the paired tails and the memory fallback to the selected scorer.
+- [Three helpers and CPU rounding](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52504401996) compiled and passed. The first installed check found two funding-fixture mismatches. [Targeted installed repricing](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52505402583) passed all three cases including the unfunded root. [Rust controls](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52504703906) passed 52 checks with one ignored. These are CPU and compilation results.
+
 ## 2026-12-29 - Price complete natural full steps in the public and Rust selectors
 
 - Use the observed range after a warmup and two saturated layers on compatible natural-growth runners. Preserve explicit longer trials and legacy five-reading requirements. Keep rank-verified early losses separate from eligible cohorts and bind control, routing and pipeline caches to the trial protocol.

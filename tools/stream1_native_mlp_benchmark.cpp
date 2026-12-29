@@ -119,7 +119,7 @@ int main(int argc, char** argv) try {
         const auto rows=beam::folded_rows_per_block(network.dims.hidden1,true);
         if(rows>1 && (batch>1 || (model.output_dim==1 && beam::MOVE_COUNT>1))) {
             // Compare both input projections on the same
-            // resident states, preloaded kernels and scratch. The seven timed
+            // resident states, preloaded kernels and scratch. The timed
             // full passes below run only the resulting graph, including tails.
             beam::stream1_load_packed_projection();
             cudaEvent_t split;
@@ -168,7 +168,7 @@ int main(int argc, char** argv) try {
             beam::calibration::require_same_keys(reference_keys.narrow(0,0,tail),keys.narrow(0,0,tail));
         }
         nlohmann::json seconds=nlohmann::json::array();
-        for(int repeat=0;repeat<7;++repeat){
+        for(unsigned repeat=0;repeat<beam::calibration::timing_range_size;++repeat){
             BEAM_CUDA_CHECK(cudaEventRecord(begin,stream));
             for(unsigned offset=0;offset<parents;offset+=batch)replay(std::min(batch,parents-offset));
             BEAM_CUDA_CHECK(cudaEventRecord(end,stream));BEAM_CUDA_CHECK(cudaEventSynchronize(end));
@@ -182,7 +182,8 @@ int main(int argc, char** argv) try {
             {"native_scalar_score_offset",score_offset},{"folded_input",projection},
             {"graph_warmups",graph_warmups},
             {"model_count",1},{"executor","native_cuda_graph"},{"oracle_parent_chunk",oracle_chunk},
-            {"oracle_parents",witnesses},{"key_protocol","scorer-keys-v1"},
+            {"oracle_parents",witnesses},{"sample_protocol",beam::calibration::timing_protocol},{"repeats",beam::calibration::timing_range_size},
+            {"key_protocol","scorer-keys-v1"},
             {"score_input","graph_states"}});
         BEAM_CUDA_CHECK(cudaGraphExecDestroy(executable));BEAM_CUDA_CHECK(cudaGraphDestroy(graph));
         beam::stream1_weights::free_stream1_scratch(allocation);

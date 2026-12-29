@@ -84,7 +84,7 @@ int main(int argc,char** argv) {
         BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
         cudaEvent_t begin,end;BEAM_CUDA_CHECK(cudaEventCreate(&begin));BEAM_CUDA_CHECK(cudaEventCreate(&end));
         nlohmann::json seconds=nlohmann::json::array();
-        for(int repeat=0;repeat<7;++repeat) {
+        for(unsigned repeat=0;repeat<beam::calibration::timing_range_size;++repeat) {
             BEAM_CUDA_CHECK(cudaEventRecord(begin,stream));
             for(unsigned offset=0;offset<parents;offset+=batch)run(std::min(batch,parents-offset));
             BEAM_CUDA_CHECK(cudaEventRecord(end,stream));BEAM_CUDA_CHECK(cudaEventSynchronize(end));
@@ -103,6 +103,7 @@ int main(int argc,char** argv) {
         if(dispatch.empty())capture(true);
         auto receipt=nlohmann::json({{"batch",batch},{"parents",parents},{"device",device},
             {"seconds",seconds},{"correctness_passed",true},{"numeric_error",0},
+            {"sample_protocol",beam::calibration::timing_protocol},{"repeats",beam::calibration::timing_range_size},
             {"key_protocol","scorer-keys-v1"},{"repeat_max_key_error",0},{"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},
             {"outside_allocator_bytes",beam::calibration::outside_allocator(
                 memory_baseline,free,stats.reserved_bytes[0].current)},

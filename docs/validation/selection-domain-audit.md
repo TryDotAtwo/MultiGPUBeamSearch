@@ -1518,3 +1518,41 @@ did not veto a gain. The old unversioned identity still rejects a
 two-reading receipt. [Native selector](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52502403294)
 checked matching receipts, the early exclusion path and the PyO3 protocol
 boundary. These checks establish control flow, not GPU throughput.
+
+## Check the executor's integer keys before comparing timing
+
+The previous LibTorch MLP probe divided a full batch into groups of 32
+parents. A difference above two score units relative to those other GEMM
+shapes rejected the control. Smaller differences could still break a tie.
+The new helper checks finite FP32 logits against their actual stored int32
+keys on the measured full shape, its residual dispatch and each paired
+capture. The independent host rounding implementation handles ties to even.
+A second forward must reproduce every key at the original shape.
+
+For a native MLP, compare the selected captured projection directly to the
+uncaptured original on the same rows. Check the residual prefix with
+poisoned output. The independent dense backbone has different arithmetic.
+Report its key distance on the witness prefix once and split that work if
+its dense workspace runs out of memory. For an ensemble, compare the
+selected readout to its repeated invocation and check the numeric guard.
+The LibTorch readout must match the same ordered FP32 computation. A
+CUTLASS-to-FP32 difference is a separate measurement. The previous
+two-unit cutoff is gone. Agreement of an executor with itself does not
+establish equivalence of two independent arithmetic implementations.
+
+Bind the actual executor and optional ensemble readout to scorer-keys-v1
+in fresh, cached and recovery measurements. Changing batch still requires
+the exact observed keys of both arms at every sampled rank and tail. A
+stored promotion binds its ordered pair, count map, control and target
+receipts and its repriced deployment on the submitted workload. These
+are observations on the sampled inputs, not a guarantee about unseen
+activations. The public search may keep an admitted control when it lacks
+evidence for changing the scoring partition.
+
+[Compilation and admission](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52504401996)
+covered all three helpers and an independent rounding fixture. Two test
+cases attempted to buy a 20 ms comparison on 12 ms of remaining work.
+[The installed deployment check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52505402583)
+now verifies that refusal before isolating the choice conditional on
+funded evidence. [Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52504703906)
+tested pair import, fallback after capacity rejection and incomplete ranks.
