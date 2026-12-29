@@ -388,9 +388,14 @@ def purchase_window(control, selector, previous, remaining, trial_limit, *,
     local = _jobs(selector.width, signature['world_size'])
     legal = min(domain.get('legal', domain['probe_cap']), local)
     b = control['parent_batch']
-    center = min(legal, b)
-    if center <= 0:
+    rows = [r for r in control['records'] if r['batch'] == b]
+    # A smaller fixed capture can remove padding. Eager opportunities
+    # change the dispatch count only by combining control launches.
+    graph = rows and all(r.get('executor') == 'native_cuda_graph' for r in rows)
+    begin = 1 if graph else b + 1
+    if legal < begin:
         return None, dict(reason='no_remaining_work_change')
+    center = min(legal, max(begin, b))
     # Even eliminating all forecast service at probability one cannot save
     # more than the sum of exposed time. The estimator clips each positive
     # saving to that layer's recorded duration. This is a bound on its
@@ -418,7 +423,7 @@ def purchase_window(control, selector, previous, remaining, trial_limit, *,
         cost = _comparison_cost(control, t)
         return cost <= time and cost + incremental < upper and cost <= upper - incremental
 
-    lo, hi = 1, center
+    lo, hi = begin, center
     while lo < hi:
         mid = (lo + hi) // 2
         if possible(mid):

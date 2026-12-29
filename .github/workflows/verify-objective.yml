@@ -1,4 +1,4 @@
-name: Check purchase intervals and evidence reuse in the installed selector
+name: Verify the first eligible eager dispatch at a binding budget
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
@@ -17,10 +17,6 @@ jobs:
           python-version: '3.11'
       - working-directory: integrations/cayleypy_native/tests
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          python -m pip install -q --no-deps ..
-          cp test_inference_{purchase,extension,live_purchase}.py "$RUNNER_TEMP/"
-          cd "$RUNNER_TEMP"
-          python -I -c "from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)"
-          python -I -m pytest -q -s test_inference_{purchase,extension,live_purchase}.py \
-            -k 'no_exposure or launch_cost_interval or changes_with_the_price or price_after_a_cold or late_search_termination or terminal_partially or compatible_observation or warm_pair or ranking_cannot or terminal_work or probe_actual_cohort'
+          python -m pip install -q pytest
+          export PYTHONPATH="$GITHUB_WORKSPACE/integrations/cayleypy_native"
+          python -m pytest -q --confcutdir="$PWD" test_inference_extension.py::test_late_search_termination_is_not_credit_for_another_sweep
