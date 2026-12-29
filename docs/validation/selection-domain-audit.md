@@ -957,3 +957,39 @@ Ranks finish reading scratch before the same bytes carry the maximum
 rank-local result count and the exchange. Only the actual maximum needs
 padding. Multiple passes may be required for a large output or repeated
 paths. The public output limit and replay still apply.
+
+## Reusing a resident choice across starts
+
+A worker has a resource identity shared by all starts of one permutation
+graph. A width chosen because of the input orbit can be narrower than the
+device permits. The same holds for the last layer of *parents*. Reusing
+that decision without its conditions can silently pin a later request
+to an inappropriate K or an unnecessarily small inference batch.
+
+For example, identity and a cyclic shift on four positions have two
+distinct states from 0101 after three moves, and four from
+0011. Both pass the required label-multiset check. Neither the graph key
+nor the installed Rust resource identity includes the root. An explicit
+K stays fixed. The last expansion has at most two parents for the first
+input and three for the second.
+
+The [session](../../integrations/cayleypy_native/multigpubeamsearch/persistent.py)
+now checks the [decision scope](../../integrations/cayleypy_native/multigpubeamsearch/resident_geometry.py)
+before submitting another start. A bijection on labels commutes with
+gathers and leaves both cardinality calculations invariant. When the
+partition of positions changes, recompute only the relevant bounds.
+Clip the publication bound by the original physical ceiling. A relative
+block refines a position orbit since each generating edge stays in its
+orbit. Multiplying arrangement counts per block therefore cannot exceed
+the corresponding product over whole orbits. For expansion, intersect
+the new parent bound with the ABI, devices, caller and resolved local K.
+
+Keep the resident allocation if neither bound changes. If a non-default
+batch was promoted on the strength of sampled score keys, a new root
+changes the first row of those samples even for a pure relabeling.
+Re-establish the decision in that case. Old device reservations must be
+released before fresh admission. This does not destroy the shared build,
+compiled kernels on disk or validated comparison measurements. The cost
+is another preparation for those incompatible inputs. Reused profiles
+describe their original preparation. A compatible warm request never
+pays for an extra timing run.
