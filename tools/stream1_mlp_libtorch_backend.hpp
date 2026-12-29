@@ -26,8 +26,10 @@ struct MlpLibTorch {
     Layer input, hidden, output;
     std::vector<std::pair<Layer, Layer>> residuals;
 
-    MlpLibTorch(const fs::path& dir, const torch::Device& device) {
-        const auto manifest = read_text_exact(dir / "manifest.json");
+    std::string loaded_scorer;
+    MlpLibTorch(const fs::path& dir, const torch::Device& device, bool identify = false,
+                const std::string* supplied = nullptr) {
+        const auto manifest = supplied ? *supplied : read_text_exact(dir / "manifest.json");
         state_len = manifest_u32(manifest, "state_len");
         num_classes = manifest_u32(manifest, "num_classes");
         output_dim = manifest_u32(manifest, "output_dim");
@@ -45,13 +47,16 @@ struct MlpLibTorch {
         if (norm != "none" && norm != "batchnorm_folded" && norm != "layernorm") {
             throw std::runtime_error("unsupported MLP normalization");
         }
+        scorer::Fields identity(identify);
+        identity.shape("mlp", state_len, num_classes, output_dim, h1, h2, blocks, dtype);
+        identity.put("normalization", norm);
         auto load = [&](const std::string& name, std::int64_t in, std::int64_t out, bool normalize) {
             Layer layer;
-            layer.weight = load_linear_weight_kxh(dir / (name + "_weight_hxk." + format), {in, out}, dtype, device);
-            layer.bias = load_tensor(dir / (name + "_bias." + format), {out}, dtype, device);
+            layer.weight = load_linear_weight_kxh(dir / (name + "_weight_hxk." + format), {in, out}, dtype, device, &identity);
+            layer.bias = load_tensor(dir / (name + "_bias." + format), {out}, dtype, device, &identity);
             if (normalize && norm == "layernorm") {
-                layer.gamma = load_tensor(dir / (name + "_ln_gamma." + format), {out}, dtype, device);
-                layer.beta = load_tensor(dir / (name + "_ln_beta." + format), {out}, dtype, device);
+                layer.gamma = load_tensor(dir / (name + "_ln_gamma." + format), {out}, dtype, device, &identity);
+                layer.beta = load_tensor(dir / (name + "_ln_beta." + format), {out}, dtype, device, &identity);
             }
             return layer;
         };
@@ -62,6 +67,7 @@ struct MlpLibTorch {
             residuals.emplace_back(load(prefix + "_fc1", h2, h2, true), load(prefix + "_fc2", h2, h2, true));
         }
         output = load("output", h2, output_dim, false);
+        loaded_scorer = identity.finish();
     }
     torch::Tensor features(const torch::Tensor& states) const {
         auto labels = states.narrow(1, 0, state_len).to(torch::kLong);

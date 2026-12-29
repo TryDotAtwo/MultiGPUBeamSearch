@@ -26,7 +26,8 @@ std::string loaded_permutation_graph_sha256(const State128& center,
 class TensorBinding {
 public:
     TensorBinding(const std::string& manifest, bool required);
-    void verify(const std::string& name, const std::vector<std::byte>& bytes);
+    // Return the verified digest, or empty for an unbound legacy tensor.
+    std::string verify(const std::string& name, const std::vector<std::byte>& bytes);
     void finish() const;
 private:
     bool active_ = false;

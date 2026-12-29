@@ -1,4 +1,5 @@
 #pragma once
+#include "../src/scorer_identity.hpp"
 #include <ATen/ops/linear.h>
 #include <ATen/ops/scaled_dot_product_attention.h>
 #include <ATen/ops/relu.h>
@@ -105,27 +106,36 @@ inline std::int64_t product(const std::vector<std::int64_t>& shape) {
     return std::accumulate(shape.begin(), shape.end(), std::int64_t{1}, std::multiplies<std::int64_t>());
 }
 
-inline torch::Tensor load_tensor(
-    const fs::path& path,
-    const std::vector<std::int64_t>& shape,
-    torch::ScalarType dtype,
+template<class Bytes>
+inline torch::Tensor tensor_from_bytes(
+    Bytes& bytes, const std::vector<std::int64_t>& shape, torch::ScalarType dtype,
     const torch::Device& device) {
-    const std::int64_t values = product(shape);
-    const std::uint64_t element_bytes = static_cast<std::uint64_t>(torch::elementSize(dtype));
-    std::vector<std::uint8_t> bytes = read_binary_exact(path, static_cast<std::uint64_t>(values) * element_bytes);
-    torch::Tensor cpu = torch::from_blob(
-        bytes.data(),
-        shape,
-        torch::TensorOptions().dtype(dtype).device(torch::kCPU));
+    const auto size = static_cast<std::uint64_t>(product(shape)) * torch::elementSize(dtype);
+    if (bytes.size() != size) throw std::runtime_error("wrong loaded tensor byte length");
+    auto cpu = torch::from_blob(bytes.data(), shape, torch::TensorOptions().dtype(dtype).device(torch::kCPU));
     return cpu.clone().to(device, /*non_blocking=*/false);
 }
 
+inline torch::Tensor load_tensor(
+    const fs::path& path, const std::vector<std::int64_t>& shape,
+    torch::ScalarType dtype, const torch::Device& device,
+    scorer::Fields* identity = nullptr, bool transpose = false) {
+    auto bytes = read_binary_exact(path,
+        static_cast<std::uint64_t>(product(shape)) * torch::elementSize(dtype));
+    if (identity && identity->enabled()) {
+        const auto key = "tensor/" + path.filename().string();
+        identity->put(key, scorer::digest(bytes));
+        std::string layout = std::to_string(static_cast<int>(dtype)) + (transpose ? "/T" : "/I");
+        for (auto d : shape) layout += "/" + std::to_string(d);
+        identity->put("layout/" + key, layout);
+    }
+    return tensor_from_bytes(bytes, shape, dtype, device);
+}
+
 inline torch::Tensor load_linear_weight_kxh(
-    const fs::path& path,
-    const std::vector<std::int64_t>& hxk_shape,
-    torch::ScalarType dtype,
-    const torch::Device& device) {
-    return load_tensor(path, hxk_shape, dtype, device).transpose(0, 1).contiguous();
+    const fs::path& path, const std::vector<std::int64_t>& hxk_shape,
+    torch::ScalarType dtype, const torch::Device& device, scorer::Fields* identity = nullptr) {
+    return load_tensor(path, hxk_shape, dtype, device, identity, true).transpose(0, 1).contiguous();
 }
 inline torch::Tensor make_states(
     std::int64_t batch,
@@ -191,9 +201,11 @@ struct PieceTransformerLibTorch {
     std::vector<torch::Tensor> slot_mask_values;
     std::vector<TransformerBlock> blocks;
 
-    PieceTransformerLibTorch(fs::path dir, torch::Device target_device)
+    std::string loaded_scorer;
+    PieceTransformerLibTorch(fs::path dir, torch::Device target_device, bool identify = false,
+                             const std::string* supplied = nullptr)
         : weight_dir(std::move(dir)), device(std::move(target_device)) {
-        const std::string manifest = read_text_exact(weight_dir / "manifest.json");
+        const std::string manifest = supplied ? *supplied : read_text_exact(weight_dir / "manifest.json");
         if (manifest_string(manifest, "backend") != "piece_transformer") {
             throw std::runtime_error("manifest backend must be piece_transformer");
         }
@@ -231,24 +243,30 @@ struct PieceTransformerLibTorch {
             throw std::runtime_error("unsupported piece_transformer manifest contract");
         }
 
+        scorer::Fields identity(identify);
+        identity.shape("piece-transformer", state_len, num_classes, move_count, output_dim, num_pieces,
+                       max_piece_size, seq_len, d_model, nhead, head_dim, num_layers, ff_dim, dtype);
+        identity.put("layout", piece_layout);
+        identity.put("embedding", piece_embed_mode);
+        identity.put("activation", activation);
         fast_slot_projected = load_tensor(
             weight_dir / ("fast_slot_projected" + dtype_suffix),
             {max_piece_size, num_classes, d_model},
             dtype,
-            device);
+            device, &identity);
         fast_piece_static =
-            load_tensor(weight_dir / ("fast_piece_static" + dtype_suffix), {num_pieces, d_model}, dtype, device);
-        cls_token = load_tensor(weight_dir / ("cls_token" + dtype_suffix), {d_model}, dtype, device);
-        input_ln_gamma = load_tensor(weight_dir / ("input_ln_gamma" + dtype_suffix), {d_model}, dtype, device);
-        input_ln_beta = load_tensor(weight_dir / ("input_ln_beta" + dtype_suffix), {d_model}, dtype, device);
-        output_ln_gamma = load_tensor(weight_dir / ("output_ln_gamma" + dtype_suffix), {d_model}, dtype, device);
-        output_ln_beta = load_tensor(weight_dir / ("output_ln_beta" + dtype_suffix), {d_model}, dtype, device);
-        output_weight_kxh = load_linear_weight_kxh(weight_dir / ("output_weight_hxk" + dtype_suffix), {d_model, output_dim}, dtype, device);
-        output_bias = load_tensor(weight_dir / ("output_bias" + dtype_suffix), {output_dim}, dtype, device);
+            load_tensor(weight_dir / ("fast_piece_static" + dtype_suffix), {num_pieces, d_model}, dtype, device, &identity);
+        cls_token = load_tensor(weight_dir / ("cls_token" + dtype_suffix), {d_model}, dtype, device, &identity);
+        input_ln_gamma = load_tensor(weight_dir / ("input_ln_gamma" + dtype_suffix), {d_model}, dtype, device, &identity);
+        input_ln_beta = load_tensor(weight_dir / ("input_ln_beta" + dtype_suffix), {d_model}, dtype, device, &identity);
+        output_ln_gamma = load_tensor(weight_dir / ("output_ln_gamma" + dtype_suffix), {d_model}, dtype, device, &identity);
+        output_ln_beta = load_tensor(weight_dir / ("output_ln_beta" + dtype_suffix), {d_model}, dtype, device, &identity);
+        output_weight_kxh = load_linear_weight_kxh(weight_dir / ("output_weight_hxk" + dtype_suffix), {d_model, output_dim}, dtype, device, &identity);
+        output_bias = load_tensor(weight_dir / ("output_bias" + dtype_suffix), {output_dim}, dtype, device, &identity);
         piece_positions =
-            load_tensor(weight_dir / "piece_positions.u16", {num_pieces, max_piece_size}, torch::kInt16, device)
+            load_tensor(weight_dir / "piece_positions.u16", {num_pieces, max_piece_size}, torch::kInt16, device, &identity)
                 .to(torch::kLong);
-        piece_mask = load_tensor(weight_dir / "piece_mask.u8", {num_pieces, max_piece_size}, torch::kUInt8, device)
+        piece_mask = load_tensor(weight_dir / "piece_mask.u8", {num_pieces, max_piece_size}, torch::kUInt8, device, &identity)
                          .to(torch::kBool);
         slot_position_cols.reserve(max_piece_size);
         slot_projected_tables.reserve(max_piece_size);
@@ -268,20 +286,21 @@ struct PieceTransformerLibTorch {
         for (std::uint32_t i = 0; i < num_layers; ++i) {
             const std::string prefix = "block" + std::to_string(i);
             blocks.push_back(TransformerBlock{
-                load_tensor(weight_dir / (prefix + "_ln1_gamma" + dtype_suffix), {d_model}, dtype, device),
-                load_tensor(weight_dir / (prefix + "_ln1_beta" + dtype_suffix), {d_model}, dtype, device),
-                load_linear_weight_kxh(weight_dir / (prefix + "_attn_qkv_weight_hxk" + dtype_suffix), {d_model, 3U * d_model}, dtype, device),
-                load_tensor(weight_dir / (prefix + "_attn_qkv_bias" + dtype_suffix), {3U * d_model}, dtype, device),
-                load_linear_weight_kxh(weight_dir / (prefix + "_attn_out_weight_hxk" + dtype_suffix), {d_model, d_model}, dtype, device),
-                load_tensor(weight_dir / (prefix + "_attn_out_bias" + dtype_suffix), {d_model}, dtype, device),
-                load_tensor(weight_dir / (prefix + "_ln2_gamma" + dtype_suffix), {d_model}, dtype, device),
-                load_tensor(weight_dir / (prefix + "_ln2_beta" + dtype_suffix), {d_model}, dtype, device),
-                load_linear_weight_kxh(weight_dir / (prefix + "_ff1_weight_hxk" + dtype_suffix), {d_model, ff_dim}, dtype, device),
-                load_tensor(weight_dir / (prefix + "_ff1_bias" + dtype_suffix), {ff_dim}, dtype, device),
-                load_linear_weight_kxh(weight_dir / (prefix + "_ff2_weight_hxk" + dtype_suffix), {ff_dim, d_model}, dtype, device),
-                load_tensor(weight_dir / (prefix + "_ff2_bias" + dtype_suffix), {d_model}, dtype, device),
+                load_tensor(weight_dir / (prefix + "_ln1_gamma" + dtype_suffix), {d_model}, dtype, device, &identity),
+                load_tensor(weight_dir / (prefix + "_ln1_beta" + dtype_suffix), {d_model}, dtype, device, &identity),
+                load_linear_weight_kxh(weight_dir / (prefix + "_attn_qkv_weight_hxk" + dtype_suffix), {d_model, 3U * d_model}, dtype, device, &identity),
+                load_tensor(weight_dir / (prefix + "_attn_qkv_bias" + dtype_suffix), {3U * d_model}, dtype, device, &identity),
+                load_linear_weight_kxh(weight_dir / (prefix + "_attn_out_weight_hxk" + dtype_suffix), {d_model, d_model}, dtype, device, &identity),
+                load_tensor(weight_dir / (prefix + "_attn_out_bias" + dtype_suffix), {d_model}, dtype, device, &identity),
+                load_tensor(weight_dir / (prefix + "_ln2_gamma" + dtype_suffix), {d_model}, dtype, device, &identity),
+                load_tensor(weight_dir / (prefix + "_ln2_beta" + dtype_suffix), {d_model}, dtype, device, &identity),
+                load_linear_weight_kxh(weight_dir / (prefix + "_ff1_weight_hxk" + dtype_suffix), {d_model, ff_dim}, dtype, device, &identity),
+                load_tensor(weight_dir / (prefix + "_ff1_bias" + dtype_suffix), {ff_dim}, dtype, device, &identity),
+                load_linear_weight_kxh(weight_dir / (prefix + "_ff2_weight_hxk" + dtype_suffix), {ff_dim, d_model}, dtype, device, &identity),
+                load_tensor(weight_dir / (prefix + "_ff2_bias" + dtype_suffix), {d_model}, dtype, device, &identity),
             });
         }
+        loaded_scorer = identity.finish();
     }
 
     torch::Tensor layer_norm(const torch::Tensor& x, const torch::Tensor& gamma, const torch::Tensor& beta) const {

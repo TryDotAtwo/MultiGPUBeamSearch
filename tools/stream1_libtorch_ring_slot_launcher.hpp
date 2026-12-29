@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <string>
+#include <optional>
 
 namespace beam::stream1_libtorch {
 
@@ -33,6 +35,12 @@ struct RingSlotLauncherConfig {
     // Required for mapped frontiers. The caller owns inference_parallelism * b_micro
     // device states and keeps them alive until all Stream1 lanes have finished.
     State128* frontier_gather_scratch = nullptr;
+    bool identify_scorer = false;
+    std::optional<bool> common_cutlass;
+    // Absent for legacy standalone launcher clients. Present but empty
+    // selects a standalone blend rather than rechecking path existence.
+    std::optional<std::string> ensemble_manifest;
+    std::optional<std::string> model_manifest;
 };
 
 class RingSlotLauncher {
@@ -46,6 +54,7 @@ public:
     RingSlotLauncher& operator=(RingSlotLauncher&&) noexcept;
 
     const DispatcherRingSlotLauncher& dispatcher_launcher() const;
+    std::string scorer_identity() const;
 
 private:
     struct Impl;

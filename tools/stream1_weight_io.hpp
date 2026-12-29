@@ -2,6 +2,7 @@
 
 #include "../src/config.hpp"
 #include "../src/native_input.hpp"
+#include "../src/scorer_identity.hpp"
 #include "../cuda/stream1_transformer_shape.hpp"
 #include "../cuda/stream1_transformer_hopper_policy.hpp"
 
@@ -77,6 +78,8 @@ struct HostWeightBytes {
     Stream1ModelConfig model;
     // Nonempty only after the manifest and owned MLP tensors match the request.
     std::string verified_mlp_artifact;
+    // Agreement across live ranks is distinct from external authentication.
+    std::string loaded_scorer;
     // Assigned only after every transformer tensor passed this exact seal
     // and TensorBinding::finish() established complete manifest coverage.
     std::string verified_transformer_manifest;
@@ -510,15 +513,21 @@ inline float hopper_e4m3_scale_record(const std::string& artifact,const std::str
     return scale;
 }
 
-inline HostWeightBytes load_stream1_transformer_weights(const std::filesystem::path& dir, const Stream1ModelConfig& model) {
+inline HostWeightBytes load_stream1_transformer_weights(
+    const std::filesystem::path& dir, const Stream1ModelConfig& model,
+    const std::string* parsed_manifest = nullptr, bool identify = false) {
     HostWeightBytes weights;
     weights.model = model;
     const std::string suffix = weight_suffix(model);
-    const std::string artifact = read_text_exact(dir / "manifest.json");
+    const std::string artifact = parsed_manifest ? *parsed_manifest : read_text_exact(dir / "manifest.json");
+    scorer::Fields identity(identify);
+    if (identify) identity.put("transformer/manifest", scorer::digest(artifact));
     input::TensorBinding binding(artifact, model.state_len == 96 && model.num_classes == 6);
     const auto read_bound = [&](const std::filesystem::path& path, std::uint64_t size) {
         auto bytes = read_binary_exact(path, size);
-        binding.verify(path.filename().string(), bytes);
+        const auto name = path.filename().string();
+        const auto verified = binding.verify(name, bytes);
+        if (identify) identity.put("tensor/" + name, verified.empty() ? scorer::digest(bytes) : verified);
         return bytes;
     };
     const bool native_fp8 = manifest_has_key(artifact, "schema");
@@ -617,15 +626,12 @@ inline HostWeightBytes load_stream1_transformer_weights(const std::filesystem::p
         if (!present) throw std::runtime_error("piece positions omit logical state");
     binding.finish();
     weights.verified_transformer_manifest = artifact;
+    weights.loaded_scorer = identity.finish();
     return weights;
 }
 
-inline void bind_mlp_artifact(
-    HostWeightBytes& weights, const std::string& manifest,
-    const std::string& graph_hash, const std::string& expected_hash) {
-    weights.verified_mlp_artifact.clear();
-    if (!input::lowercase_sha256(expected_hash))
-        throw std::runtime_error("MLP artifact hash must be a lowercase SHA256 digest");
+inline std::string loaded_mlp_artifact(
+    const HostWeightBytes& weights, const std::string& manifest, const std::string& graph_hash) {
     const auto& model = weights.model;
     const std::string suffix = weight_suffix(model);
     std::vector<input::NamedHostBytes> tensors;
@@ -657,13 +663,23 @@ inline void bind_mlp_artifact(
             add(prefix + "_fc2_ln_beta", weights.residual_fc2_ln_beta[block]);
         }
     }
-    const auto actual = input::mlp_artifact_sha256(manifest, graph_hash, std::move(tensors));
+    return input::mlp_artifact_sha256(manifest, graph_hash, std::move(tensors));
+}
+
+inline void bind_mlp_artifact(
+    HostWeightBytes& weights, const std::string& manifest,
+    const std::string& graph_hash, const std::string& expected_hash) {
+    weights.verified_mlp_artifact.clear();
+    if (!input::lowercase_sha256(expected_hash))
+        throw std::runtime_error("MLP artifact hash must be a lowercase SHA256 digest");
+    const auto actual = loaded_mlp_artifact(weights, manifest, graph_hash);
     if (actual != expected_hash)
         throw std::runtime_error("MLP artifact hash mismatch: expected=" + expected_hash + " actual=" + actual);
     weights.verified_mlp_artifact = actual;
 }
 
-inline HostWeightBytes load_stream1_weights(const std::filesystem::path& dir) {
+inline HostWeightBytes load_stream1_weights(const std::filesystem::path& dir,
+                                             const std::string& distributed_graph = {}) {
     const char* graph_hash = std::getenv("BEAM_MLP_GRAPH_HASH");
     const char* expected_hash = std::getenv("BEAM_MLP_ARTIFACT_HASH");
     if ((graph_hash == nullptr) != (expected_hash == nullptr))
@@ -676,12 +692,18 @@ inline HostWeightBytes load_stream1_weights(const std::filesystem::path& dir) {
     case STREAM1_BACKEND_MLP: {
         auto weights = load_stream1_mlp_weights(dir, model);
         if (graph_hash != nullptr) bind_mlp_artifact(weights, manifest, graph_hash, expected_hash);
+        if (!distributed_graph.empty()) {
+            if (graph_hash && distributed_graph != graph_hash)
+                throw std::runtime_error("MLP graph binding differs from the loaded graph");
+            weights.loaded_scorer = graph_hash ? weights.verified_mlp_artifact :
+                loaded_mlp_artifact(weights, manifest, distributed_graph);
+        }
         return weights;
     }
     case STREAM1_BACKEND_PIECE_TRANSFORMER:
         if (graph_hash != nullptr)
             throw std::runtime_error("MLP binding cannot authenticate a transformer model");
-        return load_stream1_transformer_weights(dir, model);
+        return load_stream1_transformer_weights(dir, model, &manifest, !distributed_graph.empty());
     default:
         throw std::runtime_error("unsupported Stream1 backend in weight loader");
     }

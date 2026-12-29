@@ -1,4 +1,4 @@
-name: Verify published source for collective early exclusion
+name: Verify published source for the common scorer agreement
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -17,7 +17,7 @@ jobs:
           python-version: '3.11'
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: 632a6ebaa329f7239f811324d405b1d4635c26ca
+          REV: 1facdd267eb79a4592eafa5ee48eb81e69c1e29f
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail
