@@ -61,7 +61,8 @@ def _rank(log, rank, world):
     layers = re.findall(r"runtime_depth_start=(\d+) frontier_size=(\d+)", data)
     if [int(d) for d, _ in layers] != [0, 1, 2]:
         raise ValueError("Incomplete three-step rotation search")
-    return dict(item, rank=rank, cuda_ordinal=int(placement[0][-1]), effective_width=int(effective[0]),
+    proof = re.findall(rf"^state_identity rank={rank} status=(\w+)$", data, re.M)
+    return dict(item, rank=rank, state_identity=proof, cuda_ordinal=int(placement[0][-1]), effective_width=int(effective[0]),
                 control_seconds=seconds, parents=[int(n) for _, n in layers])
 
 
@@ -91,20 +92,18 @@ def _check(exp, contract, logs, request, row):
                solutions_by_rank=[owners.count(r) for r in range(world)], status="passed")
 
 
-def run_native_admission(exp, prepared, report, path):
-    """Use the already built release runner and fresh inputs at the same ABI."""
-    from benchmark_history_transfer import RANKS, replay_contract
+def native_inputs(exp, prepared, contract):
+    """Materialize a graph and Hamming model without changing the built ABI."""
+    from benchmark_history_transfer import RANKS
     from multigpubeamsearch import rust_control
     from multigpubeamsearch.models import prepare_model, verify_prepared_model
 
-    calls = report["native_admission_calls"] = []
-    contract = replay_contract(exp.contract)
     work = (prepared.options.cache_dir / "native-admission" / uuid.uuid4().hex).resolve()
     work.mkdir(parents=True)
     model = prepare_model(None, contract, prepared.options, work)
     runtime = exp.backend.prepare_runtime(contract, model, prepared.options, work, RANKS, touch_bfs_radius=0)
     if runtime.build_metadata["binary_sha256"] != prepared.runner_sha256:
-        raise ValueError("Rotation fixture changed the release runner")
+        raise ValueError("Input fixture changed the release runner")
     runner = exp.backend.snapshot_runtime_runner(runtime, work)
     nccl = exp.backend.snapshot_runtime_nccl(runtime, work)
     puzzle, inputs = work / "puzzle_info.json", work / "test.csv"
@@ -113,6 +112,26 @@ def run_native_admission(exp, prepared, report, path):
         inputs.write_text('initial_state_id,initial_state\n0,"' + ",".join(map(str, contract.start)) + '"\n',
                           encoding="utf-8")
     verify_prepared_model(model, contract)
+
+    def environment(devices):
+        env = exp.original_env(devices, work)
+        env.update(NCCL_SOCKET_IFNAME="lo", NCCL_DEBUG="WARN", BEAM_RUNTIME_DEPTH_TIMING="1",
+                   LD_LIBRARY_PATH=os.pathsep.join(filter(None, (str(nccl.parent), env.get("LD_LIBRARY_PATH")))),
+                   BEAM_GENERATOR_PATH=str(puzzle), BEAM_PUZZLE_INFO_JSON=str(puzzle),
+                   BEAM_TEST_CSV=str(inputs), BEAM_WEIGHT_DIR=str(model.weights_dir),
+                   BEAM_SOLVED_NEIGHBORHOOD_RADIUS="0", BEAM_STREAM2_SUFFIX_RADIUS="0")
+        return env
+
+    return work, runner, environment
+
+
+def run_native_admission(exp, prepared, report, path):
+    """Use the already built release runner and fresh inputs at the same ABI."""
+    from benchmark_history_transfer import RANKS, replay_contract
+
+    calls = report["native_admission_calls"] = []
+    contract = replay_contract(exp.contract)
+    work, runner, environment = native_inputs(exp, prepared, contract)
 
     # The full rotation period is twice the reachable layer. Numeric K must
     # survive this distinction even though both calls select their own batch.
@@ -124,13 +143,8 @@ def run_native_admission(exp, prepared, report, path):
             row["requested_width"] = request
         calls.append(row)
         run_id = uuid.uuid4().hex
-        env = exp.original_env(devices, work)
-        env.update(NCCL_SOCKET_IFNAME="lo", NCCL_DEBUG="WARN", BEAM_RUNTIME_DEPTH_TIMING="1",
-                   LD_LIBRARY_PATH=os.pathsep.join(filter(None, (str(nccl.parent), env.get("LD_LIBRARY_PATH")))),
-                   BEAM_GENERATOR_PATH=str(puzzle), BEAM_PUZZLE_INFO_JSON=str(puzzle),
-                   BEAM_TEST_CSV=str(inputs), BEAM_WEIGHT_DIR=str(model.weights_dir),
-                   BEAM_SOLVED_NEIGHBORHOOD_RADIUS="0", BEAM_STREAM2_SUFFIX_RADIUS="0",
-                   BEAM_SOLVE_BUCKET_MODE="1", BEAM_SOLVE_BUCKET_EXTRA_DEPTHS="0",
+        env = environment(devices)
+        env.update(BEAM_SOLVE_BUCKET_MODE="1", BEAM_SOLVE_BUCKET_EXTRA_DEPTHS="0",
                    BEAM_SOLVE_BUCKET_MAX_SOLUTIONS="0", BEAM_SOLVE_BUCKET_RESULT_TSV="collected-solutions.tsv")
 
         def launch(rank):

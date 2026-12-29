@@ -1,3 +1,8 @@
+## 2026-12-29 - Follow-up revision on a prepared host
+
+- Use the [pinned release archive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52448057942) for the current state identity reporter. The follow-up changes Python only. It requests no rental or extra time.
+- Isolate the fixed-flush Stream5 case with a synthetic device budget derived from a measured layout. Check real CUDA allocation for both choices, run the admitted schedules, and compare every ordered history entry through the first saturated layer. Keep the three-step rotation replay separate from the LRX timing.
+
 ## 2026-12-29 - Observe the ordinary public max request on the retained release
 
 - Expose the applied batch, rings, shard partition, slots and flush on release jobs. Compare them to the public request on both actual workers, with per-depth work and peer bytes. Keep fixed-layout controls separate and request their explicit slot settings.
