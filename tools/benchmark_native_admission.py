@@ -125,6 +125,19 @@ def native_inputs(exp, prepared, contract):
     return work, runner, environment
 
 
+def launch_search(exp, runner, work, env, world, run_id, depth, request):
+    def launch(rank):
+        worker = dict(env, RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(rank),
+                      LOCAL_WORLD_SIZE=str(world), GROUP_RANK="0", TORCHELASTIC_RUN_ID=run_id)
+        command = [str(runner), "0", str(depth), str(request)]
+        directory = exp.beam.run_cluster_rank(command, shared_dir=work, run_id=run_id,
+                                              timeout=exp.args.search_timeout, environ=worker)
+        return directory / "native.log"
+
+    with ThreadPoolExecutor(max_workers=world) as pool:
+        return list(pool.map(launch, range(world)))
+
+
 def run_native_admission(exp, prepared, report, path):
     """Use the already built release runner and fresh inputs at the same ABI."""
     from benchmark_history_transfer import RANKS, replay_contract
@@ -147,19 +160,11 @@ def run_native_admission(exp, prepared, report, path):
         env.update(BEAM_SOLVE_BUCKET_MODE="1", BEAM_SOLVE_BUCKET_EXTRA_DEPTHS="0",
                    BEAM_SOLVE_BUCKET_MAX_SOLUTIONS="0", BEAM_SOLVE_BUCKET_RESULT_TSV="collected-solutions.tsv")
 
-        def launch(rank):
-            worker = dict(env, RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(rank),
-                          LOCAL_WORLD_SIZE=str(world), GROUP_RANK="0", TORCHELASTIC_RUN_ID=run_id)
-            directory = exp.beam.run_cluster_rank([str(runner), "0", "3", str(request)], shared_dir=work,
-                                                  run_id=run_id, timeout=exp.args.search_timeout, environ=worker)
-            return directory / "native.log"
-
         try:
             with _sample(devices, row):
                 start = time.monotonic()
                 try:
-                    with ThreadPoolExecutor(max_workers=world) as pool:
-                        logs = list(pool.map(launch, range(world)))
+                    logs = launch_search(exp, runner, work, env, world, run_id, 3, request)
                 finally:
                     row["launch_wall_seconds"] = time.monotonic() - start
             row["status"] = "validation_failed"

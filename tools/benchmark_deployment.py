@@ -116,7 +116,8 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--session-case", choices=["max", "protocol"], required=True)
+    parser.add_argument("--session-case", choices=["max", "protocol", "projection"], required=True)
+    parser.add_argument("--width", type=int)
     parser.add_argument("--graph", choices=["lrx", "cube"], required=True)
     parser.add_argument("--depth", type=int, required=True)
     parser.add_argument("--search-timeout", type=int, required=True)
@@ -132,7 +133,10 @@ def main():
         report["graph"] = configure_graph(exp, args.graph)
         prepared = prepare(exp, args, report)
         write_json(path, report)
-        if args.session_case == "protocol":
+        if args.session_case == "projection":
+            from benchmark_projection_cluster import run_projection
+            run_projection(exp, prepared, report, path)
+        elif args.session_case == "protocol":
             protocol(exp, prepared, report, path)
         else:
             ordinary(exp, prepared, report)

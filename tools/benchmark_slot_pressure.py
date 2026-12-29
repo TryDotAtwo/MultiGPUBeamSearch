@@ -11,21 +11,11 @@ from benchmark_native_admission import native_inputs
 from benchmark_owner import write_json
 
 
-def _compare(root, contract, steps):
+def compare_ordered(contract, traces, files, reference="private"):
     # Depth d histories are stored by target rank, not by hash owner. Matching
     # parent, move and placement through d implies the same ordered state list
     # by induction from this single shared root, without a debug binary.
-    traces = {}
-    for mode, result in steps.items():
-        for r in RANKS:
-            log = result["directory"] / "workers/native/attempt_0" / str(r) / "stdout.log"
-            depths = re.findall(r"runtime_depth_start=(\d+) frontier_size=(\d+)",
-                                log.read_text(errors="replace"))
-            worker = result["step"]["ranks"][r]
-            if [int(d) for d, _ in depths] != list(range(worker["depth"] + 1)):
-                raise ValueError("Incomplete parent trace")
-            traces[mode, r] = [int(n) for _, n in depths] + [worker["next_frontier_size"]]
-    counts = [traces["private", r] for r in RANKS]
+    counts = [traces[reference, r] for r in RANKS]
     if ([t[0] for t in counts] != [1, 0] or len(counts[0]) != len(counts[1]) or
             any(traces["auto", r] != counts[r] for r in RANKS)):
         raise ValueError("Rank or depth dimensions differ")
@@ -35,8 +25,8 @@ def _compare(root, contract, steps):
         for r in RANKS:
             n = counts[r][d + 1]
             arrays = []
-            for mode in ("private", "auto"):
-                entry = root / f"history-{mode}/rank-{r}/depth_{d}.candidate_meta.bin"
+            for mode in (reference, "auto"):
+                entry = files[mode, r] / f"depth_{d}.candidate_meta.bin"
                 if entry.stat().st_size != n * ENTRY.itemsize:
                     raise ValueError(f"Invalid history length at {d=} {r=} {mode=}")
                 arrays.append(np.fromfile(entry, dtype=ENTRY))
@@ -98,7 +88,7 @@ def run_slot_pressure(exp, prepared, report, path):
             if any(p["startup_overhead_bytes"] > free - bound or
                    any(p[k] != v for k, v in expected.items()) for p in rows):
                 raise ValueError(f"Unexpected equal-budget {mode} plan")
-    steps = {}
+    traces, files = {}, {}
     for mode, rows in plans.items():
         # Free bytes can differ after restarting the ranks. Pin exactly the
         # negotiated geometry here, without repeating the artificial haircut.
@@ -109,7 +99,15 @@ def run_slot_pressure(exp, prepared, report, path):
         result = dict(effective_beam=width, plans=rows, profile=profile)
         step = full_step(exp, {"runner": str(runner)}, result, env, directory)
         pressure[mode]["step"] = step
-        steps[mode] = dict(step=step, directory=directory)
+        for r in RANKS:
+            log = directory / "workers/native/attempt_0" / str(r) / "stdout.log"
+            depths = re.findall(r"runtime_depth_start=(\d+) frontier_size=(\d+)",
+                                log.read_text(errors="replace"))
+            worker = step["ranks"][r]
+            if [int(d) for d, _ in depths] != list(range(worker["depth"] + 1)):
+                raise ValueError("Incomplete parent trace")
+            traces[mode, r] = [int(n) for _, n in depths] + [worker["next_frontier_size"]]
+            files[mode, r] = exp.root / f"history-{mode}/rank-{r}"
         write_json(path, report)
-    pressure["identity"] = _compare(exp.root, exp.contract, steps)
+    pressure["identity"] = compare_ordered(exp.contract, traces, files)
     print("SESSION_PRESSURE", bound, pressure["identity"], flush=True)

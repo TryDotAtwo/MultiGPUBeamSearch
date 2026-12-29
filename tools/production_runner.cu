@@ -3980,11 +3980,23 @@ int run_production_runner(int argc, char** argv) {
     const auto rank_sort = stream4_mark_residency();
     auto sort_residency = rank_sort;
     std::uint64_t cohort_thread_rows = 0;
-    if (automatic_batch) {
+    // The direct runner has no Python calibration helper. On this cold
+    // path inspect the loaded kernels once, before the free-memory snapshot.
+    // Do not launch a timing trial for every candidate K. Explicit rank
+    // profiles and the adapter's measured partition always take precedence.
+    const bool cold_projection = selecting && !use_libtorch_stream1_executor &&
+        stream1_model.backend == STREAM1_BACKEND_MLP &&
+        !env_present("BEAM_STREAM1_FOLDED_PROFILE") &&
+        !env_present("BEAM_STREAM1_PACK_FOLDED_ROWS") &&
+        env_path("BEAM_STREAM1_MODE", "model") != "uniform";
+    FoldedResidency projection_caps{};
+    if (automatic_batch || cold_projection) {
         cudaDeviceProp info{};
         BEAM_CUDA_CHECK(cudaGetDeviceProperties(&info, device_local_rank));
         cohort_thread_rows = static_cast<std::uint64_t>(info.multiProcessorCount) *
                              info.maxThreadsPerMultiProcessor;
+        if (cold_projection)
+            projection_caps = stream1_folded_residency(stream1_weights::network_dims(stream1_model), info);
     }
     std::size_t free_before = 0;
     std::size_t total_before = 0;
@@ -4455,8 +4467,21 @@ int run_production_runner(int argc, char** argv) {
             device_weights.output_bias,
             dims};
         network.mlp_view.pack_folded_rows = folded_projection_for_rank(rank, world_size, config.b_micro);
-        std::cout << "STREAM1_FOLDED_ROWS_PER_BLOCK="
-                  << folded_rows_per_block(dims.hidden1, network.mlp_view.pack_folded_rows) << "\n";
+        auto group = folded_rows_per_block(dims.hidden1, network.mlp_view.pack_folded_rows);
+        if (cold_projection) {
+            const auto schedule = folded_schedule(projection_caps, dims.hidden1, config.b_micro,
+                                                   stream1_rows_per_parent(stream1_model));
+            group = schedule.rows;
+            network.mlp_view.pack_folded_rows = group > 1U;
+            network.mlp_view.folded_group = group;
+            std::cout << "projection_residency rank=" << rank << " parents=" << config.b_micro
+                      << " rows=" << group << " sms=" << projection_caps.sms
+                      << " active_blocks=" << projection_caps.active[group]
+                      << " reference_blocks=" << projection_caps.active[1]
+                      << " waves=" << schedule.waves << " hot_warps=" << schedule.hot_warps
+                      << " parent_loads=" << schedule.parent_loads << "\n";
+        }
+        std::cout << "STREAM1_FOLDED_ROWS_PER_BLOCK=" << group << "\n";
         network.mlp_scratch_lanes.reserve(config.inference_parallelism);
         for (std::uint32_t lane = 0; lane < config.inference_parallelism; ++lane) {
             network.mlp_scratch_lanes.push_back(
