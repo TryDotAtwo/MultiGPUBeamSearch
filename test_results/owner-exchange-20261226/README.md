@@ -119,6 +119,41 @@ See the [source reports](https://github.com/TryDotAtwo/MultiGPUBeamSearch/tree/b
 - Width discovery, cache state and run order also differed. See the
   [audit](../../docs/validation/selection-domain-audit.md) for timing boundaries.
 
+## History transfer and physical admission
+
+[History comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813)
+uses the ordinary fixed-width native runner on two RTX 3060 GPUs with
+an untrained Hamming scorer. Both arms use a single frontier, birth placement,
+compact candidate exchange and the same device-to-host history encoding.
+Only transport of the selected backpointers changes. In `history_transfer.jsonl`
+each arm has one row per depth. Peer bytes exclude self and transport framing.
+Worker and wall times are per arm, repeated for reference. Never sum those
+fields across depths.
+
+At K = 2,097,152 on Cube555, both arms produced the same 10,932,929 decoded
+backpointers in rank and slot order over nine depths. Ordered digests cover
+the decoded records. No extra full GPU frontier snapshot was taken. An
+independent directed rotation fixture replayed 30 solutions per arm,
+15 through a remote ancestor. The first depth with a full input was index 5.
+Use indices 6, 7 and 8 for the slowest-rank median.
+
+| Measure | 64-byte transfer | 4-byte transfer |
+| --- | ---: | ---: |
+| Logical bytes between peers, all nine depths | 1,240,638,208 | 912,484,452 |
+| Median full layer, s | 3.66066 | 3.60251 |
+| Median host finalization, ms | 198.571 | 120.199 |
+| Median device-to-host event, ms | 5.04416 | 5.03555 |
+| Arm wall time, s | 17.905 | 17.422 |
+
+This is a single ordered pair. It measures a byte saving and a timing
+difference on this input. Device-to-host records remained four bytes.
+Separate preparation took 269.19 s. The later capacity diagnostic admitted
+79,405,056 parents in 7.94 s and then failed before its first search because
+the NVML sampler had no initialization reference. Its startup result alone
+does not establish a saturated layer time. The host was released. See the
+[benchmark](../../tools/benchmark_history_transfer.py) and the
+[selection audit](../../docs/validation/selection-domain-audit.md).
+
 ## Remote publication
 
 The account owner can run [one-time setup](../../tools/bootstrap_beam_publisher.py)

@@ -228,6 +228,31 @@ The [public tables](../../test_results/owner-exchange-20261226/README.md)
 record the revision and the comparison boundary. The primary metric below
 uses the maximum across ranks for each completed full depth.
 
+### History transfer at a fixed partition
+
+On a [two-rank Hamming run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813)
+the history transfer changed from 64 bytes to four bytes per remote record.
+Across the nine depths of the same K = 2,097,152 job, total logical peer
+payload dropped by 328,153,756 bytes (26.45%). The two paths already used
+the same four-byte D2H records. Warm full-layer medians were 3.66066 s and
+3.60251 s, with 198.571 ms and 120.199 ms of host finalization. The
+steady-layer difference is 1.59% in one comparison. The input used heavy
+score ties and no trained inference. The two ranks reproduced the same
+ordered backpointers. The separate path fixture included 15 cross-rank
+solutions per arm. See the [data and limitations](../../test_results/owner-exchange-20261226/README.md#history-transfer-and-physical-admission).
+
+The same executable completed CUDA setup with an 8,837,618-byte residual
+on each rank at K = 79,405,056, with five logical shards, six staging
+slots, two rings and one concurrent sort. It selected eight-byte history.
+A subsequent NVML initialization error preceded timing of that full layer.
+After correcting sampler lifetime, the [second run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
+again admitted this width. [Retained rank diagnostics](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52429513164)
+show a placement span coverage failure before a completed large layer.
+The fix carries the remaining birth histogram across stripes and validates
+any intermediate mixed stripe directly against the selected records.
+The old check combined several failure cases and cannot identify the corrupt counter.
+Physical startup and actual steady execution are separate observations.
+
 ### Same width, two staging sizes
 
 The [large trial](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52121731191)

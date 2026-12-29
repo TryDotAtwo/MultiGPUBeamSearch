@@ -13,6 +13,7 @@ namespace {
 using beam::final_placement::Plan;
 using beam::final_placement::plan;
 using beam::final_placement::RoundSchedule;
+using beam::final_placement::StripeBirths;
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -152,6 +153,31 @@ void bounded_rounds() {
     require_invalid([&] { schedule.prepare(mismatch, capacities); }, "accepted inconsistent per-donor counts");
 }
 
+void stripe_birth_counts() {
+    // A single source can fill multiple target quotas. Its stripe counts
+    // cannot depend on old sort scratch, even if a peer keeps sending.
+    const std::uint32_t single[] = {0, 7};
+    StripeBirths suffix(single, 2);
+    std::array<std::uint32_t, 4> row{};
+    for (auto count : {3U, 3U, 1U, 0U}) {
+        row.fill(99);
+        require(!suffix.needs_histogram(count) && suffix.consume(count, row.data()),
+                "a one-birth stripe required a recount or sort");
+        require(row == std::array<std::uint32_t, 4>{0, count, 0, 0},
+                "one-birth stripe inherited stale peer counts");
+    }
+
+    const std::uint32_t mixed[] = {1, 4};
+    StripeBirths source(mixed, 2);
+    require(source.needs_histogram(2), "mixed prefix was inferred from totals");
+    row = {2, 0, 0, 0};
+    require_invalid([&] { source.consume(2, row.data()); }, "accepted impossible birth counts");
+    row = {1, 1, 0, 0};
+    require(!source.consume(2, row.data()), "mixed prefix skipped stable sorting");
+    require(!source.needs_histogram(3) && source.consume(3, row.data()) &&
+            row == std::array<std::uint32_t, 4>{0, 3, 0, 0}, "incorrect final birth suffix");
+}
+
 void staged_stripes() {
     constexpr std::size_t world = 4;
     // IDs 1..6 beat the cutoff. IDs 7..12 are the accepted equal-score
@@ -202,7 +228,11 @@ void staged_stripes() {
             std::vector<std::uint32_t> bases(
                 placement.target_bases.begin() + phase * world * world,
                 placement.target_bases.begin() + (phase + 1) * world * world);
-            for (auto& cursor : cursors) cursor.resize(world);
+            std::vector<StripeBirths> sources;
+            for (std::size_t donor = 0; donor < world; ++donor) {
+                cursors[donor].resize(world);
+                sources.emplace_back(winners.data() + (phase * world + donor) * world, world);
+            }
             for (std::size_t begin = 0; begin < 3; begin += stripe_width) {
                 std::vector<std::uint32_t> rows(2 * world * world);
                 std::array<std::vector<std::uint32_t>, world> stripes, targets;
@@ -213,7 +243,11 @@ void staged_stripes() {
                     stripe.assign(input.begin() + std::min(begin, input.size()),
                                   input.begin() + std::min(begin + stripe_width, input.size()));
                     auto* counts = rows.data() + 2 * world * donor;
-                    for (auto id : stripe) ++counts[births[id]];
+                    const auto count = static_cast<std::uint32_t>(stripe.size());
+                    if (sources[donor].needs_histogram(count)) {
+                        for (auto id : stripe) ++counts[births[id]];
+                    }
+                    const bool birth_ordered = sources[donor].consume(count, counts);
                     std::vector<beam::final_placement::Span> spans;
                     beam::final_placement::consume_stripe(
                         placement, row * world, counts, cursors[donor], spans, counts + world);
@@ -221,9 +255,11 @@ void staged_stripes() {
                     // target in original stripe order before assigning slots.
                     std::vector<std::size_t> order(stripe.size());
                     for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
-                    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
-                        return births[stripe[a]] < births[stripe[b]];
-                    });
+                    if (!birth_ordered) {
+                        std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
+                            return births[stripe[a]] < births[stripe[b]];
+                        });
+                    }
                     auto& target = targets[donor];
                     target.resize(order.size());
                     std::size_t pos = 0;
@@ -280,6 +316,7 @@ int main() {
     try {
         mixed_placement();
         bounded_rounds();
+        stripe_birth_counts();
         staged_stripes();
         large_frontier();
     } catch (const std::exception& error) {

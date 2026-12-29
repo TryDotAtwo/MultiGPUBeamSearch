@@ -153,7 +153,7 @@ def test_fixed_width_owner_recovers_to_one_without_repeating_work(monkeypatch, t
     with pytest.raises(expected[failure], match="invalid ABI" if failure == "mixed" else None):
         backend._run_native_once(contract, model, options, 63, 10, tmp_path / "run", (0, 1))
     assert not active
-    assert probes[:4] == [(32, 32, 32), (32, 16, 32), (32, 8, 32), (4, 4, 32)]
+    assert probes[:4] == [(32, 32, 32), (16, 16, 32), (8, 8, 32), (4, 4, 32)]
     assert probes[4:] == ([] if failure else [(2, 2, 32), (1, 1, 32)])
     assert admissions == ([32, 16] if failure else [32, 16, 2, 1])
     cached, = (options.cache_dir / "profiles").glob("*.json")

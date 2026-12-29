@@ -5386,32 +5386,44 @@ FinalizeDepthState finalize_depth_single_gpu(
                             ? placement.target_bases[i + world_size] : local_target_count;
                     }
                 }
+                final_placement::StripeBirths births(winners.data() + row_offset, world_size);
                 std::fill(route_cursor.begin(), route_cursor.end(), 0U);
                 for (std::uint64_t begin = 0; begin < phase_max[phase]; begin += stripe_capacity) {
                     const auto count = begin < local_count
                         ? std::min(stripe_capacity, local_count - static_cast<std::uint32_t>(begin)) : 0U;
                     const auto* input = selected_device + local_begin + std::min<std::uint64_t>(begin, local_count);
-                    FinalExchangePlan requests = no_send;
-                    FinalExchangePlan history = no_send;
-                    std::fill(local_row.begin(), local_row.end(), 0U);
                     drain_response_slot(work_slot);
+                    if (births.needs_histogram(count)) {
+                        // Read the selected records, never the exchange scratch or
+                        // a second set of counts derived from temporary sort keys.
+                        final_count_births_cuda(input, count, world_size, control, streams.stream3);
+                        check_cuda(cudaMemcpyAsync(local_row.data(), control,
+                            (world_size + 1U) * sizeof(*control), cudaMemcpyDeviceToHost,
+                            streams.stream3), "cudaMemcpyAsync final stripe births");
+                        check_cuda(cudaStreamSynchronize(streams.stream3), "synchronize final stripe births");
+                    }
+                    const bool birth_ordered = births.consume(count, local_row.data());
+                    final_placement::consume_stripe(placement, row_offset, local_row.data(),
+                        route_cursor, spans, local_row.data() + world_size);
+                    const auto requests = make_final_exchange_plan(local_row.data(), world_size);
+                    const auto history = make_final_exchange_plan(local_row.data() + world_size, world_size);
+                    const auto covered = spans.empty() ? 0U : spans.back().end;
+                    if (requests.total != count || history.total != count || covered != count ||
+                        spans.size() > matrix) {
+                        throw std::runtime_error("final placement stripe mismatch: rank=" +
+                            std::to_string(local_rank) + " phase=" + std::to_string(phase) +
+                            " begin=" + std::to_string(begin) + " expected=" + std::to_string(count) +
+                            " births=" + std::to_string(requests.total) + " targets=" +
+                            std::to_string(history.total) + " covered=" + std::to_string(covered) +
+                            " spans=" + std::to_string(spans.size()));
+                    }
                     if (count != 0U) {
-                        final_index_births_cuda(input, count, keys_in, staged_requests, streams.stream3);
-                        final_sort_requests_by_key_cuda(
-                            keys_in, keys_out, staged_requests, birth_order, count,
-                            memory.final.final_mat_cub_temp, memory.final.final_mat_cub_temp_bytes, streams.stream3);
-                        final_count_sorted_rank_keys_cuda(keys_out, count, memory.final.final_send_count,
-                            memory.final.final_send_offset, world_size, streams.stream3);
-                        check_cuda(cudaStreamSynchronize(streams.stream3), "cudaStreamSynchronize final placement birth sort");
-                        requests = make_device_count_plan("placed_request_counts", count);
-                        std::copy_n(requests.count.data(), world_size, local_row.begin());
-                        final_placement::consume_stripe(placement, row_offset, requests.count.data(),
-                            route_cursor, spans, local_row.data() + world_size);
-                        history = make_final_exchange_plan(local_row.data() + world_size, world_size);
-                        if (history.total != count || spans.empty() || spans.back().end != count ||
-                            spans.size() > matrix) {
-                            throw std::runtime_error("final placement spans do not cover the staged stripe");
-                        }
+                        final_index_births_cuda(input, count, keys_in,
+                            birth_ordered ? birth_order : staged_requests, streams.stream3);
+                        if (!birth_ordered)
+                            final_sort_requests_by_key_cuda(
+                                keys_in, keys_out, staged_requests, birth_order, count,
+                                memory.final.final_mat_cub_temp, memory.final.final_mat_cub_temp_bytes, streams.stream3);
                         // Spans are two u32 words each. The control allocation
                         // also has room for a world-sized target base vector.
                         static_assert(sizeof(final_placement::Span) == 2U * sizeof(*control));

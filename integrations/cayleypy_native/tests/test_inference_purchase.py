@@ -5,7 +5,8 @@ from types import SimpleNamespace as NS
 import pytest
 
 from multigpubeamsearch import autotune, calibration_session
-from multigpubeamsearch.inference_purchase import _repeat_ceiling
+from multigpubeamsearch.inference_extension import offer
+from multigpubeamsearch.forward_work import WorkHistory
 from multigpubeamsearch.options import NativeOptions
 
 
@@ -35,6 +36,7 @@ def sweep(tmp_path, monkeypatch):
     class Pool:
         def __init__(self, *args):
             self.starts = 0
+            self.startup_seconds = 0.
 
         def close(self):
             pass
@@ -43,6 +45,7 @@ def sweep(tmp_path, monkeypatch):
             assert parents == 8
             if not self.starts:
                 self.starts = 2
+                self.startup_seconds += 1.
                 clock.now += 1.
             clock.calls.append(batch)
             clock.now += .020
@@ -69,57 +72,74 @@ def sweep(tmp_path, monkeypatch):
         opts = NativeOptions(cache_dir=tmp_path / 'cache', **explicit)
         return autotune.tune_inference(
             graph, model, runtime, opts, (0, 1), width, directory, {},
-            domain={'probe_cap': 8}, forward_depth_limit=depth, unresolved_width_ceiling=pending,
+            domain={'probe_cap': 8, 'legal': 128, 'source': 'resident_rows'}, forward_depth_limit=depth, unresolved_width_ceiling=pending,
             live_probe=live)
 
     return run, clock
 
 
-def test_short_search_pays_no_startup_twice_and_scopes_partial_cache(sweep):
+def test_price_after_a_cold_measurement_and_again_on_a_hit(sweep):
     run, clock = sweep
-    result = run('short', 7)
-    assert clock.calls == [8, 4]
-    refusal = result['probe_refusal']
-    assert refusal['declined_batch'] == 2
-    assert refusal['minimum_host_seconds'] == pytest.approx(.016)
-    assert refusal['mean_wall_seconds'] == pytest.approx(.036)
-    assert refusal['optimistic_saving_seconds'] == pytest.approx(.014)
-    assert run('same', 7)['cache_hit'] and clock.calls == [8, 4]
-    # Even when service could be worth less than the *whole* previous
-    # transaction, an unseen shape could accelerate the helper itself.
-    assert 'probe_refusal' not in run('long', 10)
-    assert clock.calls[2:] == [8, 4, 2, 1]
+    cold = run('cold', 100, width=1600)
+    assert clock.calls == [8] and cold['measured_candidates'] == [8]
+    assert cold['probe_times']['8']['startup_seconds'] == 1.
+    assert cold['calibration_wall_seconds'] == pytest.approx(1.036)
+    empty = offer(cold, 1600, 3, 100, WorkHistory(), None, 90.)
+    assert empty['reason'] == 'no_completed_exposure_or_cost'
+    warm = run('warm', 100, width=1600)
+    assert warm['cache_hit'] and clock.calls == [8]
+    history = WorkHistory(1, 1, 80)
+    bill = dict(admission_seconds=.1, full_step_seconds=.2)
+    decision = offer(warm, 1600, 3, 100, history, bill, 90.)
+    assert decision['reason'] == 'offer'
+    assert decision['proposal'] == 16
+    # One process start plus two complete cohorts of twice the work.
+    assert decision['estimated_trial_seconds'] == pytest.approx(1 + 4*.036 + .1)
+    assert offer(warm, 1600, 3, 100, WorkHistory(1, 1, 1), bill, 90.)[
+        'reason'] == 'cost_exceeds_expected_saving'
+    assert offer(warm, 1600, 3, 100, history, bill, 1.)[
+        'reason'] == 'insufficient_time_for_trial_and_admission'
 
 
 @pytest.mark.parametrize('depth,pending,options', [
     (7, 300, {}), (None, None, {}), (7, None, {'calibration_max_batch': 8}),
 ])
-def test_pending_max_is_not_the_seed_and_explicit_sweeps_are_preserved(sweep, depth, pending, options):
+def test_pending_or_explicit_width_never_buys_a_blind_sweep(sweep, depth, pending, options):
     run, clock = sweep
-    assert 'probe_refusal' not in run('sweep', depth, pending, **options)
-    assert clock.calls == [8, 4, 2, 1]
+    run('sweep', depth, pending, **options)
+    assert clock.calls == [8]
 
 
-def test_live_max_can_only_transfer_a_refusal_within_its_exposure(sweep):
+def test_live_max_can_transfer_a_measurement_without_an_economic_decision(sweep):
     run, clock = sweep
     first = run('max', 5, pending=18)
-    assert clock.calls == [8, 4]
     bound = run('fixed', 5, width=17, live=first)
     assert bound['probe_process_starts'] == 0 and bound['signature']['requested_beam_width'] == 17
     assert run('same', 5, width=17)['cache_hit']
-    assert 'probe_refusal' not in run('wider', 5, width=300, live=first)
-    assert clock.calls == [8, 4, 8, 4, 2, 1]
+    wider = run('wider', 80, width=300, live=first)
+    assert wider['probe_reuse']['original_wall_seconds'] == first['calibration_wall_seconds']
+    assert clock.calls == [8]
 
 
 def test_memory_rejection_still_searches_for_smaller_admissions(sweep):
     run, clock = sweep
     clock.oom = True
     result = run('pressure', 7)
-    assert clock.calls == [8, 4, 2, 1] and result['capacity_limited_search']
-    assert result['parent_batch'] in (4, 2, 1) and 'probe_refusal' not in result
+    assert clock.calls == [8, 4] and result['capacity_limited_search']
+    assert result['parent_batch'] == 4
 
 
-def test_partial_group_and_constant_fanout():
-    # Parents 1, 3, 9, 10. One complete batch of four per measured rank.
-    assert _repeat_ceiling(4, 3, 10, 2, 7, 4) == 1 + 1 + 2 + 2
-    assert _repeat_ceiling(10**9, 1, 10**9, 2, 7, 4) == 10**9
+def test_ordinary_offer_changes_with_the_price_of_a_launch(sweep):
+    run, _ = sweep
+    row = run('priced', 5000, width=34)
+    for record in row['records']:
+        record['executor'] = 'native_cuda_graph'
+    history = WorkHistory(1, 1, 4900)
+    # Seventeen local parents. A larger batch removes a dispatch, a
+    # smaller fixed graph removes tail padding. The larger test costs more.
+    def next_offer(remaining):
+        return offer(row, 34, 3, 5000, history,
+                     dict(admission_seconds=.01, full_step_seconds=.1), remaining)
+    assert next_offer(20.)['proposal'] == 16
+    tight = next_offer(1.13)
+    assert tight['proposal'] == 6 and tight['reason'] == 'offer'
