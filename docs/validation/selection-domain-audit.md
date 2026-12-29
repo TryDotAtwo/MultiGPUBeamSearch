@@ -574,3 +574,54 @@ A cached comparison also requires the control's actual per-rank executors
 and folded projection. Filter before ranking, including the second read
 inside tuning. A changed control during measurement supplies no evidence
 about the proposed alternative and cannot replace the previous profile.
+
+## Large layer and native control
+
+[Run 52438556236](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52438556236)
+used one host with two 12 GiB RTX 3060 devices. It paid $0.072 including
+staging and teardown. The benchmark took 513.540 s of the 1,644.26 s lease.
+Release preparation took 269.863 s once. All scores below use untrained
+Hamming. Newer commits with host RAM checks, CUDA group discovery and the
+projection-cache correction have separate hosted checks.
+
+| Cube555, input 1020 | Cold | Second call |
+| --- | ---: | ---: |
+| K, depth, saturated layers | 2,097,152 / 9 / 4 | 2,097,152 / 9 / 4 |
+| Batch in parents | 1434 | 1434 |
+| Inference worker starts | 2 | 0 |
+| Warmups per rank | 1 | 0 |
+| Calibration, s | 3.232 | 1.613 |
+| Complete call, s | 11.478 | 9.845 |
+
+Both calls exhausted the depth budget. The cold call lacked prior work
+history. On reuse the projected net gains for the inference and component
+probes were −3.127 and −1.022 s. Both kept the admitted control. One
+ordered pair demonstrates reuse, without separating cache effects from
+run-to-run timing variation. See `inference_reuse.jsonl`.
+
+The separate diagnostic in `layer_admission.jsonl` held batch 273, six
+staging slots, two rings, five logical shards and one active sort slot.
+Twenty physical observations and 54 queries took 15.812 s. Including the
+measured setup charge of 10,847,730 bytes, both ranks admitted 79,337,512.
+The arithmetic model rejected the next integer for this geometry.
+Each rank expanded 39,668,756 parents and received 39,668,756 survivors
+at depth 6. The slower rank took 156.437 s. The worker took 186.532 s
+including growth. Sampled peaks were 12,882,411,520 and 12,883,197,952
+bytes, sampled every 20 ms. This is one completed layer near a fixed
+schedule's memory limit, with no claim of a global width optimum or
+complete solution at that width.
+
+A second graph used the 30 positive odd shifts modulo 62 except −1, with
+initial offset +1. Each run replayed all 30 solutions of length three.
+The observed total parents per depth were 1, 30 and 31. Numeric K was
+preserved even with fewer reachable states. See `native_admission.jsonl`.
+
+| Ranks | Request | K | Batch | Solutions by rank | Launch wall, s |
+| ---: | --- | ---: | ---: | --- | ---: |
+| 1 | max | 31 | 31 | 30 | 0.606 |
+| 2 | max | 31 | 16 | 15 + 15 | 1.404 |
+| 2 | 62 | 62 | 16 | 15 + 15 | 1.204 |
+
+These are short native correctness checks on a single physical node.
+They do not measure multi-node performance or fix a tie order across
+different communicator sizes.

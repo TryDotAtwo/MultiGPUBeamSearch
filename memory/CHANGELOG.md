@@ -1,3 +1,8 @@
+## 2026-12-29 - Complete a 79,337,512-parent layer and replay the native automatic control
+
+- [Observed one host](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52438556236) with two public calls and three scheduler launches. Thirty rotation solutions replayed for each launch. The separate large layer completed in 156.437 s with 8-byte history. Store measured rows separately from earlier refusals.
+- [Resolved public native sources](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52441094557) at 9bf66df with the real setup entry point. This newer pin includes CUDA co-visibility and RAM admission. Those changes were compiled separately from the physical run.
+
 ## 2026-12-29 - Admit only applicable reference pairs and charge actual history slots
 
 - [Installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52440324636) passed 18 tests including incompatible warm pairs and a changed live reference. [Placement](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52439435505) passed interleaved group routing and CUDA compilation.
