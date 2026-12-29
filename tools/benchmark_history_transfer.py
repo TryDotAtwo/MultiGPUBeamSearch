@@ -373,6 +373,8 @@ def main():
     parser.add_argument("--graph", choices=("cube", "lrx"), default="cube")
     parser.add_argument("--beam-width", type=int, required=True)
     parser.add_argument("--depth", type=int, required=True)
+    parser.add_argument("--boundary-only", action="store_true",
+                        help="Initialize the adapter on one layer and measure just the chosen large layer.")
     parser.add_argument("--search-timeout", type=int, required=True)
     parser.add_argument("--build-jobs", type=int, default=NativeOptions.build_jobs)
     args = parser.parse_args()
@@ -390,11 +392,23 @@ def main():
         report["graph"] = configure_graph(exp, args.graph)
         if args.beam_width < exp.contract.move_count + 1:
             raise ValueError("Replay requires K >= move_count + 1")
-        short = replay_contract(exp.contract)
+        short = None if args.boundary_only else replay_contract(exp.contract)
         primary = GraphContract.from_graph(exp.graph, exp.start)
         prepared = prepare(exp, args, report)
         write_json(path, report)
         invocation = {}
+        if args.boundary_only:
+            report.update(timing="Adapter initialization, capacity discovery and one saturated natural layer",
+                          order="No paired history comparison in this invocation",
+                          traffic="No paired transfer claim", depth=1)
+            # Exercise real setup and capture the deployed runner environment.
+            # The single seed step is outside the saturated layer timing.
+            seed, _ = search(exp, prepared, primary, "performance", 1, 1, invocation)
+            report["seed"] = {"elapsed_seconds": seed["elapsed_seconds"],
+                              "geometry": seed["execution_parameters"]}
+            run_boundary(exp, prepared, primary, invocation, report, path)
+            report["status"] = "passed"
+            return
         for case, contract, depth in (("replay", short, 3), ("performance", primary, args.depth)):
             data = report[case] = {}
             pair, directories = [], []

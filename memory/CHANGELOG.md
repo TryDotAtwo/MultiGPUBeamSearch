@@ -1,3 +1,9 @@
+## 2026-12-29 - Own the NVML observer lifetime and isolate the remaining natural layer
+
+- [History pair](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813) passed the ordered backpointer and replay comparison and measured the selected startup. Its later VRAM sampler requested NVML handles without initialization. No saturated capacity time was recorded there.
+- Acquire and release the sampler's own NVML reference, including exceptions. The standalone boundary path reuses one real seed launch and runs the selected natural layer without paying for a second A/B. Emit the plan receipt for natural calibration even with debug logs off.
+- [Nine Rust and 52 installed adapter checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52425782105) passed for cutoff-order binding.
+
 ## 2026-12-29 - Keep the cutoff tie order fixed across physical tuning
 
 - Use the initial admitted logical partition throughout the measured search. At two ranks changing two shards to four reverses the boundary order for hash words (5,0) and (17,0). A correction at final output alone would miss an earlier pressure cut.

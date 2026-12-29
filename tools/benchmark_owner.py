@@ -33,9 +33,9 @@ class VramSampler:
 
         self.nvml = pynvml
         self.interval = interval
-        self.handles = [pynvml.nvmlDeviceGetHandleByIndex(device) for device in devices]
+        self.devices = tuple(devices)
         self.stop = threading.Event()
-        self.peaks = [0] * len(devices)
+        self.peaks = [0] * len(self.devices)
         self.samples = 0
         self.error = None
 
@@ -52,18 +52,29 @@ class VramSampler:
             self.error = error
 
     def __enter__(self):
-        self.sample()
-        self.idle = list(self.peaks)
-        self.thread = threading.Thread(target=self.poll, daemon=True)
-        self.thread.start()
-        return self
+        # NVML counts clients. Hold one reference through the last poll,
+        # including when the parent benchmark never acquired its own.
+        self.nvml.nvmlInit()
+        try:
+            self.handles = [self.nvml.nvmlDeviceGetHandleByIndex(d) for d in self.devices]
+            self.sample()
+            self.idle = list(self.peaks)
+            self.thread = threading.Thread(target=self.poll, daemon=True)
+            self.thread.start()
+            return self
+        except BaseException:
+            self.nvml.nvmlShutdown()
+            raise
 
     def __exit__(self, *_):
-        self.stop.set()
-        self.thread.join()
-        self.sample()
-        if self.error is not None:
-            raise RuntimeError("VRAM observer failed") from self.error
+        try:
+            self.stop.set()
+            self.thread.join()
+            self.sample()
+            if self.error is not None:
+                raise RuntimeError("VRAM observer failed") from self.error
+        finally:
+            self.nvml.nvmlShutdown()
 
     def report(self):
         return {"peak_used_bytes": self.peaks, "idle_used_bytes": self.idle,

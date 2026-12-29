@@ -3923,7 +3923,8 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "cluster_plan_admitted=1 planning_free_bytes=" << planning_free
                   << " global_beam=" << plan.derived.global_beam_width_effective << '\n';
     }
-    if (BEAM_ENABLE_DEBUG_LOGS || env_bool("BEAM_BENCHMARK_PLAN_ONLY", false)) {
+    const auto benchmark_grow_steps=env_u32("BEAM_BENCHMARK_GROW_STEPS",0);
+    if (BEAM_ENABLE_DEBUG_LOGS || benchmark_grow_steps || env_bool("BEAM_BENCHMARK_PLAN_ONLY", false)) {
         std::cout << "ring_depth_tuning=1\n";
         std::cout << "puzzle_id=" << cli_puzzle_id << "\n";
         std::cout << "depth_limit=" << cli_depth_limit << "\n";
@@ -3999,7 +4000,6 @@ int run_production_runner(int argc, char** argv) {
         std::cout << "benchmark_plan_only=1 admitted_global_beam=" << plan.derived.global_beam_width_effective << "\n";
         return 0;
     }
-    const auto benchmark_grow_steps=env_u32("BEAM_BENCHMARK_GROW_STEPS",0);
     if(benchmark_grow_steps && (benchmark_grow_steps>16 || cli_depth_limit>64 || cli_depth_limit<benchmark_grow_steps || !benchmark_frontier.empty() || repair_resident_mode || solve_bucket_mode))
         throw std::runtime_error("natural calibration requires bounded ordinary search without fixture/repair/collection");
     const auto benchmark_repeats=env_u32("BEAM_BENCHMARK_FRONTIER_REPEATS",1);
