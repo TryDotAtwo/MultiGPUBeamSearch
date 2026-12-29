@@ -8,7 +8,7 @@ import tempfile
 
 from owner_retention import Cost, Gap, Restore, decide, forecast
 from owner_session import Lease, serve, state_change
-from owner_session_transport import APPLY, previous_gaps
+from owner_session_transport import APPLY, plan_for, previous_gaps
 
 
 class TestSession(unittest.TestCase):
@@ -55,6 +55,53 @@ class TestSession(unittest.TestCase):
         self.assertEqual(observations, [reading])
         self.assertEqual(forecast(observations, **case, build="key")[0].seconds, 80)
         self.assertEqual(forecast(observations, **case, build="other")[0].seconds, 60)
+
+        # Charge one full transfer on both paths. A different binary
+        # contributes a setup, but no sample for the requested build.
+        plan = plan_for(dict(**case, actual_hourly_usd=3600, dependency_transfer_usd=2,
+                             source_transfer_usd=3, build_key="other",
+                             next_work_seconds=1, continuation=True),
+                        observations, source_seconds=2, setup_seconds=10)
+        self.assertEqual(plan["attach"], dict(seconds=2, usd=5))
+        observations.append(dict(reading, regime="elsewhere"))
+        observations.append(dict(**case, build_key="linked",
+                                 build=dict(build_seconds=5, build_usd=6)))
+        self.assertEqual(forecast(observations, **case, build="key")[0], Cost(55, 8.1))
+        self.assertEqual(forecast(observations, **case, build="linked")[0], Cost(40, 14))
+
+    def test_price_the_exposure_at_each_possible_deadline(self):
+        history = (Gap("x", 10, 10), Gap("x", 30, 30), Gap("x", None, 9))
+        base = dict(regime="x", cold=Cost(25, 25), attach=Cost(0, 0),
+                    remaining_usd=100, horizon=60, running_hourly=3600)
+        self.assertEqual(decide(history=history, **base)["action"], "run")
+        # The ten-second absence is evidence at 10, but not at 30.
+        # Ignoring it because it ends before 60 would buy a losing hold.
+        history += (Gap("x", None, 10),)
+        choice = decide(history=history, **base)
+        self.assertEqual(choice["action"], "release")
+        early, late = choice["comparisons"]
+        self.assertEqual(early["return_probability"], 1.5 / 4)
+        self.assertEqual(late["return_probability"], 2.5 / 3)
+        self.assertEqual(late["expected_holding_seconds"], 10 + 20 * (1 - 1.5 / 4))
+        pending = decide(history=history, elapsed=12, earliest=5, **base)
+        self.assertEqual(pending["review_after"], 5)
+        self.assertEqual(pending["comparisons"][0]["expected_holding_seconds"], 5)
+
+    def test_close_only_the_outstanding_exposure_on_next_request(self):
+        scope = dict(environment="cuda", regime="beam")
+        delivered = dict(**scope, next_seconds=10, observed_until=10)
+        pending = dict(**scope, next_seconds=None, observed_until=5)
+        row = dict(**scope, run_id=7, cleanup="verified_absent", cleanup_unix=85,
+                   idle_since=1, linked=[{}], exposures=[delivered, pending],
+                   decisions=[dict(action="release", until=80)])
+        current = dict(**scope, create_unix=100)
+        # The final idle clock started at 75, not at the first result
+        # or the end of teardown. Replace the censored copy exactly once.
+        self.assertEqual(previous_gaps([row, row], current),
+                         [delivered, dict(**scope, next_seconds=25, observed_until=25)])
+        self.assertIsNone(row["exposures"][-1]["next_seconds"])
+        finished = dict(row, exposures=[delivered], decisions=[])
+        self.assertEqual(previous_gaps([finished], current), [delivered])
 
     def test_same_reservation_across_revisions(self):
         exposure = lambda start, end: dict(environment="cuda", regime="beam",

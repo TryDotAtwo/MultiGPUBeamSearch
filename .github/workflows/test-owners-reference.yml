@@ -1,4 +1,4 @@
-name: One bounded worker across related beam revisions
+name: Paired frontier storage, automatic width and replay on one lease
 on:
   push:
     branches: [codex/owner-terminal-history-20261228]
@@ -8,12 +8,13 @@ permissions:
   contents: read
 env:
   PROJECT_BUDGET_USD: '30'
-  PROJECT_COMMITTED_USD: '2.506'
+  PROJECT_COMMITTED_USD: '2.566'
   BUDGET_USD: '2'
   SESSION_REGIME: 'compatible-dual-release-revisions'
   SESSION_CONTINUE: '1'
-  SESSION_ARGUMENTS: '["--session-case","max","--graph","lrx","--depth","31"]'
-  COMPATIBLE_RECEIPTS: '["READY_HISTORY_ID","READY_STRIPE_ID","READY_STARTUP_ID","READY_NATIVE_ID"]'
+  SESSION_ARGUMENTS: '["--session-case","storage","--graph","lrx","--depth","31","--width","37481794","--shards","3","--sort-slots","2"]'
+  COMPATIBLE_RECEIPTS: '["READY_HISTORY_ID","READY_STRIPE_ID","READY_STARTUP_ID","READY_NATIVE_ID","READY_SERIES_ID"]'
+  READY_SERIES_ID: '18115021895'
   READY_STRIPE_ID: '18105424773'
   READY_STARTUP_ID: '18108920066'
   READY_NATIVE_ID: '18111627034'
@@ -38,7 +39,7 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 jobs:
   acceptance:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'fab403aefe9f58d76c90927f6cf6ef88ee327fac'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '5c7f6366da293a5b07217da99190fb3fd36c0890'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -46,7 +47,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check supplied benchmark and controller
-        run: python3 -m py_compile tools/benchmark_working_width.py tools/benchmark_history_transfer.py tools/benchmark_native_admission.py tools/benchmark_reference.py tools/owner_vast.py
+        run: python3 -m py_compile tools/benchmark_working_width.py tools/benchmark_history_transfer.py tools/benchmark_native_admission.py tools/benchmark_final_storage.py tools/benchmark_deployment.py tools/owner_session_transport.py tools/owner_vast.py
       - name: Package only tracked build sources
         run: |
           git archive --format=tar.gz HEAD CMakeLists.txt cmake third_party src cuda tests tools integrations native rust Cargo.toml Cargo.lock > "$RUNNER_TEMP/source.tar.gz"
@@ -59,7 +60,7 @@ jobs:
           path: ${{ runner.temp }}/source.tar.gz
           retention-days: 1
           compression-level: 0
-      - name: Observe the ordinary planner through the deployed search
+      - name: Measure the original release with two simultaneous sort lanes
         env:
           OWNER_SOURCE_ID: ${{ steps.src.outputs.artifact-id }}
           OWNER_SOURCE_HASH: ${{ steps.src.outputs.artifact-digest }}
@@ -93,7 +94,7 @@ jobs:
           if [ -s report.json ] && [ "$BENCH" != partition ]; then head -c 55000 report.json; fi
           echo
           for item in */report.json; do
-            if [[ -f "$item" ]]; then echo; echo "LINKED_OBSERVATION"; head -c 30000 "$item"; fi
+            if [[ -f "$item" ]]; then echo; echo "LINKED_OBSERVATION"; head -c 68000 "$item"; fi
           done
           echo
           python3 -c 'import json; d=json.load(open("lease.json")); print("SERIES",json.dumps({k:d.get(k) for k in ("source_sha","run_id","cleanup","status","actual_hourly_usd","observed_billed_usd","session_seconds","elapsed_seconds_to_cleanup","workspace_setup_seconds","reserved_with_links_usd","linked","decisions")}))' || true
@@ -106,7 +107,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   watchdog:
-    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == 'fab403aefe9f58d76c90927f6cf6ef88ee327fac'
+    if: github.run_attempt == '1' && github.repository == 'TryDotAtwo/MultiGPUBeamSearch' && github.event.before == '5c7f6366da293a5b07217da99190fb3fd36c0890'
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:

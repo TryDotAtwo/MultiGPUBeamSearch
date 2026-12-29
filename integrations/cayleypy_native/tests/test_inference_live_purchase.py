@@ -156,6 +156,13 @@ def test_terminal_work_reopens_cached_control_then_reuses_verified_pair(tmp_path
             decision = runtime.profile['inference_exploration']['decisions'][0]
             assert decision['previous_calls'] == 1 and decision['expected_steps'] == .75 * 256
             assert decision['expected_net_seconds'] > 0
+            assert decision['incremental_admission_seconds'] == .1
+            # The paid comparison already closed the planner processes.
+            assert decision['workload_forecast']['admission_seconds'] == 0.
+        if turn == 2:
+            decision = runtime.profile['inference_exploration']['decisions'][0]
+            assert decision['reason'] == 'reuse'
+            assert decision['workload_forecast']['admission_seconds'] == .1
         assert not active and admissions[-1] == expected
         assert launches == [(cap, 2)] + ([(2 * cap, 2)] if turn else [])
         assert probes == [(cap, cap)] + ([(2 * cap, cap), (2 * cap, 2 * cap)] if turn else [])

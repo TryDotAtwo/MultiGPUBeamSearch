@@ -14,6 +14,7 @@ GITHUB = "TryDotAtwo/MultiGPUBeamSearch"
 REPO = "TryDotAtwo/MultiGPUBeamSearch-results"
 ROOT = "https://huggingface.co"
 FOLDER = "owner-exchange-20261226"
+SESSION = "owner-reuse-20261229"
 
 
 def public(path):
@@ -58,8 +59,9 @@ def main():
             or os.getenv("HF_OIDC_RESOURCE") != "datasets/" + REPO or os.getenv("HF_TOKEN")):
         raise SystemExit("Expected the dedicated GitHub publisher and one dataset identity")
     sha = os.environ["GITHUB_SHA"]
-    source = Path("test_results") / FOLDER
-    folder = "measurements/" + FOLDER
+    collection = os.getenv("BEAM_PUBLIC_COLLECTION", FOLDER)
+    source = Path("test_results") / collection
+    folder = "measurements/" + collection
     files = {}
     tables = {"routing": "partition", "layers": "layers", "capacity": "capacity",
               "wire": "wire", "frontiers": "frontiers", "matched": "matched",
@@ -71,6 +73,14 @@ def main():
               "envelope": "envelope", "envelope_timings": "envelope_timings",
               "history_transfer": "history_transfer", "layer_admission": "layer_admission",
               "inference_reuse": "inference_reuse", "native_admission": "native_admission"}
+    required = {"partition"}
+    if collection == SESSION:
+        # This run does not regenerate the earlier routing measurements.
+        required = {"worker_reuse", "direct_projection", "slot_admission",
+                    "auto_full_layers", "rotation_replay"}
+        tables = {name: name for name in sorted(required)}
+    elif collection != FOLDER:
+        raise ValueError("unknown public collection")
     for table in tables.values():
         name = table + ".jsonl"
         path = source / name
@@ -79,8 +89,8 @@ def main():
             if not content or not all(isinstance(json.loads(line), dict) for line in content.splitlines()):
                 raise ValueError(name)
             files[folder + "/" + name] = content
-    if folder + "/partition.jsonl" not in files:
-        raise ValueError("Missing partition measurements")
+    if any(f"{folder}/{table}.jsonl" not in files for table in required):
+        raise ValueError("Missing public measurements")
     if (source / "README.md").is_file():
         files[folder + "/README.md"] = (source / "README.md").read_text().replace(
             "../../docs/", f"https://github.com/{GITHUB}/blob/{sha}/docs/").replace(
@@ -104,7 +114,7 @@ def main():
     operations = [CommitOperationAdd(path_in_repo=path, path_or_fileobj=content)
                   for path, content in files.items()]
     result = api.create_commit(repo_id=REPO, repo_type="dataset", operations=operations,
-        commit_message=f"Publish public routing results from {sha[:12]}", parent_commit=info.sha)
+        commit_message=f"Publish public beam results from {sha[:12]}", parent_commit=info.sha)
     rev = result.oid
     for path, content in files.items():
         for delay in (0, 2, 5, 10):

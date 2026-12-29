@@ -1,7 +1,9 @@
 #pragma once
 
 #include "types.hpp"
+#include "../src/folded_residency.hpp"
 
+#include <cuda_runtime_api.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -39,22 +41,8 @@ struct Stream1NetworkView {
     const half* output_bias;
     Stream1NetworkDims dims;
     bool pack_folded_rows = false;
+    std::uint32_t folded_group = 0;  // Zero preserves an explicit legacy profile.
 };
-
-// The reference CTA has 128 lanes, each maintaining four independent sums.
-// Subdivide it into complete row groups only when several rows fit.
-// Rounds up the lane group to a divisor of the original block size.
-inline constexpr std::uint32_t folded_input_threads = 128U;
-inline constexpr std::uint32_t folded_values_per_lane = 4U;
-inline constexpr std::uint32_t folded_rows_per_block(std::uint32_t hidden, bool pack) {
-    if (!pack || !hidden) return 1U;
-    std::uint32_t rows = 1U;
-    while (rows < folded_input_threads &&
-           hidden <= (folded_input_threads / (2U * rows)) * folded_values_per_lane) {
-        rows *= 2U;
-    }
-    return rows;
-}
 
 struct Stream1CutlassScratch {
     half* hidden1;
@@ -173,6 +161,7 @@ void stream1_inference_custom_cuda(
     const std::uint32_t* frontier_logical_to_physical = nullptr);
 
 // Resolve the candidate kernel outside a timed interval on lazy-loading drivers.
+FoldedResidency stream1_folded_residency(const Stream1NetworkDims& dims, const cudaDeviceProp& info);
 void stream1_load_packed_projection();
 
 void stream1_project_input_cuda(

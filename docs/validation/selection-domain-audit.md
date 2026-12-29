@@ -1,5 +1,9 @@
 # Automatic beam width and the cost of choosing a schedule
 
+[One physical series across three revisions](../../test_results/owner-reuse-20261229/README.md)
+reports the ordinary maximum, a pressure comparison, direct input
+projection and an independent rotation replay on the same two devices.
+
 This audit covers a single-root permutation search in the
 [CayleyPy adapter](../../integrations/cayleypy_native/multigpubeamsearch/backend.py),
 its native C++ and CUDA runner and the companion Rust controller. It does
@@ -721,3 +725,58 @@ A zero table on distinct reachable states also declined. An independent
 fixture with four distinct keys but a dependent affine projection did
 likewise. [The installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52446963755)
 requires one consistent result per communicator rank in the current log.
+
+## Pricing the recorded prefix
+
+The same reusable measurement can answer two different questions. A paired
+record compares the candidates on a full layer at the requested K. The
+caller must decide whether a change will repay its cost over this start
+and depth. An unchanged graph and K do not establish the latter.
+
+For a fixed CUDA graph let p be the measured parent count per rank and b a
+batch. Divide the measured service interval by ceil(p/b). Apply it once for
+every projected replay, with ceil(peak/b) replays for each observed partial
+layer and ceil(ceil(K/world)/b) for a full layer. Average the partial costs
+per completed search. Forecast full layers separately from completed calls.
+Limit positive credit to the historically exposed time and keep the downside
+of a regression. For eager execution only matching measured groups with
+common, cancellable tails can transfer. Missing exposure keeps the control.
+
+A [scripted comparison](../../integrations/cayleypy_native/tests/test_inference_extension.py)
+on K = 17 has eight parents costing 12 ms in one replay, or 21 ms in two
+replays of a six-parent capture. At full K the projections are 36 and
+31.5 ms. On two layers with one and eight parents, they are 24 and
+31.5 ms. The same comparison can therefore give a different decision.
+[The installed controller](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450034998)
+exercised the change in both directions, with fresh and cached measurements.
+These are arithmetic fixtures, independent of the measured GPU timings.
+
+Opening an exclusive comparison closes the rank planning processes. The
+first purchase must cover reopening them. From then on even retaining the
+control requires that work, so the decision reserves time for it but no
+longer treats it as an extra cost of switching. A cache read leaves the
+original plan live. In that case a switch still has to repay admission.
+The call reports total admission wall time separately from the final
+admission used to estimate a future setup.
+
+## Native input projection on a cold launch
+
+For native MLPs without a supplied profile, [the runner](../../tools/production_runner.cu)
+queries active blocks per SM for the loaded projection kernels before
+snapshotting memory. Each thread computes the same four independent
+accumulators per row in the same position order. The original block is
+subdivided into groups that divide the block width and cover all hidden
+columns. Query the shared bytes used by the actual kernel, including staged
+parents that cross a block boundary. No benchmark search runs inside a K
+admission probe.
+
+[The schedule](../../src/folded_residency.hpp) keeps the SM coverage of the
+captured grid and requires at least the original resident row capacity.
+Among improvements in resident waves or active arithmetic warps, it
+minimizes waves, then active warps, parent loads and blocks. A block
+boundary repeats a parent load exactly when the next row index is not
+divisible by the number of rows per parent. The final group may be short.
+These counts describe the captured grid. They cannot predict every cache
+miss, partial layer, or concurrent kernel. Explicit profiles retain their
+own selection. [Host checks and NVCC](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52449863580)
+covered dependence on shape, SM count, residency and occupancy limits.

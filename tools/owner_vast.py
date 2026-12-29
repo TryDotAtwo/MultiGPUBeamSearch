@@ -568,7 +568,7 @@ def run():
     occupied = {str(entry["machine_id"]) for entry in instances() if entry.get("machine_id") is not None}
     offers = [offer for offer in market() if str(offer["machine"]) not in failed | occupied]
     delivered = set()
-    for artifact in ("READY_LARGE_ID", "READY_EAGER_ID", "READY_ENVELOPE_ID", "READY_HISTORY_ID"):
+    for artifact in ("READY_LARGE_ID", "READY_EAGER_ID", "READY_ENVELOPE_ID", "READY_HISTORY_ID", "READY_SERIES_ID"):
         # A previous host may have failed a benchmark after it successfully
         # delivered a verified working runtime. Only prefer completed transfers.
         lease = delivery_lease(artifact)

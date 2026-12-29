@@ -1,3 +1,19 @@
+## 2026-12-29 - Use history to price changes of batch and machine
+
+- Separate the signed full-K timing comparison from the actual plan. Price fixed-graph replay counts against the observed prefixes, full layers and current plan availability. [Signed pairs and automatic decisions](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450034998). [Reopening the actual planner](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450419084).
+- Charge source transfer and conditional builds. Use arrivals and censored observations known by each candidate release time. Integrate survival between those times. Do not discard or double-count a completed interval on import.
+- [Three revisions on one physical worker](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52447589999) used one CUDA archive and two source deltas. Two identical binaries and one native rebuild. LRX public max reached 74,963,588 and a fixed-width pair matched 16,486,973 ordered entries. See test_results/owner-reuse-20261229. Release observed, $0.060. Link the public dataset workflow to the five new tables.
+
+## 2026-12-29 - Direct native input projection
+
+- A cold direct runner previously always issued one row per block. Query the actual projection kernels before the free-memory snapshot. Pick legal row groups at the admitted parent count using resident blocks, active arithmetic warps, parent loads and SM coverage. Keep explicit profiles, batch boundaries, accumulation order and shard order.
+- No added projection benchmark inside capacity probing. Compare the direct cluster path with a one-row control and check ordered history on one host. Occupancy is an execution forecast, not a measured time.
+
+## 2026-12-29 - Follow-up revision on a prepared host
+
+- Use the [pinned release archive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52448057942) for the current state identity reporter. The follow-up changes Python only. It requests no rental or extra time.
+- Isolate the fixed-flush Stream5 case with a synthetic device budget derived from a measured layout. Check real CUDA allocation for both choices, run the admitted schedules, and compare every ordered history entry through the first saturated layer. Keep the three-step rotation replay separate from the LRX timing.
+
 ## 2026-12-29 - Observe the ordinary public max request on the retained release
 
 - Expose the applied batch, rings, shard partition, slots and flush on release jobs. Compare them to the public request on both actual workers, with per-depth work and peer bytes. Keep fixed-layout controls separate and request their explicit slot settings.
