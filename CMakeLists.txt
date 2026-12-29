@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
+# BEAM_RUNNER_INPUTS=cxx-cuda-v1
+# The runner, calibration tools and shared C ABI library consume C/C++
+# and CUDA sources, including the ABI headers. Cargo builds the separate
+# controller. Remove this declaration if those CMake targets gain Rust
+# inputs. Older and external source trees keep the full checkout key.
 set(BEAM_CUDA_ARCHITECTURES "75;86" CACHE STRING "CUDA architectures to build, e.g. 75;86 or 120")
 include(cmake/BeamStateSizing.cmake)
 beam_configure_state_sizing()

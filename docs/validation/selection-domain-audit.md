@@ -206,9 +206,10 @@ A timed comparison never inherits a position in that sequence. The
 exercise this separation and the ordinary cold, warm and reuse calls.
 
 After K is resolved, [acquisition](../../integrations/cayleypy_native/multigpubeamsearch/inference_purchase.py)
-uses the history of an executed plan, even on control cache hits. The
-one-versus-two dispatch experiment can move to a larger scale. A fixed
-CUDA graph can also shed padded rows at the same number of dispatches.
+uses the history of an executed plan, even on control cache hits. Eager
+comparisons require measured groups and equal residual dispatches on
+the projected layers. A fixed CUDA graph can also shed padded rows at
+the same number of dispatches.
 Price the available experiments before choosing the highest positive
 expected saving after cost. Missing duration or cost does not grant a trial.
 
@@ -780,3 +781,58 @@ These counts describe the captured grid. They cannot predict every cache
 miss, partial layer, or concurrent kernel. Explicit profiles retain their
 own selection. [Host checks and NVCC](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52449863580)
 covered dependence on shape, SM count, residency and occupancy limits.
+
+## Reachable model inputs
+
+The old probe advanced sixteen moves between samples. A single move of
+order eight returned to the same state on every sample. Merely changing
+the stride would leave a new periodicity problem.
+
+[The adapter](../../integrations/cayleypy_native/multigpubeamsearch/autotune.py)
+and [the Rust job](../../rust/beam-runtime/src/inference_job.rs) use a queue
+of witnessed (position, label) pairs. The root witnesses one pair per
+position. A gather g carries a label from g[j] to j independently of the
+rest of a state. On finding an unseen pair, apply the actual move to its
+entire parent, then insert every new pair in that row. Every row is
+reachable. Closure of the queue implies coverage of each reachable pair
+by induction along the moves. For N positions the number of rows cannot
+exceed 1 + N(N−1). Stop earlier at the number of rows that fit the probe
+or the smaller of two dispatches in a comparison. The two shapes score
+the same prefix cyclically, beginning with the actual start on a bound
+comparison. An ordinary Rust request without a pair uses the center.
+A rootless diagnostic pair cannot promote a challenger.
+
+This establishes marginal input coverage after exhaustion. A nonlinear
+model can change a key on an unseen combination. The measured decision
+remains conditional. The sample policy and actual row digest invalidate
+the old cache. [Rust job tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455446235)
+checked a periodic generator, shorter periods and a changed start.
+
+## Which eager observations can change the deployment
+
+Let b be the incumbent batch and t a larger proposal. The comparison
+executes t parents. To reuse its timing on a peak of n local parents,
+the sequence of dispatch sizes must split into whole measured groups
+plus the same residual dispatch for both arms. At n ≤ b there is no
+change. At n = t one measured group suffices. A larger peak requires
+t divisible by b and n mod t ≤ b. A peak strictly between b and t
+would introduce an unmeasured tail. A rejected projection previously
+could still consume a paid trial.
+
+Take the smallest changed peak m. Apart from the whole-layer case,
+write t = kb and q = floor(m/t). Then
+ceil((m−b)/(qb)) ≤ k ≤ floor(m/(qb)). Each interval has at most
+two integers and there are O(√(m/b)) distinct positive quotients.
+Check the other peaks for those candidates. When all earlier searches
+ended below K, apply this constraint only to their observed peaks.
+The largest local workload is an exposure model. Changes in the
+slowest rank, kernel choice or overlap can change real wall time.
+This derivation covers the candidates with fewer launches that are
+usable under this timing model. It makes no optimality claim about
+different unmeasured launch shapes.
+
+A compatible earlier measurement inside a constant dispatch-count
+interval can supply evidence even if a new probe there is not priced.
+Inspect actual cache hints within the legal domain separately. The
+same signature, matched keys, control projection, recorded exposure
+and admission checks still apply.

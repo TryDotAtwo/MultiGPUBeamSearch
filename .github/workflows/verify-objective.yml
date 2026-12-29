@@ -1,4 +1,4 @@
-name: Compare eager proposals to the actual sequence of dispatch sizes
+name: Preserve current admission when ranking consumes the comparison budget
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
@@ -15,8 +15,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Compare measured groups and common residuals
-        working-directory: integrations/cayleypy_native/tests
+      - working-directory: integrations/cayleypy_native/tests
         run: |
           python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_inference_purchase.py::test_eager_domain_prices_only_matched_exposures
+          python -m pip install -q --no-deps ..
+          cp test_inference_{extension,live_purchase}.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -I -c "from multigpubeamsearch import _beam_runtime; print(_beam_runtime.__file__)"
+          python -I -m pytest -q test_inference_{extension,live_purchase}.py

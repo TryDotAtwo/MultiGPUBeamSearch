@@ -1,3 +1,18 @@
+## 2026-12-29 - Bind the release archive after the native and controller revisions
+
+- [Source setup and managed-build tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52456786946) verified both source digests and ten host-side checks, including actual runner cache lookup with stub builds, changes of Rust controller and ABI layout, CUDA invalidation and NCCL identity.
+
+## 2026-12-29 - Separate CMake compilation inputs from the inspected Rust worker
+
+- The [source and consumer trace](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52456190757) shows the managed runner and shared library build from CMake inputs. Cargo compiles the controller separately. Include C++ ABI headers, CUDA, CMake, toolchain, shape and options in the compiled artifact key. Older trees keep the complete source key. The public source archive still binds the full native suite.
+- Keep the on-disk compiled library record independent of the active controller. Re-inspect the loaded library when the full suite, the worker or the library changes. Keep strict matching for legacy records. Scope remains a compatible worker with the same build locations.
+
+## 2026-12-29 - Use reachable calibration rows and screen eager timing transfers before purchase
+
+- Replace the fixed sample count and walk stride in Python and Rust. Each additional legal row witnesses a new reachable position and label. Bind the cache to the sample policy and actual rows. A paired comparison uses the smaller dispatch as its limit. This is no certificate for unseen joint neural inputs.
+- Enumerate interpretable larger eager groups from actual layer sizes by quotient intervals. Consider compatible cached interior shapes independently of fresh proposals. Continue to charge both process and launch costs, require matched keys and preserve the reference on a failed admission.
+- [Installed Python checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455384923) passed 37 cases. The remaining new test incorrectly excluded an unchanged eight-parent layer. [The corrected test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455774544) compares the dispatch sequences, including that boundary. [Rust inference job](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455446235) passed all three cases.
+
 ## 2026-12-29 - Bind the default adapter to the compact selection implementation
 
 - [The uploaded release source](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453691373) round-tripped through setup_sources and matched the build inputs. [Host and CUDA compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52452710344) covered exact winners and charged admission. [The histogram follow-up](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453076729) compiled both sort paths and verified the corrected geometry model.
