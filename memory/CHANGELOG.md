@@ -1,3 +1,7 @@
+## 2026-12-29 - Distribute the verified resident-owner source
+
+- [Public archive preparation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52488012888) reproduced the complete native and CMake input identities at 878dd44c. The owner's shutdown grace is an installed runtime property. The change does not require recompiling unchanged CUDA inputs.
+
 ## 2026-12-29 - Review a prepared group against one more requested search
 
 - Use the normal inference purchase and matched-pair logic before submitting a compatible resident job. Bound savings by observed work, price replacement from the resident owners, remove identifiable previous optional charges and keep same-allocation admission refusals visible.
