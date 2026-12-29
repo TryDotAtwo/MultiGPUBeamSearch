@@ -1,3 +1,7 @@
+## 2026-12-29 - Pin the negotiated native frontier implementation
+
+- [Archive and negotiated layout](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52476201678) verified the public release through setup_sources and built both modified CUDA translation units. Pin the installed acquisition path to 91f2bd3e so an unconfigured installation gets the same implementation.
+
 ## 2026-12-29 - Retire parents after the last read while preserving every logical ordinal
 
 - Let unpinned plans recover useful overlap or a failed allocation on one arena. Carry the resolved choice through native admission, Python, Rust, probes, cache and execution. Preserve explicit policies and the prior Python birth-placement opt-in.
