@@ -1,3 +1,7 @@
+## 2026-12-29 - Ship the matching eager loader and native source identity
+
+- [Public setup](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52470534924) resolved the archive for `cbcb7cf5867c2e248e98d7bbee67e53254108493` with digest `ed9d449c15bbcd41c6a7ea251f44efba5c00b5968f2d90b3ce8029aafb81daaa`. The extracted native and CMake build inputs matched the checked-out revision. This check ran on hosted CPU without Torch installation.
+
 ## 2026-12-29 - Choose a feasible installed inference plan before building
 
 - The standalone CUTLASS MLP Q epilogue needs eight-element rows. Previously the automatic path chose this kernel and rejected the model even though the eager implementation writes exactly MOVE_COUNT keys. Keep the existing score reference wherever it works. Honor explicit executors and a supplied runner's capabilities, with the usual binary and architecture checks. Do not infer cross-backend key equivalence.
