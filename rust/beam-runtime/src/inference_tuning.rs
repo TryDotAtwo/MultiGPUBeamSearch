@@ -1,14 +1,14 @@
 //! Inference calibration control, process lifetime, telemetry and selection.
 use crate::{
-    inference::{validate_receipt, Batch, InferencePool},
+    inference::{common_repeats, sample_protocol, validate_receipt, Batch, InferencePool},
     inference_comparison::{pair_timing, valid_pair, Capture, PairTiming},
     inference_cost::ProbeCosts,
     telemetry::{Receipt, Telemetry},
     Error, Result,
 };
 use beam_core::{
-    calibration::{estimate, Estimate, Measurement},
-    inference::{coarse_batches, select_inference},
+    calibration::{Estimate, Measurement},
+    inference::{coarse_batches, select_inference, select_observed_inference},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -274,6 +274,7 @@ fn tune(
     let mut telemetry_records = BTreeMap::new();
     let mut capacity_limited = false;
     let mut shared_used = false;
+    let mut declared = None;
     for (current, batch) in proposals.into_iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let launches = config.parents.div_ceil(batch);
@@ -358,6 +359,11 @@ fn tune(
             ));
         }
         if complete {
+            let sampling = common_repeats(&probe.batch.rows)?;
+            if usable && declared != sampling {
+                return Err(Error::Message("mixed inference sample protocols or lengths".into()));
+            }
+            declared = sampling;
             if !verified {
                 rejected.insert(
                     name.clone(),
@@ -368,11 +374,9 @@ fn tune(
             // always index the rank-local times by communicator rank.
             let mut ordered: Vec<_> = probe.batch.rows.iter().collect();
             ordered.sort_unstable_by_key(|r| r["device"].as_u64());
-            let repeats = ordered
-                .iter()
-                .map(|r| r["seconds"].as_array().unwrap().len())
-                .min()
-                .unwrap();
+            let repeats = declared.unwrap_or_else(|| {
+                ordered.iter().map(|r| r["seconds"].as_array().unwrap().len()).min().unwrap()
+            });
             for repeat in 0..repeats {
                 samples.push(Measurement {
                     profile: name.clone(),
@@ -402,7 +406,7 @@ fn tune(
             )));
         }
         records.extend(probe.batch.rows);
-        if complete && estimate(&name, &samples).is_ok() {
+        if complete && sample_protocol(declared).estimate(&name, &samples).is_ok() {
             usable = true;
             // Count complete transactions including validation and telemetry.
             // Session setup and restarts do not recur on a warm pool.
@@ -424,9 +428,10 @@ fn tune(
     let mut comparison_forecast = None;
     let mut comparison_promoted = None;
     let (estimate, stat_rejected) = if let Some(batches @ [incumbent, challenger]) = pair {
-        let control = estimate(&baseline, &samples)?;
+        let protocol = sample_protocol(declared);
+        let control = protocol.estimate(&baseline, &samples)?;
         let name = challenger.to_string();
-        let candidate = estimate(&name, &samples);
+        let candidate = protocol.estimate(&name, &samples);
         let status = if candidate.is_err() {
             "incomplete"
         } else if let (Some(_), Some(width)) = (&config.probe_start, config.probe_width) {
@@ -469,6 +474,8 @@ fn tune(
             };
             (control, BTreeMap::from([(name, reason.to_owned())]))
         }
+    } else if let Some(repeats) = declared {
+        select_observed_inference(&samples, &baseline, repeats)?
     } else {
         select_inference(&samples, &baseline)?
     };

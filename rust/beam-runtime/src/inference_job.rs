@@ -187,6 +187,7 @@ pub fn proposal_limit(request: &Request) -> Result<u64> {
 
 pub fn prepare(request: &Request) -> Result<Prepared> {
     request.options.validate()?;
+    let _ = crate::inference::signature_repeats(&request.signature)?;
     let root = match (request.probe_pair, request.probe_start.as_deref()) {
         (Some(_), Some(start)) => {
             request.graph.validate_start(start)?;

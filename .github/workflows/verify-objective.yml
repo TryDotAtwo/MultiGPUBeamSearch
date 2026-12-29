@@ -1,46 +1,40 @@
-name: Diagnose scheduler outcome on current remote lease
+name: Bind rank-complete timing to the live inference protocol
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
-  actions: read
 jobs:
-  inspect:
+  installed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 15
     steps:
-      - name: Read linked scheduler evidence from Actions
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run download 52505112946 --repo TryDotAtwo/MultiGPUBeamSearch --name "scheduled-trained-failed" --dir "$RUNNER_TEMP/c"
-      - name: Print redacted failure and stage
-        working-directory: ${{ runner.temp }}/c
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore CayleyPy and run the installed deployment comparison
+        working-directory: integrations/cayleypy_native
         run: |
-          mark="$(openssl rand -hex 20)"
-          echo "::stop-commands::$mark"
-          python3 - <<'PY'
-          import json, pathlib, re, tarfile
-          def emit(name, data, limit=30):
-              lines = data.decode("utf-8","replace").splitlines()
-              print(name, len(lines))
-              for line in lines[-limit:]:
-                  if "out of memory" in line.lower() or "CUBLAS_STATUS" in line or "RuntimeError:" in line:
-                      print('DIAG', re.sub(r"(https?://|/root|/opt|/tmp|/home).*","",line)[:420])
-                  if re.search(r"([A-Z0-9]*KEY|TOKEN|PASSW|secret|Authorization|private key|identityfile|https?://|^ssh|^scp|gh[pousr]_)", line, re.I): continue
-                  print(re.sub(r"(/root|/home|/tmp|/opt)/[^ :]*", "<work>", line)[:600])
-          p=pathlib.Path('report.json')
-          if p.exists():
-              j=json.loads(p.read_bytes())
-              print('STATUS', j.get('status'),list(j.keys()),list(j.get('completed',{})))
-              emit('reason',str(j.get('error','')).encode())
-          p=pathlib.Path('remote.log')
-          if p.exists():emit('worker',p.read_bytes(),48)
-          p=pathlib.Path('remote-evidence.tar.gz')
-          if p.exists():
-              with tarfile.open(p) as f:
-                  for m in f:
-                      if m.isfile() and m.size<8*2**20 and re.search(r'(\.log$|FAILED$|stderr|stdout)',m.name):
-                          emit(pathlib.Path(m.name).name,f.extractfile(m).read(),170)
-          PY
-          echo "::$mark::"
+          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          python -m pip install -q --no-deps .
+          python -I ../../rust/beam-python/tests/inference.py "$(python -I -c 'from multigpubeamsearch import _beam_runtime as r; print(r.__file__)')"
+          python -m py_compile ../../tools/benchmark_deployment.py ../../tools/benchmark_trained_local.py
+          cp tests/test_inference_admission.py tests/test_inference_extension.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -I -c "from multigpubeamsearch import _beam_runtime as r; assert r.INFERENCE_SAMPLE_PROTOCOL=='observed-range-v1'"
+          python -I -m pytest -q test_inference_extension.py test_inference_admission.py -k 'range_is_complete or installed_versioned_range or probe_actual_cohort_keys or cached_scorer'
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Apply the same scorer and pair at measurement, load and recovery
+        run: cargo test --locked -p beam-runtime --lib --test inference_tuning --test profile_cache -- declared_samples paired_cache recovery_uses_complete

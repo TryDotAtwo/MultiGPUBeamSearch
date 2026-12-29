@@ -1,3 +1,7 @@
+## 2026-12-29 - Recover a wrapped TorchScript OOM during scheduled admission
+
+- Both physical ranks reached a CUDA allocator failure inside the trained attention projection. TorchScript wrapped the native OOM in a runtime error. Bind recovery to the current device allocator counter during the cold forward. Preserve ordinary errors, collective rejection and fixed K.
+
 ## 2026-12-29 - Bind inference evidence to the measured scorer and the requested comparison
 
 - Compare exact keys on identical inputs and dispatches. Check eager raw logits, graph replay and the actual ensemble readout. Separate arithmetic differences against independent implementations from executable substitutions. Bind measured and cached rank cohorts, the paired tails and the memory fallback to the selected scorer.

@@ -1,12 +1,12 @@
 //! Calibration caches are evidence, never authority to skip native admission.
 use crate::{
     artifacts,
-    inference::{matches_scorer, validate_receipt},
+    inference::{matches_scorer, receipt_repeats, sample_protocol, signature_repeats, validate_receipt},
     inference_comparison::{counts, pair_timing, valid_pair, PairTiming},
     telemetry::Receipt,
     Error, Result,
 };
-use beam_core::calibration::{estimate, Estimate, Measurement};
+use beam_core::calibration::{Estimate, Measurement};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -112,6 +112,7 @@ fn cohort(data: &Value, batch: u64, indices: &[u32], uuids: &[String]) -> Result
     let global = parents.checked_mul(world as u64).ok_or_else(invalid)?;
     let mut seen = BTreeSet::new();
     let mut peak = 0u64;
+    let declared = signature_repeats(signature)?;
     let mut repeats = usize::MAX;
     for row in &rows {
         let rank = row["device"]
@@ -122,7 +123,7 @@ fn cohort(data: &Value, batch: u64, indices: &[u32], uuids: &[String]) -> Result
             return Err(invalid());
         }
         validate_receipt(row, rank, batch, parents)?;
-        if !matches_scorer(row, signature) {
+        if !matches_scorer(row, signature) || receipt_repeats(row)? != declared {
             return Err(invalid());
         }
         peak = peak.max(crate::inference::rank_reserve(row).ok_or_else(invalid)?);
@@ -141,7 +142,7 @@ fn cohort(data: &Value, batch: u64, indices: &[u32], uuids: &[String]) -> Result
             throttled: false,
         })
         .collect();
-    let summary = estimate(&batch.to_string(), &measurements)?;
+    let summary = sample_protocol(declared).estimate(&batch.to_string(), &measurements)?;
     Ok(Cohort { parents, peak, estimate: summary })
 }
 
