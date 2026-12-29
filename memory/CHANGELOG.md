@@ -1,3 +1,8 @@
+## 2026-12-29 - Try shared receive storage before reducing parallel work
+
+- Keep the logical beam and partition, vote on a common Stream 5 protocol, and pin the deployed choice through request, startup and cache. Explicit private and shared settings remain binding.
+- [Mixed votes and CUDA build](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445290686) and [56 installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445634439) passed. The arithmetic test compiled without a device run.
+
 ## 2026-12-29 - Keep compatible owner observations under one lease
 
 - Compare continued rent, quoted storage plus restart and release including the cost of no return. Share dependencies and matching builds across revisions while keeping each observation isolated.

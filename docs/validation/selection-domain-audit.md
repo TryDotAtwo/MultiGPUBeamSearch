@@ -652,3 +652,34 @@ surplus steps spent exchanging equal labels. The former product bound
 was 15^8. The projected bound is 15. Adding an independent swap on one
 track raises the long-depth bound to 225. These examples are tests of
 the invariant. The algorithm has no track or dimension special case.
+
+## Recover parallel work before reducing width
+
+Stream 3 cannot launch the next owner exchange until the previous one
+has been collected. Stream 1 inference can still fill independent rings.
+For two ranks only one peer can send up to a transaction. Larger cohorts
+already drain source-ordered waves. A shared Stream 5 slot therefore has
+the same progress dependencies. This is a statement about available
+overlap, without claiming identical time.
+
+Keep the private layout if its staging, rings and sort slots meet their
+pre-budget targets. Before accepting reduced overlap try the shared
+workspace at the same K and inference batch. Preserve a previously chosen
+logical shard count. Shared storage must recover the whole schedule to
+replace an admitted fallback. When no private layout exists, only a
+numerical K may also accept reduced parallelism. Explicit private and
+shared settings take precedence.
+
+Device library scratch can differ despite common free memory. The
+[runner](../../tools/production_runner.cu) compares automatic layouts
+before upload. A mixed vote retries on every rank with shared storage and
+an already agreed logical partition. A second disagreement fails admission.
+Startup, cache, optional proposals and execution retain the chosen protocol.
+An automatically selected mode on one batch does not pin a different
+inference batch.
+
+[Native checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445290686)
+exercised mixed votes and compiled the CUDA entry point and memory test.
+[Installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445634439)
+passed 56 tests for admission, startup, profiles and cache. The real CUB
+workspace boundary and steady-state performance require a physical GPU.
