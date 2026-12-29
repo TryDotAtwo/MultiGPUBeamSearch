@@ -1,0 +1,56 @@
+{
+  "owner": "52476472953",
+  "requests": [
+    {
+      "sequence": 1,
+      "environment": "2e3b987bb2609a36cdb0c1e4b45815e8d2c4eb41570ec318e2d100b68191834e",
+      "source_sha": "a23b6234e0aa32accad3c96876d9d8c901d98894",
+      "work_seconds": 40,
+      "args": [
+        "--session-case",
+        "arena",
+        "--graph",
+        "lrx",
+        "--depth",
+        "3"
+      ],
+      "continue": true
+    },
+    {
+      "sequence": 2,
+      "environment": "2e3b987bb2609a36cdb0c1e4b45815e8d2c4eb41570ec318e2d100b68191834e",
+      "source_sha": "a23b6234e0aa32accad3c96876d9d8c901d98894",
+      "work_seconds": 188,
+      "args": [
+        "--session-case",
+        "ordinal-pair",
+        "--graph",
+        "lrx",
+        "--depth",
+        "31",
+        "--width",
+        "37481794",
+        "--shards",
+        "3",
+        "--sort-slots",
+        "2"
+      ],
+      "continue": true
+    },
+    {
+      "sequence": 3,
+      "environment": "2e3b987bb2609a36cdb0c1e4b45815e8d2c4eb41570ec318e2d100b68191834e",
+      "source_sha": "a23b6234e0aa32accad3c96876d9d8c901d98894",
+      "work_seconds": 129,
+      "args": [
+        "--session-case",
+        "max",
+        "--graph",
+        "lrx",
+        "--depth",
+        "31"
+      ],
+      "continue": true
+    }
+  ]
+}
