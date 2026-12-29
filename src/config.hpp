@@ -95,8 +95,10 @@ struct RuntimeConfig {
     std::uint32_t global_threshold_update_period_shards = shard_count * shard_buffer_count;
     std::uint32_t solved_result_capacity = 1024;
     std::uint64_t solve_bucket_gather_scratch_bytes = 0;
-    // Opt in only when the caller can consume packed multi-rank history.
+    // Opt in only when the final consumer can take compact history.
     bool compact_history_storage = false;
+    // Multi-rank donor packing additionally requires a negotiated direct wire.
+    bool compact_final_selection = false;
 };
 
 // All ranks agree on L in the startup protocol. Every peer sends at

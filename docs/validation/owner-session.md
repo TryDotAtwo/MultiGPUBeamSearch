@@ -1,5 +1,11 @@
 # One paid worker across revisions
 
+[The first physical series](../../test_results/owner-reuse-20261229/README.md)
+used one activation for three project revisions. The additional deltas
+were 53,517 and 28,050 bytes. The second reused the release binary and
+the third built the changed kernels. Provider cleanup was verified
+after the final observation.
+
 The previous controller destroyed its own reservation after a single
 observation. Revisions [52423376813](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813),
 [52426466786](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
@@ -40,14 +46,26 @@ A new observation never extends the original budget or deadline.
 
 ## Decision
 
-Use only already observed compatible intervals. Condition on elapsed
-idle time. Group arrivals outside the affordable window with misses.
-An incomplete interval cannot count as a miss beyond its observation.
-Use the invariant Bernoulli Jeffreys predictive probability for a return
-and the empirical conditional mean over arrival times. The idle cost
-includes a whole waiting interval on no return. Reprice when an expected
-arrival fails to materialize. Missing timing evidence leaves break-even
-bounds. A ready job can use the worker directly.
+Only earlier, compatible observations enter the decision. At each possible
+return time t count arrivals by t and misses observed through t. A shorter
+observation is censored. Later work can close the last open interval once
+its starting time is known. A deliberately finished series supplies no
+invented return. A known build or CI dependency can postpone the earliest
+possible arrival. Silence during that delay is uninformative.
+
+The predictive probability of a return by t is (arrivals + 1/2) divided
+by (arrivals + misses + 1), using the Bernoulli Jeffreys prior. Integrate
+the remaining probability of waiting between successive observed times
+to price idle rent, including a full wait if nothing arrives. Reconsider
+when the earliest forecast fails. If there is no timing evidence, report
+break-even bounds. A ready job can use the worker directly.
+
+Average provisioning for the same environment and workload separately
+from compilation conditional on an exact available build key. A linked
+rebuild contributes one compile time and no new machine startup. Account
+for the source archive and dependency bundle on the cold path and charge
+the patch on reuse. [The controller tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450034998)
+cover these decisions with an injected clock.
 
 Compare billed seconds and time separately. Among options that pay for
 themselves in expected spend and fit even with no return, maximize

@@ -1,3 +1,14 @@
+## 2026-12-29 - Use the negotiated backpointer stride after exact selection
+
+- Write compact donor links only after the global prefix and tie decision. Preserve the rank, owner, move and local parent through both ordinal and locality placements. Wide history exports and diagnostic modes keep the complete record. BEAM_COMPACT_FINAL_SELECTION=0 selects wide donor storage with the same direct wire.
+- Size the single-rank history arena by the same link layout. Accept it in both admission decoders. Use a lower bound that permits compact storage when pruning layouts in Python. The native peak still includes live exchange and sort workspaces.
+
+## 2026-12-29 - Use history to price changes of batch and machine
+
+- Separate the signed full-K timing comparison from the actual plan. Price fixed-graph replay counts against the observed prefixes, full layers and current plan availability. [Signed pairs and automatic decisions](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450034998). [Reopening the actual planner](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450419084).
+- Charge source transfer and conditional builds. Use arrivals and censored observations known by each candidate release time. Integrate survival between those times. Do not discard or double-count a completed interval on import.
+- [Three revisions on one physical worker](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52447589999) used one CUDA archive and two source deltas. Two identical binaries and one native rebuild. LRX public max reached 74,963,588 and a fixed-width pair matched 16,486,973 ordered entries. See test_results/owner-reuse-20261229. Release observed, $0.060. Link the public dataset workflow to the five new tables.
+
 ## 2026-12-29 - Direct native input projection
 
 - A cold direct runner previously always issued one row per block. Query the actual projection kernels before the free-memory snapshot. Pick legal row groups at the admitted parent count using resident blocks, active arithmetic warps, parent loads and SM coverage. Keep explicit profiles, batch boundaries, accumulation order and shard order.
