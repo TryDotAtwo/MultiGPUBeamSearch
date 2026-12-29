@@ -3,8 +3,9 @@
 [Fixed-width storage and a subsequent public max](../../test_results/owner-frontier-20261229/README.md)
 reported a 638 MiB lower sampled peak per GPU at K = 37,481,794 with
 matching ordered history. A separate public call expanded 90,594,610
-parents. A failed build of two independent CUDA tests is recorded
-separately from those runs and the path checks.
+parents. Both independent CUDA tests subsequently ran in the
+[paged solution series](../../test_results/owner-solutions-20261229/README.md).
+The earlier activation preserves its own auxiliary build failure.
 
 [One physical series across three revisions](../../test_results/owner-reuse-20261229/README.md)
 reports the ordinary maximum, a pressure comparison, direct input

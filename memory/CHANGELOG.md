@@ -1,3 +1,8 @@
+## 2026-12-29 - Recover seven ordered public paths and execute the two CUDA arena tests
+
+- [One host and four queued tasks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52462440652) completed in 997.86 s for $0.050. The three cache hits reused the same runner, including the last revision. Confirmed release after the series. All eight native comparisons passed. The ordinary two-device CayleyPy call collected five plus two paths at K = 4. The K = 2 call replayed one from each device.
+- Run both static_memory_cuda_tests and union_memory_cuda_tests on the release build tree. The simulated 128-rank case checks arithmetic and addressing only. Record [the comparison and timings](../test_results/owner-solutions-20261229/README.md) separately from the previous activation.
+
 ## 2026-12-29 - Price graph replays on the actual communicator rank
 
 - Keep the synchronized repeat and logical device identity. Apply each rank's actual number of graph launches before taking a maximum. Use the same rank quotas for partial and full work, candidate proposals, headroom for optional component probes, and full-width checks. Reuse complete older Python pairs by recomputing their derived choice without changing the recorded timings. Respect explicit eager dispatch and physical GPU order.
