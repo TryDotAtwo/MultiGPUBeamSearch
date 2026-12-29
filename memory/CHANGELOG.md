@@ -1,3 +1,8 @@
+## 2026-12-29 - Publish history transport measurements and pin the tested native inputs
+
+- Resolve the verified GitHub archive for c9a7d30, including the real setup protocol, constrained flush transitions and direct history transfer. [Archive and 54 adapter checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426995126) passed. The existing remote history contains the local owner implementation. No source checkout or results were transferred through the user's computer.
+- Record the [fixed-width comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813) separately from the later incomplete width measurement. Include both tables in the existing Hub publisher.
+
 ## 2026-12-29 - Price short cold searches before another inference helper call
 
 - Record comparable host and worker costs. The measured host overhead alone can rule out another cold inference trial when even replacing every remaining inference by zero service would not repay it under the observed model. An upper bound cannot authorize a trial. Limit partial cache reuse to requests covered by the decision.
