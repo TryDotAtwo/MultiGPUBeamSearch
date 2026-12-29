@@ -1,42 +1,44 @@
-name: Compile the observed-range inference helpers
+name: Diagnose scheduler outcome on current remote lease
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
+  inspect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 4
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Prepare CUDA 12.8 compiler and NCCL headers
+      - name: Read linked scheduler evidence from Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 52505112946 --repo TryDotAtwo/MultiGPUBeamSearch --name "scheduled-trained-failed" --dir "$RUNNER_TEMP/c"
+      - name: Print redacted failure and stage
+        working-directory: ${{ runner.temp }}/c
         run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl --retry 2 -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get -qq update
-          sudo apt-get -qq install --no-install-recommends -y cuda-nvcc-12-8 cuda-cccl-12-8 cuda-cudart-dev-12-8 cuda-nvtx-12-8
-          python -m pip install --no-deps -q nvidia-nccl-cu12==2.26.2
-          python -m pip install -q --no-deps --index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-      - name: Compile helpers with the versioned observation length
-        run: |
-          set -euo pipefail
-          site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-          export TORCH_ROOT="$site/torch"
-          root=/usr/local/cuda-12.8
-          args=(-Isrc -Icuda -Itools -Ithird_party -I. -Inative -I"$root/include"
-                -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16
-                -DBEAM_ENABLE_DEBUG=0 -DBEAM_MOVE_COUNT=3 -DBEAM_HAS_LIBTORCH_STREAM1=1 -DBEAM_HAS_CUTLASS=0)
-          for helper in stream1_libtorch_mlp_benchmark stream1_native_mlp_benchmark stream1_ensemble_benchmark; do
-            echo "Checking $helper"
-            clang++ "${args[@]}" -std=c++20 -I"$site/nvidia/nccl/include" -DC10_CUDA_NO_CMAKE_CONFIGURE_FILE \
-              -I"$TORCH_ROOT/include" -I"$TORCH_ROOT/include/torch/csrc/api/include" \
-              -c "tools/$helper.cpp" -o "$RUNNER_TEMP/$helper.o"
-          done
+          mark="$(openssl rand -hex 20)"
+          echo "::stop-commands::$mark"
+          python3 - <<'PY'
+          import json, pathlib, re, tarfile
+          def emit(name, data, limit=30):
+              lines = data.decode("utf-8","replace").splitlines()
+              print(name, len(lines))
+              for line in lines[-limit:]:
+                  if re.search(r"([A-Z0-9]*KEY|TOKEN|PASSW|secret|Authorization|private key|identityfile|https?://|^ssh|^scp|gh[pousr]_)", line, re.I): continue
+                  print(re.sub(r"(/root|/home|/tmp|/opt)/[^ :]*", "<work>", line)[:600])
+          p=pathlib.Path('report.json')
+          if p.exists():
+              j=json.loads(p.read_bytes())
+              print('STATUS', j.get('status'),list(j.keys()),list(j.get('completed',{})))
+              emit('reason',str(j.get('error','')).encode())
+          p=pathlib.Path('remote.log')
+          if p.exists():emit('worker',p.read_bytes(),48)
+          p=pathlib.Path('remote-evidence.tar.gz')
+          if p.exists():
+              with tarfile.open(p) as f:
+                  for m in f:
+                      if m.isfile() and m.size<8*2**20 and re.search(r'(\.log$|FAILED$|stderr|stdout)',m.name):
+                          emit(pathlib.Path(m.name).name,f.extractfile(m).read(),16)
+          PY
+          echo "::$mark::"
