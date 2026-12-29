@@ -1,3 +1,7 @@
+## 2026-12-29 - Deploy native growth and the measured setup correction
+
+- [Public archive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484687295) loaded through setup_sources. Full native inputs and CMake-only digests match the release tree. The adapter now resolves ce721e71 including ordinal packet reuse, dependent orbit bounds, request overflow protection, horizon-aware probes and setup recovery.
+
 ## 2026-12-29 - Price a later recovered setup and grow natural trials to the caller's horizon
 
 - When an interior upload raises the common charge, ask whether the failed proposal is now excluded. Resume arithmetic when supported, and always physically confirm the selected deployment. [Installed Python, C++ and two Rust rank workers](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52484215670) cover delayed repricing and unexplained failures.
