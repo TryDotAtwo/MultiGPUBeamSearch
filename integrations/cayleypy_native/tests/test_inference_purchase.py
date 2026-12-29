@@ -93,9 +93,19 @@ def test_price_after_a_cold_measurement_and_again_on_a_hit(sweep):
     bill = dict(admission_seconds=.1, full_step_seconds=.2)
     decision = offer(warm, 1600, 3, 100, history, bill, 90.)
     assert decision['reason'] == 'offer'
-    assert decision['proposal'] == 16
-    # One process start plus two complete cohorts of twice the work.
-    assert decision['estimated_trial_seconds'] == pytest.approx(1 + 4*.036 + .1)
+    # All exact tilings compete. The two-batch proposal is affordable,
+    # but a larger matched group saves more after both warmups and setup.
+    def bill_for(t):
+        return 1 + 2*(t/8)*.036 + .1
+    def value(t):
+        # Single observed call reached 80 layers. Jeffreys reach is .75
+        # and the aligned direction has one third of the cold mass.
+        avoided = 100 - math.ceil(800 / t)
+        return .75*80*.2*(avoided/100)/3 - bill_for(t)
+    best = max((t for t in range(9, 129) if t % 8 == 0 and 800 % t <= 8), key=value)
+    assert best > 16 and decision['proposal'] == best
+    assert decision['estimated_trial_seconds'] == pytest.approx(bill_for(best))
+    assert decision['expected_net_seconds'] == pytest.approx(value(best))
     assert offer(warm, 1600, 3, 100, WorkHistory(1, 1, 1), bill, 90.)[
         'reason'] == 'cost_exceeds_expected_saving'
     assert offer(warm, 1600, 3, 100, history, bill, 1.)[
@@ -128,6 +138,30 @@ def test_memory_rejection_still_searches_for_smaller_admissions(sweep):
     result = run('pressure', 7)
     assert clock.calls == [8, 4] and result['capacity_limited_search']
     assert result['parent_batch'] == 4
+
+
+def test_eager_domain_prices_only_matched_exposures(sweep):
+    from multigpubeamsearch.inference_purchase import alternatives
+    run, _ = sweep
+    data = run('prefix-shapes', 80, width=62)
+    prefix = ((47, 24, 1, .1),)
+    # 16 leaves 15 parents at K. 24 instead leaves a common tail of 7.
+    assert alternatives(data, 62, prefix=prefix) == (24,)
+    assert alternatives(data, 62, prefix=prefix, include_full=False) == (16, 24)
+    # Test the plateau jumps against the exact domain of this estimator.
+    # A whole layer need not be a multiple of its control batch.
+    def launches(n, b):
+        return [min(b, n-i) for i in range(0, n, b)]
+    def matched(n, t):
+        count, tail = divmod(n, t)
+        common = launches(tail, t)
+        return launches(n, 8) == launches(t, 8)*count + common
+    for peak in range(9, 128):
+        observed = ((2*(peak-1), peak-1, 1, .01),)
+        valid = tuple(t for t in range(9, peak+1) if matched(peak, t))
+        assert alternatives(data, 2*peak) == valid
+        assert alternatives(data, 2*peak, prefix=observed) == tuple(
+            t for t in valid if matched(peak-1, t))
 
 
 def test_ordinary_offer_changes_with_the_price_of_a_launch(sweep):
@@ -195,8 +229,15 @@ def test_terminal_partially_filled_layers_pay_only_for_changed_work(sweep, tmp_p
     assert not work.read().completed
     tracker.commit((1, 2), rows, True, .1)
     assert work.observed_cost() is None
-    decision = offer(control, 160_000, 3, 80, work.read(),
+    def next_probe():
+        return offer(control, 160_000, 3, 80, work.read(),
                      work.observed_cost(include_partial=True), 60.)
+    # An eager comparison at 16 cannot account for the 14-parent
+    # layer. A group of 14 cannot tile the next 41-parent layer.
+    assert next_probe()['reason'] == 'no_remaining_work_change'
+    for record in control['records']:
+        record['executor'] = 'native_cuda_graph'
+    decision = next_probe()
     assert decision['expected_steps'] == 0
     assert decision['prior_partial_steps'] == 11
     assert decision['reason'] == 'offer'

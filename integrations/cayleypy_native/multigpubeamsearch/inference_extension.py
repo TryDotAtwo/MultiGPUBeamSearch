@@ -15,7 +15,9 @@ def _choose(rows):
 
 
 def offer(control, width, moves, depth, history, previous, remaining, *, trial_limit=None):
-    actions = alternatives(control, width, prefix=(previous or {}).get('prefix', ()))
+    prefix = (previous or {}).get('prefix', ())
+    actions = alternatives(control, width, prefix=prefix,
+                           include_full=not prefix or bool(history and history.full_layers))
     if not actions:
         return dict(reason='no_remaining_work_change')
     return _best_experiment(control, width, moves, depth, history, previous, remaining, actions,
@@ -135,8 +137,25 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         previous = (work.observed_cost(include_partial=True)
                     if history and history.completed else None)
         prefix = (previous or {}).get('prefix', ())
-        pending = [t for t in alternatives(current, width, prefix=prefix) if t not in visited]
-        if not pending:
+        proposals = alternatives(current, width, prefix=prefix,
+                                 include_full=not prefix or bool(history.full_layers))
+        pending = [t for t in proposals if t not in visited]
+        # A prospectively unpriced shape can still have matched evidence.
+        # Cache names are hints only. Require the same ABI, bounds, keys,
+        # executor, reference and exposure checks as for a fresh comparison.
+        lookup = ()
+        if cached is not None:
+            if known_targets is None:
+                lookup = pending
+            else:
+                sig = current['signature']
+                bounds = sig.get('inference_domain', {})
+                if bounds and bounds.get('source') != 'bootstrap':
+                    local = (width + sig['world_size'] - 1) // sig['world_size']
+                    legal = min(bounds.get('legal', bounds['probe_cap']), local)
+                    lookup = sorted({t for t in known_targets(b)
+                                     if type(t) is int and 0 < t <= legal and t not in visited})
+        if not pending and not lookup:
             trace.append(dict(reason='no_remaining_work_change'))
             break
         reference = reference_profile(current, b)
@@ -155,12 +174,16 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
 
         hits = []
         if cached is not None:
-            known = known_targets(b) if known_targets is not None else pending
-            for target in sorted(set(pending).intersection(known)):
+            for target in lookup:
+                if time.monotonic() >= deadline:
+                    break
                 row = cached((b, target), domain(target))
                 if (row is not None and row.get('signature', {}).get('requested_beam_width') == width
                         and valid_comparison(row, (b, target), reference=reference)):
                     hits.append((row, target, forecast(row, target)))
+        if not hits and not pending:
+            trace.append(dict(reason='no_remaining_work_change'))
+            break
         if hits:
             def retained_gain(hit):
                 _, t, projection = hit

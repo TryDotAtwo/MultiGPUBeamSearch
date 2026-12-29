@@ -1,3 +1,9 @@
+## 2026-12-29 - Use reachable calibration rows and screen eager timing transfers before purchase
+
+- Replace the fixed sample count and walk stride in Python and Rust. Each additional legal row witnesses a new reachable position and label. Bind the cache to the sample policy and actual rows. A paired comparison uses the smaller dispatch as its limit. This is no certificate for unseen joint neural inputs.
+- Enumerate interpretable larger eager groups from actual layer sizes by quotient intervals. Consider compatible cached interior shapes independently of fresh proposals. Continue to charge both process and launch costs, require matched keys and preserve the reference on a failed admission.
+- [Installed Python checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455384923) passed 37 cases. The remaining new test incorrectly excluded an unchanged eight-parent layer. [The corrected test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455774544) compares the dispatch sequences, including that boundary. [Rust inference job](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455446235) passed all three cases.
+
 ## 2026-12-29 - Bind the default adapter to the compact selection implementation
 
 - [The uploaded release source](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453691373) round-tripped through setup_sources and matched the build inputs. [Host and CUDA compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52452710344) covered exact winners and charged admission. [The histogram follow-up](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52453076729) compiled both sort paths and verified the corrected geometry model.
