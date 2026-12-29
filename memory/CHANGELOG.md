@@ -1,3 +1,8 @@
+## 2026-12-29 - Admit only applicable reference pairs and charge actual history slots
+
+- [Installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52440324636) passed 18 tests including incompatible warm pairs and a changed live reference. [Placement](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52439435505) passed interleaved group routing and CUDA compilation.
+- [Host admission](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52440614470) passed the history payload, shared and private memory limits, prefault and rank tests plus compilation of the ordinary runner. The old (local ranks + 2) GiB is replaced by the plan's actual slot demand and live limits. The prospective RAM growth estimate is separate from mandatory storage.
+
 ## 2026-12-29 - Discover CUDA groups before placing selected survivors
 
 - Use mutual full UUID visibility and complete rank cohorts when all physical labels are absent. Preserve explicit physical placement, fallback on incomplete evidence and distinguish group crossings from physical movement.
