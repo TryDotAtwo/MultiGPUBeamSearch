@@ -48,6 +48,17 @@ pub(crate) fn normalize(data: &Value, signature: &Value, max_batch: u64) -> Resu
     if rows.len() != world {
         return Err(invalid());
     }
+    // The job cache stores controls only. An externally supplied selection
+    // can still reach admission or downstream preparation. A legacy graph
+    // promotion was computed before accounting for each rank's own quota.
+    if data["probe_pair"][1].as_u64() == Some(batch)
+        && rows.iter().any(|r| r["executor"] == "native_cuda_graph")
+        && (data["comparison_status"] != "keys_equal"
+            || data["comparison_promoted"] != true
+            || data["comparison_forecast"]["kind"] != crate::inference_comparison::REPLAY_KIND)
+    {
+        return Err(invalid());
+    }
     let parents = rows[0]["parents"]
         .as_u64()
         .filter(|n| *n > 0)
