@@ -48,6 +48,19 @@ def matches_probe_work(signature, batch, rows):
     limit = signature.get("max_batch", MAX_PROBE_BATCH)
     if type(limit) is not int or not batch <= limit <= MAX_PROBE_BATCH:
         return False
+    protocol = signature.get("inference_key_protocol")
+    if any(k in signature for k in ("inference_key_protocol", "inference_executor", "inference_readout")):
+        executor = signature.get("inference_executor")
+        readout = signature.get("inference_readout")
+        if (protocol != "scorer-keys-v1" or executor not in ("libtorch_eager", "native_cuda_graph")
+                or ("inference_readout" in signature and (
+                    executor != "libtorch_eager" or readout not in ("libtorch", "cutlass")
+                    or readout != signature.get("inference_backend")))
+                or any(r.get("key_protocol") != protocol or r.get("executor") != executor
+                       or r.get("readout") != readout for r in rows)):
+            return False
+    elif any("key_protocol" in r for r in rows):
+        return False
     return all(type(row.get("parents")) is int and row["parents"] == expected for row in rows)
 
 

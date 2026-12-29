@@ -23,19 +23,17 @@ pub fn measured_candidates(data: &Value, max_batch: u64) -> Result<Vec<Candidate
         .as_u64()
         .unwrap_or(max_batch)
         .min(max_batch);
+    let Ok(control) = profile_cache::comparison_control(data) else {
+        return Ok(Vec::new());
+    };
     let batches: BTreeSet<_> = rows
         .iter()
         .filter_map(|r| r["batch"].as_u64())
         .filter(|n| *n > 0 && *n <= cap)
-        // Diagnostic rows are evidence, not a second way to promote an
-        // unverified or non-separated challenger after memory rejection.
+        // Consider only the original winner and its control. normalize
+        // rechecks both arms before a challenger can reach admission.
         .filter(|&n| {
-            !data["probe_pair"].is_array()
-                || Some(n) == data["probe_pair"][0].as_u64()
-                || (data["comparison_status"] == "keys_equal"
-                    && data["comparison_promoted"] == true
-                    && Some(n) == data["probe_pair"][1].as_u64()
-                    && Some(n) == data["parent_batch"].as_u64())
+            control.is_none() || Some(n) == control || Some(n) == data["parent_batch"].as_u64()
         })
         .collect();
     let mut candidates = Vec::new();

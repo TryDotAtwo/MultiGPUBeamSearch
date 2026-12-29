@@ -10,6 +10,7 @@
 #include <c10/core/InferenceMode.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include "stream1_mlp_probe_session.hpp"
+#include "scorer_key_check.hpp"
 
 int main(int argc, char** argv) try {
     const bool session=argc==6 && std::string(argv[5])=="--session";
@@ -81,10 +82,13 @@ int main(int argc, char** argv) try {
         // Preserve the existing native scalar-child scoring convention. This is
         // not part of the model forward pass and must be explicit in the receipt.
         const float score_offset=model.output_dim==1?beam::STREAM1_SINGLE_OUTPUT_SCORE_OFFSET:0.f;
-        auto check_oracle=[&](){
-        std::int64_t error=0;
-        for(unsigned offset=0;offset<batch;offset+=128){
-            const unsigned n=std::min(128U,batch-offset);
+        // Keep the admitted, unfused score ring. Compare the replay of the
+        // selected projection to all its keys, including any repeated states.
+        const auto reference_keys=keys.cpu();
+        // The independent backbone has different reduction arithmetic.
+        // Report its distance on the distinct input prefix separately.
+        const auto witnesses=static_cast<unsigned>(std::min<std::size_t>(samples.size(),batch));
+        auto compare_backbone=[&](unsigned offset,unsigned n) {
             auto rows=states.narrow(0,offset,n);
             auto oracle_states=model.output_dim==1?beam::stream1_libtorch::scalar_children(rows,
                 indices.data_ptr<std::uint8_t>(),beam::MOVE_COUNT,beam::STATE_LEN,beam::STATE_STORAGE_LEN):rows;
@@ -92,19 +96,29 @@ int main(int argc, char** argv) try {
             reference.add_(score_offset);
             if(!torch::isfinite(reference).all().item<bool>())throw std::runtime_error("nonfinite independent backbone oracle");
             auto expected=torch::round(torch::clamp(reference,0.,beam::SCORE_MAX_Q)*beam::SCORE_SCALE).to(torch::kInt32);
-            error=std::max(error,(keys.narrow(0,offset,n).to(torch::kInt64)-expected.to(torch::kInt64)).abs().max().item<std::int64_t>());
-            if(error>2)throw std::runtime_error("native backbone disagrees with independent oracle");
-        }
-        return error;
+            return (keys.narrow(0,offset,n).to(torch::kInt64)-expected.to(torch::kInt64)).abs().max().item<std::int64_t>();
         };
-        auto error=check_oracle();
+        std::int64_t error=0;
+        unsigned oracle_chunk=witnesses;
+        for(unsigned offset=0;offset<witnesses;) {
+            const unsigned n=std::min(oracle_chunk,witnesses-offset);
+            try {
+                error=std::max(error,compare_backbone(offset,n));
+                offset+=n;
+            } catch(const c10::OutOfMemoryError&) {
+                if(n==1)throw;
+                // Preserve coverage when the independent dense reference
+                // needs more scratch per row than the folded projection.
+                oracle_chunk=n/2;
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
+        }
         cudaEvent_t begin,end;BEAM_CUDA_CHECK(cudaEventCreate(&begin));BEAM_CUDA_CHECK(cudaEventCreate(&end));
         nlohmann::json projection=nullptr;
-        constexpr unsigned warmups=3;  // Existing total, including one graph replay.
-        unsigned graph_warmups=warmups;
+        constexpr unsigned graph_warmups=1;  // One complete replay before CUDA event timing.
         const auto rows=beam::folded_rows_per_block(network.dims.hidden1,true);
         if(rows>1 && (batch>1 || (model.output_dim==1 && beam::MOVE_COUNT>1))) {
-            // Replace two warmups with paired input projections on the same
+            // Compare both input projections on the same
             // resident states, preloaded kernels and scratch. The seven timed
             // full passes below run only the resulting graph, including tails.
             beam::stream1_load_packed_projection();
@@ -132,7 +146,6 @@ int main(int argc, char** argv) try {
             network.pack_folded_rows=packed_ms>0.f && packed_ms<reference_ms;
             projection={{"packed_ms",packed_ms},{"reference_ms",reference_ms},
                         {"packed",network.pack_folded_rows},{"candidate_rows",rows}};
-            graph_warmups-=2;
         }
         cudaGraph_t graph;cudaGraphExec_t executable;
         BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -143,9 +156,17 @@ int main(int argc, char** argv) try {
             if(n!=current_count){count.fill_(n);current_count=n;}
             BEAM_CUDA_CHECK(cudaGraphLaunch(executable,stream));
         };
+        keys.fill_(-1);
         for(unsigned i=0;i<graph_warmups;++i)replay(batch);
         BEAM_CUDA_CHECK(cudaStreamSynchronize(stream));
-        error=std::max(error,check_oracle());
+        beam::calibration::require_same_keys(reference_keys,keys);
+        if (parents%batch) {
+            const auto tail=parents%batch;
+            // Poison the output so stale keys cannot validate an omitted tail.
+            keys.fill_(-1);
+            replay(tail);
+            beam::calibration::require_same_keys(reference_keys.narrow(0,0,tail),keys.narrow(0,0,tail));
+        }
         nlohmann::json seconds=nlohmann::json::array();
         for(int repeat=0;repeat<7;++repeat){
             BEAM_CUDA_CHECK(cudaEventRecord(begin,stream));
@@ -160,7 +181,8 @@ int main(int argc, char** argv) try {
             {"backbone_oracle_max_key_error",error},{"torch_reserved_peak_bytes",0},
             {"native_scalar_score_offset",score_offset},{"folded_input",projection},
             {"graph_warmups",graph_warmups},
-            {"model_count",1},{"executor","native_cuda_graph"},{"oracle_parent_chunk",128},
+            {"model_count",1},{"executor","native_cuda_graph"},{"oracle_parent_chunk",oracle_chunk},
+            {"oracle_parents",witnesses},{"key_protocol","scorer-keys-v1"},
             {"score_input","graph_states"}});
         BEAM_CUDA_CHECK(cudaGraphExecDestroy(executable));BEAM_CUDA_CHECK(cudaGraphDestroy(graph));
         beam::stream1_weights::free_stream1_scratch(allocation);

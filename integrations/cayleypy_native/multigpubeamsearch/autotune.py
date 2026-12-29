@@ -151,6 +151,9 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             'runner':runtime.build_metadata['binary_sha256'],
             'probe':runtime.build_metadata.get('calibration_binary_sha256'),
             'probe_protocol':runtime.build_metadata.get('calibration_protocol','oneshot'),
+            **{k: runtime.build_metadata[k] for k in (
+                'inference_key_protocol', 'inference_executor', 'inference_readout')
+                if k in runtime.build_metadata},
             **({'growth_depth_protocol':runtime.build_metadata['growth_depth_protocol']}
                if 'growth_depth_protocol' in runtime.build_metadata else {}),
             'gpu_properties':[str(torch.cuda.get_device_properties(d)) for d in devices],
@@ -573,6 +576,8 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                 'signature':signature,'batch':batch,'rank_measurements':rows,
                 'gpu_telemetry':telemetry_records[str(batch)],
                 'failure':rejected.get(str(batch))},indent=2))
+            if rows and not matches_probe_work(signature, batch, rows):
+                raise NativeBackendError('inference helper returned another workload or scorer')
             records.extend(rows)
             if recovering:
                 failure = rejected.get(str(batch), 'incomplete recovery rank cohort')

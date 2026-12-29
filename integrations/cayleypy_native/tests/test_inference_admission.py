@@ -245,3 +245,27 @@ def test_one_rank_readmission_reopens_only_automatic_arena(monkeypatch, tmp_path
             options, (0,), 16384, run, env, None, data, challenger=trial)
         assert env[key] == (str(int(trial is None)) if pin is None else expected)
         assert data["inference_admission"]["automatic_single_frontier"] is (pin is None)
+
+
+def test_cached_scorer_and_fallback_cannot_import_another_executor():
+    from multigpubeamsearch.autotune import valid_cached_profile
+
+    receipt = dict(fixture(), reserve_bytes=8<<30, phase='inference_verified')
+    sig = receipt["signature"]
+    sig.update(inference_key_protocol="scorer-keys-v1", inference_executor="libtorch_eager",
+               inference_readout="cutlass", inference_backend="cutlass")
+    for row in receipt["records"]:
+        row.update(key_protocol="scorer-keys-v1", executor="libtorch_eager", readout="cutlass")
+    assert valid_cached_profile(receipt, sig, 8192)
+    assert len(measured_candidates(receipt)) == 3
+    for k, val in (("executor", "native_cuda_graph"), ("readout", "libtorch"),
+                   ("key_protocol", "unknown"), ("key_protocol", None)):
+        old = receipt["records"][0].pop(k)
+        if val is not None:
+            receipt["records"][0][k] = val
+        assert not valid_cached_profile(receipt, sig, 8192)
+        assert [r["parent_batch"] for r in measured_candidates(receipt)] == [2048, 256]
+        receipt["records"][0][k] = old
+    sig.pop("inference_key_protocol")
+    assert not valid_cached_profile(receipt, sig, 8192)
+    assert not measured_candidates(receipt)

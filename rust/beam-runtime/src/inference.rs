@@ -81,6 +81,38 @@ pub(crate) fn rank_reserve(row: &Value) -> Option<u64> {
     peak.checked_add(outside).map(|n| n.max(MIN_TOTAL))
 }
 
+// Untagged receipts are legacy. A tagged ensemble uses the eager dispatcher
+// even when its final readout is CUTLASS. Neither MLP has a readout field.
+fn valid_scorer(row: &Value) -> bool {
+    let Some(protocol) = row.get("key_protocol") else {
+        return true;
+    };
+    if protocol != "scorer-keys-v1" {
+        return false;
+    }
+    match (row["executor"].as_str(), row.get("readout")) {
+        (Some("native_cuda_graph" | "libtorch_eager"), None) => true,
+        (Some("libtorch_eager"), Some(value)) => matches!(value.as_str(), Some("cutlass" | "libtorch")),
+        _ => false,
+    }
+}
+
+/// Call after validate_receipt. An unversioned signature cannot vouch
+/// for a tagged helper, and dropping the row tag must not downgrade a job.
+pub(crate) fn matches_scorer(row: &Value, signature: &Value) -> bool {
+    match (row.get("key_protocol"), signature.get("inference_key_protocol")) {
+        (None, None) => signature.get("inference_executor").is_none()
+            && signature.get("inference_readout").is_none(),
+        (Some(protocol), Some(expected)) => {
+            protocol == expected
+                && row.get("executor") == signature.get("inference_executor")
+                && row.get("readout") == signature.get("inference_readout")
+                && row.get("readout").is_none_or(|value| value == &signature["inference_backend"])
+        }
+        _ => false,
+    }
+}
+
 pub fn validate_receipt(row: &Value, rank: u32, batch: u64, parents: u64) -> Result<()> {
     let seconds = row["seconds"]
         .as_array()
@@ -88,6 +120,7 @@ pub fn validate_receipt(row: &Value, rank: u32, batch: u64, parents: u64) -> Res
     if row["batch"].as_u64() != Some(batch)
         || row["parents"].as_u64() != Some(parents)
         || row["device"].as_u64() != Some(rank as u64)
+        || !valid_scorer(row)
         || row["correctness_passed"] != true
         || row["numeric_error"].as_u64() != Some(0)
         || seconds.len() < 5

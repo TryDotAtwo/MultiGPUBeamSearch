@@ -272,7 +272,7 @@ fn eager_interval(
     interval(times, parents.div_ceil(batch), launches)
 }
 
-/// A missing executor tag is the ensemble protocol. Older eager helpers
+/// A missing executor tag is the legacy ensemble protocol. Older eager helpers
 /// can still support the exact measured workload and whole measured groups.
 pub(crate) fn pair_timing(
     pair: [u64; 2],
@@ -281,9 +281,16 @@ pub(crate) fn pair_timing(
     parents: u64,
     records: &[Value],
 ) -> Result<PairTiming> {
-    let executor = records.first().and_then(|r| r.get("executor"));
+    let Some(first) = records.first() else {
+        return Ok(PairTiming::Incompatible);
+    };
+    let executor = first.get("executor");
     if records.len() != 2 * world as usize
-        || records.iter().any(|row| row.get("executor") != executor)
+        || records.iter().any(|row| {
+            row.get("executor") != executor
+                || row.get("key_protocol") != first.get("key_protocol")
+                || (first.get("key_protocol").is_some() && row.get("readout") != first.get("readout"))
+        })
         || executor.is_some_and(|tag| tag.as_str().unwrap_or_default().is_empty())
     {
         return Ok(PairTiming::Incompatible);
@@ -490,11 +497,13 @@ mod tests {
         // Rank 0 is timed directly. Only rank 1's eight rows need new shapes.
         assert_eq!(json!(eager_dispatch_counts(capture.pair, 17, 2, 9)), json!({"3":[2],"5":[3,5]}));
         assert!(!capture.keys_agree(|| Ok(()))?);
+        // Devices may round differently. The same rank must
+        // reproduce its own control, including repeated rows of a tail.
         for rank in 0..capture.world {
             for b in capture.pair {
                 for &n in &capture.counts[&b.to_string()] {
                     let keys: Vec<_> = (0..n)
-                        .flat_map(|row| [row as i32 % 2, 7])
+                        .flat_map(|row| [row as i32 % 2, rank as i32])
                         .flat_map(i32::to_le_bytes)
                         .collect();
                     fs::write(capture.path(rank, b, n), keys)?;
@@ -505,7 +514,8 @@ mod tests {
         assert!(Capture::prepare(&dir, &config).is_none());
         let tail = capture.path(1, 5, 4);
         let mut keys = fs::read(&tail)?;
-        *keys.last_mut().unwrap() ^= 1;
+        let last_key = keys.len() - std::mem::size_of::<i32>();
+        keys[last_key] ^= 1;
         fs::write(tail, keys)?;
         assert!(!capture.keys_agree(|| Ok(()))?);
         fs::remove_dir_all(&dir)?;

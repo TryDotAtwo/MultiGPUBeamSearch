@@ -39,6 +39,51 @@ fn reserve_combines_each_workers_own_peak_and_residual() {
 }
 
 #[test]
+fn paired_cache_binds_the_ensemble_readout_and_reprices_a_direct_measurement() {
+    let (mut signature, mut data, free) = fixture();
+    signature["inference_key_protocol"] = json!("scorer-keys-v1");
+    signature["inference_executor"] = json!("libtorch_eager");
+    signature["inference_readout"] = json!("cutlass");
+    signature["inference_backend"] = json!("cutlass");
+    signature["probe_capacity"] = json!(32);
+    signature["requested_beam_width"] = json!(258);
+    signature["paired_batches"] = json!([16, 32]);
+    signature["paired_counts"] = json!({"16":[1,16],"32":[1,32]});
+    data["signature"] = signature.clone();
+    data["parent_batch"] = json!(32);
+    data["probe_pair"] = signature["paired_batches"].clone();
+    data["comparison_status"] = json!("keys_equal");
+    data["comparison_promoted"] = json!(true);
+    data["gpu_telemetry"]["32"] = data["gpu_telemetry"]["16"].clone();
+    let rows = data["records"].as_array_mut().unwrap();
+    for row in &mut *rows {
+        row["key_protocol"] = json!("scorer-keys-v1");
+        row["executor"] = json!("libtorch_eager");
+        row["readout"] = json!("cutlass");
+    }
+    for mut row in rows.clone() {
+        row["batch"] = json!(32);
+        row["seconds"] = json!(vec![0.05; 7]);
+        rows.push(row);
+    }
+    let path = std::env::temp_dir().join(format!("beam-pair-cache-{}.json", std::process::id()));
+    let hit = || read_inference(&path, &signature, 32, Some(&free)).unwrap().is_some();
+    write_inference(&path, &data, &signature, 32).unwrap();
+    assert!(hit());
+    for fault in ["readout", "overlap", "probe_pair"] {
+        let mut bad = data.clone();
+        match fault {
+            "readout" => bad["records"][2]["readout"] = json!("libtorch"),
+            "overlap" => bad["records"][2]["seconds"][0] = json!(0.1),
+            _ => { bad.as_object_mut().unwrap().remove("probe_pair"); }
+        }
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(!hit(), "{fault}");
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn native_timing_receipts_keep_float_bits_and_content_keys_across_json_cache() {
     // Real GPU receipt values that drifted one ULP under the default parser,
     // invalidating a full-step cache on every otherwise compatible read.

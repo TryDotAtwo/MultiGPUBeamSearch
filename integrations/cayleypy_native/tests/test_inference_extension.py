@@ -340,8 +340,18 @@ def test_current_exposure_reprices_both_fresh_and_cached_pairs(
     assert run.work.record(0, 0, admission_seconds=admission,
                            partial_layers=[(n, n, .012) for n in prefix])
 
-    # Hold purchase fixed to isolate the deployment decision. The real
-    # comparison loop still checks keys, writes and reads the signed pair.
+    # First account for what the live prefilter can afford. One 12 ms
+    # root cannot pay for two 10 ms probes even with free admission.
+    if len(prefix) == 1:
+        winner, trace = run.search(depth=2)
+        assert winner is None and not run.measured
+        assert trace[0]["reason"] == "cost_exceeds_expected_saving"
+
+    # Condition the deployment test on an already funded comparison.
+    # Keep the real structural proposals, keys, cache and price of switching.
+    def funded(control, *args, **kwargs):
+        return (1, control["signature"]["inference_domain"]["legal"]), {}
+    monkeypatch.setattr('multigpubeamsearch.inference_extension.purchase_window', funded)
     def buy_once(control, width, moves, depth, history, previous, remaining, actions, **kwargs):
         if run.fresh or target not in actions:
             return dict(reason='no_further_trial')
