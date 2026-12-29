@@ -1,54 +1,88 @@
-name: Admit actual history bytes across rank and node memory limits
+name: Verify the new native source archive with the actual adapter
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  host:
+  archive:
     runs-on: ubuntu-24.04
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check pinned bytes, staging, hybrid budgets and private/shared limits
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify setup_sources against the immutable native revision
+        env:
+          REV: 9bf66df39e09e590e329d60e3f24359b83935b7f
+          PYTHONPATH: integrations/cayleypy_native
         run: |
-          for src in tests/cluster_rank_tests.cpp tests/history_host_demand_test.cpp tests/history_host_admission_test.cpp tests/history_prefault_tests.cpp; do
-            g++ -I. -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3 -O2 -std=c++17 -Wall -Wextra -Werror "$src" -o "$RUNNER_TEMP/verify"
-            "$RUNNER_TEMP/verify"
-          done
-      - name: CUDA compiler and repository-pinned CUTLASS headers
+          set -euo pipefail
+          curl --retry 2 -fsSL "https://codeload.github.com/TryDotAtwo/MultiGPUBeamSearch/tar.gz/$REV" -o "$RUNNER_TEMP/release.tar.gz"
+          sha256sum "$RUNNER_TEMP/release.tar.gz" | cut -d' ' -f1
+          stat -c '%s bytes' "$RUNNER_TEMP/release.tar.gz"
+          python -m pip install -q cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+          python - <<'PY'
+          import os
+          from dataclasses import replace
+          from pathlib import Path
+          from multigpubeamsearch import sources
+          from multigpubeamsearch.build import source_digest
+          root=Path(os.environ["RUNNER_TEMP"])
+          rev=os.environ["REV"]
+          archive=root/"release.tar.gz"
+          if archive.stat().st_size>sources._MAX_DOWNLOAD: raise ValueError("archive exceeds the download contract")
+          src=replace(sources.NATIVE_SOURCE,revision=rev,root="MultiGPUBeamSearch-"+rev,sha256=sources._sha256(archive))
+          cache=root/"inputs"
+          folder=cache/"sources"/("native-"+rev)
+          folder.mkdir(parents=True)
+          archive.rename(folder/"source.tar.gz")
+          sources._extract(folder/"source.tar.gz",folder/"tree",src)
+          sources.NATIVE_SOURCE=src
+          assert (folder/"tree"/"tools"/"export_stream1_mlp.py").is_file()
+          cutlass=root/"cutlass"
+          (cutlass/"include/cutlass").mkdir(parents=True)
+          (cutlass/"include/cutlass/cutlass.h").touch()
+          opts=sources.setup_sources(cache_dir=cache,cutlass_dir=cutlass,offline=True)
+          assert opts.source_dir==folder/"tree"
+          assert source_digest(opts.source_dir)==source_digest(Path.cwd())
+          print("VERIFIED_PUBLIC_SOURCE",rev,src.sha256)
+          PY
+      - name: Keep real configuration identity across observation directories
         run: |
           set -eu
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-key.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i "$RUNNER_TEMP/cuda-key.deb"
-          sudo apt-get -qq update -o Acquire::Retries=3
-          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8
-          mkdir "$RUNNER_TEMP/cutlass"
-          curl -fsSL --retry 3 https://codeload.github.com/NVIDIA/cutlass/tar.gz/afa1772203677c5118fcd82537a9c8fefbcc7008 -o "$RUNNER_TEMP/cutlass.tar.gz"
-          echo "e62fb320c2b61e7e0c7a1163c9c5a58f6dd86025adf7df4d124933152482997f  $RUNNER_TEMP/cutlass.tar.gz" | sha256sum -c -
-          tar xzf "$RUNNER_TEMP/cutlass.tar.gz" -C "$RUNNER_TEMP/cutlass" --strip-components=1
-          nccl=$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]/ && !found {print $3; found=1}')
-          test -n "$nccl"
-          cd "$RUNNER_TEMP"
-          apt-get download "libnccl-dev=$nccl"
-          dpkg-deb -x libnccl-dev*.deb nccl
-      - name: Compile the changed CUDA translation units
-        run: |
-          set -eu
-          cuda=/usr/local/cuda-12.8
-          args=(-std=c++17 --expt-relaxed-constexpr -arch=sm_86 -Icuda -Isrc -Itools -I. -Ithird_party -Inative
-            -I"$RUNNER_TEMP/cutlass/include" -I"$RUNNER_TEMP/cutlass/tools/util/include"
-            -I"$RUNNER_TEMP/nccl/usr/include" -DBEAM_HAS_CUTLASS=1 -DBEAM_HAS_CUTLASS_FMHA=1
-            -I"$RUNNER_TEMP/cutlass/examples/41_fused_multi_head_attention"
-            -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128
-            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3 -DBEAM_BUILD_CUDA_ARCHES='"86"'
-            -DBEAM_ENABLE_DEPTH_LOGS=1 -DBEAM_ENABLE_DEBUG_LOGS=0 -DBEAM_HAS_LIBTORCH_STREAM1=1 -DBEAM_ENABLE_DEBUG=0)
-          jobs=()
-          for file in tools/production_runner.cu; do
-            "$cuda/bin/nvcc" "${args[@]}" -c "$file" -o "$RUNNER_TEMP/$(basename "$file").o" &
-            jobs+=("$!")
+          root="$RUNNER_TEMP/worker"
+          mkdir -p "$root"/{inputs,cutlass,venv/bin,source/tools,source/src}
+          ln -s "$(command -v python)" "$root/venv/bin/python"
+          ln -s "$PWD/integrations" "$root/source/integrations"
+          cp CMakeLists.txt "$root/source/"
+          cp src/history_host_demand.hpp "$root/source/src/"
+          cat >"$root/source/tools/benchmark_history_transfer.py" <<'PY'
+          import sys,os
+          from pathlib import Path
+          from types import SimpleNamespace
+          from multigpubeamsearch import build
+          r=Path(sys.argv[1])
+          assert r==Path.cwd()
+          assert not (r/"cache-release/profiles").exists()
+          (r/"cache-release/profiles").mkdir()
+          target=SimpleNamespace(state_len=152,move_count=30)
+          src=(r/"source").resolve()
+          cmd=build.configure_command(src,Path("."),(r/"cutlass").resolve(),target,"mlp",(86,),
+              dict(cmake="cmake",nvcc="nvcc",cxx="g++"),inference_backend="cutlass")
+          key=build.build_key(dict(src=build.source_digest(src),config=build.configuration_identity(cmd, os.environ)))
+          witness=r/"cache-release/builds"/key
+          print("reuse",witness.exists())
+          assert witness.exists()==(r.name=="2")
+          witness.touch()
+          (r/"test_results").mkdir()
+          PY
+          for step in 1 2 3; do
+            if [ "$step" = 2 ]; then echo '# launcher only' >>"$root/source/tools/benchmark_history_transfer.py"; fi
+            if [ "$step" = 3 ]; then echo '// native change' >>"$root/source/src/history_host_demand.hpp"; fi
+            python tools/owner_workspace.py "$root" "$root/source" "$step" "$GITHUB_SHA" --observe-auto || { cat "$root/observations/$step/execution.log"; exit 1; }
+            cat "$root/observations/$step/execution.log"
           done
-          failed=0
-          for pid in "${jobs[@]}"; do wait "$pid" || failed=1; done
-          exit "$failed"

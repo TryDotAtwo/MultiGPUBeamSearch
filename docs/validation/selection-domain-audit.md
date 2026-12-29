@@ -545,3 +545,32 @@ radix sort. The byte model had only 768 bytes left on each rank. The
 earlier failure in [run 52426466786](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
 was a stripe coverage check. No completed large layer time is inferred
 from either failure. Both rentals were released.
+
+## Shared host memory and projection validity
+
+The old preflight reserved (local ranks + 2) GiB before it knew the
+capacity, history layout or cgroup sharing. This entered with the
+[ensemble runner](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/cf07b57f4f0f6307098c0240b98a6472f67e9562)
+and [subsequently used local ranks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/e2f75771ed79de59cf87ff16b801980d5e1461fe).
+With three slots and 39,702,528 rows per GPU, two ranks need 2,006,384,640
+bytes for 8-byte disk copies and staging. With 32-byte copies this rises
+to 7,723,548,672 bytes. The same 4 GiB check could reject an affordable
+plan or admit an unaffordable plan.
+
+For capacity F and S slots, charge S pinned copies in the actual transfer
+format and S staging chunks of min(F, writer chunk) decoded entries. A
+hybrid arena uses the remaining explicit budget after logical slots and
+staging. Page registration padding is extra. Count a cgroup's outstanding
+requests together and a private limit against its members only. Unknown
+sharing uses the largest plausible co-resident requests. Check again
+before allocating history slots, including on each resident activation.
+Explicit caps and host headroom remain binding. These payload figures
+exclude driver, file-cache and allocator overhead. A RAM-only search
+emits conditional growth and pruning bounds without assuming that every
+possible future layer will run. A concurrent process can still change
+the live limit. See [host admission](../../tools/history/host_admission.hpp).
+
+A cached comparison also requires the control's actual per-rank executors
+and folded projection. Filter before ranking, including the second read
+inside tuning. A changed control during measurement supplies no evidence
+about the proposed alternative and cannot replace the previous profile.
