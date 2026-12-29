@@ -63,3 +63,19 @@ class ReplayModel:
         if not all(math.isfinite(t) and t > 0 for t in row.values()):
             raise ValueError('invalid CUDA graph replay forecast')
         return row
+
+
+def selected_model(inference, world=None):
+    """Model only fixed-graph cohorts. Never assign rows by list position."""
+    batch = inference.get('parent_batch')
+    rows = [r for r in inference.get('records', ()) if r.get('batch') == batch]
+    if not any(row.get('executor') == 'native_cuda_graph' for row in rows):
+        return None
+    signature = inference.get('signature', {})
+    size = signature.get('world_size')
+    parents = signature.get('probe_parents')
+    if (type(size) is not int or size <= 0 or world is not None and size != world or
+            type(batch) is not int or type(parents) is not int or not 0 < batch <= parents
+            or any(row.get('parents') != parents for row in rows)):
+        raise ValueError('invalid graph cohort for the admitted width')
+    return ReplayModel(inference, batch)
