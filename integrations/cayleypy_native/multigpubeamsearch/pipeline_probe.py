@@ -305,6 +305,9 @@ class NativePipelineProbe:
         validate_rank_plans(plans)
         key = "BEAM_STREAM5_SHARED_SLOT"
         shared_slot(plans, environment.get(key, self.environment.get(key)))
+        from .pipeline_profiles import compact_wire
+        key = "BEAM_STREAM5_COMPACT_WIRE"
+        compact_wire(plans, environment.get(key, self.environment.get(key)))
         arena = self._check_frontier(environment, plans)
         actual = plans[0]["SHARD_COUNT"]
         if ((requested is not None and int(requested) != actual) or
@@ -362,6 +365,8 @@ class NativePipelineProbe:
                 actual = {int(v) for v in re.findall(r"^RING_COUNT=(\d+)$", text, re.MULTILINE)}
                 if actual != {plan["RING_COUNT"]}:
                     raise ValueError("full trial ran with a different physical ring depth")
+        from .wire_evidence import verify_trial
+        verify_trial(texts, plans)
         if self.grow and self.growth.copy_slots and any(
                 'calibration_history=copy_slots' not in text.splitlines() for text in texts):
             raise ValueError('runner did not bind the requested copy-slot history')

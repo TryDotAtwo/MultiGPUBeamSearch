@@ -21,9 +21,18 @@ def tune_downstream(contract, model, runtime, options, devices, beam_width,
         raise NativeBackendError("pipeline calibration budget exhausted before planning")
 
     def tune(session):
-        return _tune_downstream(contract, model, runtime, options, devices, beam_width,
+        data = _tune_downstream(contract, model, runtime, options, devices, beam_width,
             run_dir, environment, runner, inference, session, forward_depth_limit, prior_work,
             deadline=deadline, optional_deadline=deadline-reference_reserve)
+        # A stored decision is not an executable policy.
+        data.pop("wire_decision", None)
+        if (len(devices) > 1 and getattr(options, "stream5_compact_wire", None) is None
+                and "BEAM_STREAM5_COMPACT_WIRE" not in environment
+                and not getattr(options, "calibration_discover_capacity", False)):
+            from .wire_evidence import apply_pair
+            apply_pair(data, contract, model, runtime, options, devices, beam_width,
+                       environment, inference, forward_depth_limit, deadline)
+        return data
 
     if planning_session is not None:
         return tune(planning_session)
@@ -146,7 +155,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         if not options.calibration_full_frontier:
             adaptive_context["component_purchase_policy"]="exposed-work-v1"
         from .owner_calibration import adapt_owner, alternatives
-        routes=alternatives(options,environment) if (selector and options.calibration_full_frontier and world>1 and
+        routes=alternatives(options,environment,initial_plans) if (selector and options.calibration_full_frontier and world>1 and
             not getattr(options,'calibration_discover_capacity',False)) else {}
         if routes:
             adaptive_context['owner_modes']=routes

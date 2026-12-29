@@ -1326,3 +1326,49 @@ uint32 horizon, a two-step solution using a one-step touch suffix at
 fixed K, coupled signs with and without repeated labels, and periods four
 and six. Native launch was scripted. The public dispatcher, constraint
 calculation and original-graph replay came from the installed package.
+
+## Topology-specific candidate record choice
+
+The [24-byte record](../../src/owner_wire.hpp) preserves the full hash,
+local parent index, score and move. NCCL receive offsets determine the
+sender. The decoded record and the allocated send and receive slots
+remain 32-byte CandidateMeta. The byte reduction concerns only remote
+candidate payload. It has no effect on the number of peers, counts or
+the final request and response protocol.
+
+During an explicit full-frontier comparison, the [owner selector](../../integrations/cayleypy_native/multigpubeamsearch/owner_calibration.py)
+can price the compact format where every rank reports its support.
+For measured transport T at fixed volume, the proportional-byte scenario
+saves T × (32−24)/32. Shared-slot service uses the changed payload size.
+This forecast does not establish the cost of packing, contention or
+overlap. Keep the unresolved and adverse scenarios, price the complete
+comparison and require separated whole-layer timings to switch.
+The earlier [two-rank experiment](stable-owner-exchange.md#compact-transport-at-fixed-placement)
+saved 25% of candidate payload but showed no layer speedup.
+
+For a change to the wire alone, check equality of the actual allocated
+bytes and execution geometry on every rank. A [separate pair](../../integrations/cayleypy_native/multigpubeamsearch/wire_evidence.py)
+can outlive a decision to stop comparing unrelated schedules. Only store
+a live reference and challenger with the same natural growth, approved
+workload and all-rank timing coverage. Never load a winner flag or a
+different topology as evidence. A component-only request performs no
+additional search or fixture generation.
+
+For each arm, subtract the sum of the slowest-rank layer times from
+the observed measurement wall, clipped at zero. This estimates remaining
+wall, including setup, growth and the first saturated warmup. It is not a
+measurement of an isolated phase. Debit any increase without credit for
+a decrease. Multiply the gap between the bottom of the raw timing range
+and the top of the compact range by the predicted full layers for the
+admitted raw plan. Require a positive balance after the debit and the
+lookup cost. This economic transfer is conditional on the recorded
+cohort. The current request still owns its native memory admission.
+
+The [installed comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52491001490)
+exercised the new choice on a scripted two-rank backend. The recorded
+gain was 0.2 seconds per full layer and the extra time outside measured
+layers was 3 seconds. One previous full layer retained raw, 201 over
+two calls selected compact. Another topology, a different root and an
+explicit raw pin did not inherit the switch. An incorrect record size
+on a single rank invalidated the trial. These figures test selection
+and the actual launch environment. They are synthetic timings.
