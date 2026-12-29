@@ -5,7 +5,6 @@
 #include "../src/startup_footprint.hpp"
 #include "../src/native_layer_domain.hpp"
 #include "../src/native_capacity.hpp"
-#include "../src/cuda_locality.hpp"
 #include "stream1_weight_io.hpp"
 #include "production_score_mode.hpp"
 #include "benchmark_frontier.hpp"
@@ -19,7 +18,6 @@
 #include "../cuda/stream1_transformer_chunk_launch.hpp"
 #include "../cuda/stream1_transformer_policy_snapshot.hpp"
 #include "host_memory_budget.hpp"
-#include "history/host_admission.hpp"
 #include "native_rank_status.hpp"
 #include "../cuda/dispatcher.hpp"
 #include "../cuda/final_materialize.hpp"
@@ -59,7 +57,6 @@
 #include <unistd.h>
 #endif
 #include <cstring>
-#include <type_traits>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -2193,8 +2190,6 @@ struct TrackedSolutionPrefix {};
 #endif
 
 #include "history/candidate_history.hpp"
-static_assert(CpuCandidateHistory::kWriteChunkEntries == history_host::Layout{}.chunk_entries);
-static_assert(sizeof(HistoryEntry) == history_host::Layout{}.stored_entry_bytes);
 
 struct ReconstructedSolution {
     std::vector<std::uint8_t> moves;
@@ -3386,28 +3381,6 @@ std::uint64_t read_final_node_id() {
     return value;
 }
 
-// Report an empty inventory on an unavailable optional query. Everyone
-// still enters exactly the same agreement before starting the search.
-std::vector<distributed::locality::Device> visible_cuda_devices() {
-    using Device = distributed::locality::Device;
-    int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return {};
-    }
-    std::vector<Device> devices(n);
-    for (int i = 0; i < n; ++i) {
-        cudaDeviceProp properties{};
-        if (cudaGetDeviceProperties(&properties, i) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return {};
-        }
-        static_assert(sizeof(Device) == sizeof(properties.uuid.bytes));
-        std::memcpy(devices[i].data(), properties.uuid.bytes, sizeof(Device));
-    }
-    return devices;
-}
-
 std::uint32_t propagate_stop_flag(
     StaticDeviceMemory& memory,
     DispatcherStreams& streams,
@@ -3594,19 +3567,21 @@ int run_production_runner(int argc, char** argv) {
         throw std::invalid_argument("multi-node NCCL requires BEAM_NCCL_ID_FILE on the shared filesystem");
     std::cout << std::unitbuf;
 
-    const host_memory::Inputs host_inputs{
+    auto native_available_ram = beam::host_memory::available_bytes(
         env_path("BEAM_HOST_MEMINFO_PATH", "/proc/meminfo"),
         env_path("BEAM_HOST_CGROUP_ROOT", "/sys/fs/cgroup"),
-        env_path("BEAM_HOST_CGROUP_MEMBERSHIP", "/proc/self/cgroup"),
-        env_u64("BEAM_HOST_RAM_CAP_BYTES", UINT64_MAX)};
-    if (!host_inputs.cap) throw std::invalid_argument("BEAM_HOST_RAM_CAP_BYTES must be positive");
-    const auto native_headroom = env_u64("BEAM_HOST_RAM_HEADROOM_BYTES", 0);
+        env_path("BEAM_HOST_CGROUP_MEMBERSHIP", "/proc/self/cgroup"));
+    if (const char* cap_text = std::getenv("BEAM_HOST_RAM_CAP_BYTES")) {
+        const auto cap = beam::host_memory::decimal(cap_text);
+        if (cap == 0) throw std::invalid_argument("BEAM_HOST_RAM_CAP_BYTES must be positive");
+        native_available_ram = std::min(native_available_ram, cap);
+    }
     const auto native_history_ram = env_u64("BEAM_HISTORY_RAM_BYTES", 0);
-    // Keep explicit caller reservations. The size-dependent demand follows
-    // the model, CUDA and NCCL setup and the agreed copy format.
-    if (native_headroom)
-        for (const auto& limit : host_inputs.snapshot())
-            host_memory::require_budget(limit.remaining, 0, native_headroom);
+    const auto native_headroom = env_u64("BEAM_HOST_RAM_HEADROOM_BYTES", placement.default_host_headroom());
+    beam::host_memory::require_budget(native_available_ram, native_history_ram, native_headroom);
+    std::cout << "native_host_memory_available_bytes=" << native_available_ram
+              << " native_host_memory_history_budget=" << native_history_ram
+              << " native_host_memory_headroom=" << native_headroom << '\n';
 
     const std::filesystem::path generator_path =
         required_env_path("BEAM_GENERATOR_PATH");
@@ -3775,17 +3750,10 @@ int run_production_runner(int argc, char** argv) {
     if (world_size > 1U) {
         const bool enabled = env_bool("BEAM_FINAL_BIRTH_PLACEMENT", false);
         const bool single_frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U) != 0U;
-        namespace locality = distributed::locality;
-        const bool discover = enabled && !env_present("BEAM_FINAL_PHYSICAL_NODE_ID");
-        const auto inventory = discover ? visible_cuda_devices() : std::vector<locality::Device>{};
-        const auto device = static_cast<std::size_t>(device_local_rank) < inventory.size()
-                                ? inventory[device_local_rank] : locality::Device{};
-        const auto rows = gather_cluster_fields<10>(
+        const auto rows = gather_cluster_fields<5>(
             {static_cast<std::uint64_t>(enabled), enabled ? read_final_node_id() : unknown_final_node,
              static_cast<std::uint64_t>(single_frontier), static_cast<std::uint64_t>(request_compact),
-             static_cast<std::uint64_t>(env_bool("BEAM_DIRECT_HISTORY", true)),
-             static_cast<std::uint64_t>(discover), device[0], device[1],
-             placement.local_world_size, placement.local_rank},
+             static_cast<std::uint64_t>(env_bool("BEAM_DIRECT_HISTORY", true))},
             world_size, nccl_runtime.comm, rank);
         compact_storage = std::all_of(rows.begin(), rows.end(), [](const auto& row){ return row[3] != 0; });
         direct_history = compact_storage &&
@@ -3807,22 +3775,7 @@ int run_production_runner(int argc, char** argv) {
                 for (const auto& row : rows) {
                     collective.final_node_ids.push_back(static_cast<std::uint32_t>(row[1]));
                 }
-            } else if (std::all_of(rows.begin(), rows.end(), [](const auto& row) { return row[5] != 0; })) {
-                // Partial or malformed explicit labels must never be mixed
-                // with guessed labels. All ranks derive the same partition.
-                std::vector<locality::Peer> peers;
-                for (const auto& row : rows)
-                    peers.push_back({{row[6], row[7]}, static_cast<std::uint32_t>(row[8]),
-                                     static_cast<std::uint32_t>(row[9])});
-                const auto masks = gather_cluster_fields(locality::visible_peers(peers, inventory),
-                                                         world_size, nccl_runtime.comm);
-                collective.final_node_ids = locality::groups(peers, masks);
-                collective.final_cuda_groups = !collective.final_node_ids.empty();
             }
-            std::cout << "final_locality=" << (collective.final_cuda_groups ? "cuda_group" :
-                         collective.final_node_ids.empty() ? "unknown" : "explicit_physical");
-            if (collective.final_cuda_groups) std::cout << " group_first_rank=" << collective.final_node_ids[rank];
-            std::cout << '\n';
             std::uint32_t* control = nullptr;
             BEAM_CUDA_CHECK(cudaMalloc(&control, 2ULL * world_size * (world_size + 1ULL)
                                                   * sizeof(std::uint32_t)));
@@ -3932,46 +3885,6 @@ int run_production_runner(int argc, char** argv) {
     beam::native::ScopeExit neighborhood_owner([&] { solved_neighborhood.destroy(); });
     Stream2SuffixRuntime stream2_suffix = build_stream2_suffix_runtime(host_generators);
     beam::native::ScopeExit suffix_owner([&] { stream2_suffix.destroy(); });
-    const auto history_mode = parse_history_mode();
-    const auto history_slot_count = env_u32("BEAM_HISTORY_SLOT_COUNT", 3);
-    if (!history_slot_count) throw std::invalid_argument("empty history slot ring");
-    using HostMode = history_host::Mode;
-    const auto host_mode = history_mode == CandidateHistoryMode::StaticHybrid ? HostMode::StaticHybrid :
-                           history_mode == CandidateHistoryMode::Disk ? HostMode::Disk : HostMode::Ram;
-    const auto host_snapshot = host_inputs.snapshot();
-    const auto cohort = host_memory::HistoryCohort::agree(placement,
-        {host_mode, history_slot_count, request_compact, env_u32("BEAM_HISTORY_CHUNKED_PIN", 0) != 0,
-         placement.node_share(native_history_ram), native_headroom}, host_snapshot,
-        [&](const auto& fields) {
-            using Packet = std::decay_t<decltype(fields)>;
-            if (world_size == 1U) return std::vector<Packet>{fields};
-            return gather_cluster_fields(fields, world_size, nccl_runtime.comm);
-        });
-    const auto host_admission = [&](const StaticMemoryPlan& p) {
-        const auto check = cohort.check(p.frontier_states, MOVE_COUNT, host_snapshot);
-        if (!check.fits) throw host_memory::HistoryCapacityError(check.reason());
-        return check;
-    };
-    const auto check_before_pin = [&](const StaticMemoryPlan& p, bool measurement) {
-        // Startup may run on a subset of ranks after a local plan failure.
-        // Only live ranks with an agreed execution plan may vote here.
-        const auto check = cohort.check(p.frontier_states, MOVE_COUNT, host_inputs.snapshot());
-        if (!measurement && world_size > 1U) {
-            const auto rows = gather_cluster_fields(native_capacity::fields(check.fits,
-                check.required, check.headroom, check.available), world_size, nccl_runtime.comm);
-            for (const auto& row : rows) {
-                if (!row[0]) {
-                    auto peer = check;
-                    peer.required = row[1];
-                    peer.headroom = row[2];
-                    peer.available = row[3];
-                    throw host_memory::HistoryCapacityError(peer.reason());
-                }
-            }
-        }
-        if (!check.fits) throw host_memory::HistoryCapacityError(check.reason());
-        return check;
-    };
     // Query the loaded kernel before charging free memory, including lazy
     // module setup. The same collective already agrees on the device budget.
     const auto rank_mark_candidates = stream3_mark_resident_candidates();
@@ -4540,12 +4453,11 @@ int run_production_runner(int argc, char** argv) {
         // Include the actual page-locked mappings in the device high-water
         // mark. Their host byte count is not a device reserve. Do not create
         // files, a history writer or storage for completed depths.
-        (void)check_before_pin(plan, true);
         CpuCandidateHistory copy_slots;
         if (request_compact)
             copy_slots.gpu_layout = HistoryBackpointerLayout::select(plan.frontier_states, world_size, MOVE_COUNT);
         copy_slots.initialize_copy_slots(static_cast<std::uint32_t>(plan.frontier_states),
-            history_slot_count, env_u32("BEAM_PROFILE_HISTORY_COPY", 0) != 0);
+            env_u32("BEAM_HISTORY_SLOT_COUNT", 3), env_u32("BEAM_PROFILE_HISTORY_COPY", 0) != 0);
         if (world_size > 1U) {
             // Finalization is outside the captured graphs. Touch its short
             // and largest permitted transactions in the disposable arena.
@@ -4702,8 +4614,10 @@ int run_production_runner(int argc, char** argv) {
     const auto start = std::chrono::steady_clock::now();
     CpuCandidateHistory history;
     const PredictStatsConfig predict_stats = predict_stats_config_from_env(rank, device_local_rank);
+    const CandidateHistoryMode history_mode = parse_history_mode();
+    const std::uint32_t history_slot_count = env_u32("BEAM_HISTORY_SLOT_COUNT", 3);
     const std::uint32_t history_worker_count = env_u32("BEAM_HISTORY_WORKERS", 1);
-    const std::uint64_t history_ram_budget_total = native_history_ram;
+    const std::uint64_t history_ram_budget_total = env_u64("BEAM_HISTORY_RAM_BYTES", 0);
     const std::uint64_t history_disk_budget_total = env_u64("BEAM_HISTORY_DISK_BYTES", 0);
     const std::uint64_t history_ram_budget_per_rank =
         placement.node_share(history_ram_budget_total);
@@ -4724,24 +4638,6 @@ int run_production_runner(int argc, char** argv) {
 #if BEAM_DEBUG_PATH_TRACE
     compact_history = compact_history && !tracked_solution.enabled;
 #endif
-    const auto host_check = check_before_pin(plan, false);
-    std::cout << "native_host_memory_available_bytes=" << host_check.available
-              << " native_host_memory_history_budget=" << history_ram_budget_total
-              << " native_host_memory_headroom=" << host_check.headroom
-              << " history_rank_required_bytes=" << host_check.rank_required
-              << " history_rank_pinned_bytes=" << host_check.rank_pinned
-              << " history_rank_staging_bytes=" << host_check.rank_staging
-              << " history_shared_required_bytes=" << host_check.required << '\n';
-    if (history_mode == CandidateHistoryMode::Ram) {
-        const auto pruning = world_size != 1U ? history_host::Pruning::None :
-            history.rust_history ? history_host::Pruning::Rust : history_host::Pruning::Cpp;
-        const auto upper = history_host::growth(cohort.layout(rank, plan.frontier_states, MOVE_COUNT),
-            depth_limit, MOVE_COUNT, benchmark_frontier.empty() ? 1ULL : plan.frontier_states, pruning,
-            history_worker_count);
-        std::cout << "history_retained_upper_bytes=" << upper.retained_upper_bytes
-                  << " history_prune_scratch_upper_bytes=" << upper.prune_scratch_upper_bytes
-                  << " history_bound_overflow=" << upper.saturated << '\n';
-    }
     history.initialize(
         history_mode,
         static_cast<std::uint32_t>(plan.frontier_states),
@@ -5838,14 +5734,7 @@ int run_production_runner(int argc, char** argv) {
                     allocate_static_device_memory(p,*component_memory);
                     std::cout<<nlohmann::json({{"prepared",true},{"rank",rank}}).dump()<<std::endl;continue;
                 }
-                const auto host = host_admission(p);
                 nlohmann::json receipt = {{"admitted",true},{"plan",{
-                    {"history_rank_required_bytes",host.rank_required},
-                    {"history_rank_pinned_bytes",host.rank_pinned},
-                    {"history_rank_staging_bytes",host.rank_staging},
-                    {"history_shared_required_bytes",host.required},
-                    {"history_shared_available_bytes",host.available},
-                    {"history_shared_headroom_bytes",host.headroom},
                     {"GLOBAL_BEAM_WIDTH_EFFECTIVE",p.derived.global_beam_width_effective},
                     {"BEAM_WIDTH_ALIGNMENT",p.derived.beam_width_alignment},
                     {"WORLD_SIZE",c.world_size},{"LOCAL_RANK",c.local_rank},
@@ -5891,9 +5780,6 @@ int run_production_runner(int argc, char** argv) {
                     receipt["plan"]["startup_overhead_bytes"] = overhead;
                 }
                 std::cout<<receipt.dump()<<std::endl;
-            } catch(const host_memory::HistoryCapacityError& error) {
-                std::cout<<nlohmann::json({{"admitted",false},{"capacity_rejected",true},
-                    {"reason",error.what()}}).dump()<<std::endl;
             } catch(const DeviceCapacityError& error) {
                 if (!request.value("measure_startup", false)) throw;
                 const auto pending = cudaGetLastError();
@@ -5953,7 +5839,6 @@ int run_production_runner(int argc, char** argv) {
             std::exception_ptr failure;
             try {
                 const auto build = make(k, batch, charge);
-                (void)host_admission(build.plan);
                 admitted = !automatic_width || native_capacity::parallel(build);
                 if (admitted && physical) {
                     std::ostringstream startup_log;
@@ -5961,9 +5846,6 @@ int run_production_runner(int argc, char** argv) {
                     beam::native::ScopeExit restore([&] { std::cout.rdbuf(previous); });
                     run_plan(k, build, &observed);
                 }
-            } catch (const host_memory::HistoryCapacityError& error) {
-                admitted = false;
-                std::cout << "history_capacity_rejection=" << error.what() << '\n';
             } catch (const DeviceCapacityError&) {
                 admitted = false;
                 const auto pending = cudaGetLastError();

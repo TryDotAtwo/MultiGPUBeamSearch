@@ -5328,9 +5328,7 @@ FinalizeDepthState finalize_depth_single_gpu(
             if (local_rank == 0U) {
                 std::cout << "final_birth_placement winners=" << global_keep_count
                           << " moved=" << placement.moved << " inter_node=";
-                if (collective->final_cuda_groups && placement.inter_node)
-                    std::cout << "unknown inter_cuda_group=" << *placement.inter_node;
-                else if (placement.inter_node) std::cout << *placement.inter_node;
+                if (placement.inter_node.has_value()) std::cout << *placement.inter_node;
                 else std::cout << "unknown";
                 std::cout << '\n';
             }

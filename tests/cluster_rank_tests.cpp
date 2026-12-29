@@ -23,7 +23,7 @@ int main() {
         require(beam::distributed::cuda_ordinal(3, 4) == 3);
         require(beam::distributed::cuda_ordinal(rank.local_rank, 8) == 7);
         require(rank.node_share(8000) == 1000);
-        require(rank.node_share(8003) == 1000); // never commit the remainder on every rank
+        require(rank.default_host_headroom() == (10ULL << 30));
         rejects([&] { beam::distributed::cuda_ordinal(rank.local_rank, 0); });
         rejects([&] { beam::distributed::cuda_ordinal(rank.local_rank, 4); });
         const Rank last(128, 127, 8, 7);

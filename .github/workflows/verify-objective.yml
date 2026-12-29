@@ -1,40 +1,55 @@
-name: Measure restart economics from existing lease records
+name: Locate live stage of the existing dual GPU run
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
-  actions: read
 jobs:
-  receipts:
+  stage:
     runs-on: ubuntu-24.04
+    timeout-minutes: 4
     steps:
-      - name: Read the current worker rate without disclosing a host or account
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read counters from the active worker and no job payloads
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          BUDGET_USD: '2'
+          MAX_HOURLY_USD: '0.30'
+          LEASE_MINUTES: '95'
+          PYTHONPATH: tools
         run: |
-          python3 - <<'PY'
-          from urllib.request import Request,urlopen
-          import os,json,time
-          request=Request("https://console.vast.ai/api/v0/instances/",headers={"Authorization":"Bearer "+os.environ['VAST_API_KEY']})
-          rows=json.load(urlopen(request,timeout=20))["instances"]
-          matches=[r for r in rows if r.get("label")=="mgb-owner-52438556236"]
-          print("ACTIVE",len(matches))
-          for r in matches:
-            print("STATE",r.get("actual_status") in ("running","loading"),round(time.time()-r["start_date"]),{k:v for k,v in r.items() if type(v) in (int,float) and any(s in k for s in ["storage","cost","dph","disk_space"])})
-          PY
-      - name: Compare prior cold acquisitions and unoccupied intervals
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PY'
-          import io, os, json, subprocess, zipfile
+          python - <<'PY'
+          import time,subprocess,shlex,owner_vast as v
+          v.LABEL="mgb-owner-52438556236"
+          rows=v.owned()
+          if not rows:
+              print("ACTIVE",0)
+              raise SystemExit
+          assert len(rows)==1
+          row,=rows
+          if row.get("actual_status")!="running":
+              print("STAGE loading")
+              raise SystemExit
+          subprocess.run(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(v.KEY)],check=True)
+          ssh,_=v.connect(int(row["id"]),time.monotonic()+70,0)
+          snippet="""import json,time,pathlib,subprocess
           from pathlib import Path
-          previous=None
-          for a in [18105051218,18105424773,18108920066]:
-            with zipfile.ZipFile(io.BytesIO(subprocess.check_output(["gh","api",f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{a}/zip"]))) as z:
-              r=json.loads(z.read('lease.json'))
-              t=json.loads(z.read('report.json'))
-            print("COLD",r["run_id"],r["elapsed_seconds_to_cleanup"],r["observed_billed_usd"],r["actual_hourly_usd"],round(t["total_wall_seconds"],3), round(t["prepare_seconds"],3), (round(r["create_unix"]-previous["cleanup_unix"]) if previous else None), (r["machine"]==previous["machine"] if previous else None))
-            previous=r
+          base=Path('/root/mgb-owner-52438556236')
+          p=base/'test_results/owner/report.json'
+          d=json.loads(p.read_text()) if p.is_file() else {}
+          marks=['prepare_seconds','ordinary_calls','native_admission_calls','seed','boundary','error']
+          print('REPORT',[(k,k in d) for k in marks])
+          print('CALLS',len(d.get('ordinary_calls',[])),len(d.get('native_admission_calls',[])),d.get('status')=='passed')
+          for scope in ('native-admission','capacity-check','builds','owner'):
+              files=[p for p in base.rglob('*.log') if scope in p.parts]
+              print('SCOPE',scope,len(files),min((round(time.time()-p.stat().st_mtime) for p in files),default=-1))
+          lines=subprocess.check_output(['nvidia-smi','--query-gpu=utilization.gpu,memory.used','--format=csv,noheader,nounits'],text=True).splitlines()
+          print('UTIL',[list(map(int,row.split(','))) for row in lines])
+          """
+          p=subprocess.run(ssh+[shlex.join(["python3","-c",snippet])],timeout=40,capture_output=True,text=True)
+          for line in p.stdout.splitlines():
+              if line.startswith(("REPORT ","CALLS ","SCOPE ","UTIL ")) and len(line)<240: print(line)
+          print("STATUS",p.returncode)
           PY

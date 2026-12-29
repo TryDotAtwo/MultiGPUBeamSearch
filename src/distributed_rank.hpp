@@ -31,6 +31,9 @@ struct Rank {
     }
 
     std::uint64_t node_share(std::uint64_t bytes) const { return bytes / local_world_size; }
+    std::uint64_t default_host_headroom() const {
+        return (static_cast<std::uint64_t>(local_world_size) + 2) << 30;
+    }
 };
 
 } // namespace beam::distributed
