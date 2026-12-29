@@ -12,5 +12,5 @@
     "--depth",
     "3"
   ],
-  "continue": false
+  "continue": true
 }
