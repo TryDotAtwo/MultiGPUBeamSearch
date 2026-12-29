@@ -1,3 +1,12 @@
+## 2026-12-29 - Pin the paired eager helper inputs and check prefix-only evidence
+
+- [Source and installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52468251037) verified the public archive for `3a9ed042a4b78a01b0f91fe63067bf69b4a83bcd` (`9ea519f029b5acfd690666dc2cd516f83063a9809d308e81f50bbeca0287c1ba`) against the build inputs. Four installed checks covered prefix-only evidence, the unmeasured legacy residual, matched dispatch exposures and the legacy helper fallback. No new device timings.
+
+## 2026-12-29 - Price the actual eager dispatches before transferring a timing
+
+- Count full launches and tails separately on each active communicator rank. Key checks now also cover relevant prefix tails. Charge extra dispatches on a paid comparison and use the warm capture as the first run of each new shape. Keep the original P measurements and the actual per-rank series. Each helper reuses its CUDA events. The legacy model requires both quota sizes to tile and bounds changes in the bottleneck.
+- [Both LibTorch translation units](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467503775) compiled with CUDA headers. [Installed Python](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467601564) passed 29 checks including opposite outcomes at 1023 + 1024 parents and cached choices. The [explicit Rust comparison and admission](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52467835396) passed five. Integrate helper b4c120f6e84dd703c8fff2cf5f9ec7051a6cc948 and Rust f79cd449824146950a74b1a3fb4f40eff70948fa. Scripted durations are independent of hardware latency.
+
 ## 2026-12-29 - Bind the resident choice to usable width, parent work and paired keys
 
 - Preserve the typed resource identity across starts. Before reusing it, check whether the new input changes the admitted geometry. Use label-bijection invariance, then recompute just the layer and expansion bounds if needed. An accepted score-key comparison with a different first row cannot justify the next request. Release incompatible GPU allocations before the next admission.

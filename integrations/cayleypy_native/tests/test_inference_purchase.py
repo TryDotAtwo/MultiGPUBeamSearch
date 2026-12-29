@@ -145,9 +145,12 @@ def test_eager_domain_prices_only_matched_exposures(sweep):
     run, _ = sweep
     data = run('prefix-shapes', 80, width=62)
     prefix = ((47, 24, 1, .1),)
-    # 16 leaves 15 parents at K. 24 instead leaves a common tail of 7.
-    assert alternatives(data, 62, prefix=prefix) == (24,)
-    assert alternatives(data, 62, prefix=prefix, include_full=False) == (16, 24)
+    # Legacy helpers time only one group. 16 leaves 15 parents at K.
+    # 24 would fit the longer rank but leaves 23 on the shorter one.
+    assert alternatives(data, 62, prefix=prefix) == ()
+    assert alternatives(data, 62, prefix=prefix, include_full=False) == (16,)
+    timed = dict(data, signature=dict(data['signature'], eager_dispatch_protocol='eager-dispatch-v1'))
+    assert {16, 24}.issubset(alternatives(timed, 62, prefix=prefix))
     # Test the plateau jumps against the exact domain of this estimator.
     # A whole layer need not be a multiple of its control batch.
     def launches(n, b):
@@ -307,3 +310,56 @@ def test_sparse_replay_uses_exact_rank_and_repeat_alignment():
     observed = {}
     observed_depths(text, 4, 8, .1, exposure=observed)
     assert not observed['complete']
+
+
+def test_prefix_only_eager_receipt_cannot_invent_a_full_width_timing():
+    from multigpubeamsearch.inference_eager import PROTOCOL, exposures, missing_counts
+    from multigpubeamsearch.inference_extension import comparison_counts
+    from multigpubeamsearch.inference_purchase import measured_winner, workload_forecast
+
+    pair = (8, 24)
+    prefix = ((1, 1, 1, .002), (47, 24, 1, .02))
+    quotas = exposures(62, 2, prefix, include_full=False, smaller=8)
+    assert quotas == [23, 24]
+    extra = missing_counts(quotas, pair)
+    assert extra == {'8': [7], '24': [23]}
+    counts = comparison_counts(62, 2, pair, quotas=quotas)
+    assert counts['24'] == [1, 7, 23, 24]
+    # Rank 1 has 23 parents. The nominal group of 24 is never run there.
+    rows = [dict(batch=b, device=r, parents=24, executor='libtorch_eager',
+                 seconds=[t] * 5, correctness_passed=True, numeric_error=0,
+                 torch_reserved_peak_bytes=1, eager_dispatch_seconds={str(n): [dt] * 5})
+            for r in (1, 0) for b, t, n, dt in ((8, .009, 7, .003), (24, .006, 23, .005))]
+    sig = dict(world_size=2, requested_beam_width=62, probe_parents=24, max_batch=24,
+               eager_dispatch_protocol=PROTOCOL, paired_batches=list(pair),
+               eager_dispatch_counts=extra, paired_counts=counts)
+    pair_data = dict(signature=sig, comparison_status='keys_equal', parent_batch=8, records=rows)
+    selected, quote = measured_winner(pair_data, pair)
+    assert selected == 8 and quote['kind'] == 'eager_cohort_without_full_quota'
+    assert autotune.valid_comparison(pair_data, pair)
+    previous = dict(prefix=prefix, admission_seconds=.001)
+    def deploy():
+        return workload_forecast(pair_data, pair, 3, 60, WorkHistory(1, 0, 0),
+                                 previous, admission_due=True)
+    assert deploy()['selected_batch'] == 24
+    assert deploy()['saving_seconds'] == pytest.approx(.003)
+    rows[1]['eager_dispatch_seconds']['23'] = [.012] * 5
+    assert deploy()['reason'] == 'projected_regression'
+    rows[1]['eager_dispatch_seconds']['23'].pop()
+    assert not autotune.valid_comparison(pair_data, pair)
+
+
+def test_shared_legacy_residual_can_move_the_bottleneck():
+    from multigpubeamsearch.inference_purchase import workload_forecast
+
+    # Two groups of 16 plus a common remainder. A sufficiently slow tail
+    # on rank 1 makes its extra 1 ms per group determine elapsed time.
+    rows = [dict(batch=b, device=r, parents=16, seconds=[t[r]] * 5,
+                 correctness_passed=True, numeric_error=0, torch_reserved_peak_bytes=1)
+            for r in (1, 0) for b, t in ((8, (.010, .004)), (16, (.006, .005)))]
+    pair = dict(parent_batch=16, records=rows, comparison_status='keys_equal',
+                signature=dict(requested_beam_width=66, world_size=2, probe_parents=16))
+    decision = workload_forecast(pair, (8, 16), 3, 60, WorkHistory(1, 1, 20),
+        dict(admission_seconds=.0001, full_step_seconds=.05), admission_due=False)
+    assert decision['selected_batch'] == 8 and decision['direction'] == 0
+    assert decision['saving_seconds'] == pytest.approx(-.002 * 15)
