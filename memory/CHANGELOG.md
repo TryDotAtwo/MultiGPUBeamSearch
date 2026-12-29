@@ -1,3 +1,7 @@
+## 2026-12-29 - Pin the paired eager helper inputs and check prefix-only evidence
+
+- [Source and installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52468251037) verified the public archive for `3a9ed042a4b78a01b0f91fe63067bf69b4a83bcd` (`9ea519f029b5acfd690666dc2cd516f83063a9809d308e81f50bbeca0287c1ba`) against the build inputs. Four installed checks covered prefix-only evidence, the unmeasured legacy residual, matched dispatch exposures and the legacy helper fallback. No new device timings.
+
 ## 2026-12-29 - Price the actual eager dispatches before transferring a timing
 
 - Count full launches and tails separately on each active communicator rank. Key checks now also cover relevant prefix tails. Charge extra dispatches on a paid comparison and use the warm capture as the first run of each new shape. Keep the original P measurements and the actual per-rank series. Each helper reuses its CUDA events. The legacy model requires both quota sizes to tile and bounds changes in the bottleneck.
