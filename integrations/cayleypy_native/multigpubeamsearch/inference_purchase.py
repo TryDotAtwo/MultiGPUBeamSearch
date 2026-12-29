@@ -138,12 +138,21 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
     selector = FullStepSelector(width, moves, depth, history=history)
     out.update(upper_steps=selector.limit, expected_steps=selector.expected,
                previous_calls=selector.history.completed)
-    if not selector.expected or not previous:
+    prefix = (previous or {}).get('prefix', ())
+    if (not selector.history.completed or not previous
+            or not (selector.expected or prefix)):
         return dict(out, reason='no_completed_exposure_or_cost')
+    if (any(not (type(n) is int and type(peak) is int and type(visits) is int
+                     and 0 < peak <= min(n, local) and peak * world >= n
+                     and n < width and visits > 0 and _positive(seconds))
+            for n, peak, visits, seconds in prefix)
+            or sum(row[2] for row in prefix) + selector.history.full_layers
+            > depth * selector.history.completed):
+        return dict(out, reason='invalid_prefix_exposure')
     comparison = _comparison_cost(control, target)
     admission = previous.get('admission_seconds')
-    step = previous.get('full_step_seconds')
-    if not all(map(_positive, (comparison, admission, step))):
+    step = previous.get('full_step_seconds', 0.)
+    if not all(map(_positive, (comparison, admission))) or (selector.expected and not _positive(step)):
         return dict(out, reason='missing_observed_cost')
     for response in outcomes:
         selector.counts[response + 1] += 1
@@ -183,8 +192,27 @@ def price(control, width, moves, depth, history, previous, remaining, target, *,
         aligned = min(exposed, dispatch * max(0, avoided))
         mechanism = 'measured_one_vs_two'
         out['measured_dispatch_gap_seconds'] = dispatch
+    # A terminal search can spend most of its time strictly below K.
+    # Average the *sum* of exposed costs per completed call (including
+    # zero-visit calls), the posterior mean under the Bayesian bootstrap.
+    # Do not add these observations to the distribution of full steps.
+    prefix_totals = []
+    for n, peak, visits, seconds in prefix:
+        before, after = _jobs(peak, b), _jobs(peak, target)
+        service = min(seconds, visits * ref['low'] * n)
+        if mechanism == 'measured_one_vs_two':
+            value = min(service, visits * (before - after) * dispatch)
+        elif target < b:
+            # Include the possible regression from extra padded replays.
+            value = service * (1 - after * target / (before * b) - spread)
+        else:
+            value = service * max(0., (before - after) / before - spread)
+        prefix_totals.append(value)
+    partial = math.fsum(prefix_totals) / selector.history.completed
     saved = selector.weights[2] * aligned
-    gross = selector.expected * saved
+    gross = selector.weights[2] * max(0., selector.expected * aligned + partial)
+    out.update(prior_partial_steps=sum(item[2] for item in prefix),
+               expected_prefix_saving_seconds=selector.weights[2] * partial)
     # No recompile in this path. All devices remain rented at the same
     # rate for both actions. Seconds therefore price the entire cohort.
     cost = comparison + admission

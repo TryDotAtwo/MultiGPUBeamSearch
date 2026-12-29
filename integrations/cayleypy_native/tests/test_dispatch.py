@@ -90,7 +90,43 @@ def test_strict_native_never_falls_back(tmp_path, monkeypatch):
         graph().beam_search(start_state=[1, 0, 2, 3, 4], backend="native")
 
 
+@pytest.mark.parametrize("environment", [
+    dict(RANK="0", LOCAL_RANK="0", WORLD_SIZE="2", LOCAL_WORLD_SIZE="1"),
+    dict(SLURM_PROCID="0", SLURM_STEP_NUM_TASKS="2", SLURM_NTASKS="1"),
+    dict(SLURM_PROCID="0", SLURM_NTASKS="2"),
+])
+def test_assigned_ranks_require_cluster_worker(tmp_path, monkeypatch, environment):
+    g = graph()
+    options = NativeOptions(cache_dir=tmp_path, warn_on_fallback=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(NativeBackendError, match="multigpubeamsearch.cluster_worker"):
+        dispatch.runtime_devices(g, options)
+    # history_depth would normally trigger auto fallback before runtime_devices.
+    with pytest.raises(NativeBackendError, match="multigpubeamsearch.cluster_worker"):
+        dispatch.beam_search(g, backend="auto", native_options=options,
+                             start_state=[1, 0, 2, 3, 4], history_depth=1)
+
+
+@pytest.mark.parametrize("environment", [
+    dict(SLURM_NTASKS="8"),
+    dict(SLURM_NTASKS="8", SLURM_PROCID="0", SLURM_STEP_ID="batch"),
+    dict(SLURM_NTASKS="8", SLURM_PROCID="0", SLURM_STEP_NUM_TASKS="1"),
+])
+def test_allocation_or_single_srun_keeps_local_dispatch(tmp_path, monkeypatch, environment):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    result = dispatch.beam_search(graph(), backend="auto", start_state=[1, 0, 2, 3, 4],
+                                  native_options=NativeOptions(cache_dir=tmp_path, warn_on_fallback=False),
+                                  return_path=True)
+    assert result.path == [2]
+
+
 def test_explicit_torch_never_probes_native(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_PROCID", "0")
+    monkeypatch.setenv("SLURM_STEP_NUM_TASKS", "2")
+
     def forbidden(*args):
         raise AssertionError("should not probe native")
     monkeypatch.setattr(dispatch, "runtime_devices", forbidden)

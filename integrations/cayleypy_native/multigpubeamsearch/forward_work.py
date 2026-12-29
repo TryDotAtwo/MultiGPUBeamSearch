@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from math import isfinite
@@ -58,7 +58,7 @@ class Workload:
         except (OSError, sqlite3.Error):
             return WorkHistory()
 
-    def observed_cost(self):
+    def observed_cost(self, *, include_partial=False):
         """Use completed jobs only. Missing older price data cannot buy a trial."""
         if not self.database.is_file():
             return None
@@ -66,16 +66,26 @@ class Workload:
             with closing(sqlite3.connect(self.database, timeout=0)) as db:
                 row = db.execute("SELECT calls, layers, seconds, admission FROM execution_cost "
                                  "WHERE key = ?", (self.key,)).fetchone()
-            if row:
-                calls, layers, seconds, admission = row
-                if (calls > 0 and layers > 0 and isfinite(seconds) and seconds > 0
-                        and isfinite(admission) and admission > 0):
-                    return dict(full_step_seconds=seconds/layers, admission_seconds=admission/calls)
+                if row:
+                    calls, layers, seconds, admission = row
+                    if not (calls > 0 and isfinite(admission) and admission > 0):
+                        return None
+                    cost = dict(admission_seconds=admission/calls)
+                    if layers > 0 and isfinite(seconds) and seconds > 0:
+                        cost['full_step_seconds'] = seconds/layers
+                    if include_partial and db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inference_prefix'").fetchone():
+                        data = list(db.execute(
+                            "SELECT parents, peak, visits, seconds FROM inference_prefix WHERE key = ?",
+                            (self.key,)))
+                        if data:
+                            cost['prefix'] = tuple(data)
+                    return cost if 'full_step_seconds' in cost or 'prefix' in cost else None
         except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
             pass
         return None
 
-    def record(self, count, limit, *, layer_seconds=(), admission_seconds=None):
+    def record(self, count, limit, *, layer_seconds=(), admission_seconds=None, partial_layers=()):
         if type(count) is not int or not 0 <= count <= limit:
             return False
         try:
@@ -88,6 +98,19 @@ class Workload:
                 db.execute("INSERT INTO work VALUES (?,1,?,?) ON CONFLICT(key) DO UPDATE SET "
                            "calls=calls+1,positive=positive+excluded.positive,layers=layers+excluded.layers",
                            (self.key, int(count > 0), count))
+                if partial_layers:
+                    # One aggregate per observed parent cohort. This remains
+                    # independent of the number of states in a frontier.
+                    db.execute("CREATE TABLE IF NOT EXISTS inference_prefix (key TEXT, "
+                               "parents INTEGER, peak INTEGER, visits INTEGER, seconds REAL, "
+                               "PRIMARY KEY(key, parents, peak))")
+                    db.executemany(
+                        "INSERT INTO inference_prefix VALUES (?,?,?,1,?) "
+                        "ON CONFLICT(key,parents,peak) DO UPDATE SET visits=visits+1, "
+                        "seconds=seconds+excluded.seconds",
+                        ((self.key,n,peak,dt) for n,peak,dt in partial_layers
+                         if type(n) is int and type(peak) is int and 0 < peak <= n
+                         and type(dt) in (int,float) and isfinite(dt) and dt > 0))
                 # Reuse contributes depth times but pays no new admission.
                 paid = admission_seconds is not None
                 costs = (*layer_seconds, admission_seconds) if paid else layer_seconds
@@ -145,13 +168,14 @@ class SearchExposure:
     depth: int
     limit: int
     per_parent: float
+    partial_layers: tuple = ()
 
     def commit(self, start, reports, complete, admission_seconds):
         if complete:
             self.work.for_start(start).record(
                 len(reports), self.limit,
                 layer_seconds=[r["full_step_seconds"] for r in reports],
-                admission_seconds=admission_seconds)
+                admission_seconds=admission_seconds, partial_layers=self.partial_layers)
 
     def observe_reuse(self, outcome, world, directory, *, owns_profile):
         from .runtime_report import observed_depths
@@ -178,4 +202,4 @@ class SearchExposure:
                     capacity.update(full_step_verified=False, full_step_source=None,
                                     capacity_scope="native memory admission only")
                 record_width_observation(capacity, reports)
-        return self, reports, exposure.get("complete", False), None
+        return replace(self, partial_layers=exposure.get("partial", ())), reports, exposure.get("complete", False), None

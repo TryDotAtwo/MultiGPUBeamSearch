@@ -137,7 +137,8 @@ def explore(control, *, width, moves, depth, work_for, probe, deadline, trial_li
         else:
             work = work_for(current)
             history = work.read()
-            previous = work.observed_cost() if history and history.completed else None
+            previous = (work.observed_cost(include_partial=True)
+                        if history and history.completed else None)
             remaining = deadline - time.monotonic()
             decision = _best_experiment(
                 current, width, moves, depth, history, previous, remaining, pending,

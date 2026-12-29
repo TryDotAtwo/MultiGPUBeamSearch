@@ -1,3 +1,9 @@
+## 2026-12-29 - Count sub-capacity work and preserve scheduler ownership
+
+- [Installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52432551978) accepted both quota inversions, the unchanged shard partition, 34 adapter and 18 Rust regressions.
+- Completed calls now retain a histogram of actual global and largest local parent counts and durations below K. Only complete all-rank publications contribute. Keep this estimate out of the prior for full steps.
+- Reject nested independent launches by assigned torchrun and srun workers. Keep explicit Torch, allocation shells and single-task Slurm jobs. The cluster launcher remains the point of entry for existing multi-process allocations.
+
 ## 2026-12-29 - Preserve logical tie order across acquisition and account for CUDA Graph padding
 
 - Admit the original control before looking up comparisons. Carry its logical shards through workload identity, optional trials and re-admission. Release the retained planner only for a paid measurement or a validated replacement.

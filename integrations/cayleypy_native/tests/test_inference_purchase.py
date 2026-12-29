@@ -166,3 +166,38 @@ def test_cuda_graph_tail_can_reverse_the_raw_comparison(target, control_time, ca
         ((17+target-1)//target) * (1+target))
     data['records'][-1]['executor'] = 'libtorch_eager'
     assert measured_winner(data, (8, target))[1]['kind'] == 'executor_mismatch'
+
+
+def test_terminal_partially_filled_layers_pay_only_for_changed_work(sweep, tmp_path):
+    from multigpubeamsearch.forward_work import SearchExposure, Workload
+    from multigpubeamsearch.runtime_report import observed_depths
+
+    run, _ = sweep
+    control = run('partial', 80, width=160_000)
+    work = Workload(tmp_path / 'work.sqlite', 'root', 'context').for_start((1, 2))
+    # The successful final expansion lacks a completed publication. It
+    # contributes no credit even though its frontier equals the requested K.
+    output = []
+    sizes = [3**d for d in range(11)] + [160_000]
+    for r in range(2):
+        output.append(f'[rank {r}]')
+        for d, size in enumerate(sizes):
+            output.append(f'runtime_depth_start={d} frontier_size={(size+1-r)//2}')
+            if d + 1 < len(sizes):
+                output.append(f'runtime_depth_done={d} depth_sec=10')
+    receipt = {}
+    rows = observed_depths('\n'.join(output), 2, 160_000, .001,
+                           exposure=receipt, solved=True, depth_limit=80)
+    assert rows == [] and receipt['complete']
+    assert receipt['partial'][-1] == (59049, 29525, 10.)
+    tracker = SearchExposure(work, 80, 69, .001, receipt['partial'])
+    tracker.commit((1, 2), rows, False, .1)
+    assert not work.read().completed
+    tracker.commit((1, 2), rows, True, .1)
+    assert work.observed_cost() is None
+    decision = offer(control, 160_000, 3, 80, work.read(),
+                     work.observed_cost(include_partial=True), 60.)
+    assert decision['expected_steps'] == 0
+    assert decision['prior_partial_steps'] == 11
+    assert decision['reason'] == 'offer'
+    assert decision['expected_prefix_saving_seconds'] > decision['estimated_trial_seconds']
