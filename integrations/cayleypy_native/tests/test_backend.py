@@ -655,7 +655,10 @@ def test_run_native_writes_unquoted_id_quoted_state_and_preserves_move_order(
             runtime.profile["inference_row_limit"] = 1
             return runtime
         monkeypatch.setattr(backend, "prepare_runtime", restricted_profile)
-        def inference(contract,model,runtime,options,devices,width,*args,domain):
+        def inference(contract,model,runtime,options,devices,width,*args,domain,
+                      forward_depth_limit, unresolved_width_ceiling):
+            assert forward_depth_limit == 1 and unresolved_width_ceiling is None
+            assert args[-1]["BEAM_STREAM2_SUFFIX_RADIUS"] == str(0 if k2 == "auto" else k2)
             assert width == 1000 and domain['probe_cap'] == 1
             assert not {"BEAM_B_MICRO", "BEAM_ENSEMBLE_INFERENCE_MICRO"}.intersection(args[-1])
             return dict(parent_batch=1,reserve_bytes=100,phase='inference_verified',
