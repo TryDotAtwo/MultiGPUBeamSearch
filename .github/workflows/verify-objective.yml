@@ -1,22 +1,32 @@
-name: Exercise partial terminal history and scheduler ownership
+name: Inspect the first failed native rank from retained evidence
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
+  actions: read
 jobs:
-  installed:
+  diagnostics:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - working-directory: integrations/cayleypy_native/tests
+      - env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
-          PYTHONPATH=.. python -m pytest -q test_inference_purchase.py test_inference_live_purchase.py test_inference_extension.py test_runtime_report.py
-          PYTHONPATH=.. python -m pytest -q test_dispatch.py -k "assigned_ranks_require or allocation_or_single_srun or explicit_torch_never_probes"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18108920066/zip" > "$RUNNER_TEMP/evidence.zip"
+          python - <<'PY'
+          import os,zipfile,tarfile,io,re
+          from pathlib import Path
+          with zipfile.ZipFile(Path(os.environ['RUNNER_TEMP'])/'evidence.zip') as z:
+              for n in z.namelist():
+                  if not n.endswith('tar.gz'): continue
+                  with tarfile.open(fileobj=io.BytesIO(z.read(n))) as f:
+                      for m in f:
+                          if not m.isfile() or not m.name.endswith(('.log','.txt')): continue
+                          if 'capacity-check' not in m.name and 'diagnostic' not in m.name: continue
+                          data=f.extractfile(m).read().decode(errors='replace').splitlines()
+                          out=[x for x in data if re.search('error|exception|fail|assert|overflow|final_birth_placement|final placement|grow[= ]|^rank=|^world_rank|^[^ ]*depth=',x,re.I)]
+                          print('LOG',Path(m.name).name,len(data),'matches',len(out))
+                          for line in (out[-6:]+data[-3:]):
+                              if re.search('token|password|key=|secret|auth|https?:',line,re.I): continue
+                              print('DIAGNOSTIC',re.sub(r'/[^ ]+/', '<dir>/',line[:550]))
+          PY
