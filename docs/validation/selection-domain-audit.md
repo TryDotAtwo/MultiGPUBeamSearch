@@ -1047,3 +1047,31 @@ and max(B+u) is between min(A−B) and max(A−B). Use the lower end for
 purchase credit on an already observed pair and retain the control if the
 gain cannot be separated. A tail with different dispatch shapes cannot use
 this bound.
+
+## Executor feasibility before calibration
+
+For a standalone MLP, a scalar head scores children and a Q head scores
+all moves of each parent. The standalone CUTLASS Q epilogue requires
+eight-element accesses along a row. The eager readout accepts an
+unmodified output dimension of MOVE_COUNT. Auto must make the route
+feasible before a timing comparison can even be defined. The
+[typed decision](../../rust/beam-runtime/src/inference_backend.rs)
+passes one executor, profile and starting row budget to
+[prepare_runtime](../../integrations/cayleypy_native/multigpubeamsearch/backend.py).
+The previous backend-only PyO3 entry point calls the same decision.
+Only clients lacking that capability need a source compatibility path.
+
+The prebuilt sidecar describes a candidate. The shape, selected
+architectures, executable, helper and recorded hashes are still checked.
+The LibTorch loader now accepts an omitted normalization field as the
+same identity transform used by the artifact validator. A malformed or
+unsupported normalization remains an error.
+
+The common deployed score reference remains unchanged for previously
+supported inputs. SM80 is required for the ensemble CUTLASS path and
+BF16. A standalone FP16 MLP can also use an explicit SM75 CUTLASS build.
+Using a different arithmetic implementation would require compatible
+score evidence before a speed comparison. Different rounding of a bias
+can change a key. No timing winner is inferred from the route name.
+The device-dependent row count is an initial proposal. The calibrated
+slot, admission and memory evidence remain authoritative.

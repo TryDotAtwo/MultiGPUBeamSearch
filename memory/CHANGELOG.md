@@ -1,3 +1,13 @@
+## 2026-12-29 - Choose a feasible installed inference plan before building
+
+- The standalone CUTLASS MLP Q epilogue needs eight-element rows. Previously the automatic path chose this kernel and rejected the model even though the eager implementation writes exactly MOVE_COUNT keys. Keep the existing score reference wherever it works. Honor explicit executors and a supplied runner's capabilities, with the usual binary and architecture checks. Do not infer cross-backend key equivalence.
+- The Rust request uses dtype, head, cohort SMs, geometry and any compiled route. PyO3 exposes the plan and the compatibility route. Python applies its executor and initial profile. New calls cover the largest observed resident thread count rounded to full parents. An absent launch limit in the old runner has the native ABI default. Paired measurements and capacity admission still decide the calibrated slot.
+- [Installed check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52470114489) passed 21 cases including the real Rust plan, adapter, prebuilt runner provenance and explicit failures. The production LibTorch CPU readout loaded weights without a normalization field and produced all six expected ordered keys for a two-parent, three-move fixture. The controlled devices do not establish GPU performance.
+
+## 2026-12-29 - Pin the paired eager helper inputs and check prefix-only evidence
+
+- [Source and installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52468251037) verified the public archive for `3a9ed042a4b78a01b0f91fe63067bf69b4a83bcd` (`9ea519f029b5acfd690666dc2cd516f83063a9809d308e81f50bbeca0287c1ba`) against the build inputs. Four installed checks covered prefix-only evidence, the unmeasured legacy residual, matched dispatch exposures and the legacy helper fallback. No new device timings.
+
 ## 2026-12-29 - Price the actual eager dispatches before transferring a timing
 
 - Count full launches and tails separately on each active communicator rank. Key checks now also cover relevant prefix tails. Charge extra dispatches on a paid comparison and use the warm capture as the first run of each new shape. Keep the original P measurements and the actual per-rank series. Each helper reuses its CUDA events. The legacy model requires both quota sizes to tile and bounds changes in the bottleneck.

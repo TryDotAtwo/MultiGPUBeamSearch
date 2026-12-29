@@ -16,6 +16,7 @@ mod frontier_native;
 pub mod history;
 pub mod inference;
 pub mod inference_admission;
+pub mod inference_backend;
 mod inference_comparison;
 mod inference_cost;
 pub mod inference_job;

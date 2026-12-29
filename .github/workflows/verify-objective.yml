@@ -1,4 +1,4 @@
-name: Verify release archive and installed prefix pricing with incomplete eager evidence
+name: Verify the public release inputs for the typed inference plan
 on:
   push:
     branches: [codex/owner-native-source-20261227]
@@ -17,14 +17,13 @@ jobs:
           python-version: '3.11'
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: 3a9ed042a4b78a01b0f91fe63067bf69b4a83bcd
+          REV: cbcb7cf5867c2e248e98d7bbee67e53254108493
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail
           curl --retry 2 -fsSL "https://codeload.github.com/TryDotAtwo/MultiGPUBeamSearch/tar.gz/$REV" -o "$RUNNER_TEMP/release.tar.gz"
           sha256sum "$RUNNER_TEMP/release.tar.gz" | cut -d' ' -f1
           stat -c '%s bytes' "$RUNNER_TEMP/release.tar.gz"
-          python -m pip install -q pytest cayleypy==0.2.0 --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
           python - <<'PY'
           import os
           from dataclasses import replace
@@ -53,10 +52,3 @@ jobs:
           print("VERIFIED_PUBLIC_SOURCE",rev,src.sha256)
           PY
 
-      - name: Check the changed eager admission boundaries in the wheel
-        working-directory: integrations/cayleypy_native/tests
-        run: |
-          python -m pip install -q --no-deps ..
-          cp test_inference_{extension,purchase}.py "$RUNNER_TEMP/"
-          cd "$RUNNER_TEMP"
-          python -I -m pytest -q test_inference_purchase.py::test_prefix_only_eager_receipt_cannot_invent_a_full_width_timing test_inference_purchase.py::test_shared_legacy_residual_can_move_the_bottleneck test_inference_purchase.py::test_eager_domain_prices_only_matched_exposures 'test_inference_extension.py::test_probe_actual_cohort_keys_and_fallback[False]'

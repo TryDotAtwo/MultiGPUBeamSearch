@@ -179,13 +179,21 @@ def discover_nccl(*, digest_cache=None) -> dict[str, str]:
     raise NativeUnavailable("native build requires installed NCCL headers and libnccl.so (system or nvidia-nccl Python package)")
 
 
-def validate_runner(runner: Path, contract, backend: str, architectures: tuple[int, ...]) -> dict[str, Any]:
+def runner_manifest(runner: Path) -> dict[str, Any]:
+    """Read declared capabilities. validate_runner still verifies the artifact."""
     try:
         metadata = json.loads((runner.parent / "native-build.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise NativeUnavailable(f"native runner build metadata is missing or invalid: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise NativeUnavailable("native runner metadata must be an object")
+    return metadata
+
+
+def validate_runner(runner: Path, contract, backend: str, architectures: tuple[int, ...]) -> dict[str, Any]:
+    metadata = runner_manifest(runner)
     expected = {"schema_version": 1, "shape": shape_contract(contract), "backend": backend}
-    if not isinstance(metadata, dict) or any(metadata.get(k) != v for k, v in expected.items()):
+    if any(metadata.get(k) != v for k, v in expected.items()):
         raise NativeUnavailable("native runner metadata does not match requested shape/backend")
     arch = metadata.get("cuda_architectures")
     if not isinstance(arch, list) or any(type(v) is not int for v in arch) or not set(architectures).issubset(arch):
