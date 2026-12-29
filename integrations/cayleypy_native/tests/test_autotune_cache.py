@@ -8,7 +8,7 @@ def profile():
            'correctness_passed':True,'numeric_error':0,'torch_reserved_peak_bytes':1234}
           for i in range(2)]
     return {'signature':signature,'phase':'inference_verified','parent_batch':1024,
-            'reserve_bytes':1234+(512<<20),'records':rows},signature
+            'reserve_bytes':512<<20,'records':rows},signature
 
 
 def test_cache_requires_all_rank_evidence():

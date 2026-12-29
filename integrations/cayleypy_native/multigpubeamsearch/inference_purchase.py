@@ -1,0 +1,360 @@
+"""Price one optional comparison after binding the real K and rank cohort."""
+from __future__ import annotations
+
+import math
+
+from .bayesian_selector import FullStepSelector
+from .inference_admission import measured_candidates
+
+
+def _jobs(parents, batch):
+    return (parents + batch - 1) // batch
+
+
+def comparison_forecast(data, pair):
+    """Project equal-work observations onto ceil(K/world) for a fixed graph.
+
+    CUDA graph replay pays for the captured rows even on a short tail.
+    Preserve the original cohort and report this projection separately.
+    Input-dependent masking and overlap can change the actual cost.
+    """
+    signature = data['signature']
+    width, world, p = (signature[k] for k in ('requested_beam_width', 'world_size', 'probe_parents'))
+    n = _jobs(width, world)
+    estimates = {r['parent_batch']: r['estimate'] for r in measured_candidates(data)}
+    if set(estimates) != set(pair):
+        return dict(kind='incomplete')
+    executors = {r.get('executor') for r in data['records'] if r['batch'] in pair}
+    if len(executors) != 1:
+        return dict(kind='executor_mismatch')
+    graph = executors == {'native_cuda_graph'}
+    projected = {}
+    for b in pair:
+        probe_jobs, rank_jobs = _jobs(p, b), _jobs(n, b)
+        # Estimates use seconds per global parent in the measured cohort.
+        scale = p * world * (rank_jobs / probe_jobs if graph else 1.)
+        row = {k+'_seconds': estimates[b][k] * scale for k in ('low', 'high', 'median')}
+        projected[str(b)] = dict(row, probe_replays=probe_jobs, rank_replays=rank_jobs)
+    return dict(kind='native_cuda_graph_largest_rank_replay_forecast' if graph else 'measured_cohort',
+                width=width, world=world, parents_per_rank=p, largest_rank_parents=n, by_batch=projected)
+
+
+def measured_winner(data, pair):
+    forecast = comparison_forecast(data, pair)
+    rows = forecast.get('by_batch')
+    if not rows or data.get('comparison_status') != 'keys_equal':
+        return pair[0], forecast
+    a, b = map(str, pair)
+    return (pair[1] if rows[b]['high_seconds'] < rows[a]['low_seconds'] else pair[0]), forecast
+
+
+def _left_edges(local, b, legal):
+    """First batch on each plateau of rank and reference replay counts.
+
+    ceil(x/t) = floor((x-1)/t)+1. Jump to the first integer after the
+    maximal interval on which the quotient is constant. O(sqrt(local))
+    distinct intervals even for billion-state frontiers.
+    """
+    t = 1
+    while t <= legal:
+        yield t
+        stop = legal
+        for n in (local, b):
+            q = (n - 1) // t
+            if q:
+                stop = min(stop, (n - 1) // q)
+        t = stop + 1
+
+
+def _eager_groups(peak, b, t):
+    """Whole timed groups plus a common, cancelling tail, or no forecast."""
+    p = max(b, t)
+    groups, tail = divmod(peak, p)
+    if tail > min(b, t) or (peak > p and p % min(b, t)):
+        return None
+    return groups
+
+
+def _eager_opportunities(peaks, b, legal):
+    """Find every larger batch usable by the matched-group estimator.
+
+    A peak at most b has no changed dispatch. The smallest larger peak
+    m must cover the proposed batch t. If m == t, the probe itself is
+    the layer. For a larger layer the measured group t must tile both
+    executions, so t = k*b and m - floor(m/t)*t must be at most b.
+    For each constant q=floor(m/t), ceil((m-b)/(q*b)) <= k <=
+    floor(m/(q*b)). There are at most two integers in each interval.
+    Jump over the whole plateau and check all other observed peaks.
+    """
+    changed = sorted(n for n in peaks if n > b)
+    if not changed or legal <= b:
+        return ()
+    m = changed[0]
+    candidates = {m} if m <= legal else set()
+    units = m // b
+    k, limit = 2, min(legal, m) // b
+    while k <= limit:
+        q = units // k
+        last = min(limit, units // q)
+        first = max(k, _jobs(m - b, q * b))
+        candidates.update(i * b for i in range(first, last + 1))
+        k = last + 1
+    return tuple(t for t in sorted(candidates)
+                 if all(_eager_groups(n, b, t) is not None for n in changed))
+
+
+def alternatives(control, width, *, prefix=(), include_full=True):
+    """Enumerate structural opportunities, never execute a queue of probes."""
+    signature = control['signature']
+    domain = signature.get('inference_domain')
+    if not domain or domain.get('source') == 'bootstrap':
+        return ()
+    b = control['parent_batch']
+    local = _jobs(width, signature['world_size'])
+    legal = min(domain.get('legal', domain['probe_cap']), local)
+    peaks = {peak for _, peak, _, _ in prefix if type(peak) is int and 0 < peak <= local}
+    rows = [r for r in control['records'] if r['batch'] == b]
+    if rows and all(r.get('executor') == 'native_cuda_graph' for r in rows):
+        # A shape dominated at full K may remove padding on shorter levels.
+        # A fixed capture can be priced at every peak, including partials.
+        peaks.add(local)
+        return tuple(sorted({
+            t for n in peaks for t in _left_edges(n, b, legal)
+            if _jobs(n, t) < _jobs(n, b) or _jobs(n, t) * t < _jobs(n, b) * b
+        }))
+    # Only observed layers constrain the eager transfer. Adding an
+    # unvisited full layer could forbid the actual prefix's only comparison.
+    if include_full:
+        peaks.add(local)
+    return _eager_opportunities(peaks, b, legal)
+
+
+def _positive(n):
+    return type(n) in (float, int) and math.isfinite(n) and n > 0
+
+
+def _exposure_error(selector, previous, world):
+    local = _jobs(selector.width, world)
+    prefix = (previous or {}).get('prefix', ())
+    if (not selector.history.completed or not previous
+            or not (selector.expected or prefix)):
+        return 'no_completed_exposure_or_cost'
+    if (any(not (type(n) is int and type(peak) is int and type(visits) is int
+                 and 0 < peak <= min(n, local) and peak * world >= n
+                 and n < selector.width and visits > 0 and _positive(seconds))
+            for n, peak, visits, seconds in prefix)
+            or sum(row[2] for row in prefix) + selector.history.full_layers
+            > selector.depth * selector.history.completed):
+        return 'invalid_prefix_exposure'
+    if (not _positive(previous.get('admission_seconds')) or
+            (selector.expected and not _positive(previous.get('full_step_seconds')))):
+        return 'missing_observed_cost'
+    return None
+
+
+def workload_forecast(data, pair, moves, depth, history, previous, *, admission_due):
+    """Price deployment from a validated pair and this control's actual exposure.
+
+    Keep the pair's recorded full-width winner and timings immutable. A
+    completed measurement is sunk. Switching the original admission requires
+    one new plan across the whole chain of accepted alternatives.
+    """
+    signature = data['signature']
+    width, world, p = (signature[k] for k in ('requested_beam_width', 'world_size', 'probe_parents'))
+    b, t = pair
+    out = dict(full_width_winner=data['parent_batch'], selected_batch=b, direction=0)
+    if type(depth) is not int or depth <= 0:
+        return dict(out, reason='unknown_forward_work')
+    selector = FullStepSelector(width, moves, depth, history=history)
+    out.update(expected_steps=selector.expected, previous_calls=selector.history.completed)
+    issue = _exposure_error(selector, previous, world)
+    if issue:
+        return dict(out, reason=issue)
+    prefix = previous.get('prefix', ())
+    layers = [(peak, visits / selector.history.completed, seconds / visits)
+              for _, peak, visits, seconds in prefix]
+    if selector.expected:
+        layers.append((_jobs(width, world), selector.expected, previous['full_step_seconds']))
+    graph = all(r.get('executor') == 'native_cuda_graph' for r in data['records'])
+    estimates = {r['parent_batch']: r['estimate'] for r in measured_candidates(data)}
+    admission = previous['admission_seconds'] if admission_due else 0.
+    out.update(admission_seconds=admission, prior_partial_steps=sum(row[2] for row in prefix),
+               kind='fixed_graph_replays' if graph else 'matched_eager_groups')
+    # Convert per-global-parent estimates back to the measured cohort.
+    # Fixed graph tails run the captured shape. Eager can tile a measured
+    # cohort only at a boundary common to both shapes. Identical residual
+    # launches cancel. A different unmeasured tail cannot justify a switch.
+    units = {x: p * world / (_jobs(p, x) if graph else 1) for x in pair}
+    counts = {x: [] for x in pair}
+    savings = []
+    for peak, frequency, elapsed in layers:
+        if graph:
+            launches = {x: _jobs(peak, x) for x in pair}
+        else:
+            groups = _eager_groups(peak, *pair)
+            if groups is None:
+                return dict(out, reason='unmeasured_eager_tail')
+            launches = {x: groups for x in pair}
+        for x in pair:
+            counts[x].append(frequency * launches[x])
+        lower = estimates[b]['low'] * units[b] * launches[b]
+        upper = estimates[t]['high'] * units[t] * launches[t]
+        delta = lower - upper
+        # Credit the fractional gain only on exposed time. Keep the full
+        # downside when a different layer needs more replays.
+        if delta > 0:
+            delta *= min(1., elapsed / lower)
+        savings.append(frequency * delta)
+    rows = {}
+    for x in pair:
+        groups = math.fsum(counts[x])
+        row = {k + '_seconds': estimates[x][k] * units[x] * groups
+               for k in ('low', 'median', 'high')}
+        rows[str(x)] = dict(row, expected_groups=groups)
+    benefit = math.fsum(savings)
+    out.update(by_batch=rows, saving_seconds=benefit, net_seconds=benefit - admission)
+    if rows[str(t)]['low_seconds'] > rows[str(b)]['high_seconds']:
+        return dict(out, direction=-1, reason='projected_regression')
+    if benefit <= 0:
+        return dict(out, reason='no_separated_workload_gain')
+    if benefit <= admission:
+        return dict(out, reason='gain_below_admission_cost')
+    return dict(out, reason='profitable_workload_switch', selected_batch=t, direction=1)
+
+
+def _comparison_cost(control, target):
+    """Forecast process, warmup, timed repetitions and host work in seconds."""
+    b = control['parent_batch']
+    p = control['signature']['probe_parents']
+    new_work = max(b, target)
+    wall = control.get('probe_reuse', {}).get(
+        'original_wall_seconds', control.get('calibration_wall_seconds'))
+    if not _positive(wall):
+        return None
+    times = control.get('probe_times', {})
+    if str(b) not in times:
+        # Legacy receipts cannot separate startup. Never count a free
+        # second shape when only one shape was timed.
+        shapes = len({r['batch'] for r in control['records']})
+        return wall * max(1., new_work / p) * max(1., 2 / shapes)
+    try:
+        row = times[str(b)]
+        fixed = max(0., wall - math.fsum(v['wall_seconds'] for v in times.values()))
+        fixed += math.fsum(v['startup_seconds'] for v in times.values())
+        repeats = row['timed_seconds']
+        rest = max(0., row['wall_seconds'] - row['startup_seconds'] - repeats)
+        if not _positive(repeats):
+            return None
+        # Cover both row-bound work and dispatch-bound work. The two
+        # shapes share the resident process but each needs a fresh warmup.
+        def charge(x):
+            scale = max(new_work / p, _jobs(new_work, x) / _jobs(p, b))
+            return (rest + repeats) * scale
+        return max(wall, fixed + charge(b) + charge(target))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def price(control, width, moves, depth, history, previous, remaining, target, *,
+          trial_limit=None, outcomes=(), observed_prices=(), evidence=None, admission_due=True):
+    b = control['parent_batch']
+    p = control['signature']['probe_parents']
+    world = control['signature']['world_size']
+    local = _jobs(width, world)
+    out = dict(parents=p, proposal=target, incumbent=b)
+    if type(depth) is not int or depth <= 0:
+        return dict(out, reason='unknown_forward_work')
+    selector = FullStepSelector(width, moves, depth, history=history)
+    out.update(upper_steps=selector.limit, expected_steps=selector.expected,
+               previous_calls=selector.history.completed)
+    issue = _exposure_error(selector, previous, world)
+    if issue:
+        return dict(out, reason=issue)
+    prefix = previous.get('prefix', ())
+    comparison = _comparison_cost(control, target)
+    admission = previous['admission_seconds']
+    step = previous.get('full_step_seconds', 0.)
+    if not _positive(comparison):
+        return dict(out, reason='missing_observed_cost')
+    for response in outcomes:
+        selector.counts[response + 1] += 1
+    # Recent actual wall time includes comparison I/O omitted in old
+    # helper receipts. A cache read is never a timing of a new trial.
+    if observed_prices:
+        comparison = max(comparison, math.fsum(observed_prices) / len(observed_prices))
+    estimates = measured_candidates(control) if evidence is None else evidence
+    ref = next((r['estimate'] for r in estimates if r['parent_batch'] == b), None)
+    if ref is None:
+        return dict(out, reason='missing_control')
+    old_jobs, new_jobs = _jobs(local, b), _jobs(local, target)
+    avoided = old_jobs - new_jobs
+    graph = all(r.get('executor') == 'native_cuda_graph'
+                for r in control['records'] if r['batch'] == b)
+    replay = ref['low'] * p * world / _jobs(p, b) if graph else None
+    exposed = min(step, replay * old_jobs if graph else ref['low'] * width)
+    spread = max(0., (ref['high'] - ref['low']) / ref['median'])
+    # Economic scenarios only. When the mechanism dominates, service
+    # scales with dispatches (or the fixed graph's padded rows). In
+    # the unresolved and reversed directions retain the current runner.
+    # A single shape supplies no evidence about the response direction.
+    if target < b:
+        effect = 1 - new_jobs * target / (old_jobs * b)
+        mechanism = 'fixed_graph_padded_rows'
+    else:
+        effect = avoided / old_jobs
+        mechanism = 'dispatch_limited_scenario'
+    # A smaller capture proposed by the prefix can cost more at full K.
+    aligned = exposed * (effect - spread if target < b else max(0., effect - spread))
+    def by_launches(n):
+        rows = (r['estimate'] for r in estimates if _jobs(p, r['parent_batch']) == n)
+        return min(rows, key=lambda e: e['median'], default=None)
+    single, split = by_launches(1), by_launches(2)
+    if single and split and target > b:
+        # One independent matched cohort, irrespective of the rank count.
+        gap = max(0., split['low'] - single['high'], single['low'] - split['high'])
+        dispatch = gap * p * world
+        direction = int(split['low'] > single['high']) - int(single['low'] > split['high'])
+        selector.counts[direction + 1] += 1
+        aligned = min(exposed, dispatch * max(0, avoided))
+        mechanism = 'measured_one_vs_two'
+        out['measured_dispatch_gap_seconds'] = dispatch
+    # A terminal search can spend most of its time strictly below K.
+    # Average the *sum* of exposed costs per completed call (including
+    # zero-visit calls), the posterior mean under the Bayesian bootstrap.
+    # Do not add these observations to the distribution of full steps.
+    prefix_totals = []
+    for n, peak, visits, seconds in prefix:
+        before, after = _jobs(peak, b), _jobs(peak, target)
+        service = min(seconds, visits * (replay * before if graph else ref['low'] * n))
+        if mechanism == 'measured_one_vs_two':
+            value = min(service, visits * (before - after) * dispatch)
+        elif target < b:
+            # Include the possible regression from extra padded replays.
+            value = service * (1 - after * target / (before * b) - spread)
+        else:
+            value = service * max(0., (before - after) / before - spread)
+        prefix_totals.append(value)
+    partial = math.fsum(prefix_totals) / selector.history.completed
+    saved = selector.weights[2] * aligned
+    gross = selector.weights[2] * max(0., selector.expected * aligned + partial)
+    out.update(prior_partial_steps=sum(item[2] for item in prefix),
+               expected_prefix_saving_seconds=selector.weights[2] * partial)
+    # No recompile in this path. All devices remain rented at the same
+    # rate for both actions. Seconds therefore price the entire cohort.
+    # A pending mandatory readmission occupies time even if this new
+    # alternative is skipped. Only the increment lowers economic value.
+    incremental = admission if admission_due else 0.
+    cost = comparison + incremental
+    out.update(estimated_trial_seconds=cost, estimated_comparison_seconds=comparison,
+               admission_seconds=admission, incremental_admission_seconds=incremental,
+               expected_saving_per_step=saved,
+               expected_net_seconds=gross-cost, direction_weights=selector.weights,
+               effect_source=mechanism, avoided_dispatches=avoided, prior_step_seconds=step)
+    if gross <= cost:
+        return dict(out, reason='cost_exceeds_expected_saving')
+    allowance = min(remaining - admission, gross - incremental)
+    if trial_limit is not None:
+        allowance = min(allowance, trial_limit)
+    if allowance < comparison:
+        return dict(out, reason='insufficient_time_for_trial_and_admission')
+    return dict(out, reason='offer', trial_seconds=allowance)

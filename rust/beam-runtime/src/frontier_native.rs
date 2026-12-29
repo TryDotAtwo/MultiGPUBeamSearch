@@ -1,17 +1,19 @@
 //! Native process ownership for the coarse frontier job.
 use crate::{
     artifacts,
-    calibration::{Environment, Profile},
+    calibration::{bind_shards, Environment, Profile},
     downstream_job,
     frontier_job::Request,
     inference_admission::{self, Candidate},
-    inference_job, maximum_beam,
+    inference_job, inference_recovery, maximum_beam,
     pipeline::{Config, PipelineProbe},
-    planning::PlanningSession,
+    planning::{PlanningSession, StartupMeasurement, HEADROOM},
     Error, Result,
 };
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -21,12 +23,50 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The owner fixes the model, row factor and device cohort for one search.
+// Only these inference inputs can differ between its planner launches.
+type StartupProfile = [Option<String>; 3];
+fn startup_profile(env: &Environment) -> StartupProfile {
+    [
+        "BEAM_ENSEMBLE_INFERENCE_MICRO",
+        "BEAM_ENSEMBLE_RESERVE_BYTES",
+        "BEAM_STREAM1_FOLDED_PROFILE",
+    ]
+    .map(|key| env.get(key).cloned())
+}
+
+// Discovery, fixed-width re-admission and the launch must use one model
+// profile. Only the per-rank folded kernel decision matters, not its timings.
+fn bind_profile(env: &mut Environment, inference: &Value, world: usize) -> Result<u64> {
+    let micro = inference["parent_batch"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| Error::Message("missing inference microbatch".into()))?;
+    let reserve = inference["reserve_bytes"]
+        .as_u64()
+        .ok_or_else(|| Error::Message("missing verified inference reserve".into()))?;
+    env.insert("BEAM_ENSEMBLE_INFERENCE_MICRO".into(), micro.to_string());
+    env.insert("BEAM_ENSEMBLE_RESERVE_BYTES".into(), reserve.to_string());
+    inference_admission::bind_folded_input(env, inference, world)?;
+    Ok(micro)
+}
+
+pub(crate) fn refinement_profile(inference: &Value) -> Result<StartupProfile> {
+    let world = inference["signature"]["device_indices"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let mut env = Environment::new();
+    bind_profile(&mut env, inference, world)?;
+    Ok(startup_profile(&env))
+}
+
 pub(crate) struct Owner<'a> {
     request: &'a Request,
     pub root: PathBuf,
     pub world: u32,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
+    startup: RefCell<BTreeMap<StartupProfile, StartupMeasurement>>,
 }
 impl<'a> Owner<'a> {
     pub fn new(request: &'a Request, cancel: Arc<AtomicBool>) -> Result<Self> {
@@ -43,6 +83,7 @@ impl<'a> Owner<'a> {
             world: request.inference.signature["world_size"].as_u64().unwrap() as u32,
             deadline,
             cancel,
+            startup: RefCell::default(),
         })
     }
     fn remaining(&self) -> Result<Duration> {
@@ -85,23 +126,16 @@ impl<'a> Owner<'a> {
         inference_job::run_with_probe(&request, self.cancel.clone(), live)
     }
     pub fn environment(&self, inference: &Value) -> Result<Environment> {
-        let micro = inference["parent_batch"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| Error::Message("missing inference microbatch".into()))?;
-        let reserve = inference["reserve_bytes"]
-            .as_u64()
-            .ok_or_else(|| Error::Message("missing verified inference reserve".into()))?;
+        let mut env = self.request.inference.environment.clone();
+        let micro = bind_profile(&mut env, inference, self.world as usize)?;
         let outer = micro
             .checked_mul(self.request.execution.row_factor)
             .ok_or_else(|| Error::Message("input row count overflow".into()))?;
-        let mut env = self.request.inference.environment.clone();
-        env.extend([
-            ("BEAM_B_MICRO".into(), outer.to_string()),
-            ("BEAM_ENSEMBLE_INFERENCE_MICRO".into(), micro.to_string()),
-            ("BEAM_ENSEMBLE_RESERVE_BYTES".into(), reserve.to_string()),
-        ]);
-        inference_admission::bind_folded_input(&mut env, inference, self.world as usize)?;
+        env.insert("BEAM_B_MICRO".into(), outer.to_string());
+        // This same environment reaches re-admission, downstream and the worker.
+        if let Some(prior) = self.startup.borrow().get(&startup_profile(&env)) {
+            env.insert(HEADROOM.into(), prior.headroom_bytes.to_string());
+        }
         Ok(env)
     }
     /// Start one pipeline budget after initial inference. The previous
@@ -134,7 +168,7 @@ impl<'a> Owner<'a> {
             "1".into(),
             "1024".into(),
         ];
-        let planner = PlanningSession::launch_cancellable(
+        let mut planner = PlanningSession::launch_cancellable(
             &command,
             env,
             self.world,
@@ -143,55 +177,123 @@ impl<'a> Owner<'a> {
             timeout,
             self.cancel.clone(),
         )?;
+        if let Some(prior) = self.startup.borrow().get(&startup_profile(env)) {
+            planner.resume_startup(prior)?;
+        }
         artifacts::atomic_json(
             &directory.join("workers.json"),
             &json!({"pids":planner.pids()}),
         )?;
         Ok(planner)
     }
-    fn close(&self, planner: &mut PlanningSession, directory: &Path) -> Result<()> {
+    fn close(
+        &self,
+        planner: &mut PlanningSession,
+        directory: &Path,
+        environment: &Environment,
+    ) -> Result<()> {
         planner.close()?;
-        artifacts::atomic_json(
-            &directory.join("closed.json"),
-            &json!({"pids":planner.pids(),"exit_codes":planner.exit_codes()?}),
-        )
+        let mut data = json!({"pids":planner.pids(),"exit_codes":planner.exit_codes()?});
+        if let Some(measurement) = &planner.startup {
+            self.startup
+                .borrow_mut()
+                .insert(startup_profile(environment), measurement.clone());
+            data["startup"] = json!(measurement);
+        }
+        artifacts::atomic_json(&directory.join("closed.json"), &data)
     }
-    pub fn admit_fixed(&self, beam: u64, inference: &Value) -> Result<Value> {
+    pub fn admit_fixed(&self, beam: u64, inference: &Value, capacity: &Value) -> Result<Value> {
         let directory = self.directory("inference-admission")?;
-        let deadline = self.deadline;
-        let (selected, _) = inference_admission::select_admitted(
+        let resident = inference_recovery::resident_parents(
+            capacity,
+            self.world,
+            self.request.inference.graph.generators.len() as u64,
+        );
+        // Only max has an accepted plan for this K at this point. An optional
+        // capacity diagnostic must never constrain an ordinary integer search.
+        let maximum = self.request.beam_width == beam_core::capacity::BeamWidth::Maximum;
+        let fixed_shards = if maximum {
+            Some(capacity["plans"][0]["SHARD_COUNT"].as_u64().ok_or_else(|| {
+                Error::Message("missing admitted maximum shard count".into())
+            })?)
+        } else {
+            None
+        };
+        let selected = inference_recovery::select(
             inference,
             self.request.inference.options.calibration_max_batch,
             beam,
-            |candidate: &Candidate| {
-                self.remaining()?;
-                let budget = deadline
-                    .checked_duration_since(Instant::now())
-                    .ok_or_else(|| Error::Message("inference admission timed out".into()))?;
+            resident,
+            maximum,
+            |evidence, candidate: &Candidate| {
                 let env =
-                    self.environment(&inference_admission::with_candidate(inference, candidate))?;
+                    self.environment(&inference_admission::with_candidate(evidence, candidate))?;
                 let path = directory.join(candidate.parent_batch.to_string());
                 fs::create_dir(&path)?;
-                let mut planner = self.planner(&env, &path, budget)?;
-                let overrides = Environment::from([
+                let mut planner = self.planner(&env, &path, self.remaining()?)?;
+                let mut overrides = Environment::from([
                     ("BEAM_B_MICRO".into(), env["BEAM_B_MICRO"].clone()),
                     (
                         "BEAM_ENSEMBLE_INFERENCE_MICRO".into(),
                         candidate.parent_batch.to_string(),
                     ),
                 ]);
-                let result = planner.admit(beam, &overrides);
-                let cleanup = self.close(&mut planner, &path);
+                // The same closure admits measured batches and sparse recovery.
+                if let Some(shards) = fixed_shards {
+                    bind_shards(&mut overrides, shards)?;
+                }
+                // A previous discovery pays for exactly the layout it loaded.
+                // Another K or new arithmetic choice must stand on its own.
+                let result = planner
+                    .admit_selected(beam, &overrides)
+                    .and_then(|plans| {
+                        if planner.startup.is_some()
+                            && maximum
+                            && !maximum_beam::parallel_plan(&plans)?
+                        {
+                            Err(Error::CapacityRejected("reduced parallelism at setup".into()))
+                        } else {
+                            Ok(plans)
+                        }
+                    });
+                let cleanup = self.close(&mut planner, &path, &env);
                 artifacts::atomic_json(
                     &path.join("admission.json"),
                     &json!({"candidate":candidate,"beam":beam,
                     "plans":result.as_ref().ok(),"error":result.as_ref().err().map(ToString::to_string)}),
                 )?;
-                let plans = result?;
                 cleanup?;
-                Ok(plans)
+                self.remaining()?;
+                result
             },
-        )?;
+            |batch| {
+                self.remaining()?;
+                let mut request = self.request.inference.clone();
+                request.run_dir = directory.join(format!("probe-{batch}"));
+                fs::create_dir(&request.run_dir)?;
+                request.beam_width = beam;
+                request.capacity_bootstrap = false;
+                request.shared_profile = None;
+                inference_job::run_prepared(
+                    &request,
+                    self.cancel.clone(),
+                    None,
+                    Some(inference_job::Recovery {
+                        batch,
+                        original_signature: &inference["signature"],
+                        deadline: self.deadline,
+                    }),
+                )
+            },
+        );
+        if Instant::now() >= self.deadline && !self.cancel.load(Ordering::Acquire) {
+            let detail = selected.err().map(|e| e.to_string()).unwrap_or_default();
+            return Err(Error::Message(format!(
+                "fixed-K admission timed out for K={beam}, feasibility undetermined. {detail}"
+            )));
+        }
+        self.remaining()?;
+        let selected = selected?;
         artifacts::atomic_json(&directory.join("selection.json"), &selected)?;
         Ok(selected)
     }
@@ -220,13 +322,9 @@ impl<'a> Owner<'a> {
         let budget = self.remaining()?;
         let deadline = self.deadline;
         let mut planner = self.planner(&env, &directory, budget)?;
-        let result = maximum_beam::discover(&config, working, deadline, |width, profile| {
-            self.remaining()?;
-            planner.admit(width, profile)
-        });
-        let cleanup = self.close(&mut planner, &directory);
+        let result = maximum_beam::discover_confirmed(&config, working, deadline, &mut planner);
+        self.close(&mut planner, &directory, &env)?;
         let mut data = json!(result?);
-        cleanup?;
         data["ceiling"] = json!(ceiling);
         artifacts::atomic_json(&directory.join("maximum-beam.json"), &data)?;
         Ok(data)
@@ -244,6 +342,7 @@ impl<'a> Owner<'a> {
             .calibration_pipeline_seconds
             .min(self.remaining()?.as_secs_f64());
         let execution = &self.request.execution;
+        let mut observations = self.startup.borrow_mut();
         downstream_job::after_admission(
             &downstream_job::Request {
                 options,
@@ -263,6 +362,10 @@ impl<'a> Owner<'a> {
                 fixtures: execution.fixtures.clone(),
             },
             self.cancel.clone(),
+            downstream_job::Admission {
+                startup: observations.get_mut(&startup_profile(env)),
+                preserve_parallel: self.request.beam_width == beam_core::capacity::BeamWidth::Maximum,
+            },
         )
     }
     pub fn reference(
@@ -332,3 +435,7 @@ impl<'a> Owner<'a> {
         Ok(data)
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "frontier_startup_tests.rs"]
+mod startup_tests;

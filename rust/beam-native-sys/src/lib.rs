@@ -82,6 +82,13 @@ type RunWithHistoryAndDepthControlV2 = unsafe extern "C" fn(
     *const history::Api,
     *const depth_control::ApiV2,
 ) -> i32;
+type RunCompact = unsafe extern "C" fn(
+    i32,
+    *const *const c_char,
+    *const history::ApiV2,
+    *const depth_control::ApiV2,
+) -> i32;
+type SetHistoryV2 = unsafe extern "C" fn(*mut c_void, *const history::ApiV2) -> i32;
 type SetHistory = unsafe extern "C" fn(*mut c_void, *const history::Api) -> i32;
 type SetDepthControl = unsafe extern "C" fn(*mut c_void, *const depth_control::Api) -> i32;
 type SetDepthControlV2 = unsafe extern "C" fn(*mut c_void, *const depth_control::ApiV2) -> i32;
@@ -100,6 +107,7 @@ struct Bindings {
     run: Run,
     layout: GetLayout,
     set_history: Option<SetHistory>,
+    compact_history: Option<(SetHistoryV2, RunCompact)>,
     set_depth_control: Option<SetDepthControl>,
     set_depth_control_v2: Option<SetDepthControlV2>,
     set_graph_hash: Option<SetGraphHash>,
@@ -144,6 +152,19 @@ impl NativeLibrary {
                 destroy: symbol!("beam_context_destroy", Destroy),
                 run: symbol!("beam_native_main", Run),
                 layout: symbol!("beam_native_layout", GetLayout),
+                // Advertise one capability for the installed pair. A partial
+                // backport must fall back to v1 for both entry points.
+                compact_history: library
+                    .get::<SetHistoryV2>(b"beam_context_set_history_v2\0")
+                    .ok()
+                    .zip(
+                        library
+                            .get::<RunCompact>(
+                                b"beam_native_main_with_history_v2_and_depth_control_v2\0",
+                            )
+                            .ok(),
+                    )
+                    .map(|(set, run)| (*set, *run)),
                 set_history: library
                     .get::<SetHistory>(b"beam_context_set_history\0")
                     .ok()
@@ -180,6 +201,9 @@ impl NativeLibrary {
             };
             Ok(Self(Arc::new(bindings)))
         }
+    }
+    pub fn supports_history_v2(&self) -> bool {
+        self.0.compact_history.is_some()
     }
     pub fn layout(&self) -> Result<Layout> {
         let mut layout = Layout {
@@ -220,13 +244,25 @@ impl NativeLibrary {
         args: &[String],
         sink: Box<dyn history::HistorySink>,
     ) -> Result<i32> {
+        let storage = arguments(args)?;
+        let views = argument_views(&storage);
+        let compact = self.0.compact_history.filter(|_| sink.accepts_compact());
+        let mut bridge = Box::new(history::Bridge::new(sink));
+        if let Some((_, run)) = compact {
+            let table = bridge.table_v2();
+            return Ok(unsafe {
+                run(
+                    storage.len() as i32,
+                    views.as_ptr(),
+                    &table,
+                    std::ptr::null(),
+                )
+            });
+        }
         let run = self
             .0
             .run_with_history
             .ok_or_else(|| Error("native library lacks CLI host-history extension".into()))?;
-        let storage = arguments(args)?;
-        let views = argument_views(&storage);
-        let mut bridge = Box::new(history::Bridge::new(sink));
         let table = bridge.table();
         // Native's coarse call joins every host reader before returning. The
         // table, boxed callback owner, argv and library all outlive this call.
@@ -238,7 +274,12 @@ impl NativeLibrary {
         history_sink: Box<dyn history::HistorySink>,
         depth_control_sink: Box<dyn depth_control::DepthControlSink>,
     ) -> Result<i32> {
-        if self.0.run_with_history_and_depth_control_v2.is_none()
+        let compact = self
+            .0
+            .compact_history
+            .filter(|_| history_sink.accepts_compact());
+        if compact.is_none()
+            && self.0.run_with_history_and_depth_control_v2.is_none()
             && self.0.run_with_history_and_depth_control.is_none()
         {
             return self.run_with_history(args, history_sink);
@@ -246,11 +287,22 @@ impl NativeLibrary {
         let storage = arguments(args)?;
         let views = argument_views(&storage);
         let mut history_bridge = Box::new(history::Bridge::new(history_sink));
-        let history_table = history_bridge.table();
         let mut depth_control_bridge = Box::new(depth_control::Bridge::new(depth_control_sink));
         // Native joins its engine before returning, so both boxed owners, the
         // callback tables, argv storage and dynamic library outlive all calls.
-        let code = if let Some(run_v2) = self.0.run_with_history_and_depth_control_v2 {
+        let code = if let Some((_, run)) = compact {
+            let history_table = history_bridge.table_v2();
+            let depth_control_table = depth_control_bridge.table_v2();
+            unsafe {
+                run(
+                    storage.len() as i32,
+                    views.as_ptr(),
+                    &history_table,
+                    &depth_control_table,
+                )
+            }
+        } else if let Some(run_v2) = self.0.run_with_history_and_depth_control_v2 {
+            let history_table = history_bridge.table();
             let depth_control_table = depth_control_bridge.table_v2();
             unsafe {
                 run_v2(
@@ -261,6 +313,7 @@ impl NativeLibrary {
                 )
             }
         } else if let Some(run_v1) = self.0.run_with_history_and_depth_control {
+            let history_table = history_bridge.table();
             let depth_control_table = depth_control_bridge.table();
             unsafe {
                 run_v1(
@@ -320,15 +373,21 @@ impl Context {
         self.check(unsafe { set(self.ptr.as_ptr(), hash.as_ptr().cast(), hash.len() as u64) })
     }
     pub fn set_history(&mut self, sink: Box<dyn history::HistorySink>) -> Result<()> {
-        let install = self
-            .api
-            .set_history
-            .ok_or_else(|| Error("native library lacks host-history extension".into()))?;
+        let compact = self.api.compact_history.filter(|_| sink.accepts_compact());
         let mut bridge = Box::new(history::Bridge::new(sink));
-        let table = bridge.table();
         // Native copies the table. The stable boxed owner is retained until
         // native destroy joins every callback; replacing it requires CREATED.
-        self.check(unsafe { install(self.ptr.as_ptr(), &table) })?;
+        if let Some((install, _)) = compact {
+            let table = bridge.table_v2();
+            self.check(unsafe { install(self.ptr.as_ptr(), &table) })?;
+        } else {
+            let install = self
+                .api
+                .set_history
+                .ok_or_else(|| Error("native library lacks host-history extension".into()))?;
+            let table = bridge.table();
+            self.check(unsafe { install(self.ptr.as_ptr(), &table) })?;
+        }
         self.history = Some(bridge);
         Ok(())
     }

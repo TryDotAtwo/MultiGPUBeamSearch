@@ -5,8 +5,8 @@ use crate::{
     Error, Result,
 };
 use beam_core::{
-    calibration::select_separated,
-    components::{service_envelope, ComponentReceipt},
+    components::{select_components, service_envelope, validate_sample_count, ComponentReceipt},
+    planning::{preserves_forward_batches, SHARD_COUNT},
     profile_policy::{self, Environment},
 };
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,11 @@ pub fn validate_components(config: &TuneConfig, data: &Selection) -> Result<()> 
         if trial.rejected.is_some() {
             continue;
         }
+        if trial.environment.get(SHARD_COUNT) != data.environment.get(SHARD_COUNT) {
+            // Every measured trial can reach the full-step shortlist, even
+            // when the component winner alone matches the live shard count.
+            return Err(invalid());
+        }
         samples.extend(validate_trial(config, trial)?);
         let plans = checked_plans(config, &trial.plans)?;
         let rows: Vec<ComponentReceipt> = trial
@@ -93,7 +98,7 @@ pub fn validate_components(config: &TuneConfig, data: &Selection) -> Result<()> 
             return Err(invalid());
         }
     }
-    let (winner, _) = select_separated(&samples, "baseline")?;
+    let (winner, _) = select_components(&samples, "baseline")?;
     let chosen = data
         .tested
         .iter()
@@ -121,6 +126,7 @@ pub fn same_geometry(left: &[Value], right: &[Value]) -> bool {
         "SHARD_CAPACITY_CANDIDATES",
         "STREAM3_RING_SLOTS",
         "RING_COUNT",
+        "ring_depth_tuning",
         "STREAM4_ACTIVE_SORT_SLOTS",
         "STREAM4_BATCH_CANDIDATES",
         "STREAM4_BATCH_ALIGNMENT",
@@ -203,7 +209,8 @@ pub fn read_components(
 const PUBLIC_PROFILE_ENV_KEYS: &[&str] = &[
     "BEAM_B_MICRO",
     "BEAM_STREAM3_RING_SLOTS",
-    "BEAM_SHARD_COUNT",
+    beam_core::planning::RING_COUNT,
+    SHARD_COUNT,
     "BEAM_STREAM4_BATCH_CANDIDATES",
     "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
     "BEAM_ENSEMBLE_INFERENCE_MICRO",
@@ -386,6 +393,62 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
     if !public_rank_plans_valid(plans) || plans.len() as u64 != world {
         return false;
     }
+    // Older public receipts can omit a pin. A supplied pin and any
+    // recorded baseline must agree with the selected native plan.
+    let Some(shards) = plans[0]["SHARD_COUNT"].as_u64().filter(|n| *n > 0) else {
+        return false;
+    };
+    let different = |s: &Value| s.as_str().and_then(|v| v.parse::<u64>().ok()) != Some(shards);
+    if environment.get(SHARD_COUNT).is_some_and(different)
+        || identity
+            .get("policy_environment")
+            .and_then(|env| env.get(SHARD_COUNT))
+            .is_some_and(different)
+        || tested.iter().any(|row| {
+            row["name"] == "baseline"
+                && row["plans"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|plan| plan["SHARD_COUNT"].as_u64() != Some(shards))
+                })
+        })
+    {
+        return false;
+    }
+    if let Some(depth) = environment.get(beam_core::planning::RING_COUNT) {
+        let requested = depth.as_str().and_then(|s| s.parse::<u64>().ok());
+        if requested.is_none() || crate::planning::ring_depth(plans).ok() != Some(requested) {
+            return false;
+        }
+    }
+    let Some(outer) = plans[0].get("B_MICRO").and_then(Value::as_u64) else {
+        return false;
+    };
+    let context = identity.get("adaptive_context");
+    if context.is_some_and(|value| !value.is_object()) {
+        return false;
+    }
+    let factor = match context.and_then(|c| c.get("outer_rows_per_parent")) {
+        Some(value) => value.as_u64().unwrap_or(0),
+        None => 1,
+    };
+    let may_group = match context.and_then(|c| c.get("outer_may_group_forwards")) {
+        Some(Value::Bool(value)) => *value,
+        None => true,
+        _ => return false,
+    };
+    let Some(rows) = environment
+        .get("BEAM_B_MICRO")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    if requested_width == 0
+        || !preserves_forward_batches(outer, micro, requested_width.div_ceil(world))
+        || (!may_group && outer != micro)
+        || outer.checked_mul(factor) != Some(rows)
+    {
+        return false;
+    }
     let Some(plan_width) = plans[0]
         .get("GLOBAL_BEAM_WIDTH_EFFECTIVE")
         .and_then(Value::as_u64)
@@ -405,6 +468,22 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
     if rows.len() as u64 != world {
         return false;
     }
+    let first = &rows[0]; // nonempty world and exact rank count checked above
+    let protocol = match first.get("component_sample_protocol") {
+        Some(Value::String(tag)) => Some(tag.as_str()),
+        None => None,
+        _ => return false,
+    };
+    let Some(reference) = first.get("stream3_seconds").and_then(Value::as_array) else {
+        return false;
+    };
+    let repeats = reference.len();
+    if validate_sample_count(protocol, repeats).is_err() {
+        return false;
+    }
+    let Some(volumes) = first.get("transport").and_then(Value::as_array) else {
+        return false;
+    };
     let mut ranks = vec![false; rows.len()];
     for row in rows {
         let Some(rank) = row.get("rank").and_then(Value::as_u64) else {
@@ -417,7 +496,8 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
             return false;
         }
         ranks[rank] = true;
-        if row.get("correctness_passed") != Some(&Value::Bool(true))
+        if row.get("component_sample_protocol") != first.get("component_sample_protocol")
+            || row.get("correctness_passed") != Some(&Value::Bool(true))
             || row.get("full_step_verified") != Some(&Value::Bool(false))
             || row.get("shard_capacity") != plans[rank].get("SHARD_CAPACITY_CANDIDATES")
         {
@@ -427,7 +507,7 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
             let Some(samples) = row.get(key).and_then(Value::as_array) else {
                 return false;
             };
-            if samples.len() < 5
+            if samples.len() != repeats
                 || samples
                     .iter()
                     .any(|sample| !public_positive_seconds(sample))
@@ -438,7 +518,10 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
         let Some(transfers) = row.get("transport").and_then(Value::as_array) else {
             return false;
         };
-        for transfer in transfers {
+        if transfers.len() != volumes.len() {
+            return false;
+        }
+        for (transfer, volume) in transfers.iter().zip(volumes) {
             let Some(items) = transfer.get("items").and_then(Value::as_u64) else {
                 return false;
             };
@@ -446,7 +529,8 @@ fn valid_public_component_receipt(data: &Value, identity: &Value) -> bool {
                 return false;
             };
             if items == 0
-                || samples.len() < 5
+                || transfer.get("items") != volume.get("items")
+                || samples.len() != repeats
                 || samples
                     .iter()
                     .any(|sample| !public_positive_seconds(sample))

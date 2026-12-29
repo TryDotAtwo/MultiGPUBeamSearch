@@ -41,7 +41,14 @@ inline std::string token_file(const std::filesystem::path& path) {
         throw std::runtime_error("cannot parse host memory file: " + path.string());
     return token;
 }
-inline std::uint64_t available_bytes(
+// Keep the scope of each finite limit. A private rank cgroup and a
+// shared parent constrain different sums of the outstanding allocations.
+struct Limit {
+    std::filesystem::path file; // empty for MemAvailable and the node cap
+    std::uint64_t remaining;
+};
+
+inline std::vector<Limit> active_limits(
     const std::filesystem::path& meminfo,
     const std::filesystem::path& cgroup_root,
     const std::filesystem::path& membership) {
@@ -63,6 +70,7 @@ inline std::uint64_t available_bytes(
         break;
     }
     if (!found) throw std::runtime_error("MemAvailable unavailable for native host preflight");
+    std::vector<Limit> limits{{{}, available}};
     const auto root = cgroup_root.lexically_normal();
     std::vector<std::pair<std::filesystem::path, bool>> locations{{root, true}, {root / "memory", false}};
     if (std::filesystem::exists(membership)) {
@@ -98,10 +106,20 @@ inline std::uint64_t available_bytes(
         if (location.second && text == "max") continue;
         const auto limit = decimal(text);
         const auto usage = decimal(token_file(usage_path));
-        if (!location.second && limit >= (std::uint64_t{1} << 60)) continue;
-        available = std::min(available, usage >= limit ? 0 : limit - usage);
+        // A v1 sentinel is simply a very large limit. It cannot tighten
+        // a smaller host limit and needs no guessed cutoff.
+        limits.push_back({limit_path, usage >= limit ? 0 : limit - usage});
     }
-    return available;
+    return limits;
+}
+
+inline std::uint64_t available_bytes(const std::filesystem::path& meminfo,
+                                     const std::filesystem::path& cgroup_root,
+                                     const std::filesystem::path& membership) {
+    auto remaining = std::numeric_limits<std::uint64_t>::max();
+    for (const auto& limit : active_limits(meminfo, cgroup_root, membership))
+        remaining = std::min(remaining, limit.remaining);
+    return remaining;
 }
 inline void require_budget(std::uint64_t available, std::uint64_t history, std::uint64_t headroom) {
     if (history > available || headroom > available - history)

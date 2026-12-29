@@ -79,6 +79,7 @@ class EnsembleProbePool:
         self.helper=helper;self.inputs=inputs;self.capacity=capacity;self.parents=parents
         self.world=world;self.environment=environment;self.directory=Path(directory)
         self.deadline=deadline;self.sessions={};self.starts=0
+        self.startup_seconds = 0.
         self.workspace=capacity
         self.workspace_limited=False
 
@@ -91,6 +92,7 @@ class EnsembleProbePool:
         return self._measure(batch,parents,deadline)
 
     def _measure(self, batch, parents, deadline):
+        started = time.monotonic()
         starting=[]
         for rank in range(self.world):
             if rank not in self.sessions:
@@ -105,6 +107,8 @@ class EnsembleProbePool:
                 ready=session.receive(deadline)
                 if ready.get('ready') is not True or ready.get('device')!=rank:
                     raise RuntimeError('inference rank did not acknowledge readiness')
+            if starting:
+                self.startup_seconds += time.monotonic() - started
         except BaseException as error:
             # No request is sent until every newly started rank is ready.
             log=getattr(session,'log',None);path=Path(log.name) if log is not None else None

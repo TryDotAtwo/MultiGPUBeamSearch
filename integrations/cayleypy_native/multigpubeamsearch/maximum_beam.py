@@ -8,21 +8,59 @@ from .beam_capacity import CapacityRejected
 from .plan_session import NativePlanSession
 
 
-def capacity_seed(calibration):
-    """Reserve the fastest verified inference cohort before sizing the frontier."""
+def capacity_environment():
+    """Load code and module data before asking CUDA how many bytes are free.
+
+    A selected frontier may spend nearly every free page. Late loading of
+    a finalization kernel can otherwise invalidate an admitted layout.
+    Apply the same policy to both the sizing and the execution subprocess.
+    """
+    return {"CUDA_MODULE_LOADING": "EAGER", "CUDA_MODULE_DATA_LOADING": "EAGER"}
+
+
+def _capacity_control(calibration, previous=None):
+    """Use the calibrated choice at every sizing boundary.
+
+    A lower median alone cannot override an overlapping timing interval.
+    Only fixed-width admission can fall back after a native rejection.
+    """
     from .inference_admission import measured_candidates
-    candidates=measured_candidates(calibration)
-    if not candidates:raise CapacityRejected('no verified inference batch for maximum frontier')
-    seed=min(candidates,key=lambda row:row['estimate']['median'])
-    return dict(calibration,**seed,capacity_bootstrap=dict(
-        objective='fastest verified inference first; frontier uses remaining memory',
+
+    batch = calibration['parent_batch']
+    protected = batch if previous is None else previous['parent_batch']
+    if 'GPU telemetry' in calibration.get('rejected', {}).get(str(protected), ''):
+        raise RuntimeError('cannot confirm inference winner: selected batch '
+                           'has missing, incomplete or throttled GPU telemetry')
+    if previous is not None and 'records' not in calibration:
+        # The standalone refinement callback can supply a bound summary.
+        return calibration
+    rows = [row for row in calibration['records'] if row['batch'] == batch]
+    verified = measured_candidates(dict(calibration, records=rows))
+    if type(batch) is not int or not verified:
+        raise CapacityRejected('selected inference batch lacks a verified cohort')
+    return dict(calibration, **verified[0])
+
+
+def capacity_seed(calibration):
+    """Reserve the selected inference cohort before sizing the frontier."""
+    return dict(_capacity_control(calibration), capacity_bootstrap=dict(
+        objective='reserve the verified calibration choice before sizing the frontier',
         unconstrained_batch=calibration['parent_batch']))
+
+
+def _admission_identity(calibration):
+    """Only changes to executed work or its memory invalidate this measurement."""
+    from .inference_admission import bind_folded_input
+    env = {}
+    bind_folded_input(env, calibration, calibration.get("signature", {}).get("world_size"))
+    return (calibration["parent_batch"], calibration["reserve_bytes"],
+            env.get("BEAM_STREAM1_FOLDED_PROFILE"))
 
 
 def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds=None):
     """Bootstrap an unknown width, then bind inference to its exact width.
 
-    A changed inference batch/reserve invalidates admission and requires a new
+    A changed batch, reserve or per-rank input kernel requires a new
     capacity search. Never label the bootstrap's small-beam cache as exact.
     """
     capacity=initial_capacity;previous=initial_inference;history=[]
@@ -30,23 +68,21 @@ def refine_maximum(initial_capacity,initial_inference,*,tune,discover,max_rounds
     while max_rounds is None or len(history)<max_rounds:
         round_index=len(history)
         beam=capacity['effective_beam']
-        state=(beam,previous['parent_batch'],previous['reserve_bytes'])
+        previous_identity = _admission_identity(previous)
+        state = (beam, previous_identity)
         if type(beam) is not int or beam<=0 or state in visited:
             raise RuntimeError('maximum inference/admission did not converge to a positive stable width')
         visited.add(state)
-        calibration=tune(beam,round_index)
-        if calibration.get('signature',{}).get('requested_beam_width')!=beam:
+        measured=tune(beam,round_index)
+        requested=measured.get('signature',{}).get('requested_beam_width')
+        if type(requested) is not int or requested!=beam:
             raise ValueError('maximum inference receipt is not bound to the exact frontier')
-        rejection=calibration.get('rejected',{}).get(str(previous['parent_batch']), '')
-        if 'GPU telemetry' in rejection:
-            raise RuntimeError('cannot confirm inference winner: previous fastest batch '
-                'has missing, incomplete or throttled GPU telemetry; maximum frontier '
-                'must not expand by treating that cohort as a slower batch')
-        changed=any(calibration[key]!=previous[key] for key in ('parent_batch','reserve_bytes'))
+        calibration=_capacity_control(measured,previous)
+        changed = _admission_identity(calibration) != previous_identity
         if changed:capacity=discover(calibration,round_index)
         history.append(dict(beam=beam,parent_batch=calibration['parent_batch'],
                             reserve_bytes=calibration['reserve_bytes'],readmitted=changed))
-        if capacity['effective_beam']==beam:
+        if type(capacity['effective_beam']) is int and capacity['effective_beam']==beam:
             capacity['inference_refinement']=history
             return capacity,calibration
         previous=calibration
@@ -82,26 +118,31 @@ def orbit_bound(contract):
     return bound, [len(group) for group in groups]
 
 
-def parallel_plan(plans):
+def parallel_plan(plans, *, control=None):
     """Compare real concurrency before/after admission, on every rank.
 
     A group contains sequential submissions per lane, but also defines
     the size of the threshold grid. Preserve one resident wave where
     useful work permits. A larger cold packet is not a hardware minimum.
     """
-    for plan in plans:
-        keys=('preferred_sort_slots','preferred_ring_count','resident_staging_slots',
-              'STREAM4_ACTIVE_SORT_SLOTS','RING_COUNT','STREAM3_RING_SLOTS','STREAM1_CONCURRENCY')
-        if any(type(plan.get(k)) is not int or plan[k]<=0 for k in keys):
+    if control is None:
+        control = plans
+    if not plans or len(plans) != len(control):
+        raise ValueError('missing scheduler rank cohort')
+    for plan, before in zip(plans, control):
+        targets=('preferred_sort_slots','preferred_ring_count','resident_staging_slots')
+        live=('STREAM4_ACTIVE_SORT_SLOTS','RING_COUNT','STREAM3_RING_SLOTS','STREAM1_CONCURRENCY')
+        if any(type(row.get(k)) is not int or row[k]<=0
+               for row, keys in ((before, targets), (plan, live)) for k in keys):
             raise ValueError('native scheduler must report pre-admission concurrency')
-        if (plan['STREAM4_ACTIVE_SORT_SLOTS'] < plan['preferred_sort_slots'] or
-                plan['RING_COUNT'] < plan['preferred_ring_count'] or
-                plan['STREAM3_RING_SLOTS'] < max(plan['STREAM1_CONCURRENCY'],plan['resident_staging_slots'])):
+        if (plan['STREAM4_ACTIVE_SORT_SLOTS'] < before['preferred_sort_slots'] or
+                plan['RING_COUNT'] < before['preferred_ring_count'] or
+                plan['STREAM3_RING_SLOTS'] < max(plan['STREAM1_CONCURRENCY'],before['resident_staging_slots'])):
             return False
     return True
 
 
-def size_regular(upper, *, admit, deadline, try_ceiling=False):
+def size_regular(upper, *, admit, deadline, try_ceiling=False, confirm=None):
     """Find a tested lower estimate near the fixed-width admission boundary.
 
     Automatic geometry can switch with K. Bisection is a proposal strategy,
@@ -114,23 +155,56 @@ def size_regular(upper, *, admit, deadline, try_ceiling=False):
     low,high=0,upper+1
     winner=None
     checks=[]
-    while high-low>1 and time.monotonic()<deadline:
-        # A finite graph or depth can cap K far below memory capacity.
-        # One ordinary admission of that value then proves maximality.
-        k=upper if try_ceiling and not checks else (low+high)//2
+    def status(k, plans):
+        validate_rank_plans(plans)
+        if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != k:
+            raise ValueError('regular planner changed K')
+        return 'admitted' if parallel_plan(plans) else 'reduced_parallelism'
+
+    # Ordinary bisection is arithmetic. Only a failed terminal allocation
+    # warrants a physical search: the arithmetic boundary is then insufficient.
+    physical_search = False
+    while True:
+        while high-low>1 and time.monotonic()<deadline:
+            k=upper if try_ceiling and not checks else (low+high)//2
+            try:
+                plans=admit(k,{})
+                reason=status(k, plans)
+                if physical_search and reason=='admitted':
+                    plans=confirm(k, {}, plans)
+                    reason=status(k, plans)
+            except CapacityRejected:
+                reason='capacity'
+            receipt=dict(beam=k,status=reason)
+            if physical_search:
+                receipt['recovery']=True
+            checks.append(receipt)
+            if reason=='admitted':
+                low,winner=k,plans
+            else:
+                high=k
+        if winner is None or confirm is None:
+            break
         try:
-            plans=admit(k,{})
-            validate_rank_plans(plans)
-            if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']!=k:
-                raise ValueError('regular planner changed K')
-            reason='admitted' if parallel_plan(plans) else 'reduced_parallelism'
+            winner=confirm(low, {}, winner)
+            result=status(low, winner)
         except CapacityRejected:
-            reason='capacity'
-        checks.append(dict(beam=k,status=reason))
-        if reason=='admitted':
-            low,winner=k,plans
-        else:
-            high=k
+            result='capacity'
+        if result=='admitted':
+            break
+        # An observed charge can invalidate the entire arithmetic interval.
+        # Do not publish any arithmetic-only lower bound after a rejection.
+        # A measured high-water mark can explain the refusal entirely.
+        # In that case another batch of allocations would only re-measure
+        # the same charge. Fall back to physical bisection only if the
+        # actual failed K would still be accepted by the updated model.
+        try:
+            physical_search = status(low, admit(low, {})) == 'admitted'
+        except CapacityRejected:
+            physical_search = False
+        checks.append(dict(beam=low, status=result, terminal_rejection=True,
+                           physical_recovery=physical_search))
+        high,low,winner=low,0,None
     if winner is None:
         if high-low>1:
             raise TimeoutError('capacity planning deadline expired before admission')
@@ -169,7 +243,21 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
     if deadline<=time.monotonic():
         raise TimeoutError('capacity planning deadline expired')
     with NativePlanSession(runner,environment,world,Path(run_dir)/'capacity-session',deadline=deadline) as session:
-        data=size_regular(upper,admit=session.admit,deadline=deadline,try_ceiling=upper<physical)
+        arm = getattr(session, "arm_startup_measurement", None)
+        if arm is not None:
+            arm()
+        data=size_regular(upper,admit=session.admit,deadline=deadline,try_ceiling=upper<physical,
+                          confirm=getattr(session, 'confirm_startup', None))
+        from .pipeline_profiles import shared_slot
+        slot = shared_slot(data['plans'], environment.get('BEAM_STREAM5_SHARED_SLOT'))
+        if slot is not None and world > 1:
+            data['profile']['BEAM_STREAM5_SHARED_SLOT'] = slot
+        if getattr(session, 'startup', None) is not None:
+            data['startup'] = dict(session.startup, profile={
+                k: data['profile'].get(k, environment.get(k)) for k in (
+                    'BEAM_B_MICRO', 'BEAM_ENSEMBLE_INFERENCE_MICRO', 'BEAM_ENSEMBLE_RESERVE_BYTES',
+                    'BEAM_STREAM1_FOLDED_PROFILE', 'BEAM_STREAM5_SHARED_SLOT', 'BEAM_COMPACT_HISTORY')
+            })
     data.update(wall_seconds=time.monotonic()-started,upper_bound=upper,
         position_orbit_sizes=orbits,orbit_bound=arrangements,reachable_orbit_verified=False,
         layer_domain=domain,

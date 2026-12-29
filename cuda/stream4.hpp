@@ -6,6 +6,8 @@
 
 namespace beam {
 
+Stream4Residency stream4_mark_residency();
+
 // Destructive last read of the pressure histograms. The returned pair is
 // (global #below, this rank's #equal) for the shared score boundary.
 void stream4_pressure_counts_cuda(std::uint64_t* local, const std::uint64_t* global,

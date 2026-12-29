@@ -165,19 +165,32 @@ def _run_retry_test(measurements):
     return probe,result
 
 
-def test_unstable_baseline_gets_one_bounded_retry_and_keeps_exact_beam():
-    unstable=[1.0,1.0,5.0,10.0,10.0]
-    stable=[1.0,1.01,0.99,1.0,1.0]
-    probe,result=_run_retry_test([unstable,stable])
-    assert probe.calls==2
+def test_dispersion_preserves_paid_observations_and_exact_beam():
+    observed=[1.0,1.0,5.0,10.0,10.0]
+    probe,result=_run_retry_test([observed])
+    assert probe.calls==1
     assert result['requested_beam_effective']==100
-    assert result['baseline_retry']['status']=='recovered'
-    assert result['baseline_retry']['attempts']==1
-    assert result['baseline_retry']['initial_error']=='unstable timing samples'
+    assert result['baseline_retry']['attempts']==0
+    assert result['tested'][0]['rank_measurements'][0]['stream3_seconds']==observed
 
 
-def test_unstable_baseline_retry_failure_is_explicit():
+def test_invalid_component_time_is_still_fatal():
     import pytest
-    unstable=[1.0,1.0,5.0,10.0,10.0]
-    with pytest.raises(ValueError,match='baseline component calibration unstable after 1 retry'):
-        _run_retry_test([unstable,unstable])
+    with pytest.raises(ValueError):
+        _run_retry_test([[float("nan")]*5])
+
+
+def test_versioned_component_ranges_keep_whole_rank_cohorts():
+    import pytest
+    from multigpubeamsearch.component_observations import cohort_size
+
+    sample = dict(stream3_seconds=[1., 2.], stream4_group_seconds=[3., 4.],
+                  union_seconds=[5., 6.], transport=[dict(items=4, seconds=[.3, .4])])
+    with pytest.raises(ValueError):
+        cohort_size([sample])
+    current = dict(sample, component_sample_protocol="observed-range-v1")
+    assert cohort_size([current, current]) == 2
+    with pytest.raises(ValueError):
+        cohort_size([current, sample])
+    with pytest.raises(ValueError):
+        cohort_size([current, dict(current, transport=[dict(items=4, seconds=[.3])])])

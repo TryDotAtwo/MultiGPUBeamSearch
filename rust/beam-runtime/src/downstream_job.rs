@@ -6,7 +6,9 @@ use crate::{
     component_tuning::{self, ComponentEvaluator, TuneConfig},
     pipeline_cache, profile_cache, Error, Result,
 };
-use beam_core::{config::NativeOptions, profile_policy::Hardware, search::PermutationGraph};
+use beam_core::{
+    config::NativeOptions, planning::SHARD_COUNT, profile_policy::Hardware, search::PermutationGraph,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -165,16 +167,29 @@ fn remaining(deadline: Instant, cancel: &AtomicBool) -> Result<Duration> {
         .ok_or_else(|| Error::Message("downstream calibration timed out".into()))
 }
 pub fn run(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
-    run_impl(request, cancel, false)
+    run_impl(request, cancel, None)
 }
 
 // Only called immediately after Owner::admit_fixed. A standalone caller
 // cannot seed native admission using its own serialized plan.
-pub(crate) fn after_admission(request: &Request, cancel: Arc<AtomicBool>) -> Result<Value> {
-    run_impl(request, cancel, true)
+pub(crate) struct Admission<'a> {
+    pub startup: Option<&'a mut crate::planning::StartupMeasurement>,
+    pub preserve_parallel: bool,
 }
 
-fn run_impl(request: &Request, cancel: Arc<AtomicBool>, admitted: bool) -> Result<Value> {
+pub(crate) fn after_admission(
+    request: &Request,
+    cancel: Arc<AtomicBool>,
+    admission: Admission<'_>,
+) -> Result<Value> {
+    run_impl(request, cancel, Some(admission))
+}
+
+fn run_impl(
+    request: &Request,
+    cancel: Arc<AtomicBool>,
+    admission: Option<Admission<'_>>,
+) -> Result<Value> {
     let started = Instant::now();
     let budget = Duration::try_from_secs_f64(request.options.calibration_pipeline_seconds)
         .map_err(|_| Error::Message("invalid downstream calibration budget".into()))?;
@@ -194,11 +209,14 @@ fn run_impl(request: &Request, cancel: Arc<AtomicBool>, admitted: bool) -> Resul
         .cache_dir
         .join("pipeline-profiles")
         .join(format!("{}-components.json", prepared.key));
-    let ordinary_admission = admitted && !request.options.calibration_full_frontier;
-    let use_admission = || -> Result<Value> {
-        let plans = request.inference["inference_admission"]["plans"]
+    let ordinary_admission = admission.is_some() && !request.options.calibration_full_frontier;
+    let live_plans = || {
+        request.inference["inference_admission"]["plans"]
             .as_array()
-            .ok_or_else(|| Error::Message("missing live rank admission".into()))?;
+            .ok_or_else(|| Error::Message("missing live rank admission".into()))
+    };
+    let use_admission = || -> Result<Value> {
+        let plans = live_plans()?;
         let environment = component_tuning::normalized_environment(&prepared.tuning, plans)?;
         let data = json!({
             "phase":"admitted_control","environment":environment,"plans":plans,
@@ -223,7 +241,13 @@ fn run_impl(request: &Request, cancel: Arc<AtomicBool>, admitted: bool) -> Resul
     ];
     let mut owner = NativeComponents::launch(
         &command,
-        &prepared.environment,
+        if ordinary_admission {
+            // A cached alternative is checked against the real search state,
+            // including its neighborhood, not a stripped calibration fixture.
+            &request.environment
+        } else {
+            &prepared.environment
+        },
         prepared.tuning.device_indices.len() as u32,
         request.beam_width,
         &request.cwd,
@@ -231,11 +255,43 @@ fn run_impl(request: &Request, cancel: Arc<AtomicBool>, admitted: bool) -> Resul
         remaining(deadline, &cancel)?,
         cancel.clone(),
     )?;
+    // A standalone job has no trusted control yet. Let the native planner
+    // choose one before a cached winner can impose its own logical partition.
+    let baseline = if admission.is_some() {
+        component_tuning::normalized_environment(&prepared.tuning, live_plans()?)?
+    } else {
+        let initial = owner.admit(&prepared.overrides)?;
+        component_tuning::normalized_environment(&prepared.tuning, &initial)?
+    };
     let hit =
         pipeline_cache::read_components(&cache, &prepared.identity, &prepared.tuning, |env| {
+            if env[SHARD_COUNT] != baseline[SHARD_COUNT] {
+                return Err(beam_core::ContractError::Invalid("cached logical shard count").into());
+            }
             owner.admit(env)
         })?;
-    let (components, current) = if let Some(hit) = hit {
+    let (components, current) = if let Some(mut hit) = hit {
+        if ordinary_admission {
+            let prior = admission.expect("live ordinary admission");
+            let control = live_plans()?;
+            let parallel = !prior.preserve_parallel
+                || crate::maximum_beam::parallel_against(&hit.current_rank_plans, control)?;
+            let eligible = if !parallel {
+                false
+            } else if let Some(startup) = prior.startup {
+                owner.confirm_cached(
+                    startup,
+                    &hit.selection.environment,
+                    &mut hit.current_rank_plans,
+                )?
+            } else {
+                true
+            };
+            if !eligible {
+                owner.close()?;
+                return use_admission();
+            }
+        }
         owner.close()?;
         (hit.selection, Some(hit.current_rank_plans))
     } else if ordinary_admission {
@@ -243,8 +299,6 @@ fn run_impl(request: &Request, cancel: Arc<AtomicBool>, admitted: bool) -> Resul
         owner.close()?;
         return use_admission();
     } else {
-        let initial = owner.admit(&prepared.overrides)?;
-        let baseline = component_tuning::normalized_environment(&prepared.tuning, &initial)?;
         (
             component_tuning::calibrate_control(&mut owner, &prepared.tuning, &baseline, deadline)?,
             None,

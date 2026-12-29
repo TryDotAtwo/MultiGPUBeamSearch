@@ -1,5 +1,6 @@
 #include "stream1_ensemble_libtorch.hpp"
 #include "stream1_mlp_probe_session.hpp"
+#include "inference_footprint.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -15,6 +16,8 @@ int main(int argc,char** argv) {
     const int device=std::stoi(argv[4]);
     if(!batch||!parents||batch>parents) throw std::runtime_error("invalid benchmark workload");
     c10::cuda::CUDAGuard guard(device);c10::InferenceMode inference;
+    const auto memory_baseline=beam::calibration::before_model(
+        c10::cuda::CUDACachingAllocator::get(),device);
     torch::NoGradGuard no_grad;
     beam::stream1_libtorch::NativeEnsemble model(argv[1],torch::Device(torch::kCUDA,device),batch);
     auto stream=c10::cuda::getCurrentCUDAStream(device).stream();
@@ -75,11 +78,11 @@ int main(int argc,char** argv) {
         flag.zero_();
         // A previous large candidate must not inflate this batch's reserve.
         // Flush only unused blocks before warmup, outside the timed region.
-        cudaDeviceSynchronize();
+        BEAM_CUDA_CHECK(cudaDeviceSynchronize());
         c10::cuda::CUDACachingAllocator::emptyCache();
         c10::cuda::CUDACachingAllocator::resetPeakStats(device);
     }
-    run(batch);cudaDeviceSynchronize();
+    run(batch);BEAM_CUDA_CHECK(cudaDeviceSynchronize());
     auto reference=torch::zeros({batch,beam::MOVE_COUNT},states.options().dtype(torch::kFloat32));
     torch::Tensor children;
     for(const auto& head:model.heads) {
@@ -94,29 +97,37 @@ int main(int argc,char** argv) {
     auto max_key_error=(keys.narrow(0,0,batch).to(torch::kInt64)-expected.to(torch::kInt64)).abs().max().item<std::int64_t>();
     if(max_key_error>2) throw std::runtime_error("native ensemble disagrees with FP32 readout oracle");
     for(int i=0;i<3;++i) run(batch);
-    cudaDeviceSynchronize();
-    cudaEvent_t start,end;cudaEventCreate(&start);cudaEventCreate(&end);
+    BEAM_CUDA_CHECK(cudaDeviceSynchronize());
+    cudaEvent_t start,end;
+    BEAM_CUDA_CHECK(cudaEventCreate(&start));
+    BEAM_CUDA_CHECK(cudaEventCreate(&end));
     nlohmann::json samples=nlohmann::json::array();
     for(int repeat=0;repeat<7;++repeat) {
-        cudaEventRecord(start,stream);
+        BEAM_CUDA_CHECK(cudaEventRecord(start,stream));
         for(unsigned offset=0;offset<parents;offset+=batch) run(std::min(batch,parents-offset),full_frontier?offset:0);
-        cudaEventRecord(end,stream);cudaEventSynchronize(end);
-        float ms=0;cudaEventElapsedTime(&ms,start,end);samples.push_back(ms/1000.0);
+        BEAM_CUDA_CHECK(cudaEventRecord(end,stream));
+        BEAM_CUDA_CHECK(cudaEventSynchronize(end));
+        float ms=0;
+        BEAM_CUDA_CHECK(cudaEventElapsedTime(&ms,start,end));
+        samples.push_back(ms/1000.0);
     }
     auto error=flag.item<int>();
     auto stats=c10::cuda::CUDACachingAllocator::getDeviceStats(device);
-    std::size_t free,total;cudaMemGetInfo(&free,&total);
+    const auto free=beam::calibration::free_device_bytes();
     nlohmann::json output={{"batch",batch},{"parents",parents},{"device",device},
         {"seconds",samples},{"numeric_error",error},{"model_count",model.heads.size()},
         {"readout_oracle_max_key_error",max_key_error},{"correctness_passed",true},
         {"torch_allocated_peak_bytes",stats.allocated_bytes[0].peak},
         {"torch_reserved_peak_bytes",stats.reserved_bytes[0].peak},
+        {"outside_allocator_bytes",beam::calibration::outside_allocator(
+            memory_baseline,free,stats.reserved_bytes[0].current)},
         {"free_bytes_after",free},{"score_input",full_frontier?"full_frontier_file":identity.contains("calibration_states")?"graph_states":"synthetic_zero_labels"}};
     beam::calibration::capture_comparison(argv[1],device,batch,keys,run);
     if(std::getenv("MGB_INFERENCE_COMPARE_COUNTS") && flag.item<int>())
         throw std::runtime_error("ensemble comparison produced nonfinite scores");
+    BEAM_CUDA_CHECK(cudaEventDestroy(start));
+    BEAM_CUDA_CHECK(cudaEventDestroy(end));
     std::cout<<output.dump()<<std::endl;
-    cudaEventDestroy(start);cudaEventDestroy(end);
     if(error) return 2;
     } while(session);
     return 0;

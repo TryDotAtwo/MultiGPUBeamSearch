@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import random
+from collections import deque
 import subprocess
 import time
 
@@ -12,7 +12,7 @@ from .calibration_stats import Measurement, estimate, select
 from .errors import NativeBackendError
 from .models import verify_prepared_model
 from .build import file_sha256
-from .inference_admission import matches_probe_work
+from .inference_admission import cohort_reserve, matches_probe_work
 from .inference_domain import MAX_PROBE_BATCH, probe_domain
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
@@ -21,14 +21,12 @@ def _python_coarse_batches(cap):
     """Compatibility policy for Python-only and older Rust extensions."""
     if type(cap) is not int or not 1 <= cap <= MAX_PROBE_BATCH:
         raise ValueError(f'inference cap must be in [1,{MAX_PROBE_BATCH}]')
-    baseline=min(256,cap)
-    values=[1 << p for p in range((32).bit_length()-1, cap.bit_length())
-            if (1 << p) != baseline]
-    larger=[x for x in values if x>=baseline and x!=cap]
-    smaller=[x for x in values if x<baseline]
-    random.Random(20261009).shuffle(larger)
-    random.Random(20261009).shuffle(smaller)
-    return [baseline]+([cap] if cap!=baseline else [])+larger+smaller
+    # Start with one dispatch for the actual parent workload. Bisect
+    # toward one row, preserving an odd final row in the larger half.
+    values = [cap]
+    while values[-1] > 1:
+        values.append((values[-1] + 1) // 2)
+    return values
 
 
 def coarse_batches(cap):
@@ -52,7 +50,7 @@ def probe_time_allowance(records, default=12.0):
 
 
 def _python_select_inference(samples, *, baseline):
-    """A noisy reference cannot disqualify another complete, stable cohort."""
+    """An invalid reference cannot disqualify a complete measured cohort."""
     rejected={}
     try:
         estimate(baseline,samples)
@@ -80,14 +78,11 @@ def _python_refinement_batches(winner,cap,visited):
     """Compatibility policy for Python-only and older Rust extensions."""
     if type(winner) is not int or not 1 <= winner <= cap:
         raise ValueError('inference winner must fit its cap')
-    grain=max(1,min(32,winner//8))
-    values=set()
-    for numerator,denominator in ((5,8),(3,4),(7,8),(9,8),(5,4),(3,2)):
-        batch=((winner*numerator+denominator*grain//2)//(denominator*grain))*grain
-        if 1<=batch<=cap and batch not in visited:values.add(batch)
-    result=sorted(values)
-    random.Random(20261010).shuffle(result)
-    return result
+    # The midpoint minimizes the larger unobserved interval after a probe.
+    # An unvisited coarse proposal must not bound an observed neighborhood.
+    left = max((b for b in visited if 0 < b < winner), default=0)
+    right = min((b for b in visited if winner < b <= cap), default=cap + 1)
+    return [(lo + hi) // 2 for lo,hi in ((winner, right), (left, winner)) if hi - lo > 1]
 
 
 def refinement_batches(winner,cap,visited):
@@ -97,16 +92,47 @@ def refinement_batches(winner,cap,visited):
     native = inference_refinement_batches(winner,cap,visited)
     return _python_refinement_batches(winner,cap,visited) if native is None else native
 
-def graph_samples(contract, count=128):
-    rng=random.Random(20261009)
-    state=contract.start
-    result=[]
-    for _ in range(count):
-        for _ in range(16):
-            move=contract.generators[rng.randrange(contract.move_count)]
-            state=tuple(state[i] for i in move)
-        result.append(list(state))
-    return result
+def graph_samples(contract, count=None):
+    """Cover position/label pairs with reachable rows, starting at the root.
+
+    A gather with g[dst] == src carries the current label at src to dst.
+    Each discovered pair needs only one witness, because carrying that
+    label never depends on the other positions. Every appended row adds
+    a new pair. With a full queue drain this covers all reachable pairs,
+    not all joint inputs to a nonlinear network. With fewer available
+    rows the common dispatch gets a deterministic prefix.
+    """
+    if count is not None and (type(count) is not int or count < 1):
+        raise ValueError("a calibration cohort must contain the root")
+    root = list(map(int, contract.start))
+    rows = [root]
+    if count == 1:
+        return rows
+    outgoing = [[] for _ in root]
+    for gather in contract.generators:
+        move = tuple(map(int, gather))
+        for dst, src in enumerate(move):
+            if src != dst:
+                outgoing[src].append((move, dst))
+    seen = [{label} for label in root]
+    pending = deque((0, pos) for pos in range(len(root)))
+    while pending:
+        row, src = pending.popleft()
+        state = rows[row]
+        label = state[src]
+        for move, dst in outgoing[src]:
+            if label in seen[dst]:
+                continue
+            child = [state[j] for j in move]
+            child_id = len(rows)
+            rows.append(child)
+            if len(rows) == count:
+                return rows
+            for pos, value in enumerate(child):
+                if value not in seen[pos]:
+                    seen[pos].add(value)
+                    pending.append((child_id, pos))
+    return rows
 
 
 def calibration_signature(contract,model,runtime,devices,beam_width):
@@ -119,7 +145,7 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             '--format=csv,noheader'],capture_output=True,text=True,timeout=10,check=True).stdout
     except (OSError,subprocess.SubprocessError):hardware='unavailable'
     import platform
-    return {'schema':10,'search_policy':'device-row-domain-v1','graph':contract.graph_hash,'models':model.artifact_hash,
+    return {'schema':10,'search_policy':'launch-bisection-v1','graph':contract.graph_hash,'models':model.artifact_hash,
             'inference_backend':runtime.build_metadata.get('inference_backend','cutlass'),
             'runner':runtime.build_metadata['binary_sha256'],
             'probe':runtime.build_metadata.get('calibration_binary_sha256'),
@@ -130,7 +156,8 @@ def calibration_signature(contract,model,runtime,devices,beam_width):
             'hardware_sha256':hashlib.sha256(hardware.encode()).hexdigest(),
             'gpu_uuids':[str(getattr(torch.cuda.get_device_properties(d),'uuid','unavailable')) for d in devices],
             'host':{'machine':platform.machine(),'processor':platform.processor()},
-            'requested_beam_width':beam_width,'precision':'fp16/fp32'}
+            'requested_beam_width':beam_width,
+            'precision':(getattr(model, 'manifest', {}).get('dtype', 'fp16') + '/fp32')}
 
 
 def free_memory_snapshot(signature):
@@ -170,16 +197,6 @@ def capacity_cache_reusable(data, signature):
     return native is None or native
 
 
-def _reserve_refinement(remaining, allowance, marginal, neighbors):
-    """Can one more coarse start still leave the declared neighborhood?
-
-    A resident worker pays process startup once. Subsequent costs include
-    the full request, rank synchronization and telemetry.
-    """
-    return bool(neighbors and marginal is not None and
-                remaining < max(allowance, marginal) + neighbors * marginal)
-
-
 def _bind_same_probe(prior, signature, candidates, parents):
     """Reuse one live inference sweep only when K changes no helper input.
 
@@ -198,8 +215,15 @@ def _bind_same_probe(prior, signature, candidates, parents):
             or not valid_cached_profile(prior, old, signature['max_batch'])):
         return None
     visited = set(prior.get('measured_candidates', ()))
-    if (visited != set(candidates).union(prior.get('refinement_candidates', ()))
-            or any(row.get('parents') != parents for row in prior['records'])):
+    planned = set(candidates).union(prior.get('refinement_candidates', ()))
+    # An initial cohort supplies a control. Its permission to explore is
+    # never cached: resolve the actual K and price challengers on every call.
+    if prior.get('measurement_scope') == 'initial_control':
+        if visited != {prior['parent_batch']} or not visited <= planned:
+            return None
+    elif visited != planned:
+        return None
+    if any(row.get('parents') != parents for row in prior['records']):
         return None
     return dict(prior, signature=signature, probe_reuse={
         'source_requested_beam': old['requested_beam_width'],
@@ -209,8 +233,89 @@ def _bind_same_probe(prior, signature, candidates, parents):
         calibration_wall_seconds=0., probe_process_starts=0)
 
 
+def _probe_inputs(base, contract, domain, beam_width, world, capacity_bootstrap, pair):
+    """Reuse the hardware identity only inside the same prepared search."""
+    signature = dict(base)
+    if signature.get('world_size') != world or signature.get(
+            'requested_beam_width', beam_width) != beam_width:
+        raise ValueError('incompatible inference request')
+    for key in ('paired_batches', 'paired_counts'):
+        signature.pop(key, None)
+    signature['inference_domain']=dict(domain)
+    # The helper chooses its own projection while measuring. Check it
+    # against the caller's current control on each read, including caches
+    # written before this binding was carried through the proposal.
+    signature['inference_domain'].pop('paired_reference', None)
+    max_batch=domain['probe_cap']
+    signature['max_batch']=max_batch
+    signature['capacity_bootstrap_only']=capacity_bootstrap
+    workspace_capacity=min(max_batch,max(1,(beam_width+world-1)//world))
+    signature['probe_capacity']=workspace_capacity
+    sample_capacity = workspace_capacity
+    if pair is not None:
+        from .inference_extension import comparison_counts
+        if not (len(pair) == 2 and min(pair) > 0 and pair[0] != pair[1]
+                and max(pair) == workspace_capacity
+                and not capacity_bootstrap):
+            raise ValueError('invalid common inference comparison')
+        # Compare only rows that both batch sizes can represent.
+        sample_capacity = min(pair)
+        counts = comparison_counts(beam_width, world, pair)
+        signature['paired_batches'] = list(pair)
+        signature['paired_counts'] = counts
+    states = graph_samples(contract, sample_capacity)
+    signature['sample_policy'] = 'position-label-witness-v1'
+    signature['sample_rows'] = len(states)
+    signature['states_sha256']=hashlib.sha256(json.dumps(states,separators=(',',':')).encode()).hexdigest()
+    parents=workspace_capacity
+    signature['probe_parents']=parents
+    return signature, states
+
+
+def _profile_file(options, signature):
+    key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    pair = signature.get('paired_batches')
+    prefix = f'pair-{pair[0]}-{pair[1]}-' if pair else ''
+    return options.cache_dir/'profiles'/f'{prefix}{key}.json'
+
+
+def cached_targets(options, batch):
+    """Names are hints only. The actual read must pass the complete signature."""
+    try:
+        prefix = f'pair-{batch}-'
+        return {int(p.name.split('-')[2]) for p in (options.cache_dir/'profiles').glob(prefix+'*.json')
+                if p.name.split('-')[2].isdigit()}
+    except (ValueError, OSError):
+        return set()
+
+
+def _cached(cache, signature, pair, *, reference=None):
+    try:
+        data = json.loads(cache.read_text())
+        if (isinstance(data, dict) and valid_cached_profile(data, signature, signature['max_batch'])
+                and (pair is None or valid_comparison(data, pair, reference=reference))):
+            # A paired decision must be complete at both sizes. A partial
+            # pressure-limited sweep cannot provide that evidence offline.
+            if pair is not None and data.get('capacity_limited_search'):
+                return None
+            if capacity_cache_reusable(data, signature):
+                return dict(data, cache_hit=True)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def cached_comparison(base, contract, options, beam_width, devices, pair, domain):
+    """Replay exact evidence without GPU setup or a new timing allowance."""
+    signature, _ = _probe_inputs(base, contract, domain, beam_width, len(devices), False, pair)
+    return _cached(_profile_file(options, signature), signature, pair,
+                   reference=domain.get('paired_reference'))
+
+
 def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,environment,*,
-                   capacity_bootstrap=False, live_probe=None, domain=None, pair=None):
+                   capacity_bootstrap=False, live_probe=None, domain=None, pair=None,
+                   pair_base=None, trial_deadline=None, recovery_batch=None, recovery_base=None,
+                   forward_depth_limit=None, unresolved_width_ceiling=None):
     """Use the actual ensemble executable, all selected GPUs, and graph states.
 
     Cache hits retain complete source-bound measurement evidence. The native
@@ -218,42 +323,44 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     memory; a calibration record never bypasses that admission.
     """
     from .backend import _stop_process_tree
+    started = time.monotonic()
+    if (pair is not None and live_probe is not None) or (pair is None and pair_base is not None):
+        raise ValueError('invalid comparison source')
+    recovering = recovery_batch is not None
+    if recovering != (recovery_base is not None) or (recovering and (
+            pair is not None or capacity_bootstrap or live_probe is not None
+            or trial_deadline is None)):
+        raise ValueError('invalid fixed-width recovery request')
     helper=runtime.runner.parent/runtime.build_metadata.get('calibration_binary_name','stream1_ensemble_benchmark')
     if not helper.is_file() or file_sha256(helper)!=runtime.build_metadata.get('calibration_binary_sha256'):
         raise NativeBackendError('verified Stream1 calibration executable is required for autotuning')
     verify_prepared_model(model,contract)
-    signature=calibration_signature(contract,model,runtime,devices,beam_width)
+    base = recovery_base if recovering else pair_base
+    if base is None:
+        base = calibration_signature(contract, model, runtime, devices, beam_width)
     if domain is None:
         domain=probe_domain(contract,model,runtime,options,devices,bootstrap=capacity_bootstrap)
-    signature['inference_domain']=domain
-    max_batch=domain['probe_cap']
-    signature['max_batch']=max_batch
-    signature['capacity_bootstrap_only']=capacity_bootstrap
-    workspace_capacity=min(max_batch,max(1,(beam_width+len(devices)-1)//len(devices)))
-    signature['probe_capacity']=workspace_capacity
-    states=graph_samples(contract)
+    signature, states = _probe_inputs(base, contract, domain, beam_width, len(devices), capacity_bootstrap, pair)
+    reference = domain.get('paired_reference') if pair is not None else None
+    max_batch = signature['max_batch']
+    parents = workspace_capacity = signature['probe_parents']
+    if recovering:
+        # Shrink the allocator workspace alone. Preserve the input states,
+        # helper, device order and the timed parent workload of this search.
+        if (signature != recovery_base or type(recovery_batch) is not int
+                or not 1 <= recovery_batch <= workspace_capacity
+                or signature['probe'] != runtime.build_metadata['calibration_binary_sha256']
+                or signature['device_indices'] != list(devices)):
+            raise ValueError('invalid recovery probe binding')
+        workspace_capacity = signature['probe_capacity'] = recovery_batch
+    else:
+        cache = _profile_file(options, signature)
+        hit = _cached(cache, signature, pair, reference=reference)
+        if hit is not None:
+            return hit
     if pair is not None:
-        from .inference_extension import comparison_counts, keys_agree
-        if not (len(pair) == 2 and 0 < pair[0] < pair[1] == workspace_capacity
-                and not capacity_bootstrap and live_probe is None):
-            raise ValueError('invalid common inference comparison')
-        states = states[:pair[0]]
-        counts = comparison_counts(beam_width, len(devices), pair)
-        signature['paired_batches'] = list(pair)
-        signature['paired_counts'] = counts
-    signature['states_sha256']=hashlib.sha256(json.dumps(states,separators=(',',':')).encode()).hexdigest()
-    parents=workspace_capacity
-    signature['probe_parents']=parents
-    key=hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()
-    cache=options.cache_dir/'profiles'/f'{key}.json'
-    if cache.is_file():
-        try:
-            data=json.loads(cache.read_text())
-            if (valid_cached_profile(data,signature,max_batch) and capacity_cache_reusable(data,signature)
-                    and (pair is None or valid_comparison(data,pair))):
-                return dict(data,cache_hit=True)
-        except (OSError,ValueError):pass
-    initial_free_memory=free_memory_snapshot(signature)
+        from .inference_extension import keys_agree, matches_reference
+        counts = signature['paired_counts']
     capacity_limited=False
     directory=Path(run_dir)/'calibration';directory.mkdir(exist_ok=False)
     probe_dir=directory/'inputs';probe_dir.mkdir()
@@ -266,13 +373,16 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     manifest['generators']=[list(x) for x in contract.generators]
     (probe_dir/('ensemble.json' if model.backend=='ensemble' else 'calibration.json')).write_text(json.dumps(manifest))
     cap=min(max_batch,max(1,(beam_width+len(devices)-1)//len(devices)))
-    if pair is not None:
+    if recovering:
+        candidates = [recovery_batch]
+    elif pair is not None:
         candidates=list(pair)
     else:
-        candidates=([cap]+[x for x in (16,8,4,2,1) if x<cap]) if capacity_bootstrap else coarse_batches(cap)
+        candidates = coarse_batches(cap)
     baseline=candidates[0]
     from .shared_profiles import lookup
-    shared = None if capacity_bootstrap or pair is not None else lookup(contract, model, runtime, options, devices, beam_width)
+    shared = None if capacity_bootstrap or pair is not None or recovering else lookup(
+        contract, model, runtime, options, devices, beam_width)
     shared_batch = shared['inference']['parent_batch'] if shared else None
     if shared_batch is not None and shared_batch <= cap:
         candidates = [shared_batch] + [value for value in candidates if value != shared_batch]
@@ -289,11 +399,16 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         from uuid import uuid4
         payload=json.dumps(data,indent=2)
         (directory/'inference-selection.json').write_text(payload)
-        cache.parent.mkdir(parents=True,exist_ok=True)
-        temporary=cache.with_suffix('.'+uuid4().hex+'.tmp')
+        if recovering:
+            # Admission evidence belongs to this run, never the ordinary sweep cache.
+            return data
+        # Cache measurements. The caller re-prices any remaining alternatives.
+        target = cache
+        target.parent.mkdir(parents=True,exist_ok=True)
+        temporary=target.with_suffix('.'+uuid4().hex+'.tmp')
         try:
             temporary.write_text(payload)
-            temporary.replace(cache)
+            temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
         return data
@@ -302,13 +417,15 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
         same=_bind_same_probe(live_probe,signature,coarse_candidates,parents)
         if same is not None:
             return publish(same)
-    started=time.monotonic()
-    deadline=started+(min(30.,options.calibration_seconds) if capacity_bootstrap else options.calibration_seconds)
-    marginal=None
-    followups=0
-    admission=None
-    usable=False
-    refinement_queued=capacity_bootstrap or pair is not None
+    deadline = started + options.calibration_seconds
+    if trial_deadline is not None:
+        deadline = min(deadline, trial_deadline)
+    if pair is not None and time.monotonic() >= deadline:
+        raise TimeoutError('comparison preparation exhausted its allowance')
+    if recovering and time.monotonic() >= deadline:
+        raise TimeoutError('fixed-width recovery preparation timed out, feasibility undetermined')
+    initial_free_memory = free_memory_snapshot(signature) if pair is None and not recovering else None
+    probe_times = {}
     samples=[];records=[];rejected={};reserves={};telemetry_records={}
     probe_environment=dict(environment)
     probe_environment.pop('MGB_INFERENCE_COMPARE_COUNTS', None)
@@ -323,17 +440,23 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
     try:
         for index,batch in enumerate(candidates):
             probe_start=time.monotonic()
-            remaining=deadline-probe_start
-            if remaining<=0 or (usable and admission is not None and remaining<admission):break
+            if probe_start >= deadline:
+                break
             candidate_deadline=deadline
             processes=[];rows=[];capacity_failures=[]
+            startup = getattr(pool, 'startup_seconds', 0.)
             telemetry=CalibrationTelemetry()
             telemetry.__enter__()
+            worker_start = time.monotonic()
             try:
                 if pool is not None:
                     rows,failures=pool.measure(batch,parents,candidate_deadline)
                     if failures:rejected[str(batch)]='; '.join(failures)
-                    capacity_failures=[('CUDA capacity rejected' in failure) for failure in failures]
+                    capacity_failures = [
+                        (failure.partition(': ')[2].startswith('CUDA capacity rejected') and
+                         'did not acknowledge readiness' not in failure)
+                        if recovering else 'CUDA capacity rejected' in failure
+                        for failure in failures]
                 else:
                     for rank in range(len(devices)):
                         path=directory/f'batch-{batch}-rank-{rank}.log'
@@ -347,8 +470,14 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                             raise
                         processes.append((rank,process,log,path))
                     for rank,process,log,path in processes:
-                        try:code=process.wait(timeout=max(.1,candidate_deadline-time.monotonic()))
-                        except subprocess.TimeoutExpired:_stop_process_tree(process);code=-1
+                        try:
+                            code = process.wait(timeout=max(
+                                0., candidate_deadline-time.monotonic()))
+                        except subprocess.TimeoutExpired as error:
+                            if recovering:
+                                raise TimeoutError('fixed-width inference probe timed out') from error
+                            _stop_process_tree(process)
+                            code = -1
                         log.close()
                         parsed=[]
                         for line in path.read_text(errors='replace').splitlines():
@@ -361,13 +490,24 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                                 or not matches_probe_work(signature, batch, parsed)
                                 or parsed[0].get('numeric_error') or len(parsed[0]['seconds'])<5):
                             from .calibration_session import cuda_capacity_rejection
-                            capacity_failures.append(bool(code) and cuda_capacity_rejection(path.read_text(errors='replace')))
-                            rejected[str(batch)]=f'rank {rank} failed admission or timed out';continue
+                            # A malformed receipt cannot become a memory error
+                            # because the same log also mentions CUDA OOM.
+                            capacity_failures.append(bool(code) and (not recovering or not parsed)
+                                and cuda_capacity_rejection(path.read_text(errors='replace')))
+                            if recovering:
+                                reason = ('CUDA capacity rejected' if capacity_failures[-1]
+                                          else 'failed inference receipt or execution')
+                                prior = rejected.get(str(batch), '')
+                                rejected[str(batch)] = (prior + f' rank {rank}: {reason}').strip()
+                            else:
+                                rejected[str(batch)] = f'rank {rank} failed admission or timed out'
+                            continue
                         rows.append(parsed[0])
             finally:
                 for _,process,log,_ in processes:
                     if process.poll() is None:_stop_process_tree(process)
                     log.close()
+                worker = time.monotonic() - worker_start
                 telemetry.__exit__()
                 telemetry_records[str(batch)]=telemetry.receipt()
             (directory/f'batch-{batch}-receipt.json').write_text(json.dumps({
@@ -375,41 +515,49 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                 'gpu_telemetry':telemetry_records[str(batch)],
                 'failure':rejected.get(str(batch))},indent=2))
             records.extend(rows)
+            if recovering:
+                failure = rejected.get(str(batch), 'incomplete recovery rank cohort')
+                if time.monotonic() >= deadline or (pool and 'timed out' in failure):
+                    raise TimeoutError('fixed-width recovery timed out, feasibility undetermined')
+                if capacity_failures or len(rows) != len(devices):
+                    if capacity_failures and all(capacity_failures):
+                        from .beam_capacity import CapacityRejected
+                        raise CapacityRejected(failure)
+                    raise NativeBackendError(failure)
             if any(capacity_failures):capacity_limited=True
             if len(rows)==len(devices):
                 telemetry_verified=verified_telemetry(telemetry_records[str(batch)],signature)
-                if telemetry_verified:
-                    elapsed=time.monotonic()-probe_start
-                    if index:
-                        followups+=1
-                        marginal=elapsed if marginal is None else marginal+(elapsed-marginal)/followups
-                        admission=marginal
-                    else:
-                        # Only one-shot workers repeat their initial setup.
-                        # Use rank service until a follow-up call is timed.
-                        admission=max(sum(row['seconds']) for row in rows) if pool else elapsed
                 if not telemetry_verified:
                     rejected[str(batch)]='GPU telemetry missing, incomplete or throttled'
+                    if recovering:
+                        raise NativeBackendError(rejected[str(batch)])
                 for repeat in range(min(len(row['seconds']) for row in rows)):
                     samples.append(Measurement(str(batch),parents*len(devices),
                         tuple(row['seconds'][repeat] for row in rows),True,True,
                         throttled=not telemetry_verified))
-                reserves[str(batch)]=max(row['torch_reserved_peak_bytes'] for row in rows)+(512<<20)
+                reserves[str(batch)]=cohort_reserve(rows)
                 try:
                     estimate(str(batch), samples)
                 except ValueError:
                     pass
                 else:
-                    usable=True
+                    wall = time.monotonic() - probe_start
+                    launch = getattr(pool, 'startup_seconds', 0.) - startup
+                    probe_times[str(batch)] = dict(wall_seconds=wall,
+                        worker_seconds=worker, startup_seconds=launch,
+                        timed_seconds=max(sum(row['seconds']) for row in rows))
                     if shared is not None and index==0 and batch==shared_batch:
                         shared_used=True
-                        break
-                    if capacity_bootstrap:
+                    # A paid comparison owns both shapes. Otherwise a
+                    # complete all-rank control finishes mandatory work.
+                    # The caller prices matched alternatives at the resolved
+                    # width, on cache hits as well as after cold admission.
+                    if pair is None:
                         break
             elif capacity_failures and all(capacity_failures):
                 if pair is not None:
                     break
-                if not usable:
+                if not probe_times:
                     # A shape-dependent workspace can be nonmonotone. Try
                     # smaller shapes first and retain all untested proposals.
                     pending=candidates[index+1:]
@@ -421,29 +569,12 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
                     coarse_candidates=list(candidates)
             elif batch==baseline and not (shared is not None and index==0):
                 raise NativeBackendError('baseline inference calibration failed; see '+str(directory))
-            if refinement_queued or time.monotonic()>=deadline:
-                continue
-            next_index=index+1
-            if next_index<len(coarse_candidates) and marginal is None:
-                continue
-            try:
-                coarse_winner,_=select_inference(samples,baseline=str(baseline))
-            except NativeBackendError:
-                # There is no neighborhood without a valid center. Keep
-                # trying eligible coarse candidates. Final selection is strict.
-                continue
-            neighbors=refinement_batches(int(coarse_winner.profile),cap,set(candidates))
-            if next_index==len(coarse_candidates) or _reserve_refinement(
-                    deadline-time.monotonic(), admission or 0.,
-                    marginal, len(neighbors)):
-                refined=neighbors
-                # Retain the unstarted coarse tail if refinement runs cheaply.
-                candidates[next_index:next_index]=refined
-                refinement_queued=True
     finally:
         if pool is not None:
             capacity_limited |= getattr(pool,'workspace_limited',False)
             pool.close()
+    if recovering and time.monotonic() >= deadline:
+        raise TimeoutError('fixed-width recovery timed out, feasibility undetermined')
     if pair is not None and set(str(n) for n in pair) != {row.profile for row in samples}:
         return {'comparison_status':'incomplete', 'rejected':rejected, 'signature':signature}
     winner,stat_rejected=select_inference(samples,baseline=str(baseline))
@@ -460,29 +591,50 @@ def tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,env
           'capacity_limited_search':capacity_limited,'initial_free_memory_mib':initial_free_memory,
           'probe_protocol':runtime.build_metadata.get('calibration_protocol','oneshot'),
           'pipeline_verified':False,'cache_hit':False,'measured_candidates':sorted({int(s.profile) for s in samples})}
+    data['measurement_scope'] = ('recovery' if recovering else 'matched_pair' if pair else
+                                 'capacity_readiness' if capacity_bootstrap else 'initial_control')
+    data['probe_times'] = probe_times
     if pair is not None:
-        data['comparison_status'] = ('keys_equal' if keys_agree(
-            probe_dir, devices, pair, contract.move_count, len(states), counts) else 'different_or_missing_keys')
+        if not matches_reference(data, pair[0], reference):
+            # A fresh measurement with a different control has no bearing
+            # on this choice. Never publish it over a usable cache entry.
+            data['comparison_status'] = 'reference_projection_changed'
+            selected = pair[0]
+        else:
+            data['comparison_status'] = ('keys_equal' if keys_agree(
+                probe_dir, devices, pair, contract.move_count, len(states), counts, deadline=deadline)
+                else 'different_or_missing_keys')
+            from .inference_purchase import measured_winner
+            selected, forecast = measured_winner(data, pair)
+            data['comparison_forecast'] = forecast
+            if 'by_batch' not in forecast:
+                data['comparison_status'] = forecast['kind']
+                return data
+        if selected != data['parent_batch']:
+            data.update(parent_batch=selected, reserve_bytes=reserves[str(selected)],
+                        estimate=estimate(str(selected), samples).__dict__)
+        data['comparison_promoted'] = selected == pair[1]
         data['calibration_wall_seconds'] = time.monotonic() - started
+        if time.monotonic() >= deadline:
+            raise TimeoutError('comparison exceeded its allowance')
         if not valid_comparison(data, pair):
             return data
     return publish(data)
 
 
-def valid_comparison(data, pair):
+def valid_comparison(data, pair, *, reference=None):
     if data.get('comparison_status') != 'keys_equal':
         return False
-    from .inference_admission import measured_candidates
+    from .inference_extension import matches_reference
+    from .inference_purchase import measured_winner
     try:
-        if data['signature']['paired_batches'] != list(pair):
+        if (len(pair) != 2 or data['signature']['paired_batches'] != list(pair)
+                or not matches_reference(data, pair[0], reference)):
             return False
-        estimates = {r['parent_batch']: r['estimate'] for r in measured_candidates(data)}
-        if set(estimates) != set(pair):
+        selected, forecast = measured_winner(data, pair)
+        if 'by_batch' not in forecast or data['parent_batch'] != selected:
             return False
-        if data['parent_batch'] == pair[0]:
-            return True
-        return (data['parent_batch'] == pair[1] and
-                estimates[pair[1]]['high'] < estimates[pair[0]]['low'])
+        return data.get('comparison_promoted', selected == pair[1]) is (selected == pair[1])
     except (TypeError, KeyError, ValueError):
         return False
 
@@ -517,7 +669,7 @@ def valid_cached_profile(data, signature, max_batch):
                 return False
             if len(row['seconds'])<5 or any(not math.isfinite(x) or x<=0 for x in row['seconds']):
                 return False
-        expected_reserve=max(row['torch_reserved_peak_bytes'] for row in rows)+(512<<20)
+        expected_reserve=cohort_reserve(rows)
         return data['reserve_bytes']==expected_reserve
     except (KeyError,TypeError,ValueError):
         return False

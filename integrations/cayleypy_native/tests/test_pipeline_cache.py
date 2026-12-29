@@ -169,3 +169,21 @@ def test_component_receipt_keeps_python_fallback_for_older_extension(monkeypatch
     corrupt = copy.deepcopy(data)
     corrupt['environment']['LD_PRELOAD'] = '/unexpected'
     assert not pipeline_cache.valid_receipt(corrupt, identity)
+
+
+def test_cached_winner_cannot_certify_its_own_cutoff_order(tmp_path):
+    identity, data, plans = receipt()
+    identity["adaptive_context"] = dict(logical_shards=4)
+    data["environment"]["BEAM_SHARD_COUNT"] = "4"
+    path = tmp_path / "profile.json"
+    write_profile(path, identity, data)
+    assert read_profile(path, identity, lambda _: plans)
+    # Simulate a self-consistent winner and admission with a different S.
+    # The control's logical order is the independent information.
+    data["environment"]["BEAM_SHARD_COUNT"] = "2"
+    for row in plans:
+        row["SHARD_COUNT"] = 2
+    path.write_text(json.dumps(data))
+    def forbidden(_):
+        raise AssertionError("semantic mismatch should precede paid admission")
+    assert read_profile(path, identity, forbidden) is None

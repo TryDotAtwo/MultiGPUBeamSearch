@@ -2,7 +2,7 @@
 use crate::{Error, Result};
 use beam_core::{
     calibration::{select_separated, Estimate, Measurement},
-    planning::{validate_rank_plans, RankPlan, TUNABLE_KEYS},
+    planning::{preserves_forward_batches, scheduling_key, validate_rank_plans, RankPlan, SHARD_COUNT},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,14 +12,28 @@ use std::{
 };
 pub type Environment = BTreeMap<String, String>;
 
-fn validate(plans: &[Value], beam: u64) -> Result<()> {
+/// Bind a measured or replayed profile to the native control. An omitted
+/// count inherits the control, but an explicit different count is a different search.
+pub(crate) fn bind_shards(environment: &mut Environment, shards: u64) -> Result<()> {
+    if !(1..=u64::from(u32::MAX)).contains(&shards)
+        || environment
+            .get(SHARD_COUNT)
+            .is_some_and(|s| s.parse::<u64>().ok() != Some(shards))
+    {
+        return Err(beam_core::ContractError::Invalid("logical shard count changed").into());
+    }
+    environment.insert(SHARD_COUNT.into(), shards.to_string());
+    Ok(())
+}
+
+fn validate(plans: &[Value], beam: u64) -> Result<Vec<RankPlan>> {
     let typed: Vec<RankPlan> = plans
         .iter()
         .cloned()
         .map(serde_json::from_value)
         .collect::<std::result::Result<_, _>>()?;
     validate_rank_plans(&typed, beam)?;
-    Ok(())
+    Ok(typed)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CapacityResult {
@@ -151,7 +165,7 @@ pub fn tune_profiles(
             ));
         }
         for key in profile.environment.keys() {
-            if key != "BEAM_ENSEMBLE_INFERENCE_MICRO" && !TUNABLE_KEYS.contains(&key.as_str()) {
+            if key != "BEAM_ENSEMBLE_INFERENCE_MICRO" && !scheduling_key(key) {
                 return Err(Error::Message(format!(
                     "profile cannot change semantic/capacity policy {key}"
                 )));
@@ -159,16 +173,31 @@ pub fn tune_profiles(
         }
     }
     let mut admitted = Vec::new();
+    let mut logical_shards = None;
     let mut rejected = BTreeMap::new();
     let admission = (|| {
-        for profile in profiles {
+        for proposed in profiles {
             if Instant::now() >= deadline {
                 break;
             }
-            let result = evaluator.admit(&profile.environment).and_then(|p| {
-                validate(&p, beam)?;
+            let mut profile = proposed.clone();
+            let result = (|| -> Result<Vec<Value>> {
+                if let Some(shards) = logical_shards {
+                    bind_shards(&mut profile.environment, shards)?;
+                }
+                let p = evaluator.admit(&profile.environment)?;
+                let plans = validate(&p, beam)?;
+                bind_shards(&mut profile.environment, plans[0].shards)?;
+                let largest = beam.div_ceil(plans.len() as u64);
+                if !preserves_forward_batches(plans[0].outer_batch, micro, largest) {
+                    return Err(beam_core::ContractError::Invalid(
+                        "outer slot changes the frozen inference partition",
+                    )
+                    .into());
+                }
+                logical_shards = Some(plans[0].shards);
                 Ok(p)
-            });
+            })();
             match result {
                 Ok(plans) => admitted.push((profile, plans)),
                 Err(error @ (Error::CapacityRejected(_) | Error::Contract(_)))
@@ -225,8 +254,9 @@ pub fn tune_profiles(
     }
     let (estimate, statistics) = select_separated(&measurements, "baseline")?;
     rejected.extend(statistics);
-    let environment = profiles
+    let environment = admitted
         .iter()
+        .map(|(profile, _)| profile)
         .find(|p| p.name == estimate.profile)
         .ok_or_else(|| Error::Message("selected unknown profile".into()))?
         .environment

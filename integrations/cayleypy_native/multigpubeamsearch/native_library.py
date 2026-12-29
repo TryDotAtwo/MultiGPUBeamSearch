@@ -43,6 +43,9 @@ def _check_inputs(options, metadata, programs, worker):
 def _inspect(worker, library, shape, run_dir):
     env = child_environment((), run_dir)
     env['BEAM_NATIVE_LIBRARY'] = str(library)
+    # Only this subprocess sees the query. The regular resident handshake
+    # requires the original exact JSON response.
+    env['BEAM_QUERY_COMPACT_HISTORY'] = '1'
     try:
         result = subprocess.run([str(worker), '--native-abi-info'], cwd=run_dir, env=env,
                                 capture_output=True, text=True, timeout=30, check=False)
@@ -57,12 +60,16 @@ def _inspect(worker, library, shape, run_dir):
     expected = dict(abi_version=1, state_len=shape['state_len'], storage_len=shape['storage_len'],
                     state_alignment=shape['alignment'], move_count=shape['move_count'],
                     candidate_bytes=32, candidate_alignment=32, hash_bytes=16, hash_alignment=16)
+    history = observed.pop('history_callback_abi', None) if isinstance(observed, dict) else None
     if observed != expected:
         raise NativeBackendError(f'native ABI layout mismatch: required={expected} available={observed}')
-    return observed
+    # Old workers ignore the query. Keep the on-disk layout compatible with
+    # them and never infer a capability from the receipt alone.
+    return observed, 2 if type(history) is int and history == 2 else 1
 
 
-def ensure_native_library(contract, model, options, architectures, run_dir, runner, runner_metadata):
+def ensure_native_library(contract, model, options, architectures, run_dir, runner, runner_metadata,
+                          *, _previous_inspection=None):
     """Return a verified shared library for the already verified runner build.
 
     This explicit preparatory operation does not switch the public search path.
@@ -115,6 +122,19 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
     if options.experimental_index_sort:
         specification['experimental_index_sort'] = True
 
+    def inspect_pair(library_sha256):
+        # The resident owner can retain the last live observation across K
+        # changes. Both image digests have just been computed from the files.
+        # Never read this hint from the on-disk sidecar.
+        known = _previous_inspection
+        if (known is not None and known['specification'] == specification
+                and known['library_sha256'] == library_sha256):
+            return known['layout'], known['history_callback_abi']
+        layout, history = _inspect(worker, library, metadata['shape'], run_dir)
+        if file_sha256(worker) != specification['worker_sha256'] or file_sha256(library) != library_sha256:
+            raise NativeBackendError('native library or worker changed during ABI inspection')
+        return layout, history
+
     def validated():
         try:
             receipt = json.loads(sidecar.read_text(encoding='utf-8'))
@@ -124,11 +144,10 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
             raise NativeBackendError('native library metadata does not match the requested build')
         if not library.is_file() or receipt.get('library_sha256') != file_sha256(library):
             raise NativeBackendError('native library SHA256 differs from its build metadata')
-        if _inspect(worker, library, metadata['shape'], run_dir) != receipt.get('layout'):
+        layout, history = inspect_pair(receipt['library_sha256'])
+        if layout != receipt.get('layout'):
             raise NativeBackendError('native library layout differs from its build metadata')
-        if file_sha256(worker) != specification['worker_sha256'] or file_sha256(library) != receipt['library_sha256']:
-            raise NativeBackendError('native library or worker changed during ABI inspection')
-        return library, receipt
+        return library, dict(receipt, history_callback_abi=history)
 
     if sidecar.exists():
         return validated()
@@ -151,11 +170,12 @@ def ensure_native_library(contract, model, options, architectures, run_dir, runn
             raise NativeBackendError('worker or runner changed during native library build')
         if not library.is_file():
             raise NativeBackendError('native build did not produce the requested shared library')
-        layout = _inspect(worker, library, metadata['shape'], run_dir)
-        receipt = dict(schema_version=1, specification=specification, library_sha256=file_sha256(library), layout=layout)
+        digest = file_sha256(library)
+        layout, history = inspect_pair(digest)
+        receipt = dict(schema_version=1, specification=specification, library_sha256=digest, layout=layout)
         temporary = build_dir / 'native-library-build.json.tmp'
         temporary.write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
         temporary.replace(sidecar)
-        return validated()
+        return library, dict(receipt, history_callback_abi=history)
     finally:
         lock.rmdir()

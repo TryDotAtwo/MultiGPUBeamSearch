@@ -311,6 +311,8 @@ def inference_coarse_batches(cap):
         native = extension()
     except (NativeUnavailable, ImportError):
         return None
+    if getattr(native, "INFERENCE_BATCH_POLICY", None) != "launch-bisection-v1":
+        return None
     builder = getattr(native, "inference_coarse_batches", None)
     if not callable(builder):
         return None
@@ -332,6 +334,8 @@ def inference_refinement_batches(winner, cap, visited):
     try:
         native = extension()
     except (NativeUnavailable, ImportError):
+        return None
+    if getattr(native, "INFERENCE_BATCH_POLICY", None) != "launch-bisection-v1":
         return None
     builder = getattr(native, "inference_refinement_batches", None)
     if not callable(builder):
@@ -458,8 +462,9 @@ def inference_select_compatible(samples, baseline):
         native = extension()
     except (NativeUnavailable, ImportError):
         return None
-    # Older wheels applied an extra two-percent hurdle to all cohorts.
-    if getattr(native, "INFERENCE_GAIN_POLICY", None) != "separated-v1":
+    # Older wheels reject complete cohorts by relative MAD or use an
+    # unrelated minimum gain. They must not set the live comparison policy.
+    if getattr(native, "INFERENCE_GAIN_POLICY", None) != "observed-range-v2":
         return None
     builder = getattr(native, "inference_select_compatible", None)
     if not callable(builder):
@@ -482,7 +487,7 @@ def inference_select_compatible(samples, baseline):
 
 
 def _inference_request(contract, model, runtime, options, devices, beam_width,
-                       run_dir, environment, *, capacity_bootstrap=False):
+                       run_dir, environment, *, capacity_bootstrap=False, pair=None):
     from .autotune import calibration_signature
     from .build import file_sha256
     from .models import verify_prepared_model
@@ -507,10 +512,19 @@ def _inference_request(contract, model, runtime, options, devices, beam_width,
         signature=calibration_signature(contract, model, runtime, devices, beam_width),
         beam_width=beam_width, protocol=runtime.build_metadata.get('calibration_protocol', 'oneshot'),
         capacity_bootstrap=capacity_bootstrap, run_dir=str(Path(run_dir).resolve()),
-        environment=dict(environment), shared_profile=None if capacity_bootstrap else
+        environment=dict(environment), shared_profile=None if capacity_bootstrap or pair is not None else
             lookup(contract, model, runtime, options, devices, beam_width))
     from .inference_domain import probe_domain
     domain = probe_domain(contract, model, runtime, options, devices, bootstrap=capacity_bootstrap)
+    if pair is not None:
+        if getattr(extension(), 'INFERENCE_TRIAL_POLICY', None) != 'requested-pair-v1':
+            raise NativeUnavailable("native inference control cannot verify paired keys")
+        if (capacity_bootstrap or len(pair) != 2 or pair[0] == pair[1]
+                or any(type(b) is not int or b <= 0 for b in pair)
+                or max(pair) > min(domain['legal'], (beam_width + len(devices) - 1) // len(devices))):
+            raise ValueError("invalid native inference comparison")
+        request.update(probe_pair=list(pair), probe_start=list(map(int, contract.start)))
+        domain = dict(domain, source='priced_launch_comparison', probe_cap=max(pair))
     request["signature"]["inference_domain"] = domain
     # Carry the concrete value across the boundary even when the caller
     # requested automatic sizing. The worker must not revert to its default.
@@ -519,10 +533,11 @@ def _inference_request(contract, model, runtime, options, devices, beam_width,
 
 
 def tune_inference(contract, model, runtime, options, devices, beam_width,
-                   run_dir, environment, *, capacity_bootstrap=False):
+                   run_dir, environment, *, capacity_bootstrap=False, pair=None):
+    """Run one control or one explicitly priced comparison, including key checks."""
     from .models import verify_prepared_model
     request = _inference_request(contract, model, runtime, options, devices, beam_width,
-                                 run_dir, environment, capacity_bootstrap=capacity_bootstrap)
+                                 run_dir, environment, capacity_bootstrap=capacity_bootstrap, pair=pair)
     try:
         result = json.loads(extension().InferenceCalibration(json.dumps(request)).run())
     except (RuntimeError, ValueError) as error:

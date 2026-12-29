@@ -1,4 +1,5 @@
 #include "runtime_config.hpp"
+#include "../src/stream4_flush.hpp"
 #define BEAM_STREAM1_WEIGHT_IO_MANIFEST_ONLY
 #include "../tools/stream1_weight_io.hpp"
 
@@ -192,15 +193,17 @@ std::uint64_t estimate_stream1_scratch_b_micro(
 std::uint64_t estimate_non_static_device_bytes(
     const RuntimeConfig& config,
     const Stream1ModelConfig& stream1_model) {
-    // The production runner already subtracts the measured LibTorch reserve.
-    // That executor never uploads native weights or allocates native scratch.
-    // Keep the legacy estimate when no explicit Torch reserve is charged.
-    if (env_equals("BEAM_STREAM1_EXECUTOR", "libtorch_eager") &&
-        (env_present("BEAM_BLEND_DIR") || env_present("BEAM_ENSEMBLE_RESERVE_BYTES"))) {
-        return estimate_read_only_table_bytes();
+    const bool torch = env_equals("BEAM_STREAM1_EXECUTOR", "libtorch_eager");
+    const auto gather = torch ? mapped_gather_bytes(config) : 0ULL;
+    const auto tables = estimate_read_only_table_bytes();
+    if (gather > UINT64_MAX - tables) throw std::overflow_error("gather and model tables exceed uint64");
+    // Reserve the input on each live stream before the launcher. The model
+    // calibration measures forward, which uses its own contiguous inputs.
+    if (torch && (env_present("BEAM_BLEND_DIR") || env_present("BEAM_ENSEMBLE_RESERVE_BYTES"))) {
+        return tables + gather;
     }
     const std::uint32_t scratch_b_micro = estimate_stream1_scratch_b_micro(config, stream1_model);
-    return estimate_read_only_table_bytes() +
+    return tables + gather +
            estimate_stream1_weight_bytes(stream1_model) +
            stream1_weights::stream1_scratch_bytes(
                stream1_model,
@@ -249,28 +252,32 @@ std::uint32_t set_stream3_batch_from_candidates(RuntimeConfig& config, std::uint
     return checked_u32(ring_slot_count, "stream3_ring_slots");
 }
 
-void set_ring_count_from_logical_shard(RuntimeConfig& config, std::uint32_t stream3_staging_ring_slots) {
-    const std::uint64_t local_capacity = local_frontier_capacity(config);
-    const std::uint64_t logical_shard_size = ceil_div_u64(local_capacity, config.shard_count);
-    // Shard alignment reserves storage. Only real parents can start a
-    // transaction. Every rank uses the largest balanced count so the
-    // communication schedule is identical even when K is not divisible by W.
-    // The pool limit also bounds CUDA graph executables outside the arena.
-    const auto limit = env_u32("BEAM_RING_COUNT_LIMIT", 16);
-    if (limit == 0U) throw std::invalid_argument("BEAM_RING_COUNT_LIMIT must be nonzero");
-    config.ring_count = useful_ring_count(config, logical_shard_size, stream3_staging_ring_slots, limit);
-    if (config.ring_count == 0U) {
-        throw std::invalid_argument("derived RING_COUNT must be nonzero");
-    }
+std::uint32_t requested_ring_depth() {
+    const auto limit = env_u32("BEAM_RING_COUNT_LIMIT", UINT32_MAX);
+    if (!limit) throw std::invalid_argument("BEAM_RING_COUNT_LIMIT must be nonzero");
+    if (!env_present("BEAM_RING_COUNT")) return std::min(limit, overlap_ring_count);
+    const auto depth = required_env_u32("BEAM_RING_COUNT");
+    if (!depth || depth > limit)
+        throw std::invalid_argument("BEAM_RING_COUNT must be positive and within BEAM_RING_COUNT_LIMIT");
+    return depth;
 }
 
+
+// One sweep worth of completed physical-bank jobs. Capacity pressure
+// independently forces an exact refresh before another write is admitted.
+void set_threshold_period(RuntimeConfig& config) {
+    const auto sweep = checked_u32(static_cast<std::uint64_t>(config.shard_count) *
+                                   config.shard_buffer_count, "threshold bank count");
+    config.global_threshold_update_period_shards = config.world_size > 1U
+        ? sweep : env_u32("BEAM_GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS", sweep);
+}
 
 void set_shard_capacity_from_logical_shard(RuntimeConfig& config) {
     const std::uint64_t logical_shard_size = logical_shard_size_for(config);
     // A round appends the local contribution AND the remote receive slab.
-    const std::uint64_t receive_reserve = config.world_size > 1U ? std::max<std::uint64_t>(
+    const auto receive_reserve = owner_receive_credit(config, std::max<std::uint64_t>(
         config.stream3_batch_candidates,
-        scaled_round_up(config.stream3_batch_candidates, config.stream5_recv_capacity_scale_ppm)) : 0ULL;
+        scaled_round_up(config.stream3_batch_candidates, config.stream5_recv_capacity_scale_ppm)));
     const std::uint64_t owner_batch_reserve = config.stream3_batch_candidates + receive_reserve;
     if (logical_shard_size > UINT64_MAX - owner_batch_reserve)
         throw std::overflow_error("shard writable reserve exceeds uint64");
@@ -328,6 +335,7 @@ struct RuntimeConfigCandidate {
     RuntimeConfig config;
     StaticMemoryPlan plan;
     std::uint32_t ring_slot_count = 0;
+    std::uint32_t preferred_slots = 0;
     std::uint64_t local_frontier_capacity = 0;
     std::uint64_t logical_shard_size = 0;
     std::uint64_t gross_generated_candidates = 0;
@@ -395,7 +403,13 @@ std::vector<std::uint32_t> shard_count_candidates(
     if (parents > device_bytes / required) return {};
     const auto remaining = device_bytes - parents * required;
     const auto hist = banks * 2ULL * sizeof(std::uint32_t) * SCORE_BIN_COUNT;
-    const auto last = std::min<std::uint64_t>({limit, UINT32_MAX / banks, remaining / hist});
+    // Each automatic bank also has to take a local submission and the
+    // receive credit. Tighter staging can only increase this lower bound.
+    const auto q = ring_slot_candidate_count(config);
+    const auto minimum_write = env_present("BEAM_SHARD_CAPACITY_CANDIDATES") ? 0ULL :
+        q * (config.world_size > 1U ? 2ULL : 1ULL);
+    const auto per_shard = hist + banks * minimum_write * sizeof(CandidateMeta);
+    const auto last = std::min<std::uint64_t>({limit, UINT32_MAX / banks, remaining / per_shard});
     if (first > last) return {};
     std::vector<std::uint32_t> shards;
     shards.reserve(last - first + 1ULL);
@@ -403,21 +417,12 @@ std::vector<std::uint32_t> shard_count_candidates(
     return shards;
 }
 
-void add_unique_batch(std::vector<std::uint32_t>& batches, std::uint64_t value, std::uint32_t unit) {
-    if (value == 0ULL) {
-        return;
-    }
-    const std::uint32_t batch = round_up_u32(value, unit);
-    if (std::find(batches.begin(), batches.end(), batch) == batches.end()) {
-        batches.push_back(batch);
-    }
-}
-
 std::vector<std::uint32_t> stream4_batch_candidates(
     const RuntimeConfig& base,
     std::uint64_t logical_shard_size,
     std::uint32_t ring_slot_count,
-    std::uint32_t stream4_flow_scale_ppm) {
+    std::uint32_t stream4_flow_scale_ppm,
+    const Stream4Residency& resident) {
     const std::uint64_t stream3_batch =
         static_cast<std::uint64_t>(ring_slot_count) * ring_slot_candidate_count(base);
     if (env_present("BEAM_STREAM4_BATCH_CANDIDATES")) {
@@ -459,23 +464,37 @@ std::vector<std::uint32_t> stream4_batch_candidates(
         return {round_up_u32(std::max(min_batch, ceil_div_u64(per_shard, jobs)), unit)};
     }
 
-    std::vector<std::uint32_t> batches;
-    add_unique_batch(batches, min_batch, base.stream4_batch_alignment);
-    for (std::uint32_t div : {1U, 2U, 3U, 4U, 6U, 8U, 12U, 16U, 24U, 32U}) {
-        add_unique_batch(batches, ceil_div_u64(logical_shard_size, div), base.stream4_batch_alignment);
+    const auto rows = estimated_stream4_input_candidates_per_depth(base, stream4_flow_scale_ppm);
+    return flush_transitions(min_batch, checked_u32(max_batch, "maximum flush"),
+        base.stream4_batch_alignment, ceil_div_u64(rows, base.shard_count), rows,
+        resident.concurrent_blocks, env_present("BEAM_STREAM4_TRIGGER_CANDIDATES"));
+}
+
+void order_candidate(RuntimeConfigCandidate& out, const Stream4Residency& stream4,
+                     std::uint32_t target_jobs, std::uint32_t shards_per_slot) {
+    const auto& c = out.config;
+    const auto lanes = c.stream4_active_sort_slots;
+    const auto jobs = out.stream4_jobs_per_depth;
+    // Every threshold pass visits the physical capacity, including empty
+    // tails. Independent launches cannot fit more resident blocks than the
+    // device admits. These are work estimates, not timing observations.
+    const auto grid = ceil_div_u64(c.shard_capacity_candidates, stream4_mark_threads);
+    auto waves = std::max(ceil_div_u64(jobs, lanes), out.stream4_jobs_per_shard);
+    if (stream4.blocks_per_wave) {
+        const auto blocks = checked_product(jobs, grid, "Stream4 mark work");
+        waves = std::max(waves, ceil_div_u64(blocks, stream4.blocks_per_wave));
     }
-    for (std::uint64_t batch = min_batch; batch <= max_batch / 2ULL; batch *= 2ULL) {
-        add_unique_batch(batches, batch, base.stream4_batch_alignment);
-    }
-    std::sort(batches.begin(), batches.end());
-    batches.erase(std::remove_if(
-        batches.begin(),
-        batches.end(),
-        [&](std::uint32_t batch) {
-            return static_cast<std::uint64_t>(batch) < min_batch ||
-                   static_cast<std::uint64_t>(batch) > max_batch;
-        }), batches.end());
-    return batches;
+    const auto distance = [](std::uint64_t value, std::uint64_t target) {
+        if (!target) return std::uint64_t{0};  // caller did not request a locality target
+        return value > target ? value - target : target - value;
+    };
+    out.stream4_waves_per_depth = waves;
+    out.score = {waves, jobs, out.stream3_jobs_per_depth,
+                 out.stream4_sort_work_units, out.stream3_sort_work_units,
+                 ceil_div_u64(c.stream4_batch_candidates, c.stream3_batch_candidates),
+                 distance(out.stream4_jobs_per_shard, target_jobs),
+                 distance(c.shard_count, static_cast<std::uint64_t>(shards_per_slot) * lanes),
+                 c.ring_count};
 }
 
 bool try_make_candidate(
@@ -487,9 +506,13 @@ bool try_make_candidate(
     std::uint32_t target_stream4_jobs_per_shard,
     std::uint32_t target_shards_per_sort_slot,
     std::uint32_t stream4_flow_scale_ppm,
+    std::uint32_t pool_depth,
+    const Stream4Residency& stream4,
+    bool pinned_sort,
     RuntimeConfigCandidate& out) {
     RuntimeConfig config = base;
     config.shard_count = shard_count;
+    set_threshold_period(config);
     config.stream4_batch_candidates = stream4_batch;
     config.stream4_trigger_candidates = env_u32("BEAM_STREAM4_TRIGGER_CANDIDATES", stream4_batch);
     if (config.stream4_trigger_candidates == 0U) {
@@ -499,9 +522,10 @@ bool try_make_candidate(
     if (config.inference_parallelism > ring_slot_count) {
         return false;
     }
-    set_ring_count_from_logical_shard(config, ring_slot_count);
-    set_shard_capacity_from_logical_shard(config);
+    config.ring_count = useful_ring_count(config, ring_slot_count, pool_depth);
+    if (!config.ring_count) return false;
     set_global_spill_capacity(config);
+    set_shard_capacity_from_logical_shard(config);
     if (config.stream4_batch_candidates > config.shard_capacity_candidates ||
         config.stream4_trigger_candidates > config.shard_capacity_candidates) {
         return false;
@@ -529,26 +553,10 @@ bool try_make_candidate(
         return false;
     }
     const std::uint64_t stream4_jobs = estimated_stream4_jobs_per_depth(config, stream4_flow_scale_ppm);
-    const std::uint64_t stream4_waves = ceil_div_u64(stream4_jobs, config.stream4_active_sort_slots);
-    const std::uint64_t stream4_batch_units =
-        ceil_div_u64(stream4_batch, config.stream3_batch_candidates);
-    const std::uint64_t stream4_sort_work =
-        estimated_sort_work_units(stream4_input, config.stream4_batch_candidates);
-    const std::uint64_t job_balance =
-        stream4_jobs_per_shard > target_stream4_jobs_per_shard
-            ? stream4_jobs_per_shard - target_stream4_jobs_per_shard
-            : target_stream4_jobs_per_shard - stream4_jobs_per_shard;
-    const std::uint64_t target_shards =
-        std::max<std::uint64_t>(
-            config.stream4_active_sort_slots,
-            static_cast<std::uint64_t>(target_shards_per_sort_slot) * config.stream4_active_sort_slots);
-    const std::uint64_t shard_balance =
-        shard_count > target_shards ? shard_count - target_shards : target_shards - shard_count;
-    // Cold order within a grid tier. Minimize serialized waves and submissions,
-    // then estimated work. Only equal-work schedules consult locality goals.
-    const ScheduleOrder score{stream4_waves, stream4_jobs, stream3_jobs,
-                              stream4_sort_work, stream3_sort_work, stream4_batch_units,
-                              job_balance, shard_balance, config.ring_count};
+    if (!pinned_sort)
+        config.stream4_active_sort_slots =
+            covering_sort_slots(shard_count, config.shard_capacity_candidates, stream4);
+    out.preferred_slots = config.stream4_active_sort_slots;
     out.config = config;
     out.ring_slot_count = ring_slot_count;
     out.local_frontier_capacity = local_capacity;
@@ -559,9 +567,8 @@ bool try_make_candidate(
     out.stream4_input_candidates = stream4_input;
     out.stream4_jobs_per_shard = stream4_jobs_per_shard;
     out.stream4_jobs_per_depth = stream4_jobs;
-    out.stream4_waves_per_depth = stream4_waves;
-    out.stream4_sort_work_units = stream4_sort_work;
-    out.score = score;
+    out.stream4_sort_work_units = estimated_sort_work_units(stream4_input, config.shard_capacity_candidates);
+    order_candidate(out, stream4, target_stream4_jobs_per_shard, target_shards_per_sort_slot);
     return true;
 }
 
@@ -618,6 +625,7 @@ RuntimeConfigBuild build_manual_runtime_config(
     const std::uint32_t requested_stream3_ring_slots = required_env_u32("BEAM_STREAM3_RING_SLOTS");
     build.stream3_ring_slots = requested_stream3_ring_slots;
     build.config.shard_count = required_env_u32("BEAM_SHARD_COUNT");
+    set_threshold_period(build.config);
     build.config.shard_buffer_count = env_u32("BEAM_SHARD_BUFFER_COUNT", 2);
     build.config.stream4_batch_candidates = required_env_u32("BEAM_STREAM4_BATCH_CANDIDATES");
     build.config.stream4_trigger_candidates =
@@ -639,7 +647,8 @@ RuntimeConfigBuild build_manual_runtime_config(
     if (env_present("BEAM_RING_COUNT")) {
         build.config.ring_count = env_u32("BEAM_RING_COUNT", 1);
     } else {
-        set_ring_count_from_logical_shard(build.config, build.stream3_ring_slots);
+        build.config.ring_count = useful_ring_count(
+            build.config, build.stream3_ring_slots, requested_ring_depth());
     }
     if (build.config.stream4_batch_candidates % build.config.stream4_batch_alignment != 0U) {
         throw std::invalid_argument("manual BEAM_STREAM4_BATCH_CANDIDATES must be aligned to BEAM_STREAM4_BATCH_ALIGNMENT");
@@ -670,6 +679,12 @@ RuntimeConfigBuild build_manual_runtime_config(
 }
 
 } // namespace
+
+std::uint64_t mapped_gather_bytes(const RuntimeConfig& config) {
+    if (!config.single_frontier) return 0;
+    const auto rows = static_cast<std::uint64_t>(config.b_micro) * config.inference_parallelism;
+    return checked_product(rows, sizeof(State128), "mapped input for inference lanes");
+}
 
 std::uint64_t ceil_div_u64(std::uint64_t numerator, std::uint64_t denominator) {
     if (denominator == 0) {
@@ -731,34 +746,51 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint32_t local_rank,
     const Stream1ModelConfig& stream1_model,
     std::uint64_t free_before_bytes,
-    std::uint64_t stream3_resident_candidates) {
+    std::uint64_t stream3_resident_candidates,
+    bool compact_history_storage,
+    Stream4Residency stream4,
+    std::uint32_t selected_rows,
+    std::uint64_t observed_charge,
+    bool cohort_shared,
+    std::uint32_t cohort_shards,
+    bool direct_history) {
     RuntimeConfigBuild build;
     RuntimeConfig& config = build.config;
     config.user_global_beam_width = beam;
     config.world_size = world_size;
     config.local_rank = local_rank;
-    const std::uint32_t stream1_row_budget = env_u32("BEAM_B_MICRO", 8192);
+    config.compact_history_storage = compact_history_storage;
+    // The donor layout is private to each rank. A wide reference can
+    // still send the same direct wire across all ranks.
+    config.compact_final_selection = world_size > 1U && direct_history && compact_history_storage &&
+        env_u32("BEAM_COMPACT_FINAL_SELECTION", 1U) != 0U;
+    const auto stream1_row_budget = selected_rows ? selected_rows : env_u32("BEAM_B_MICRO", 8192);
     config.b_micro = stream1_parent_batch_from_row_budget(stream1_row_budget, stream1_model);
     config.stream4_batch_alignment =
         env_present("BEAM_STREAM4_BATCH_ALIGNMENT")
             ? env_u32("BEAM_STREAM4_BATCH_ALIGNMENT", 1024)
             : env_u32("BEAM_STREAM4_BATCH_CANDIDATES_PER_SHARD_UNIT", 1024);
-    config.stream4_active_sort_slots = env_u32("BEAM_STREAM4_ACTIVE_SORT_SLOTS", 4);
+    const bool pinned_sort = env_present("BEAM_STREAM4_ACTIVE_SORT_SLOTS");
+    config.stream4_active_sort_slots = env_u32("BEAM_STREAM4_ACTIVE_SORT_SLOTS", 1);
     config.inference_parallelism = env_u32("BEAM_STREAM1_CONCURRENCY", 1);
     config.shard_buffer_count = env_u32("BEAM_SHARD_BUFFER_COUNT", 2);
-    config.shard_capacity_scale_ppm = env_u32("BEAM_SHARD_CAPACITY_SCALE_PPM", 1'250'000);
+    // By default the batch, receive and flush limits set the extra capacity.
+    // A caller may request a larger floor as a scale of the logical quota.
+    config.shard_capacity_scale_ppm = env_u32("BEAM_SHARD_CAPACITY_SCALE_PPM", 1'000'000);
     config.global_spill_scale_ppm = env_u32("BEAM_GLOBAL_SPILL_SCALE_PPM", 2'000'000);
     const auto tiled = env_u32("BEAM_STREAM3_OWNER_TILED", 0);
     const auto shared = env_u32("BEAM_STREAM5_SHARED_SLOT", 0);
     if (tiled > 1 || shared > 1)
         throw std::invalid_argument("owner tiling and shared Stream5 slot switches must be 0 or 1");
     config.stream3_owner_tiled = world_size > 1 && tiled;
-    config.stream5_shared_slot = world_size > 1 && shared;
+    if (cohort_shared && (world_size < 2 || (env_present("BEAM_STREAM5_SHARED_SLOT") && !shared)))
+        throw std::invalid_argument("cohort cannot override a private Stream5 pin");
+    config.stream5_shared_slot = world_size > 1 && (shared || cohort_shared);
     const auto compact_wire = env_u32("BEAM_STREAM5_COMPACT_WIRE", 0);
     if (compact_wire > 1U) throw std::invalid_argument("BEAM_STREAM5_COMPACT_WIRE must be 0 or 1");
     config.stream5_compact_wire = world_size > 1 && compact_wire;
     config.stream5_recv_capacity_scale_ppm = env_u32("BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM",
-        config.stream5_shared_slot ? 1'000'000 : 2'000'000);
+        1'000'000);
     config.final_materialize_chunk_candidates = env_u32("BEAM_FINAL_MATERIALIZE_CHUNK_CANDIDATES", 0);
     config.single_frontier = env_u32("BEAM_SINGLE_FRONTIER", 0U) != 0U;
     const auto reuse_banks = env_u32("BEAM_REUSE_RETIRED_SURVIVORS", 1U);
@@ -768,12 +800,13 @@ RuntimeConfigBuild build_runtime_config_from_budget(
         world_size > UINT32_MAX / 1'000'000U ? UINT32_MAX : world_size * 1'000'000U;
     config.final_materialize_exchange_scale_ppm =
         env_u32("BEAM_FINAL_MATERIALIZE_EXCHANGE_SCALE_PPM", default_final_exchange_scale_ppm);
-    config.global_threshold_update_period_shards =
-        env_u32("BEAM_GLOBAL_THRESHOLD_UPDATE_PERIOD_SHARDS", 64);
     config.solved_result_capacity = env_u32("BEAM_SOLVED_RESULT_CAPACITY", 1024);
     config.solve_bucket_gather_scratch_bytes =
         env_u64("BEAM_SOLVE_BUCKET_GATHER_SCRATCH_BYTES", 0);
-    build.gpu_headroom_bytes = env_u64("BEAM_GPU_HEADROOM_BYTES", 768ULL * 1024ULL * 1024ULL);
+    // A cold layout is provisional until loaded. The session feeds back the
+    // largest observed startup cost outside static storage and the model.
+    // An explicitly requested reserve also applies to single-shot launches.
+    build.gpu_headroom_bytes = std::max<std::uint64_t>(observed_charge, env_u64("BEAM_GPU_HEADROOM_BYTES", 0ULL));
     build.gpu_budget_bytes =
         free_before_bytes > build.gpu_headroom_bytes ? free_before_bytes - build.gpu_headroom_bytes : 0ULL;
     if (config.b_micro == 0U || config.inference_parallelism == 0U ||
@@ -788,15 +821,16 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     const std::uint32_t min_stream4_jobs_per_shard =
         env_u32("BEAM_MIN_STREAM4_JOBS_PER_SHARD", 1);
     const std::uint32_t target_stream4_jobs_per_shard =
-        env_u32("BEAM_TARGET_STREAM4_JOBS_PER_SHARD", 4);
+        env_u32("BEAM_TARGET_STREAM4_JOBS_PER_SHARD", 0);
     const std::uint32_t target_shards_per_sort_slot =
-        env_u32("BEAM_TARGET_SHARDS_PER_SORT_SLOT", 4);
+        env_u32("BEAM_TARGET_SHARDS_PER_SORT_SLOT", 0);
     // Balanced unfiltered flow is the aggregate generated mass divided by
     // ranks. It is a cold estimate, never a bound on a skewed receiver.
     const std::uint32_t stream4_flow_scale_ppm =
         env_u32("BEAM_STREAM4_FLOW_SCALE_PPM", 1'000'000);
-    if (min_stream4_jobs_per_shard == 0U || target_stream4_jobs_per_shard == 0U ||
-        target_shards_per_sort_slot == 0U || stream4_flow_scale_ppm == 0U) {
+    if (min_stream4_jobs_per_shard == 0U || stream4_flow_scale_ppm == 0U ||
+        (env_present("BEAM_TARGET_STREAM4_JOBS_PER_SHARD") && !target_stream4_jobs_per_shard) ||
+        (env_present("BEAM_TARGET_SHARDS_PER_SORT_SLOT") && !target_shards_per_sort_slot)) {
         throw std::invalid_argument("BEAM_*STREAM4_JOBS_PER_SHARD, BEAM_TARGET_SHARDS_PER_SORT_SLOT, and BEAM_STREAM4_FLOW_SCALE_PPM must be nonzero");
     }
     if (env_equals("BEAM_RUNTIME_CONFIG_MODE", "manual") || env_present("BEAM_MANUAL_CONFIG")) {
@@ -811,92 +845,136 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     const auto ring_slots_options = ring_slot_count_candidates(
         config, stream3_resident_candidates, build.resident_staging_slots);
 
-    RuntimeConfigCandidate best;
-    RuntimeConfigCandidate preferred;
-    const auto order = [&](const RuntimeConfigCandidate& c) {
-        return std::make_pair(c.ring_slot_count < build.resident_staging_slots, c.score);
+    if (ring_slots_options.empty()) {
+        throw std::runtime_error("no runtime config fits GPU/final-layout budget: no signed CUB transaction");
+    }
+    const auto depth = requested_ring_depth();
+    // Work and the physical pipeline determine possible overlap *before*
+    // a large transaction can collapse all submissions into a single group.
+    build.preferred_ring_count = build.resident_staging_slots
+        ? useful_ring_count(config, build.resident_staging_slots, std::min(depth, overlap_ring_count))
+        : 0U;
+    const auto shortfall = [&](const RuntimeConfigCandidate& c) {
+        return c.ring_slot_count < build.resident_staging_slots ||
+               c.config.ring_count < build.preferred_ring_count ||
+               c.config.stream4_active_sort_slots < c.preferred_slots;
     };
-    bool found = false, have_preference = false;
-    const std::uint32_t requested_sort_slots = config.stream4_active_sort_slots;
-    for (std::uint32_t sort_slots = requested_sort_slots; sort_slots >= 1U;) {
+    const auto order = [&](const RuntimeConfigCandidate& c) {
+        return std::make_pair(shortfall(c), c.score);
+    };
+    RuntimeConfigCandidate best{};
+    bool found = false;
+    const auto fits = [&](RuntimeConfigCandidate& c) {
+        const auto& layout = c.config;
+        const auto per_rank = ceil_div_u64(beam, world_size);
+        const auto banks = static_cast<std::uint64_t>(layout.shard_count) * layout.shard_buffer_count;
+        const auto bytes_per_bank =
+            static_cast<std::uint64_t>(layout.shard_capacity_candidates) * sizeof(CandidateMeta) +
+            2ULL * sizeof(std::uint32_t) * SCORE_BIN_COUNT;
+        const auto budget = build.gpu_budget_bytes;
+        if (per_rank > budget / sizeof(State128) ||
+            banks > (budget - per_rank * sizeof(State128)) / bytes_per_bank) return false;
+        // No overflow from a caller-supplied queue length, even before
+        // constructing the full arena. Scores and hashes are both live.
+        const auto one_ring = static_cast<std::uint64_t>(layout.stream3_batch_candidates) *
+                              (sizeof(Hash128) + sizeof(std::uint32_t));
+        if (layout.ring_count > budget / one_ring) return false;
+        c.plan = make_static_memory_plan(layout);
+        const auto arena = static_cast<std::uint64_t>(c.plan.total_device_bytes);
+        if (arena > budget || build.estimated_non_static_device_bytes > budget - arena) return false;
+        c.estimated_required_device_bytes = arena + build.estimated_non_static_device_bytes;
+        return true;
+    };
+    const auto consider = [&](RuntimeConfigCandidate& c, bool rescue) {
+        if (rescue && shortfall(c)) return;
+        if (found && order(c) > order(best)) return;
+        if (!fits(c)) {
+            if (rescue || pinned_sort || c.preferred_slots <= 1 || (found && !shortfall(best))) return;
+            // With fixed slab and queue the extra slots repeat the same
+            // scratch layout. Find the largest in-budget fallback for fixed K.
+            // The original target is still visible to the width selector.
+            auto upper = c.preferred_slots;
+            c.config.stream4_active_sort_slots = 1;
+            if (!fits(c)) return;
+            RuntimeConfigCandidate admitted = c;
+            while (upper - admitted.config.stream4_active_sort_slots > 1) {
+                auto lo = admitted.config.stream4_active_sort_slots;
+                c.config.stream4_active_sort_slots = lo + (upper - lo) / 2;
+                if (fits(c)) admitted = c;
+                else upper = c.config.stream4_active_sort_slots;
+            }
+            c = admitted;
+            order_candidate(c, stream4, target_stream4_jobs_per_shard, target_shards_per_sort_slot);
+        }
+        if (!found || order(c) < order(best) ||
+            (order(c) == order(best) &&
+             c.estimated_required_device_bytes < best.estimated_required_device_bytes)) {
+            best = c;
+            found = true;
+        }
+    };
+    const auto shards = shard_count_candidates(config, build.gpu_budget_bytes);
+    const auto max_slots = pinned_sort ? config.stream4_active_sort_slots :
+        covering_sort_slots(UINT32_MAX, checked_u32(ring_slot_candidate_count(config), "ring slot"), stream4);
+    const auto visit = [&](std::uint32_t pool, bool rescue = false) {
         RuntimeConfig base = config;
-        base.stream4_active_sort_slots = sort_slots;
-        for (std::uint32_t shard_count : shard_count_candidates(base, build.gpu_budget_bytes)) {
-            // Each shard contributes at least one job, including partial
-            // shards. Larger counts cannot beat either incumbent once both
-            // have full grids and strictly fewer total jobs.
-            if (found && have_preference &&
-                best.ring_slot_count >= build.resident_staging_slots &&
-                preferred.ring_slot_count >= build.resident_staging_slots &&
-                shard_count > std::max(best.stream4_jobs_per_depth, preferred.stream4_jobs_per_depth))
-                break;
+        if (rescue) base.stream5_shared_slot = true;
+        // Freeze the ordinary winner before visiting any more candidates.
+        // The cutoff tie order includes (rank, logical shard, hash). If no
+        // ordinary layout fit, only the caller's shard constraints apply.
+        const bool preserve = rescue && found;
+        const auto prior = best.config;
+        for (const auto shard_count : shards) {
+            if (cohort_shards && shard_count != cohort_shards) continue;
+            if (preserve && shard_count != prior.shard_count) continue;
+            // At least S jobs and ceil(S / max_slots) serialized launches.
+            // A larger grid can only lower the number of slots needed.
+            if (found && !shortfall(best)) {
+                const auto floor = ceil_div_u64(shard_count, max_slots);
+                if (floor > best.stream4_waves_per_depth ||
+                    (floor == best.stream4_waves_per_depth && shard_count > best.stream4_jobs_per_depth))
+                    break;
+            }
             base.shard_count = shard_count;
-            const std::uint64_t local_capacity = local_frontier_capacity(base);
-            const std::uint64_t logical_shard = ceil_div_u64(local_capacity, shard_count);
-            for (std::uint32_t ring_slot_count : ring_slots_options) {
-                // With shard/ring geometry fixed, a larger trigger affects
-                // static storage only if it changes the physical slab.
-                std::uint32_t rejected_capacity = 0;
-                for (std::uint32_t batch : stream4_batch_candidates(base, logical_shard, ring_slot_count, stream4_flow_scale_ppm)) {
-                    RuntimeConfigCandidate candidate;
-                    if (!try_make_candidate(
-                            base,
-                            shard_count,
-                            batch,
-                            ring_slot_count,
-                            min_stream4_jobs_per_shard,
-                            target_stream4_jobs_per_shard,
-                            target_shards_per_sort_slot,
-                            stream4_flow_scale_ppm,
-                            candidate)) {
+            const auto logical_shard = logical_shard_size_for(base);
+            for (const auto staging : ring_slots_options) {
+                if (found && !shortfall(best) &&
+                    (staging < build.resident_staging_slots ||
+                     useful_ring_count(base, staging, pool) < build.preferred_ring_count))
+                    continue;
+                for (const auto batch : stream4_batch_candidates(base, logical_shard, staging, stream4_flow_scale_ppm, stream4)) {
+                    RuntimeConfigCandidate c;
+                    if (!try_make_candidate(base, shard_count, batch, staging,
+                            min_stream4_jobs_per_shard, target_stream4_jobs_per_shard,
+                            target_shards_per_sort_slot, stream4_flow_scale_ppm,
+                            pool, stream4, pinned_sort, c)) continue;
+                    if (preserve && (c.config.ring_count < prior.ring_count ||
+                                     c.config.stream4_active_sort_slots < prior.stream4_active_sort_slots))
                         continue;
-                    }
-                    // Track the very same ordinary scheduler before VRAM filtering.
-                    // This also distinguishes batching (jobs per ring) from
-                    // independent Stream1 lanes and overlapping physical rings.
-                    if (sort_slots == requested_sort_slots &&
-                        (!have_preference || order(candidate) < order(preferred))) {
-                        preferred = candidate;
-                        have_preference = true;
-                    }
-                    if (found && order(candidate) > order(best)) continue;
-                    const auto slab = candidate.config.shard_capacity_candidates;
-                    if (slab == rejected_capacity) continue;
-                    // These allocations coexist during expansion. No device
-                    // query can make a plan smaller than this named subset.
-                    const auto per_rank = ceil_div_u64(beam, world_size);
-                    const auto banks = static_cast<std::uint64_t>(shard_count) * config.shard_buffer_count;
-                    const auto bytes_per_bank = static_cast<std::uint64_t>(slab) * sizeof(CandidateMeta)
-                        + 2ULL * sizeof(std::uint32_t) * SCORE_BIN_COUNT;
-                    if (per_rank > build.gpu_budget_bytes / sizeof(State128) ||
-                        banks > (build.gpu_budget_bytes - per_rank * sizeof(State128)) / bytes_per_bank) {
-                        rejected_capacity = slab;
-                        continue;
-                    }
-                    candidate.plan = make_static_memory_plan(candidate.config);
-                    const auto arena = static_cast<std::uint64_t>(candidate.plan.total_device_bytes);
-                    if (arena > build.gpu_budget_bytes ||
-                        build.estimated_non_static_device_bytes > build.gpu_budget_bytes - arena) {
-                        rejected_capacity = slab;
-                        continue;
-                    }
-                    candidate.estimated_required_device_bytes = arena + build.estimated_non_static_device_bytes;
-                    if (!found || order(candidate) < order(best) ||
-                        (order(candidate) == order(best) &&
-                         candidate.estimated_required_device_bytes < best.estimated_required_device_bytes)) {
-                        best = candidate;
-                        found = true;
-                    }
+                    consider(c, rescue);
                 }
             }
         }
-        if (found || env_present("BEAM_STREAM4_ACTIVE_SORT_SLOTS")) {
-            break;
+    };
+    visit(depth);
+    if (!found && depth > 1 && !env_present("BEAM_RING_COUNT")) visit(1);
+
+    // Stream3 and its remote collection drain before the next Stream3
+    // launch. Sharing that slot leaves the inference rings independent.
+    // W > 2 already uses source-ordered waves. At W == 2 the only peer
+    // sends at most one local transaction, exactly the receive credit.
+    // Only a full schedule can replace the ordinary memory fallback.
+    if (world_size > 1 && !config.stream5_shared_slot && !env_present("BEAM_STREAM5_SHARED_SLOT") &&
+        (!found || shortfall(best))) {
+        visit(depth, true);
+        if (!found) {
+            // No private fallback exists. Fixed K still permits an
+            // in-budget serial schedule. The max path checks the actual
+            // staging, ring and sort counts against the original targets.
+            config.stream5_shared_slot = true;
+            visit(depth);
+            if (!found && depth > 1 && !env_present("BEAM_RING_COUNT")) visit(1);
         }
-        if (sort_slots == 1U) {
-            break;
-        }
-        --sort_slots;
     }
 
     if (!found) {
@@ -906,9 +984,8 @@ RuntimeConfigBuild build_runtime_config_from_budget(
             " free_before=" + std::to_string(free_before_bytes) +
             " headroom=" + std::to_string(build.gpu_headroom_bytes));
     }
-    build.preferred_sort_slots = requested_sort_slots;
-    build.preferred_ring_count = have_preference ? preferred.config.ring_count : best.config.ring_count;
-    build.preferred_staging_slots = have_preference ? preferred.ring_slot_count : best.ring_slot_count;
+    build.preferred_sort_slots = best.preferred_slots;
+    build.preferred_staging_slots = build.resident_staging_slots;
     build.config = best.config;
     build.plan = best.plan;
     build.stream3_ring_slots = best.ring_slot_count;
@@ -929,13 +1006,16 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     std::uint64_t beam,
     std::uint32_t world_size,
     std::uint32_t local_rank,
-    std::uint64_t free_before_bytes) {
+    std::uint64_t free_before_bytes,
+    bool compact_history_storage) {
     return build_runtime_config_from_budget(
         beam,
         world_size,
         local_rank,
         Stream1ModelConfig{},
-        free_before_bytes);
+        free_before_bytes,
+        0,
+        compact_history_storage);
 }
 
 } // namespace beam

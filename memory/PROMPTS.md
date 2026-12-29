@@ -1,3 +1,25 @@
+2026-12-29: «А нахуя ты инстансы постоянно удаляешь? Это лишнее трата времени и денег на перекачки образов туда-сюда». Reuse provisioned workers, inputs and applicable builds across linked observations within the budget. The updated project rules require a Bayesian comparison of running, stopping with storage and releasing. Include compatible CI revisions, no demand, availability on restart, queues, transfer, build, warmup and one fixed spending and cleanup boundary.
+
+2026-12-29: Ivan via project coordination requests Bayesian acquisition both in the development decisions and in the ordinary inference controller. Replace the fixed start and shuffled probes. Account for warmup, reuse, optional trials, full cost and remaining work.
+
+2026-12-29: «Ну выгрузить что было на моём компе на гитхаб и hf - это можно конечно». One-time publication of existing project material is allowed.
+
+2026-12-29: «Конечно можно мой комп использовать для cli и подообного. Главное на мой комп не качать и с него не качать никуда. А по ssh подрубаться и прочее - можно конечно». This supersedes the earlier restriction on CLI and SSH for remote control. All project files and compute remain remote.
+
+2026-12-29: «Продолжай». «Вот цель грамотная. Примерно такую же сделай себе». «Я удалил цель - ставь новую, правильную». Ivan excluded the BFS-specific document and hardware matrix. Current beam-search objective:
+
+Исправить дефекты из аудита MultiGPUBeamSearch и реализовать единый адаптивный селектор на штатном пути CayleyPy и нативного раннера от анализа графа и модели до исполнения на одной GPU, нескольких GPU и нескольких узлах. Минимизировать полное время до требуемого результата с учётом анализа, компиляции, калибровки, инференса, дедупликации, global top-K, обмена, памяти, истории, восстановления пути и вывода. Для фиксированного K соблюдать ширину. Для max тем же алгоритмом быстро находить большую эффективную ширину с сохранением полезной параллельности.
+1. Общность с выбора идеи. Исключить прямую и скрытую подгонку в генерации, отсеве, приоритетах, кэше и исполнении. Сохранять семантику оценки, точный отбор уникальных кандидатов, порядок ничьих, родителей, пути, replay и общий резервный путь. Различать точность шага лучевого поиска и гарантию оптимальности решения.
+2. Автоматически исследовать операции, структуру, симметрии, базисы и допустимые представления. Совместно выбирать алгоритм, хранение и раскладку от инструкций АЛУ и регистров до варпов, блоков, GPU и узлов по свойствам входа, модели, устройств, живой памяти и топологии.
+3. При неопределённости применять байесовское принятие решений с начала анализа, включая выбор экспериментов, полную цену и ожидаемый остаток работы, обновление по измерениям и обоснованную остановку. Не выдумывать вероятности. Приоритет крупным улучшениям.
+4. Обосновать каждый порог, вес, априорное распределение, ограничение и остановку математикой, контрактом, ресурсами или применимыми измерениями. Отделить прогноз от доказательства. Проверять практический выбор по полному времени, точности, участию устройств, памяти и трафику в пределах нужных для решения проверок. Переиспользовать результаты, минимум новых проверок. Только GitHub, HF и Vast, без ноутбука. До $30 суммарно с прежними расходами. Не плодить ветки.
+
+2026-12-28: «Продолжай». Resume the paused implementation and missing physical check from the saved code, preserving the same remote-only scope and remaining budget.
+
+2026-12-27: Ivan requested removal of the unsupported 512 MiB additive Torch allowance, 768 MiB native allowance, 1.25 shard multiplier and 64-shard refresh period from ordinary planning. Preserve safe exhaustion behavior. Distinguish the runner's total blend minimum from an additive charge. Reuse existing evidence and test consequential changes only.
+
+2026-12-27: «Субагентов применяй чтобы помогали тебе». Use scoped contributions and integrate them in the project branch. Preserve remote execution and the original budget.
+
 2026-12-27: Ivan asked why development stopped at the audit. Continue the active algorithm work. Address the open proposal and selection limits on the general path, retaining the remote-only workflow, measured cost of information, and existing total budget.
 
 2026-12-27: Иван возобновил работу после остановки эксперимента. Продолжить от обработки нехватки памяти при подборе батча. Сохраняются требования к обычному выбору ширины, экономике измерений, общему лимиту в $30 и работе через GitHub и Hugging Face. Прерванный запуск не даёт измерения скорости.

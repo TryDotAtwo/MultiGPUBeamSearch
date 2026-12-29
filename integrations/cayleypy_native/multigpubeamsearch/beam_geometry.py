@@ -6,7 +6,7 @@ alignment and driver reserves must still be supplied by the native planner.
 native_b_micro is the native outer parent count, NOT the model inference
 microbatch or scalar MLP's BEAM_B_MICRO environment child-row budget.
 """
-from dataclasses import asdict,dataclass
+from dataclasses import asdict,dataclass,replace
 import math
 
 def ceil_div(a,b):
@@ -23,37 +23,62 @@ class Shape:
     moves:int
     state_bytes:int
     alignment:int=1024
-    capacity_ppm:int=1_250_000
+    capacity_ppm:int=1_000_000
     receive_ppm:int | None=None
     stream3_owner_tiled:bool=False
     stream5_shared_slot:bool=False
     trigger_candidates:int | None=None
     single_frontier:bool=False
+    spill_capacity:int=0
+    ring_depth_tuning:bool=True
+    requested_rings:int | None=None
 
     def __post_init__(self):
         for name,value in asdict(self).items():
-            if name in ('stream3_owner_tiled','stream5_shared_slot','single_frontier'):
+            if name in ('stream3_owner_tiled','stream5_shared_slot','single_frontier','ring_depth_tuning'):
                 if type(value) is not bool:raise ValueError(name+' must be boolean')
                 continue
-            if name in ('receive_ppm','trigger_candidates') and value is None:continue
+            if name=='spill_capacity' and type(value) is int and value==0:continue
+            if name in ('receive_ppm','trigger_candidates','requested_rings') and value is None:continue
             if type(value) is not int or value<=0:raise ValueError(name+' must be a positive integer')
         if self.requested_beam>=2**64 or self.gpus>=2**31:raise ValueError('native integer range exceeded')
 
+    def for_profile(self, parents, env):
+        requested = self.requested_rings
+        if 'BEAM_RING_COUNT' in env:
+            value = int(env['BEAM_RING_COUNT'])
+            if not self.ring_depth_tuning or requested not in (None, value):
+                raise ValueError("physical ring depth unavailable or pinned")
+            requested = value
+        return replace(self, native_b_micro=parents, requested_rings=requested)
+
     @classmethod
-    def from_environment(cls,beam,world,parents,moves,storage,*,alignment,environment):
+    def from_environment(cls,beam,world,parents,moves,storage,*,alignment,environment,
+                         ring_depth_tuning=True):
         receive=environment.get('BEAM_STREAM5_RECV_CAPACITY_SCALE_PPM')
         trigger=environment.get('BEAM_STREAM4_TRIGGER_CANDIDATES')
+        rings=environment.get('BEAM_RING_COUNT') if ring_depth_tuning else None
         return cls(beam,world,parents,moves,storage,alignment=alignment,
-            capacity_ppm=int(environment.get('BEAM_SHARD_CAPACITY_SCALE_PPM','1250000')),
+            ring_depth_tuning=ring_depth_tuning, requested_rings=None if rings is None else int(rings),
+            capacity_ppm=int(environment.get('BEAM_SHARD_CAPACITY_SCALE_PPM','1000000')),
             receive_ppm=None if receive is None else int(receive),
+            spill_capacity=int(environment.get('BEAM_GLOBAL_SPILL_CAPACITY','0')),
             trigger_candidates=None if trigger is None else int(trigger),
             stream3_owner_tiled=environment.get('BEAM_STREAM3_OWNER_TILED')=='1',
             stream5_shared_slot=environment.get('BEAM_STREAM5_SHARED_SLOT')=='1',
             single_frontier=environment.get('BEAM_SINGLE_FRONTIER')=='1')
 
+def owner_receive(shape, candidates):
+    """Return physical storage and the one-wave credit used by the dispatcher."""
+    storage = max(candidates, ceil_div(candidates * (shape.receive_ppm or 1_000_000), 1_000_000))
+    credit = min(storage, max(candidates, shape.spill_capacity), (shape.gpus - 1) * candidates)
+    return storage, credit
+
+
 def ring_pool_limit(environment):
-    """Match the native pool for all inference backends when pruning geometries."""
-    value=environment.get('BEAM_RING_COUNT_LIMIT','16')
+    """Only the caller can impose a pool ceiling on the adaptive planner."""
+    if 'BEAM_RING_COUNT_LIMIT' not in environment:return None
+    value=environment['BEAM_RING_COUNT_LIMIT']
     try:limit=int(value)
     except (TypeError,ValueError):raise ValueError('invalid BEAM_RING_COUNT_LIMIT') from None
     if not 1<=limit<2**32:raise ValueError('invalid BEAM_RING_COUNT_LIMIT')
@@ -73,17 +98,25 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     q=staging_slots*shape.native_b_micro*shape.moves
     # The storage slab is aligned. Only real parents can consume rings.
     rounds=ceil_div(local,shape.native_b_micro*staging_slots)
-    rings=min(ceil_div(logical*staging_slots,q),rounds)
-    if physical_ring_limit is not None:
-        if type(physical_ring_limit) is not int or not 1<=physical_ring_limit<2**32:
-            raise ValueError('physical_ring_limit must be a positive uint32')
-        rings=min(rings,physical_ring_limit)
+    if physical_ring_limit is not None and (
+            type(physical_ring_limit) is not int or not 1<=physical_ring_limit<2**32):
+        raise ValueError('physical_ring_limit must be a positive uint32')
+    if shape.ring_depth_tuning:
+        # S1 produces one group while the sole S3 consumer retains another
+        # through S5. Extra rings absorb measured jitter, not extra lanes.
+        ceiling = physical_ring_limit or (2**32-1)
+        if shape.requested_rings is not None and shape.requested_rings > ceiling:
+            raise ValueError("BEAM_RING_COUNT exceeds the configured or ABI limit")
+        rings=min(shape.requested_rings or 2, rounds, ceiling)
+    else:
+        # Mirror the historical native ABI only when it owns ring placement.
+        rings=min(ceil_div(logical*staging_slots,q),rounds,physical_ring_limit or 16)
+    if rings*staging_slots>=2**32:
+        raise ValueError("physical ring slot index exceeds uint32")
     shared=shape.gpus>1 and shape.stream5_shared_slot
     tiled=shape.gpus>1 and shape.stream3_owner_tiled
-    receive_ppm=shape.receive_ppm or (1_000_000 if shared else 2_000_000)
-    recv=max(q,ceil_div(q*receive_ppm,1_000_000))
-    # Both contributions can reach the same shard before the next flush.
-    reserve=q+(recv if shape.gpus>1 else 0)
+    recv,credit=owner_receive(shape,q)
+    reserve=q+credit
     capacity=round_up(max(logical+reserve,flush_floor,shape.trigger_candidates or 0,
         ceil_div(logical*shape.capacity_ppm,1_000_000)),shape.alignment)
     if effective>=2**64 or q>=2**32 or rings>=2**32 or capacity>(2**31-1)//2:
@@ -100,8 +133,11 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     if tiled:
         tiles=ceil_div(q,256 if shape.gpus<=128 else 512)
         scan_items=tiles if shape.gpus==2 else tiles*shape.gpus
-    prefix_sort=124*sort_slots*capacity
-    prefix_union=248*capacity
+    # Each live sort slot uses two 16-byte hashes, two 32-byte values
+    # and a uint32 flag per row. Histogram keys and counts reuse the hashes.
+    sort_bytes=2*16+2*32+4
+    prefix_sort=sort_bytes*sort_slots*capacity
+    prefix_union=sort_bytes*2*capacity
     current_frontier=local*shape.state_bytes
     survivors=64*shards*capacity # two A/B physical copies, CandidateMeta32
     histograms=16*shards*307201 # two uint32 bins on each A/B physical shard
@@ -114,11 +150,18 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
     # Survivors outlive union and the exact selection. The phase-3 state or
     # index suffix can share retired records, but never the histogram tail.
     records=survivors//32
-    selected=32*(min(effective,records) if shape.gpus>1 else local)
+    # The caller may allow packed history. Use its smallest legal stride
+    # for this K even if a legacy consumer will need the full CandidateMeta.
+    # HistoryBackpointerLayout packs a parent index, two ranks and one move.
+    history_bits=(local-1).bit_length()+2*(shape.gpus-1).bit_length()+(shape.moves-1).bit_length()
+    history_stride=4 if history_bits<=32 else 8
+    # The packed donor and the compact receiver overlap in time. On one
+    # rank selection instead writes a history link and a FinalRequest per slot.
+    selected=(history_stride*min(effective,records) if shape.gpus>1
+              else (history_stride+16)*local)
     select_prefix=selected+4*records+8*ceil_div(records,256)
-    # A second local candidate array is live during multi-rank assembly.
     # Omit the per-rank exchange slots, solve gather, alignment and CUB.
-    publish_prefix=selected+(32*local if shape.gpus>1 else 0)
+    publish_prefix=selected+(history_stride*local if shape.gpus>1 else 0)
     active=max(prefix_pending+prefix_ring_network+prefix_sort,prefix_union,
                select_prefix,publish_prefix)
     scratch_named=max(active+survivors,publish_prefix+materialize)
@@ -129,7 +172,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         logical_shard=logical,physical_shard_capacity=capacity,ring_count=rings,
         stream3_rounds=rounds,
         physical_stream1_slots=rings*staging_slots,
-        owner_batch_reserve=reserve,owner_tiled_scan_items=scan_items,
+        owner_batch_reserve=reserve,receive_wave_credit=credit,owner_tiled_scan_items=scan_items,
         stream5_slot_count=network_slots,receive_aliases_local_pending=alias,
         local_pending_bytes=prefix_pending,
         receive_candidates_per_slot=recv,current_frontier_bytes=current_frontier,
@@ -137,6 +180,7 @@ def geometry(shape,shards,staging_slots=2,sort_slots=1,*,physical_ring_limit=Non
         ring_network_bytes=prefix_ring_network,sort_named_bytes=prefix_sort,
         union_named_bytes=prefix_union,survivor_bytes=survivors,
         selection_prefix_bytes=select_prefix,publication_prefix_bytes=publish_prefix,
+        history_min_entry_bytes=history_stride,
         histogram_bytes=histograms,named_memory_lower_bound_bytes=lower,
         native_admission_verified=False,performance_verified=False)
 

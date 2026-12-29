@@ -118,7 +118,7 @@ def test_shared_inference_is_measured_once_then_local_cache_wins(tmp_path, monke
     assert calls[0] == min(512,cap)
     if cap==17:
         assert result['parent_batch']==1 and result['capacity_limited_search']
-        assert calls[:5]==[17,8,4,2,1]
+        assert calls==[17,9,5,3,2,1]
     assert result['shared_profile_validated'] is (not reject_shared)
     assert not result['cache_hit']
     if reject_shared:

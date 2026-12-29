@@ -3,14 +3,15 @@ use crate::{
     artifacts::{self, Artifact},
     calibration::Environment,
     inference::{InferencePool, PoolConfig, Protocol},
-    inference_tuning::TuneConfig,
+    inference_comparison::{counts, valid_pair},
+    inference_tuning::{ProbeScope, TuneConfig, INFERENCE_TRIAL_POLICY},
     profile_cache, telemetry, Error, Result,
 };
 use beam_core::{config::NativeOptions, search::PermutationGraph};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs,
     path::PathBuf,
     sync::{
@@ -19,7 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-pub const POLICY: &str = "rust-calibration-owner-v4";
+pub const POLICY: &str = "rust-calibration-owner-v7";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -33,6 +34,10 @@ pub struct Request {
     pub beam_width: u64,
     pub protocol: Protocol,
     pub capacity_bootstrap: bool,
+    #[serde(default)]
+    pub probe_pair: Option<[u64; 2]>,
+    #[serde(default)]
+    pub probe_start: Option<Vec<u8>>,
     pub run_dir: PathBuf,
     pub environment: Environment,
     pub shared_profile: Option<Value>,
@@ -49,41 +54,118 @@ pub struct Prepared {
     pub uuids: Vec<String>,
     pub shared_batch: Option<u64>,
 }
-fn graph_samples(graph: &PermutationGraph) -> Vec<Vec<u8>> {
-    let mut state = graph.center.clone();
-    let mut scratch = vec![0; state.len()];
-    let mut seed = 20261009u64;
-    let mut samples = Vec::with_capacity(128);
-    for _ in 0..128 {
-        for _ in 0..16 {
-            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
-            let mut z = seed;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-            z ^= z >> 31;
-            let index = ((z as u128 * graph.generators.len() as u128) >> 64) as usize;
-            for (value, source) in scratch.iter_mut().zip(&graph.generators[index]) {
-                *value = state[*source as usize];
+/// Keep one reachable witness per new (position, label), sharing a row
+/// across all discoveries it makes. Draining the queue closes these pairs
+/// under every generator. It does not enumerate joint states.
+fn graph_samples(graph: &PermutationGraph, root: &[u8], limit: u64) -> Vec<Vec<u8>> {
+    let mut samples = vec![root.to_vec()];
+    if limit == 1 {
+        return samples;
+    }
+
+    // A gather g moves the label at g[j] to j. Preserve generator order.
+    let mut edges = vec![Vec::new(); root.len()];
+    for g in &graph.generators {
+        for (dest, &source) in g.iter().enumerate() {
+            let source = source as usize;
+            if source != dest {
+                edges[source].push((dest, g));
             }
-            std::mem::swap(&mut state, &mut scratch);
         }
-        samples.push(state.clone());
+    }
+    let mut seen = vec![[false; u8::MAX as usize + 1]; root.len()];
+    let mut queue = VecDeque::new();
+    for (pos, &label) in root.iter().enumerate() {
+        seen[pos][usize::from(label)] = true;
+        queue.push_back((0usize, pos));
+    }
+    while let Some((row, source)) = queue.pop_front() {
+        let label = usize::from(samples[row][source]);
+        for &(dest, g) in &edges[source] {
+            if seen[dest][label] {
+                continue;
+            }
+            let id = samples.len();
+            let parent = &samples[row];
+            let mut child = Vec::with_capacity(root.len());
+            for (pos, &from) in g.iter().enumerate() {
+                let value = parent[from as usize];
+                child.push(value);
+                let visited = &mut seen[pos][usize::from(value)];
+                if !*visited {
+                    *visited = true;
+                    queue.push_back((id, pos));
+                }
+            }
+            samples.push(child);
+            if samples.len() as u64 == limit {
+                return samples;
+            }
+        }
     }
     samples
 }
-pub fn proposal_limit(request: &Request) -> Result<u64> {
-    let moves = request.graph.generators.len() as u64;
-    let stride = (request.graph.center.len() as u64).div_ceil(16) * 16;
-    if moves == 0 || stride == 0 {
-        return Err(Error::Message("invalid inference action".into()));
+
+/// Host staging counts bytes in u32, and both candidate banks share a
+/// signed CUB count. Use the compiled stride where the frontier provides it.
+fn staging_limit(request: &Request, physical_bytes: Option<u64>) -> Result<u64> {
+    let moves = u32::try_from(request.graph.generators.len())
+        .map_err(|_| Error::Message("invalid inference move count".into()))?;
+    // Match build.shape_contract and the default in BeamStateSizing.cmake.
+    let minimum = beam_core::Domain::Permutation {
+        logical_bytes: request.graph.center.len() as u64,
+        moves,
+        alignment: 16,
     }
-    let indices = beam_core::inference::MAX_PROBE_BATCH / moves;
-    // The benchmark builds its host staging tensor with unsigned offsets.
-    let mut limit = request
+    .state_bytes()?;
+    let stride = physical_bytes.unwrap_or(minimum);
+    if stride < minimum || stride % 16 != 0 {
+        return Err(Error::Message("invalid inference state stride".into()));
+    }
+    Ok(request
         .options
         .calibration_max_batch
-        .min(indices)
-        .min(u32::MAX as u64 / stride);
+        .min(beam_core::inference::MAX_PROBE_BATCH / u64::from(moves))
+        .min(u64::from(u32::MAX) / stride))
+}
+
+/// Fallback for FrontierCalibration callers without the adapter's domain.
+/// cuda/static_memory.cu keeps both Stream 3 partition arrays live beside
+/// the current frontier. Each parent creates one record per move per array,
+/// independent of how many model rows it scores. Total memory gives only a
+/// necessary storage bound. The native planner still owns actual admission.
+pub(crate) fn frontier_domain(
+    request: &Request,
+    stride: u64,
+    gpu_memory_bytes: &[u64],
+) -> Result<Value> {
+    let staging = staging_limit(request, Some(stride))?;
+    let memory = gpu_memory_bytes
+        .iter()
+        .min()
+        .filter(|_| {
+            request.signature["world_size"].as_u64() == Some(gpu_memory_bytes.len() as u64)
+        })
+        .ok_or_else(|| Error::Message("incomplete inference memory cohort".into()))?;
+    let moves = request.graph.generators.len() as u64;
+    let packet = 2 * std::mem::size_of::<beam_core::CandidateMeta>() as u64 * moves;
+    let per_parent = stride
+        .checked_add(packet)
+        .ok_or_else(|| Error::Message("inference storage overflow".into()))?;
+    let cap = staging.min(*memory / per_parent);
+    if cap == 0 {
+        return Err(Error::Message("no representable inference batch".into()));
+    }
+    Ok(json!({
+        "source": "frontier_storage", "storage_len": stride,
+        "gpu_memory_bytes": gpu_memory_bytes, "legal": cap, "probe_cap": cap
+    }))
+}
+
+/// A standalone request without a domain has only the caller's limit and ABI
+/// bounds. These do not guarantee that the probe fits in host or GPU memory.
+pub fn proposal_limit(request: &Request) -> Result<u64> {
+    let mut limit = staging_limit(request, None)?;
     if let Some(domain) = request.signature.get("inference_domain") {
         let work = domain["probe_cap"]
             .as_u64()
@@ -92,7 +174,10 @@ pub fn proposal_limit(request: &Request) -> Result<u64> {
         limit = limit.min(work);
     }
     if request.capacity_bootstrap {
-        limit = limit.min(32);
+        // Explicit readiness-only requests are bounded to one CUDA warp
+        // of parent positions. The regular search uses the full domain.
+        const WARP_PARENT_POSITIONS: u64 = 32;
+        limit = limit.min(WARP_PARENT_POSITIONS);
     }
     if limit == 0 {
         return Err(Error::Message("no representable inference batch".into()));
@@ -102,7 +187,16 @@ pub fn proposal_limit(request: &Request) -> Result<u64> {
 
 pub fn prepare(request: &Request) -> Result<Prepared> {
     request.options.validate()?;
-    request.graph.validate()?;
+    let root = match (request.probe_pair, request.probe_start.as_deref()) {
+        (Some(_), Some(start)) => {
+            request.graph.validate_start(start)?;
+            start
+        }
+        _ => {
+            request.graph.validate()?;
+            request.graph.center.as_slice()
+        }
+    };
     if request.beam_width == 0
         || !request.signature.is_object()
         || !request.probe_manifest.is_object()
@@ -130,12 +224,31 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
     // The common comparison workload is a complete largest proposal.
     // Allocating a larger dummy workload distorts short or explicit probes.
     let parents = capacity;
-    let samples = graph_samples(&request.graph);
+    let mut sample_limit = capacity;
     let mut signature = request.signature.clone();
     let fields = signature.as_object_mut().unwrap();
+    fields.remove("paired_batches");
+    fields.remove("paired_counts");
+    if let Some(pair) = request.probe_pair {
+        if request.capacity_bootstrap || !valid_pair(pair, cap, Some(request.beam_width), world) {
+            return Err(Error::Message("invalid requested inference comparison".into()));
+        }
+        // Both dispatches must see every witness. Without an actual start
+        // the comparison remains diagnostic (Capture::prepare).
+        sample_limit = sample_limit.min(pair[0]).min(pair[1]);
+        fields.insert("paired_batches".into(), json!(pair));
+        fields.insert(
+            "paired_counts".into(),
+            json!(counts(pair, request.beam_width, world, parents)),
+        );
+    }
+    let samples = graph_samples(&request.graph, root, sample_limit);
+    let sample_sha256 = artifacts::sha256_bytes(&serde_json::to_vec(&samples)?);
     for (key, value) in [
+        ("trial_policy", json!(INFERENCE_TRIAL_POLICY)),
         ("schema", json!(10)),
         ("search_policy", json!(POLICY)),
+        ("batch_policy", json!(beam_core::inference::INFERENCE_BATCH_POLICY)),
         ("max_batch", json!(maximum)),
         ("capacity_bootstrap_only", json!(request.capacity_bootstrap)),
         ("probe_capacity", json!(capacity)),
@@ -145,15 +258,12 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
         ("probe_protocol", json!(request.protocol)),
         ("artifact_files", json!(request.artifacts)),
         ("probe_manifest", request.probe_manifest.clone()),
-        ("sample_policy", json!("center-splitmix64-128x16-v1")),
+        ("sample_policy", json!("position-label-witness-v1")),
         (
             "graph_contract_sha256",
             json!(profile_cache::cache_key(&json!(request.graph))?),
         ),
-        (
-            "sample_sha256",
-            json!(profile_cache::cache_key(&json!(samples))?),
-        ),
+        ("sample_sha256", json!(sample_sha256)),
     ] {
         fields.insert(key.into(), value);
     }
@@ -162,7 +272,7 @@ pub fn prepare(request: &Request) -> Result<Prepared> {
         .shared_profile
         .as_ref()
         .and_then(|v| v["inference"]["parent_batch"].as_u64())
-        .filter(|n| !request.capacity_bootstrap && *n > 0 && *n <= cap);
+        .filter(|n| request.probe_pair.is_none() && !request.capacity_bootstrap && *n > 0 && *n <= cap);
     Ok(Prepared {
         signature,
         key,
@@ -234,15 +344,50 @@ pub(crate) fn run_with_probe(
     cancel: Arc<AtomicBool>,
     live: Option<&Value>,
 ) -> Result<Value> {
+    run_prepared(request, cancel, live, None)
+}
+
+pub(crate) struct Recovery<'a> {
+    pub batch: u64,
+    pub original_signature: &'a Value,
+    pub deadline: Instant,
+}
+
+pub(crate) fn run_prepared(
+    request: &Request,
+    cancel: Arc<AtomicBool>,
+    live: Option<&Value>,
+    recovery: Option<Recovery<'_>>,
+) -> Result<Value> {
     let check_cancel = || {
         if cancel.load(Ordering::Acquire) {
             Err(Error::Message("inference calibration cancelled".into()))
+        } else if recovery.as_ref().is_some_and(|r| Instant::now() >= r.deadline) {
+            Err(Error::Message(
+                "sparse recovery timed out, frontier feasibility undetermined".into(),
+            ))
         } else {
             Ok(())
         }
     };
     check_cancel()?;
-    let prepared = prepare(request)?;
+    let mut prepared = prepare(request)?;
+    if let Some(r) = &recovery {
+        if r.original_signature != &prepared.signature
+            || !(1..=prepared.cap).contains(&r.batch)
+            || live.is_some()
+            || request.capacity_bootstrap
+        {
+            return Err(Error::Message("invalid inference recovery binding".into()));
+        }
+        // Only the actual workspace changes. Preserve P, the input states,
+        // artifact identities, rank cohort and requested logical width.
+        // A smaller dispatch reads the same manifest's prefix.
+        prepared.cap = r.batch;
+        prepared.capacity = r.batch;
+        prepared.signature["probe_capacity"] = json!(r.batch);
+        prepared.shared_batch = None;
+    }
     request.helper.verify()?;
     artifacts::verify_all(&request.artifacts)?;
     check_cancel()?;
@@ -251,20 +396,29 @@ pub(crate) fn run_with_probe(
         .cache_dir
         .join("profiles")
         .join(format!("{}.json", prepared.key));
-    let free = telemetry::free_memory(&prepared.uuids);
-    if let Some(hit) = profile_cache::read_inference(
-        &cache,
-        &prepared.signature,
-        request.options.calibration_max_batch,
-        free.as_ref(),
-    )? {
-        check_cancel()?;
-        return Ok(hit);
-    }
+    // A recovery point and a purchased pair both belong to this decision.
+    // Only a verified control is reusable. Neither a refused comparison nor
+    // a previous trial can satisfy a new explicit purchase.
+    let control = recovery.is_none() && request.probe_pair.is_none();
+    let free = if !control {
+        None
+    } else {
+        let free = telemetry::free_memory(&prepared.uuids);
+        if let Some(hit) = profile_cache::read_inference(
+            &cache,
+            &prepared.signature,
+            request.options.calibration_max_batch,
+            free.as_ref(),
+        )? {
+            check_cancel()?;
+            return Ok(hit);
+        }
+        free
+    };
     let directory = request.run_dir.join("calibration");
     fs::create_dir(&directory)?;
     if let Some(data) = live
-        .filter(|_| prepared.shared_batch.is_none())
+        .filter(|_| control && prepared.shared_batch.is_none())
         .and_then(|old| bind_live_probe(old, &prepared.signature))
     {
         check_cancel()?;
@@ -293,12 +447,14 @@ pub(crate) fn run_with_probe(
         &manifest,
     )?;
     let started = Instant::now();
-    let budget = Duration::try_from_secs_f64(if request.capacity_bootstrap {
-        request.options.calibration_seconds.min(30.)
+    let budget = Duration::try_from_secs_f64(request.options.calibration_seconds)
+        .map_err(|_| Error::Message("invalid calibration budget".into()))?;
+    let (budget, scope) = if let Some(r) = &recovery {
+        check_cancel()?;
+        (budget.min(r.deadline.saturating_duration_since(started)), ProbeScope::Recovery)
     } else {
-        request.options.calibration_seconds
-    })
-    .map_err(|_| Error::Message("invalid calibration budget".into()))?;
+        (budget, ProbeScope::Sweep)
+    };
     let mut pool = InferencePool::new(
         PoolConfig {
             command: vec![request.helper.path.to_string_lossy().into_owned()],
@@ -314,23 +470,27 @@ pub(crate) fn run_with_probe(
         budget,
     )?;
     pool.bind_cancellation(cancel.clone())?;
-    let result = pool.tune(
+    let result = pool.tune_scope(
         &TuneConfig {
             cap: prepared.cap,
             parents: prepared.parents,
             world: prepared.world,
             capacity_bootstrap: request.capacity_bootstrap,
             shared_batch: prepared.shared_batch,
+            probe_pair: if recovery.is_none() { request.probe_pair } else { None },
+            probe_start: request.probe_start.clone(),
+            probe_width: Some(request.beam_width),
             device_indices: prepared.devices,
             gpu_uuids: prepared.uuids,
         },
         budget,
-    )?;
+        scope,
+    );
     check_cancel()?;
     request.helper.verify()?;
     artifacts::verify_all(&request.artifacts)?;
     check_cancel()?;
-    let mut data = serde_json::to_value(result)?;
+    let mut data = serde_json::to_value(result?)?;
     data["signature"] = prepared.signature.clone();
     data["initial_free_memory_mib"] = json!(free);
     data["probe_protocol"] = json!(request.protocol);
@@ -341,12 +501,14 @@ pub(crate) fn run_with_probe(
     } else {
         Value::Null
     };
-    profile_cache::write_inference(
-        &cache,
-        &data,
-        &prepared.signature,
-        request.options.calibration_max_batch,
-    )?;
+    if control {
+        profile_cache::write_inference(
+            &cache,
+            &data,
+            &prepared.signature,
+            request.options.calibration_max_batch,
+        )?;
+    }
     artifacts::atomic_json(&directory.join("inference-selection.json"), &data)?;
     Ok(data)
 }
@@ -366,7 +528,7 @@ mod tests {
                 "correctness_passed":true,"numeric_error":0,"torch_reserved_peak_bytes":1000}],
             "gpu_telemetry":{"16":{"samples":[sample.clone(),sample],"errors":[],
                 "interval_seconds":5.,"throttled":false}},
-            "parent_batch":16,"reserve_bytes":1000+(512u64<<20),
+            "parent_batch":16,"reserve_bytes":(512u64<<20),
             "measured_candidates":[16],"coarse_candidates":[16],"refinement_candidates":[],
             "cache_hit":false,"capacity_limited_search":false,"shared_proposal":false,"rejected":{}});
         let mut target = signature.clone();

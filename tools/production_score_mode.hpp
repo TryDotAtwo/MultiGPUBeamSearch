@@ -5,6 +5,7 @@
 #include "stream1_graph_inventory.hpp"
 #include "graph_transfer_inventory.hpp"
 #include "graph_pointer_inventory.hpp"
+#include "../cuda/stream1_capture.hpp"
 #include "../cuda/stream1_execution_contract.hpp"
 #include "../cuda/stream1_transformer_chunk_launch.hpp"
 #include "../cuda/stream1_transformer_policy_snapshot.hpp"
@@ -155,9 +156,9 @@ inline int run_production_score_mode(int argc,char** argv) {
             BEAM_CUDA_CHECK(cudaMemcpy(resource.base,&base,sizeof(base),cudaMemcpyHostToDevice));
             BEAM_CUDA_CHECK(cudaMemcpy(resource.count,&r.outer,sizeof(r.outer),cudaMemcpyHostToDevice));
             issue();BEAM_CUDA_CHECK(cudaStreamSynchronize(resource.stream));
-            BEAM_CUDA_CHECK(cudaStreamBeginCapture(resource.stream,cudaStreamCaptureModeThreadLocal));
-            issue();BEAM_CUDA_CHECK(cudaStreamEndCapture(resource.stream,&resource.graph));
-            BEAM_CUDA_CHECK(cudaGraphInstantiate(&resource.exec,resource.graph,nullptr,nullptr,0));
+            Stream1Capture capture(resource.stream, cudaStreamCaptureModeThreadLocal);
+            issue();
+            capture.instantiate(resource.graph, resource.exec);
             // Register actual per-lane allocation slices, not guessed address
             // tags. This diagnostic collection does not attest kernel extents.
             const auto bytes=stream1_weights::transformer_scratch_byte_plan(host.model,

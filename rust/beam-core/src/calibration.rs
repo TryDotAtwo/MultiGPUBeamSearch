@@ -55,7 +55,8 @@ fn median(values: &mut [f64]) -> f64 {
         values[half]
     }
 }
-// Versioned deterministic PRNG independent of platform and Python's RNG ABI.
+// Retain the independent offline paired-promotion protocol. This RNG
+// and its historical thresholds do not participate in live selection.
 fn random(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut z = *state;
@@ -63,7 +64,7 @@ fn random(state: &mut u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     z ^ (z >> 31)
 }
-fn interval(values: &[f64]) -> (f64, f64) {
+fn promotion_interval(values: &[f64]) -> (f64, f64) {
     let mut state = 0;
     let mut bootstrap = Vec::with_capacity(2000);
     let mut sample = vec![0.; values.len()];
@@ -77,17 +78,21 @@ fn interval(values: &[f64]) -> (f64, f64) {
     bootstrap.sort_by(f64::total_cmp);
     (bootstrap[50], bootstrap[1950])
 }
-fn summarize(profile: &str, mut values: Vec<f64>) -> Result<Estimate> {
-    if values.len() < 5 {
+pub(crate) const STANDARD_REPEATS: usize = 5;
+
+fn summarize(profile: &str, values: &mut [f64], minimum: usize) -> Result<Estimate> {
+    if values.len() < minimum {
         return Err(ContractError::Invalid("insufficient measured repeats"));
     }
-    let center = median(&mut values);
+    let center = median(values);
     let mut deviations: Vec<_> = values.iter().map(|v| (v - center).abs()).collect();
     let relative_mad = median(&mut deviations) / center;
-    if !relative_mad.is_finite() || relative_mad > 0.10 {
-        return Err(ContractError::Invalid("unstable timing samples"));
+    if !relative_mad.is_finite() {
+        return Err(ContractError::Invalid("nonfinite timing dispersion"));
     }
-    let (low, high) = interval(&values);
+    // median sorts in place. Every median under arbitrary reweighting of
+    // this cohort lies in the observed range, including both endpoints.
+    let (low, high) = (values[0], values[values.len() - 1]);
     Ok(Estimate {
         profile: profile.into(),
         median: center,
@@ -98,6 +103,14 @@ fn summarize(profile: &str, mut values: Vec<f64>) -> Result<Estimate> {
     })
 }
 pub fn estimate(profile: &str, samples: &[Measurement]) -> Result<Estimate> {
+    estimate_with_minimum(profile, samples, STANDARD_REPEATS)
+}
+
+pub(crate) fn estimate_with_minimum(
+    profile: &str,
+    samples: &[Measurement],
+    minimum: usize,
+) -> Result<Estimate> {
     let selected: Vec<_> = samples.iter().filter(|s| s.profile == profile).collect();
     let first = selected
         .first()
@@ -111,7 +124,7 @@ pub fn estimate(profile: &str, samples: &[Measurement]) -> Result<Estimate> {
         }
         values.push(row.seconds_per_parent()?);
     }
-    summarize(profile, values)
+    summarize(profile, &mut values, minimum)
 }
 /// Automatic tuning has no caller-specified minimum gain. Both the live
 /// decision and cache replay must still clear the measured timing intervals.
@@ -127,6 +140,15 @@ pub fn select(
     baseline: &str,
     min_improvement: f64,
 ) -> Result<(Estimate, BTreeMap<String, String>)> {
+    select_with_minimum(samples, baseline, min_improvement, STANDARD_REPEATS)
+}
+
+pub(crate) fn select_with_minimum(
+    samples: &[Measurement],
+    baseline: &str,
+    min_improvement: f64,
+    minimum: usize,
+) -> Result<(Estimate, BTreeMap<String, String>)> {
     if !min_improvement.is_finite() || !(0.0..1.0).contains(&min_improvement) {
         return Err(ContractError::Invalid("improvement threshold"));
     }
@@ -139,7 +161,7 @@ pub fn select(
             "all candidates must share workload and rank cohort",
         ));
     }
-    let mut chosen = estimate(baseline, samples)?;
+    let mut chosen = estimate_with_minimum(baseline, samples, minimum)?;
     let mut rejected = BTreeMap::new();
     let mut valid = Vec::new();
     for name in samples
@@ -150,7 +172,7 @@ pub fn select(
         if name == baseline {
             continue;
         }
-        match estimate(name, samples) {
+        match estimate_with_minimum(name, samples, minimum) {
             Ok(value) => valid.push(value),
             Err(error) => {
                 rejected.insert(name.into(), error.to_string());
@@ -210,7 +232,7 @@ pub fn paired_promotion(rows: &[PairedMeasurement]) -> Result<Promotion> {
         pairs: rows.len(),
         time_ratio: None,
     };
-    if rows.len() < 5 {
+    if rows.len() < STANDARD_REPEATS {
         return Ok(decision);
     }
     let workload = &rows[0].baseline_workload;
@@ -248,8 +270,13 @@ pub fn paired_promotion(rows: &[PairedMeasurement]) -> Result<Promotion> {
         }
         ratios.push(ratio);
     }
-    match summarize("candidate/baseline", ratios) {
-        Ok(estimate) => {
+    match summarize("candidate/baseline", &mut ratios, STANDARD_REPEATS) {
+        Ok(mut estimate) => {
+            if estimate.relative_mad > 0.10 {
+                decision.reason = ContractError::Invalid("unstable timing samples").to_string();
+                return Ok(decision);
+            }
+            (estimate.low, estimate.high) = promotion_interval(&ratios);
             if estimate.high <= 0.95 {
                 decision.accepted = true;
                 decision.reason = "full step at least 5% faster".into();

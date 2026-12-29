@@ -1,4 +1,5 @@
 #include "../src/final_placement.hpp"
+#include "../src/cuda_locality.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@ namespace {
 using beam::final_placement::Plan;
 using beam::final_placement::plan;
 using beam::final_placement::RoundSchedule;
+using beam::final_placement::StripeBirths;
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -105,7 +107,29 @@ void mixed_placement() {
     const auto unknown = plan(winners, quotas, {});
     verify_routes(unknown, winners, quotas, {});
     require(unknown.moved == 7, "unknown topology did not minimize GPU transfers");
-    const std::vector<std::uint32_t> interleaved_nodes{7, 9, 7, 9, 4};
+    // Same local indices in distinct cohorts, reversed CUDA orders, and
+    // collisions on one half of the device ID must not alias.
+    using namespace beam::distributed::locality;
+    std::vector<Peer> peers{{{1, 7}, 2, 0}, {{1, 9}, 2, 1}, {{2, 7}, 2, 1},
+                            {{2, 9}, 2, 0}, {{4, 9}, 1, 0}};
+    std::vector<Visibility> masks;
+    for (std::size_t i = 0; i < world; ++i) {
+        std::vector<Device> visible{peers[i].device};
+        if (i < 4) visible.push_back(peers[(i + 2) % 4].device);
+        masks.push_back(visible_peers(peers, visible));
+    }
+    const auto interleaved_nodes = groups(peers, masks);
+    require(interleaved_nodes == std::vector<std::uint32_t>{0, 1, 0, 1, 4}, "wrong CUDA groups");
+    auto hidden = masks;
+    hidden[2] = visible_peers(peers, {peers[2].device});
+    require(groups(peers, hidden).empty(), "asymmetric visibility accepted");
+    hidden[0] = visible_peers(peers, {peers[0].device});
+    require(groups(peers, hidden).empty(), "incomplete local cohort accepted");
+    peers[1].local_rank = 0;
+    require(groups(peers, masks).empty(), "duplicate local rank accepted");
+    peers[1].local_rank = 1;
+    peers[1].device = peers[2].device;
+    require(groups(peers, masks).empty(), "duplicate active UUID accepted");
     const auto interleaved = plan(winners, quotas, interleaved_nodes);
     verify_routes(interleaved, winners, quotas, interleaved_nodes);
     require(interleaved.moved == 7 && interleaved.inter_node == 4, "assumed contiguous ranks per node");
@@ -150,6 +174,31 @@ void bounded_rounds() {
     auto mismatch = rows;
     mismatch[0] = 2;
     require_invalid([&] { schedule.prepare(mismatch, capacities); }, "accepted inconsistent per-donor counts");
+}
+
+void stripe_birth_counts() {
+    // A single source can fill multiple target quotas. Its stripe counts
+    // cannot depend on old sort scratch, even if a peer keeps sending.
+    const std::uint32_t single[] = {0, 7};
+    StripeBirths suffix(single, 2);
+    std::array<std::uint32_t, 4> row{};
+    for (auto count : {3U, 3U, 1U, 0U}) {
+        row.fill(99);
+        require(!suffix.needs_histogram(count) && suffix.consume(count, row.data()),
+                "a one-birth stripe required a recount or sort");
+        require(row == std::array<std::uint32_t, 4>{0, count, 0, 0},
+                "one-birth stripe inherited stale peer counts");
+    }
+
+    const std::uint32_t mixed[] = {1, 4};
+    StripeBirths source(mixed, 2);
+    require(source.needs_histogram(2), "mixed prefix was inferred from totals");
+    row = {2, 0, 0, 0};
+    require_invalid([&] { source.consume(2, row.data()); }, "accepted impossible birth counts");
+    row = {1, 1, 0, 0};
+    require(!source.consume(2, row.data()), "mixed prefix skipped stable sorting");
+    require(!source.needs_histogram(3) && source.consume(3, row.data()) &&
+            row == std::array<std::uint32_t, 4>{0, 3, 0, 0}, "incorrect final birth suffix");
 }
 
 void staged_stripes() {
@@ -202,7 +251,11 @@ void staged_stripes() {
             std::vector<std::uint32_t> bases(
                 placement.target_bases.begin() + phase * world * world,
                 placement.target_bases.begin() + (phase + 1) * world * world);
-            for (auto& cursor : cursors) cursor.resize(world);
+            std::vector<StripeBirths> sources;
+            for (std::size_t donor = 0; donor < world; ++donor) {
+                cursors[donor].resize(world);
+                sources.emplace_back(winners.data() + (phase * world + donor) * world, world);
+            }
             for (std::size_t begin = 0; begin < 3; begin += stripe_width) {
                 std::vector<std::uint32_t> rows(2 * world * world);
                 std::array<std::vector<std::uint32_t>, world> stripes, targets;
@@ -213,7 +266,11 @@ void staged_stripes() {
                     stripe.assign(input.begin() + std::min(begin, input.size()),
                                   input.begin() + std::min(begin + stripe_width, input.size()));
                     auto* counts = rows.data() + 2 * world * donor;
-                    for (auto id : stripe) ++counts[births[id]];
+                    const auto count = static_cast<std::uint32_t>(stripe.size());
+                    if (sources[donor].needs_histogram(count)) {
+                        for (auto id : stripe) ++counts[births[id]];
+                    }
+                    const bool birth_ordered = sources[donor].consume(count, counts);
                     std::vector<beam::final_placement::Span> spans;
                     beam::final_placement::consume_stripe(
                         placement, row * world, counts, cursors[donor], spans, counts + world);
@@ -221,9 +278,11 @@ void staged_stripes() {
                     // target in original stripe order before assigning slots.
                     std::vector<std::size_t> order(stripe.size());
                     for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
-                    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
-                        return births[stripe[a]] < births[stripe[b]];
-                    });
+                    if (!birth_ordered) {
+                        std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
+                            return births[stripe[a]] < births[stripe[b]];
+                        });
+                    }
                     auto& target = targets[donor];
                     target.resize(order.size());
                     std::size_t pos = 0;
@@ -279,7 +338,19 @@ void large_frontier() {
 int main() {
     try {
         mixed_placement();
+        {
+            using namespace beam::distributed::locality;
+            std::vector<Peer> peers;
+            std::vector<Device> all;
+            for (std::uint32_t i = 0; i < beam::distributed::max_world_size; ++i) {
+                all.push_back({i + 1, 0});
+                peers.push_back({all.back(), beam::distributed::max_world_size, i});
+            }
+            const auto found = groups(peers, std::vector<Visibility>(peers.size(), visible_peers(peers, all)));
+            require(found == std::vector<std::uint32_t>(peers.size(), 0), "visibility mask lost high ranks");
+        }
         bounded_rounds();
+        stripe_birth_counts();
         staged_stripes();
         large_frontier();
     } catch (const std::exception& error) {

@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "stream4_flush.hpp"
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -38,16 +39,46 @@ int main() {
         scheduled.world_size = 128;
         scheduled.b_micro = 7;
         constexpr std::uint32_t group = 2;
-        const std::uint64_t slab = 128 * MOVE_COUNT;
         scheduled.user_global_beam_width = scheduled.world_size * scheduled.b_micro * group;
-        require(useful_ring_count(scheduled, slab, group, 16) == 1, "one transaction per GPU");
+        require(useful_ring_count(scheduled, group) == 1, "one transaction per GPU");
         ++scheduled.user_global_beam_width;
-        require(useful_ring_count(scheduled, slab, group, 16) == 2, "partial last transaction");
+        require(useful_ring_count(scheduled, group) == 2, "partial last transaction");
         scheduled.local_rank = scheduled.world_size - 1;
-        require(useful_ring_count(scheduled, slab, group, 16) == 2, "all ranks need the same plan");
+        require(useful_ring_count(scheduled, group) == 2, "all ranks need the same plan");
         scheduled.user_global_beam_width = 3'000'000'000ULL;
-        require(useful_ring_count(scheduled, slab, group, 16) == 16, "full pool for a wide frontier");
-        require(useful_ring_count(scheduled, 7 * MOVE_COUNT, group, 16) == 1, "keep shard constraint");
+        require(useful_ring_count(scheduled, group) == 2, "expose the two pipeline stages");
+        require(useful_ring_count(scheduled, group, 37) == 37, "use measured queue above old limit");
+        require(useful_ring_count(scheduled, group, 1) == 1, "preserve caller limit");
+
+        // Same job, different resident grids. A partial last block occupies a slot.
+        const auto block = stream4_mark_threads;
+        require(covering_sort_slots(7, 2 * block, {5, 5}) == 3, "one wave needs three jobs");
+        require(covering_sort_slots(7, 2 * block + 1, {5, 5}) == 2, "partial block transition");
+        require(covering_sort_slots(2, block, {5, 5}) == 2, "only independent shards may overlap");
+        require(covering_sort_slots(7, block, {5, 0}) == 1, "no concurrent kernels");
+        require(covering_sort_slots(7, block, {3, 6}) == 6, "protect wider peer before VRAM admission");
+        // Small exhaustive oracle includes non-aligned endpoints, pinned
+        // triggers, full-input admission and changing mark-grid residency.
+        for (auto unit : {1U, 7U, 256U, 384U}) {
+            for (auto fixed : {false, true}) {
+                const auto choices = flush_transitions(3, 4095, unit, 1249, 3747, 19, fixed);
+                std::uint32_t prev = 0;
+                for (auto b : choices) {
+                    require(b > prev && b >= 3 && b <= 4095 && b % unit == 0,
+                            "invalid aligned flush");
+                    prev = b;
+                }
+                for (auto b = unit; b <= 4095; b += unit) {
+                    if (b < 3) continue;
+                    auto next = std::upper_bound(choices.begin(), choices.end(), b);
+                    require(next != choices.begin(), "missing first feasible flush");
+                    const auto a = *--next;
+                    require((fixed || 1248 / b == 1248 / a) && (a >= 3747) == (b >= 3747) &&
+                            covering_sort_slots(100, a, {19, 19}) == covering_sort_slots(100, b, {19, 19}),
+                            "omitted a job, whole-input or residency transition");
+                }
+            }
+        }
         std::cout << "config_limits_tests=pass\n";
         return 0;
     } catch (const std::exception& error) {

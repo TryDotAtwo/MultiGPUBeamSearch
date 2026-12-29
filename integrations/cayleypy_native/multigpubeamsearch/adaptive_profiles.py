@@ -3,9 +3,9 @@
 Bounds are a finite experimental domain, not a global optimum certificate.
 Inference microbatch is immutable; outer transactions may contain several forwards.
 """
-from dataclasses import replace
-from .beam_geometry import geometry, round_up, ceil_div
+from .beam_geometry import geometry, round_up, ceil_div, owner_receive
 from .profile_heuristics import POLICY
+from .pipeline_profiles import preserves_forward_batches
 
 def context(devices, plans, inference):
     import torch
@@ -16,7 +16,11 @@ def context(devices, plans, inference):
             total_memory=p.total_memory,compute=[p.major,p.minor],
             l2_bytes=getattr(p,'L2_cache_size',getattr(p,'l2_cache_size',0))))
     budget=min(p['gpu_budget_bytes'] for p in plans)
+    # Pressure cuts and terminal top-K consume ties in logical shard order.
+    # Native admission picks that order for this search. Physical lanes,
+    # staging and flush sizes still belong to the performance selector.
     return dict(policy=POLICY,hardware=hardware,budget_bytes=budget,
+        logical_shards=plans[0]['SHARD_COUNT'],
         parent_batch=inference['parent_batch'],reserve_bytes=inference['reserve_bytes'],
         signature=inference.get('signature',{}))
 
@@ -44,11 +48,13 @@ def resource_domain(shape, context, frozen):
     """
     limits = context.get("native_bounds", {})
     lo_s, lo_t = limits.get("min_shards",1), limits.get("min_slots",1)
+    pinned = context.get('logical_shards')
+    if pinned is not None:
+        lo_s = max(lo_s, pinned)
     free = max(0,context['budget_bytes']-ceil_div(shape.requested_beam,shape.gpus)*shape.state_bytes)
     q = frozen*shape.moves
-    recv = shape.receive_ppm or (1_000_000 if shape.stream5_shared_slot else 2_000_000)
-    def reserve(q):
-        return q + (max(q,ceil_div(q*recv,1_000_000)) if shape.gpus>1 else 0)
+    def reserve(rows):
+        return rows + owner_receive(shape, rows)[1]
     bins = 300*1024+1  # SCORE_MAX_KEY+1 in src/config.hpp
     hist = 2*2*4*bins
     banks = 2*32
@@ -56,10 +62,14 @@ def resource_domain(shape, context, frozen):
     max_s = min((2**32-1)//2, free//per_shard)
     # One resident score/hash ring and a pending 32-byte record per
     # candidate, plus both bank reserves. Rounding can only add storage.
-    reserve_per_slot = q + (max(q,q*recv//1_000_000) if shape.gpus>1 else 0)
+    # A fixed partition workspace does not scale with the staging slots.
+    # Only one local batch and one peer batch are guaranteed for all sizes.
+    reserve_per_slot = q + (q if shape.gpus>1 else 0)
     per_slot = (4+16+32)*q + banks*lo_s*reserve_per_slot
     cub = (2**31-1)//2
     max_t = min((2**31-1)//q, max(0,cub-shape.alignment)//reserve_per_slot, free//per_slot)
+    if pinned is not None:
+        max_s = min(max_s, pinned)
     return (lo_s,min(max_s,limits.get('max_shards',max_s)),
             lo_t,min(max_t,limits.get('max_slots',max_t)))
 
@@ -125,6 +135,9 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
     row_factor=context.get('outer_rows_per_parent',1)
     local=ceil_div(shape.requested_beam,shape.gpus)
     min_shards,max_shards,min_slots,max_slots=resource_domain(shape,context,frozen)
+    logical_shards = context.get("logical_shards")
+    if logical_shards is not None and logical_shards != shards:
+        raise ValueError("refinement center changes the cutoff tie order")
     max_lanes=shards
     pool=[]
     def add(label, **updates):
@@ -133,11 +146,10 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
     # A compatible remote record can add a missing coupled geometry, never
     # change inference or bypass the same feasibility checks and pricing.
     if shared and not fine:
-        candidate=dict(baseline,**shared)
-        requested=int(candidate['BEAM_B_MICRO'])
-        if (candidate['BEAM_ENSEMBLE_INFERENCE_MICRO']==str(frozen)
-                and requested%row_factor==0
-                and (requested==outer or context.get('outer_may_group_forwards',True))):
+        # A depth transfer needs a live queue forecast and a complete step.
+        # The other fields remain useful evidence even from a newer runner.
+        candidate=dict(baseline,**{k:v for k,v in shared.items() if k!='BEAM_RING_COUNT'})
+        if candidate['BEAM_ENSEMBLE_INFERENCE_MICRO']==str(frozen):
             pool.append(('registry',candidate))
     if fine:
         shard_values=range(max(min_shards,shards-1),min(max_shards,shards+1)+1)
@@ -160,7 +172,7 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
         if service:
             joint_stages.add(int(service['BEAM_STREAM3_RING_SLOTS']))
         joint_stages=sorted(t for t in joint_stages if min_slots<=t<=max_slots)
-        pool.extend(coupled_profiles(replace(shape,native_b_micro=outer//row_factor),
+        pool.extend(coupled_profiles(shape.for_profile(outer//row_factor,baseline),
                                      baseline,context,shard_values,joint_stages,ring_limit))
         # Cover the scale of legal flushes in aligned powers of two plus
         # the last partial wave, one batch per SM and the L2 metadata fit.
@@ -196,7 +208,13 @@ def proposals(shape, baseline, context, *, service=None, fine=False, round_index
         if fingerprint in used:continue
         used.add(fingerprint)
         try:
-            g=geometry(replace(shape,native_b_micro=int(env['BEAM_B_MICRO'])//row_factor),
+            if logical_shards is not None and int(env['BEAM_SHARD_COUNT']) != logical_shards:
+                raise ValueError("proposal changes the cutoff tie order")
+            parents, remainder = divmod(int(env['BEAM_B_MICRO']), row_factor)
+            if remainder or not preserves_forward_batches(parents, frozen, local,
+                    may_group=context.get("outer_may_group_forwards", True)):
+                raise ValueError("outer slot changes the frozen inference partition")
+            g=geometry(shape.for_profile(parents,env),
                 int(env['BEAM_SHARD_COUNT']),int(env['BEAM_STREAM3_RING_SLOTS']),
                 int(env['BEAM_STREAM4_ACTIVE_SORT_SLOTS']),physical_ring_limit=ring_limit,
                 flush_floor=int(env['BEAM_STREAM4_BATCH_CANDIDATES']))

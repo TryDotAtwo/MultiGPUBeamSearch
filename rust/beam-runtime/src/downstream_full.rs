@@ -7,7 +7,7 @@ use crate::{
     pipeline::{Config, PipelineProbe},
     pipeline_cache, profile_cache, Error, Result,
 };
-use beam_core::calibration::{estimate, select_separated};
+use beam_core::{calibration::select_separated, components::estimate_component};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -34,7 +34,7 @@ fn shortlist(components: &Selection, prepared: &Prepared) -> Result<Vec<Profile>
             continue;
         }
         let samples = component_tuning::validate_trial(&prepared.tuning, trial)?;
-        if estimate(&trial.name, &samples).is_ok() {
+        if estimate_component(&trial.name, &samples).is_ok() {
             valid.push(trial);
         }
     }

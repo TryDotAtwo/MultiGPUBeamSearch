@@ -27,15 +27,25 @@ pub fn measured_candidates(data: &Value, max_batch: u64) -> Result<Vec<Candidate
         .iter()
         .filter_map(|r| r["batch"].as_u64())
         .filter(|n| *n > 0 && *n <= cap)
+        // Diagnostic rows are evidence, not a second way to promote an
+        // unverified or non-separated challenger after memory rejection.
+        .filter(|&n| {
+            !data["probe_pair"].is_array()
+                || Some(n) == data["probe_pair"][0].as_u64()
+                || (data["comparison_status"] == "keys_equal"
+                    && data["comparison_promoted"] == true
+                    && Some(n) == data["probe_pair"][1].as_u64()
+                    && Some(n) == data["parent_batch"].as_u64())
+        })
         .collect();
     let mut candidates = Vec::new();
     for batch in batches {
         let peak = rows
             .iter()
             .filter(|r| r["batch"].as_u64() == Some(batch))
-            .filter_map(|r| r["torch_reserved_peak_bytes"].as_u64())
+            .filter_map(crate::inference::rank_reserve)
             .max();
-        let Some(reserve) = peak.and_then(|n| n.checked_add(512 << 20)) else {
+        let Some(reserve) = peak else {
             continue;
         };
         let mut candidate = data.clone();
@@ -66,22 +76,49 @@ pub fn with_candidate(data: &Value, candidate: &Candidate) -> Value {
     result["estimate"] = json!(candidate.estimate);
     result
 }
+/// Size from the same control that ordinary inference calibration selected.
+/// A lower median can overlap the control's observed range. Do not rerank
+/// alternatives here, or silently drop a winner with missing telemetry.
+pub(crate) fn capacity_control(
+    data: &Value,
+    max_batch: u64,
+    previous: Option<&Value>,
+) -> Result<Value> {
+    let protected = previous.unwrap_or(data)["parent_batch"].to_string();
+    if data["rejected"][&protected]
+        .as_str()
+        .is_some_and(|s| s.contains("GPU telemetry"))
+    {
+        return Err(Error::Message(
+            "cannot confirm inference winner with missing or throttled GPU telemetry".into(),
+        ));
+    }
+    profile_cache::normalize(data, &data["signature"], max_batch)
+}
+
 pub fn capacity_seed(data: &Value, max_batch: u64) -> Result<Value> {
-    let candidate = measured_candidates(data, max_batch)?
-        .into_iter()
-        .min_by(|a, b| a.estimate.median.total_cmp(&b.estimate.median))
-        .ok_or_else(|| {
-            Error::CapacityRejected("no verified inference batch for maximum frontier".into())
-        })?;
-    let mut result = with_candidate(data, &candidate);
-    result["capacity_bootstrap"] = json!({"objective":"fastest verified inference first; frontier uses remaining memory",
-        "unconstrained_batch":data["parent_batch"]});
+    let mut result = capacity_control(data, max_batch, None)?;
+    result["capacity_bootstrap"] = json!({
+        "objective":"reserve the verified calibration choice before sizing the frontier",
+        "unconstrained_batch":data["parent_batch"]
+    });
     Ok(result)
 }
 pub fn select_admitted(
     data: &Value,
     max_batch: u64,
     beam: u64,
+    admit: impl FnMut(&Candidate) -> Result<Vec<Value>>,
+) -> Result<(Value, Vec<Value>)> {
+    select_measured(data, max_batch, beam, &mut vec![], None, admit)
+}
+
+pub(crate) fn select_measured(
+    data: &Value,
+    max_batch: u64,
+    beam: u64,
+    attempts: &mut Vec<Value>,
+    recovery: Option<(u64, bool)>,
     mut admit: impl FnMut(&Candidate) -> Result<Vec<Value>>,
 ) -> Result<(Value, Vec<Value>)> {
     if data["signature"]["requested_beam_width"].as_u64() != Some(beam) || beam == 0 {
@@ -89,8 +126,16 @@ pub fn select_admitted(
             "inference admission requires exact requested frontier".into(),
         ));
     }
-    let mut attempts = vec![];
-    for candidate in measured_candidates(data, max_batch)? {
+    let candidates = measured_candidates(data, max_batch)?;
+    if let Some((batch, _)) = recovery {
+        if candidates.len() != 1
+            || candidates[0].parent_batch != batch
+            || data["reserve_bytes"].as_u64() != Some(candidates[0].reserve_bytes)
+        {
+            return Err(Error::Message("invalid recovery batch evidence".into()));
+        }
+    }
+    for candidate in candidates {
         let plans = match admit(&candidate) {
             Ok(plans) => plans,
             Err(Error::CapacityRejected(reason)) => {
@@ -110,6 +155,16 @@ pub fn select_admitted(
             return Err(Error::Message(
                 "inference admission does not contain the requested ordered rank cohort".into(),
             ));
+        }
+        if let Some((batch, preserve_parallel)) = recovery {
+            if typed[0].outer_batch != batch {
+                return Err(Error::Message("recovery plan changed the parent batch".into()));
+            }
+            if preserve_parallel && !crate::maximum_beam::parallel_plan(&plans)? {
+                attempts.push(json!({"candidate":candidate,"admitted":false,
+                    "reason":"reduced_parallelism"}));
+                continue;
+            }
         }
         attempts.push(json!({"candidate":candidate,"admitted":true}));
         let mut result = with_candidate(data, &candidate);

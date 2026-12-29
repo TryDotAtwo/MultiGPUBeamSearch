@@ -98,6 +98,139 @@ The first [published snapshot](https://huggingface.co/datasets/TryDotAtwo/MultiG
 The [publishing job](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/51983281598) read back all ten uploaded files anonymously and compared their bytes.
 See the [source reports](https://github.com/TryDotAtwo/MultiGPUBeamSearch/tree/b7f1d4df3251849543a6922906c017dbea2cbfab/test_results/owner-exchange-20261226) for the associated JSON summaries.
 
+## Automatic inference scale
+
+- [Two RTX 3060 searches](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52135492038)
+  produced `envelope.jsonl`. Each row represents one full depth.
+  Rank durations are paired. The maximum is the elapsed depth time.
+  Sum peer bytes across depths, never across ranks a second time.
+  Wall time, calibration, memory peaks and shared preparation repeat on
+  every depth. Count shared preparation once for the entire pair.
+- The [placement logs](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52141184575)
+  supply `moved` on rank zero. Subtract a 16-byte request and a 128-byte
+  response per moved state from summed `final_payload_tx`. Each remaining
+  64 bytes encodes one remote history record in this build. The derived
+  `history_bytes` is included in the final payload. Logical peer bytes
+  exclude local copies and wire overhead.
+- `envelope_timings.jsonl` contains arrays of slowest-rank inference
+  samples for each tested batch. The separate matched probe compares equal
+  parent counts. Its key agreement applies only to the reported cohort.
+  Count its time and key count once across both arms.
+- Width discovery, cache state and run order also differed. See the
+  [audit](../../docs/validation/selection-domain-audit.md) for timing boundaries.
+
+## History transfer and physical admission
+
+[History comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813)
+uses the ordinary fixed-width native runner on two RTX 3060 GPUs with
+an untrained Hamming scorer. Both arms use a single frontier, birth placement,
+compact candidate exchange and the same device-to-host history encoding.
+Only transport of the selected backpointers changes. In `history_transfer.jsonl`
+each arm has one row per depth. Peer bytes exclude self and transport framing.
+Worker and wall times are per arm, repeated for reference. Never sum those
+fields across depths.
+
+At K = 2,097,152 on Cube555, both arms produced the same 10,932,929 decoded
+backpointers in rank and slot order over nine depths. Ordered digests cover
+the decoded records. No extra full GPU frontier snapshot was taken. An
+independent directed rotation fixture replayed 30 solutions per arm,
+15 through a remote ancestor. The first depth with a full input was index 5.
+Use indices 6, 7 and 8 for the slowest-rank median.
+
+| Measure | 64-byte transfer | 4-byte transfer |
+| --- | ---: | ---: |
+| Logical bytes between peers, all nine depths | 1,240,638,208 | 912,484,452 |
+| Median full layer, s | 3.66066 | 3.60251 |
+| Median host finalization, ms | 198.571 | 120.199 |
+| Median device-to-host event, ms | 5.04416 | 5.03555 |
+| Arm wall time, s | 17.905 | 17.422 |
+
+This is a single ordered pair. It measures a byte saving and a timing
+difference on this input. Device-to-host records remained four bytes.
+Separate preparation took 269.19 s. The later capacity diagnostic admitted
+79,405,056 parents in 7.94 s and then failed before its first search because
+the NVML sampler had no initialization reference. Its startup result alone
+does not establish a saturated layer time. The host was released. See the
+[benchmark](../../tools/benchmark_history_transfer.py) and the
+[selection audit](../../docs/validation/selection-domain-audit.md).
+
+## Reuse through the public search
+
+[Run 52431337327](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327)
+used the same build and two RTX 3060 ranks for both calls. The
+untrained Hamming scorer, input 1020, K = 2,097,152 and depth 9 were held
+fixed. Both calls exhausted the depth budget with four saturated layers.
+
+| Invocation | Inference worker starts | Warm-ups per rank | Parents | Pipeline choice | Planning, s | Call, s |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Cold | 2 | 1 | 1434 | admitted control | 3.281 | 11.546 |
+| Warm | 0 | 0 | 1434 | component calibration | 4.211 | 12.501 |
+
+Build preparation took 267.559 s once. The first call had no applicable
+work history. The next predicted three full layers and rejected both
+inference challenges at estimated net values of −3.149 and −3.537 s.
+The independent component calibration still ran. This pair establishes
+reuse of inference measurements. It does not establish a total speedup
+or validate later changes to prediction at partially filled widths.
+
+In the separate large-width diagnostic, both ranks again admitted
+79,405,056 at startup. Rank 1 exhausted memory on the first final request
+radix sort. The byte model had only 768 bytes left on each rank. The
+earlier failure in [run 52426466786](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
+was a stripe coverage check. No completed large layer time is inferred
+from either failure. Both rentals were released.
+
+## Large layer and native control
+
+[Run 52438556236](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52438556236)
+used one host with two 12 GiB RTX 3060 devices. It paid $0.072 including
+staging and teardown. The benchmark took 513.540 s of the 1,644.26 s lease.
+Release preparation took 269.863 s once. All scores below use untrained
+Hamming. Newer commits with host RAM checks, CUDA group discovery and the
+projection-cache correction have separate hosted checks.
+
+| Cube555, input 1020 | Cold | Second call |
+| --- | ---: | ---: |
+| K, depth, saturated layers | 2,097,152 / 9 / 4 | 2,097,152 / 9 / 4 |
+| Batch in parents | 1434 | 1434 |
+| Inference worker starts | 2 | 0 |
+| Warmups per rank | 1 | 0 |
+| Calibration, s | 3.232 | 1.613 |
+| Complete call, s | 11.478 | 9.845 |
+
+Both calls exhausted the depth budget. The cold call lacked prior work
+history. On reuse the projected net gains for the inference and component
+probes were −3.127 and −1.022 s. Both kept the admitted control. One
+ordered pair demonstrates reuse, without separating cache effects from
+run-to-run timing variation. See `inference_reuse.jsonl`.
+
+The separate diagnostic in `layer_admission.jsonl` held batch 273, six
+staging slots, two rings, five logical shards and one active sort slot.
+Twenty physical observations and 54 queries took 15.812 s. Including the
+measured setup charge of 10,847,730 bytes, both ranks admitted 79,337,512.
+The arithmetic model rejected the next integer for this geometry.
+Each rank expanded 39,668,756 parents and received 39,668,756 survivors
+at depth 6. The slower rank took 156.437 s. The worker took 186.532 s
+including growth. Sampled peaks were 12,882,411,520 and 12,883,197,952
+bytes, sampled every 20 ms. This is one completed layer near a fixed
+schedule's memory limit, with no claim of a global width optimum or
+complete solution at that width.
+
+A second graph used the 30 positive odd shifts modulo 62 except −1, with
+initial offset +1. Each run replayed all 30 solutions of length three.
+The observed total parents per depth were 1, 30 and 31. Numeric K was
+preserved even with fewer reachable states. See `native_admission.jsonl`.
+
+| Ranks | Request | K | Batch | Solutions by rank | Launch wall, s |
+| ---: | --- | ---: | ---: | --- | ---: |
+| 1 | max | 31 | 31 | 30 | 0.606 |
+| 2 | max | 31 | 16 | 15 + 15 | 1.404 |
+| 2 | 62 | 62 | 16 | 15 + 15 | 1.204 |
+
+These are short native correctness checks on a single physical node.
+They do not measure multi-node performance or fix a tie order across
+different communicator sizes.
+
 ## Remote publication
 
 The account owner can run [one-time setup](../../tools/bootstrap_beam_publisher.py)

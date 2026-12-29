@@ -1,10 +1,12 @@
 //! Exact-capacity downstream probes. Their sum is a proxy, never a depth time.
 use crate::{telemetry::Receipt, Error, Result};
 use beam_core::{
-    calibration::{estimate, select_separated, Measurement},
+    calibration::Measurement,
     components::{
-        service_envelope, validate_components, ComponentPlan, ComponentReceipt, ServiceEnvelope,
+        estimate_component, select_components, service_envelope, validate_components, ComponentPlan,
+        ComponentReceipt, ServiceEnvelope,
     },
+    planning::{preserves_forward_batches, SHARD_COUNT},
     profile_policy::{self, Environment, Hardware, Proposals, SearchGeometry},
     ContractError,
 };
@@ -90,15 +92,15 @@ pub fn checked_plans(config: &TuneConfig, raw: &[Value]) -> Result<Vec<Component
         )
     };
     // Native plans report parents; BEAM_B_MICRO is input rows for a scalar MLP.
-    let quantum = config.micro;
+    let local = config.beam.div_ceil(plans.len() as u64);
+    let outer = first.base.outer_batch;
     if config.device_indices.len() != plans.len()
-        || quantum == 0
+        || !preserves_forward_batches(outer, config.micro, local)
+        || (config.row_factor != 1 && outer % config.micro != 0)
         || plans.iter().enumerate().any(|(rank, p)| {
-            p.base.rank != Some(rank as u32)
-                || common(p) != common(first)
-                || p.base.outer_batch % quantum != 0
+            p.base.rank != Some(rank as u32) || common(p) != common(first)
         })
-        || first.frontier_state_capacity < config.beam.div_ceil(plans.len() as u64)
+        || first.frontier_state_capacity < local
         || [first.staging, first.flush, first.capacity, first.sort_slots].contains(&0)
     {
         return Err(contract(
@@ -110,7 +112,7 @@ pub fn checked_plans(config: &TuneConfig, raw: &[Value]) -> Result<Vec<Component
 pub fn normalized_environment(config: &TuneConfig, plans: &[Value]) -> Result<Environment> {
     let typed = checked_plans(config, plans)?;
     let p = &typed[0];
-    let environment = [
+    let mut environment: Environment = [
         ("BEAM_ENSEMBLE_INFERENCE_MICRO", config.micro),
         (
             "BEAM_B_MICRO",
@@ -119,13 +121,16 @@ pub fn normalized_environment(config: &TuneConfig, plans: &[Value]) -> Result<En
                 .checked_mul(config.row_factor)
                 .ok_or(ContractError::Overflow("profile outer input rows"))?,
         ),
-        ("BEAM_SHARD_COUNT", p.base.shards),
+        (SHARD_COUNT, p.base.shards),
         ("BEAM_STREAM3_RING_SLOTS", p.staging),
         ("BEAM_STREAM4_ACTIVE_SORT_SLOTS", p.sort_slots),
         ("BEAM_STREAM4_BATCH_CANDIDATES", p.flush),
     ]
     .map(|(k, v)| (k.into(), v.to_string()))
     .into();
+    if let Some(depth) = crate::planning::ring_depth(plans)? {
+        environment.insert(beam_core::planning::RING_COUNT.into(), depth.to_string());
+    }
     profile_policy::validate_environment(&environment, config.micro)?;
     Ok(environment)
 }
@@ -152,7 +157,7 @@ pub fn validate_trial(config: &TuneConfig, trial: &Trial) -> Result<Vec<Measurem
     {
         return Err(contract("component GPU telemetry missing or throttled"));
     }
-    (0..5)
+    (0..rows[0].stream3_seconds.len())
         .map(|i| {
             let service = service_envelope(
                 &rows,
@@ -181,6 +186,9 @@ pub fn measure_profile(
     profile_policy::validate_environment(environment, config.micro)?;
     let plans = evaluator.admit(environment)?;
     let normalized = normalized_environment(config, &plans)?;
+    if normalized[SHARD_COUNT].parse::<u64>().ok() != environment[SHARD_COUNT].parse::<u64>().ok() {
+        return Err(contract("component admission changed logical shard count"));
+    }
     let probe = evaluator.measure(&normalized, &plans)?;
     let mut trial = Trial {
         name: name.into(),
@@ -228,24 +236,10 @@ fn run(
     {
         return Err(contract("component tuning configuration/deadline"));
     }
-    let mut base = measure_profile(evaluator, config, "baseline", baseline)?;
+    // Never discard an observed control to buy an unpriced replacement.
+    let base = measure_profile(evaluator, config, "baseline", baseline)?;
     let mut samples = validate_trial(config, &base)?;
-    let mut initial_baseline = None;
-    let mut baseline_retry = "not_needed";
-    if let Err(error) = estimate("baseline", &samples) {
-        if !matches!(error, ContractError::Invalid("unstable timing samples"))
-            || Instant::now() >= deadline
-        {
-            return Err(error.into());
-        }
-        let retry = measure_profile(evaluator, config, "baseline", &base.environment)?;
-        let retry_samples = validate_trial(config, &retry)?;
-        estimate("baseline", &retry_samples)?;
-        initial_baseline = Some(base);
-        base = retry;
-        samples = retry_samples;
-        baseline_retry = "recovered_after_one_retry";
-    }
+    estimate_component("baseline", &samples)?;
     let plan = checked_plans(config, &base.plans)?.remove(0);
     let shape = SearchGeometry {
         beam: config.beam,
@@ -290,7 +284,7 @@ fn run(
             Err(error) => return Err(error),
         }
     }
-    let (winner, mut rejections) = select_separated(&samples, "baseline")?;
+    let (winner, mut rejections) = select_components(&samples, "baseline")?;
     for trial in &tested {
         if let Some(reason) = &trial.rejected {
             rejections.insert(trial.name.clone(), reason.clone());
@@ -317,8 +311,8 @@ fn run(
         search_policy: profile_policy::POLICY.into(),
         search_complete,
         proposals,
-        baseline_retry: baseline_retry.into(),
-        initial_baseline,
+        baseline_retry: "not_needed".into(),
+        initial_baseline: None,
     })
 }
 pub fn tune_components(

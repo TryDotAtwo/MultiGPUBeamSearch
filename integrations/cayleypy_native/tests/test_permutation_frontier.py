@@ -76,3 +76,50 @@ def test_exact_layers_respect_reduced_count_with_partial_inverses_and_idle():
     # These two distinct commuting generators have no inverses in the list.
     cc=SimpleNamespace(start=x,generators=(a,a[1:]+a[:1]))
     assert layer_domain(cc,ceiling=100,depth=3)['word_ceiling']==4
+
+
+def test_synchronized_strips_and_one_independent_move():
+    m, copies = 15, 8
+    start = ((1,) + (0,) * (m - 1)) * copies
+
+    def swap(column, strips):
+        move = list(range(len(start)))
+        for strip in range(strips):
+            i = strip * m + column
+            move[i], move[i + 1] = move[i + 1], move[i]
+        return tuple(move)
+
+    moves = tuple(swap(i, copies) for i in range(m - 1))
+    graph = SimpleNamespace(start=start, generators=moves)
+    # One marker per strip, all moved together. Swapping two zeros
+    # pads any shorter path to the requested depth.
+    depth = 2 * (m - 1)
+    domain = layer_domain(graph, ceiling=2**32 - 1, depth=depth)
+    assert domain['block_arrangements'] == m**copies
+    assert domain['upper_bound'] == domain['relative_action_positions'] == m
+
+    # The isolated swap separates the first marker from all the others.
+    # After separating, diagonal adjacent swaps can send the two markers
+    # to any ordered pair of distinct columns in at most 2*m-3 steps.
+    graph.generators = moves + (swap(0, 1),)
+    split = layer_domain(graph, ceiling=2**32 - 1, depth=depth)
+    assert split['relative_action_positions'] == 2*m
+    assert split['upper_bound'] == m*m
+
+
+def test_projected_parent_words_when_reusing_the_publication_bound():
+    from multigpubeamsearch.inference_domain import expansion_domain
+
+    # The +8 and +1 shifts differ only on copies of the same labels.
+    # On the seven classes there are two opposite shifts. At depth four
+    # they have five distinct products, but only four enter the last expansion.
+    graph = SimpleNamespace(start=tuple(range(7))*2,
+        generators=tuple(tuple((i+s) % 14 for i in range(14)) for s in (1, -1, 8)))
+    published = layer_domain(graph, ceiling=100, depth=4)
+    assert published['distinct_operations'] == 3
+    assert published['position_quotient']['distinct_operations'] == 2
+    assert published['upper_bound'] == 5
+    limits = dict(legal=100, probe_cap=100, bounds={})
+    direct = expansion_domain(limits, graph, 2, 4)
+    reused = expansion_domain(limits, graph, 2, 4, published=published)
+    assert reused == direct and reused['probe_cap'] == 2

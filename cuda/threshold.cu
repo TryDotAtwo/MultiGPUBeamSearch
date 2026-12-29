@@ -318,13 +318,14 @@ __global__ void final_scatter_exact_phase_kernel(
     const std::uint32_t* keep_flags,
     const std::uint32_t* block_offsets,
     const std::uint32_t* output_base,
-    CandidateMeta* final_candidate_buffer,
+    void* final_candidate_buffer,
     const std::uint32_t* final_candidate_count,
     std::uint64_t phase_global_prefix,
     std::uint64_t global_keep_count,
     std::uint32_t final_capacity,
     std::uint32_t shard_count,
-    std::uint32_t shard_capacity_candidates) {
+    std::uint32_t shard_capacity_candidates,
+    HistoryBackpointerLayout donor_layout) {
     __shared__ std::uint32_t scan[256];
     const std::uint32_t tid = threadIdx.x;
     const std::uint64_t shard_capacity = shard_capacity_candidates;
@@ -352,7 +353,7 @@ __global__ void final_scatter_exact_phase_kernel(
     if (global_idx >= global_keep_count) {
         return;
     }
-    final_candidate_buffer[local_out] = survivor_shard[i];
+    donor_layout.store(final_candidate_buffer, local_out, survivor_shard[i]);
 }
 
 __global__ void final_init_send_ranges_kernel(
@@ -739,7 +740,7 @@ void final_filter_load_balance_exact_cuda(
     std::uint32_t* keep_flags,
     std::uint32_t* block_counts,
     std::uint32_t* block_offsets,
-    CandidateMeta* final_candidate_buffer,
+    void* final_candidate_buffer,
     std::uint32_t* final_candidate_count,
     std::uint32_t* phase_base_count,
     std::uint32_t final_threshold,
@@ -750,7 +751,8 @@ void final_filter_load_balance_exact_cuda(
     std::uint32_t shard_count,
     std::uint32_t shard_capacity_candidates,
     std::uint32_t stream4_batch_candidates,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    HistoryBackpointerLayout donor_layout) {
     NvtxRange range("Final_filter_load_balance_exact_launch");
     const std::uint64_t item_count = static_cast<std::uint64_t>(shard_count) * shard_capacity_candidates;
     const std::uint32_t block_size = 256;
@@ -787,7 +789,8 @@ void final_filter_load_balance_exact_cuda(
         global_keep_count,
         final_capacity,
         shard_count,
-        shard_capacity_candidates);
+        shard_capacity_candidates,
+        donor_layout);
 
     final_save_count_kernel<<<1, 1, 0, stream>>>(final_candidate_count, phase_base_count);
     final_mark_counts_kernel<<<grid, block, 0, stream>>>(
@@ -819,7 +822,8 @@ void final_filter_load_balance_exact_cuda(
         global_keep_count,
         final_capacity,
         shard_count,
-        shard_capacity_candidates);
+        shard_capacity_candidates,
+        donor_layout);
 }
 
 } // namespace beam

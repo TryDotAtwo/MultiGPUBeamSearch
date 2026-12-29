@@ -214,7 +214,31 @@ def prepare_runtime(contract, model, options, run_dir, devices, *,
     return PreparedRuntime(runner, metadata, architectures, profile)
 
 
+def _require_local_launch():
+    """A local search owns its workers. An assigned rank cannot start another search."""
+    env = os.environ
+    torch_rank = any(k in env for k in ("RANK", "LOCAL_RANK", "TORCHELASTIC_RUN_ID"))
+    torch_group = torch_rank and (
+        env.get("WORLD_SIZE", "1") != "1" or env.get("LOCAL_WORLD_SIZE", "1") != "1"
+        or env.get("RANK", "0") != "0" or env.get("LOCAL_RANK", "0") != "0"
+    )
+    # An allocation may contain many tasks while this step runs just one.
+    # A batch script or allocation shell can also inherit allocation counts.
+    step = env.get("SLURM_STEP_ID", env.get("SLURM_STEPID"))
+    tasks = env.get("SLURM_STEP_NUM_TASKS", env.get("SLURM_NTASKS"))
+    srun_group = (
+        "SLURM_PROCID" in env and step not in ("batch", "extern", "interactive")
+        and (env["SLURM_PROCID"] != "0" or tasks != "1")
+    )
+    if torch_group or srun_group:
+        raise NativeBackendError(
+            "Local beam search would start independent searches in torchrun or srun ranks. "
+            "Launch -m multigpubeamsearch.cluster_worker once per assigned GPU for one global beam."
+        )
+
+
 def runtime_devices(graph, options) -> tuple[int, ...]:
+    _require_local_launch()
     if platform.system() != "Linux":
         raise NativeUnavailable("native beam currently requires Linux/CUDA/NCCL")
     if any(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID")):
@@ -273,28 +297,62 @@ def child_environment(devices: tuple[int, ...], run_dir: Path, environ=None) -> 
     return env
 
 
-def microbatch_environment(contract, model, beam_width: int, world_size: int, *, row_limit=8192) -> tuple[dict[str, str], dict]:
-    """Fit one inference slot into a native auto candidate without changing beam.
+# cuda/runtime_config.cpp reads this many Stream1 rows when BEAM_B_MICRO is absent.
+_NATIVE_DEFAULT_ROWS = 8192
 
-    Native runtime_config.cpp uses 8192 inference rows, four initial sort slots,
-    alignment 1024 and capacity scale 1.25. At tiny beams it otherwise rejects
-    every candidate when Stream3's one-slot batch exceeds physical shard storage.
-    Only lower the row budget; leave shards, ring count and VRAM planning to native.
-    """
-    default_rows, alignment, initial_sort_slots = row_limit, 1024, 4
-    divisor = world_size * initial_sort_slots * alignment
-    logical_shard = ((beam_width + divisor - 1) // divisor) * alignment
-    scaled_capacity = (logical_shard * 5 + 3) // 4
-    shard_storage = ((scaled_capacity + alignment - 1) // alignment) * alignment
-    rows_per_parent = contract.move_count if model.manifest["output_dim"] == 1 and getattr(model,"backend","mlp") != "ensemble" else 1
-    default_parents = default_rows // rows_per_parent
-    parents = min(default_parents, shard_storage // contract.move_count)
-    row_budget = default_rows if parents == default_parents else parents * rows_per_parent
-    env = {} if row_budget == 8192 else {"BEAM_B_MICRO": str(row_budget)}
-    return env, {"native_default_row_budget": default_rows, "configured_row_budget": row_budget,
-                 "derived_parent_batch": parents, "derived_candidates_per_slot": parents * contract.move_count,
-                 "reference_logical_shard": logical_shard, "reference_shard_storage": shard_storage,
-                 "adjusted_for_small_beam": bool(env)}
+
+def _stream1_rows_per_parent(contract, model):
+    # src/config.cpp counts child rows only for a standalone scalar MLP.
+    # production_runner.cu exposes MOVE_COUNT outputs for the whole blend.
+    scalar = (getattr(model, "backend", "mlp") == "mlp"
+              and getattr(model, "manifest", {}).get("output_dim") == 1)
+    return contract.move_count if scalar else 1
+
+
+def microbatch_environment(contract, model, beam_width: int, world_size: int, *,
+                           row_limit=_NATIVE_DEFAULT_ROWS, inference_backend=None) -> tuple[dict[str, str], dict]:
+    """Size an uncalibrated slot. Native admission owns ring and shard storage."""
+    from .beam_geometry import ceil_div
+    from .inference_domain import MAX_PROBE_BATCH, UINT32_MAX, model_rows
+
+    moves = contract.move_count
+    if any(type(n) is not int or n <= 0 for n in (moves, beam_width, world_size, row_limit)):
+        raise NativeUnavailable("microbatch requires positive move, beam, rank and row counts")
+    local = ceil_div(beam_width, world_size)
+    rows_per_parent = _stream1_rows_per_parent(contract, model)
+    route_parents = row_limit // rows_per_parent
+    # Even one slot of B * moves candidates must fit one bank of a signed CUB union.
+    abi_parents = MAX_PROBE_BATCH // moves
+    backend = getattr(model, "backend", "mlp")
+    manifest = getattr(model, "manifest", {})
+    if (backend == "mlp" and inference_backend == "cutlass"
+            and manifest.get("normalization") != "layernorm"):
+        # stream1.cu rounds rows * hidden2 to 256 lanes in uint32.
+        hidden = manifest.get("hidden2", manifest.get("hd2"))
+        if hidden is not None:
+            if type(hidden) is not int or hidden <= 0:
+                raise NativeUnavailable("invalid native MLP hidden width")
+            abi_parents = min(abi_parents, (UINT32_MAX - 255) // (rows_per_parent * hidden))
+    parents = min(local, route_parents, abi_parents)
+    if not parents:
+        raise NativeUnavailable("Stream1 row budget or ABI cannot fit one parent expansion")
+    # Keep the native default when its integer division already yields this batch.
+    row_budget = row_limit if parents == route_parents else parents * rows_per_parent
+    env = {} if row_budget == _NATIVE_DEFAULT_ROWS else {"BEAM_B_MICRO": str(row_budget)}
+    metadata = {"native_default_row_budget": row_limit, "configured_row_budget": row_budget,
+                "derived_parent_batch": parents, "derived_candidates_per_slot": parents * moves,
+                "largest_rank_parents": local, "abi_parent_limit": abi_parents,
+                "adjusted_for_small_beam": local < min(route_parents, abi_parents)}
+    if backend == "ensemble" and "ensemble_output_dims" in manifest:
+        # The ensemble chunks its slot in parents. A scalar member evaluates
+        # all children inside each chunk regardless of its position in the blend.
+        inner = min(parents, row_limit // model_rows(contract, model))
+        if not inner:
+            raise NativeUnavailable("ensemble row budget cannot fit one parent expansion")
+        if inner < parents:
+            env["BEAM_ENSEMBLE_INFERENCE_MICRO"] = str(inner)
+        metadata["inference_parent_batch"] = inner
+    return env, metadata
 
 
 def _stop_process_tree(process: subprocess.Popen) -> None:
@@ -600,6 +658,9 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     # Bind before inference admission, maximum-width discovery and downstream
     # tuning. All of them derive the native process environment from this one.
     env.update(owner_environment(options, len(devices)))
+    if maximum_requested or getattr(options, "calibration_discover_capacity", False):
+        from .maximum_beam import capacity_environment
+        env.update(capacity_environment())
     env.update({"BEAM_GENERATOR_PATH": str(puzzle), "BEAM_PUZZLE_INFO_JSON": str(puzzle),
                 "BEAM_TEST_CSV": str(inputs), "BEAM_WEIGHT_DIR": str(model.weights_dir),
                 "BEAM_RUNTIME_CONFIG_MODE": "auto", "BEAM_SOLVED_NEIGHBORHOOD_RADIUS": str(effective_touch_bfs_radius),
@@ -609,6 +670,11 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
     from .persistent import current_session
     from .model_snapshot import requires_mlp_host_binding
     resident_session = current_session()
+    if len(devices) > 1 and getattr(resident_session, '_engine', None) == 'rust':
+        from .rust_resident import compact_history_supported
+        if not compact_history_supported(runtime, options, contract=contract, model=model, run_dir=run_dir):
+            # A separate planner cannot see the eventual worker's callback.
+            env["BEAM_COMPACT_HISTORY"] = "0"
     snapshot_cache = getattr(resident_session, 'model_snapshot_cache', None)
     mlp_host_binding = requires_mlp_host_binding(snapshot_cache, model, contract, build_metadata)
     if mlp_host_binding:
@@ -631,34 +697,38 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         from .permutation_frontier import layer_domain
         domain=layer_domain(contract,ceiling=((1<<32)-1)*len(devices),depth=forward_depth_limit)
         domain['wall_seconds']=time.monotonic()-domain_started
+    row_limit = runtime.profile.get("inference_row_limit", _NATIVE_DEFAULT_ROWS)
     if calibrate:
         from .inference_domain import expansion_domain, probe_domain
         envelope = expansion_domain(probe_domain(contract, model, runtime, options, devices),
                                     contract, len(devices), forward_depth_limit, published=domain)
         if maximum_requested:
             beam_width=min(envelope['probe_cap'] * len(devices), domain['upper_bound'])
-    microbatch_env, microbatch_metadata = microbatch_environment(contract, model, beam_width, len(devices),
-        row_limit=runtime.profile.get("inference_row_limit", 8192))
-    env.update(microbatch_env)
-    if calibrate:
         from .autotune import tune_inference
         calibration_started=domain_started
         # Both calls use this identical helper environment. Later mutations
         # configure the search runner, not the measured inference executable.
         probe_environment=dict(env)
         calibration=tune_inference(contract,model,runtime,options,devices,beam_width,run_dir,
-                                   probe_environment,domain=envelope)
+                                   probe_environment,domain=envelope,forward_depth_limit=forward_depth_limit,
+                                   unresolved_width_ceiling=domain['upper_bound'] if maximum_requested else None)
         # Native admission may reject this microbatch under the current beam
         # footprint. Never silently shrink the winner or the requested beam.
-        rows_per_parent=contract.move_count if model.backend=='mlp' and model.manifest['output_dim']==1 else 1
+        rows_per_parent = _stream1_rows_per_parent(contract, model)
         env["BEAM_B_MICRO"]=str(calibration["parent_batch"]*rows_per_parent)
         env["BEAM_ENSEMBLE_INFERENCE_MICRO"]=str(calibration["parent_batch"])
         env["BEAM_ENSEMBLE_RESERVE_BYTES"]=str(calibration["reserve_bytes"])
         runtime.profile.update({"autotuned":False,"inference_autotuned":True,"inference_calibration":calibration,
                                 "pipeline_autotuned":False})
-        microbatch_metadata.update({"configured_row_budget":int(env['BEAM_B_MICRO']),
-                                    "derived_parent_batch":calibration["parent_batch"],
-                                    'derived_candidates_per_slot':calibration['parent_batch']*contract.move_count})
+        microbatch_metadata = {"native_default_row_budget": row_limit, "adjusted_for_small_beam": False,
+                               "configured_row_budget": int(env["BEAM_B_MICRO"]),
+                               "derived_parent_batch": calibration["parent_batch"],
+                               "derived_candidates_per_slot": calibration["parent_batch"] * contract.move_count}
+    else:
+        microbatch_env, microbatch_metadata = microbatch_environment(
+            contract, model, beam_width, len(devices), row_limit=row_limit,
+            inference_backend=build_metadata.get("inference_backend", runtime.profile.get("inference_backend")))
+        env.update(microbatch_env)
     search_budget = {"requested_max_steps": max_steps, "native_forward_depth_limit": forward_depth_limit,
                      "configured_touch_bfs_radius": options.touch_bfs_radius,
                      "effective_touch_bfs_radius": effective_touch_bfs_radius,
@@ -699,9 +769,11 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         if not calibrate:raise NativeUnavailable('capacity discovery requires a supported inference calibrator')
         from .maximum_beam import discover_capacity,capacity_seed
         seed=capacity_seed(calibration)
+        from .inference_admission import bind_folded_input
         capacity_env=dict(env,BEAM_B_MICRO=str(seed['parent_batch']*rows_per_parent),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(seed['parent_batch']),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(seed['reserve_bytes']))
+        bind_folded_input(capacity_env,seed,len(devices))
         capacity=discover_capacity(contract,runtime,devices,capacity_env,runner,run_dir,
             deadline=pipeline_deadline)
         capacity.update(requested_execution_beam=beam_width,
@@ -713,6 +785,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         from .maximum_beam import capacity_seed,discover_capacity,refine_maximum
         live_probe=calibration
         calibration=capacity_seed(calibration)
+        from .inference_admission import bind_folded_input
+        bind_folded_input(env,calibration,len(devices))
         env.update(BEAM_B_MICRO=str(calibration['parent_batch']*rows_per_parent),
             BEAM_ENSEMBLE_INFERENCE_MICRO=str(calibration['parent_batch']),
             BEAM_ENSEMBLE_RESERVE_BYTES=str(calibration['reserve_bytes']))
@@ -722,11 +796,13 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
             directory=run_dir/f'maximum-inference-{index}';directory.mkdir()
             bounded = replace(options, calibration_seconds=min(options.calibration_seconds, pipeline_left()))
             chosen=tune_inference(contract,model,runtime,bounded,devices,width,directory,
-                                  probe_environment,live_probe=live_probe,domain=envelope)
+                                  probe_environment,live_probe=live_probe,domain=envelope,
+                                  forward_depth_limit=forward_depth_limit)
             # A maximum frontier must shrink to accommodate the inference
             # winner. Fixed-width admission would instead downgrade its batch.
             return chosen
         def readmit_inference(chosen,index):
+            bind_folded_input(env,chosen,len(devices))
             env.update(BEAM_B_MICRO=str(chosen['parent_batch']*rows_per_parent),
                 BEAM_ENSEMBLE_INFERENCE_MICRO=str(chosen['parent_batch']),
                 BEAM_ENSEMBLE_RESERVE_BYTES=str(chosen['reserve_bytes']))
@@ -741,8 +817,8 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         microbatch_metadata.update(configured_row_budget=calibration['parent_batch']*rows_per_parent,
             derived_parent_batch=calibration['parent_batch'],
             derived_candidates_per_slot=calibration['parent_batch']*contract.move_count)
-        # Only the integer crosses the sizing boundary. A diagnostic profile
-        # must never pin the fresh fixed-width admission or routing policy.
+        # Carry actual setup demand into admission and worker launch. Geometry
+        # is still chosen by the ordinary integer-width path.
         beam_width=capacity['effective_beam']
         runtime.profile['maximum_beam']=capacity
         if options.report_calibration:
@@ -774,46 +850,103 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                 half=verification_cost(beam_width//2,calibration,pipeline_left(),include_reference=False)
                 capacity['working_reference_forecast']=half
                 reference_reserve=half['predicted_inference_seconds']
-        # Identical admission, retained session, workload and controls for
-        # both integer and automatically resolved widths.
-        challenger = None
-        trace = []
-        if (options.calibration_max_batch is None and objective != 'working'
-                and 'inference_domain' in calibration.get('signature', {})):
-            from .inference_extension import explore
+        # First establish the control's logical shard partition. A faster
+        # batch must not choose a different tie order before tuning starts.
+        def recovery_probe(batch):
+            directory = run_dir / f'inference-recovery-{batch}'
+            directory.mkdir()
+            signature = calibration['signature']
+            return tune_inference(contract, model, runtime, options, devices, beam_width,
+                                  directory, probe_environment, domain=signature['inference_domain'],
+                                  recovery_batch=batch, recovery_base=signature,
+                                  trial_deadline=pipeline_deadline)
 
-            def work_for(record):
-                batch = record['parent_batch']
-                applied = dict(env, BEAM_B_MICRO=str(batch * rows_per_parent),
-                               BEAM_ENSEMBLE_INFERENCE_MICRO=str(batch))
-                return workload(contract, model, runtime, options, devices, beam_width,
-                                forward_depth_limit, applied, signature=record['signature'])
-
-            def compare(pair, scope, seconds):
-                directory = run_dir / f'inference-comparison-{pair[1]}'
-                directory.mkdir()
-                bounded = replace(options, calibration_seconds=min(options.calibration_seconds, seconds))
-                return tune_inference(contract, model, runtime, bounded, devices, beam_width,
-                                      directory, probe_environment, domain=scope, pair=pair)
-
-            challenger, trace = explore(calibration, width=beam_width, moves=contract.move_count,
-                depth=forward_depth_limit, work_for=work_for, probe=compare,
-                deadline=pipeline_deadline, trial_limit=options.calibration_seconds)
+        reused = bool(calibration.get('cache_hit') or calibration.get('probe_reuse'))
+        control_receipt = dict(batch=calibration['parent_batch'],
+            cache_hit=bool(calibration.get('cache_hit')), live_reuse='probe_reuse' in calibration,
+            process_starts=0 if reused else calibration.get('probe_process_starts'),
+            measurement_seconds=0. if reused else calibration.get('calibration_wall_seconds'),
+            timings={} if reused else calibration.get('probe_times', {}),
+            warmups_by_rank={} if reused else {
+                str(row['device']): row.get('graph_warmups')
+                for row in calibration.get('records', ()) if row['batch'] == calibration['parent_batch']})
         admission_started = time.monotonic()
+        sized = maximum_requested or getattr(options, 'calibration_discover_capacity', False)
         calibration,planning_session=admit_inference(contract,model,runtime,options,devices,
             beam_width,run_dir,env,runner,calibration,retain_session=True,
-            deadline=pipeline_deadline,challenger=challenger)
+            deadline=pipeline_deadline, recovery_probe=recovery_probe,
+            capacity=capacity if sized else None, preserve_parallel=maximum_requested)
         admission_seconds = time.monotonic() - admission_started
-        runtime.profile['inference_exploration'] = dict(decisions=trace,
-            elapsed_admission_seconds=admission_seconds,
-            deployed_batch=calibration['parent_batch'])
+        plan_admission_seconds = admission_seconds
         try:
+            challenger = None
+            trace = []
+            if (objective != 'working'
+                    and 'inference_domain' in calibration.get('signature', {})):
+                from .inference_extension import explore
+
+                def work_for(record):
+                    batch = record['parent_batch']
+                    applied = dict(env, BEAM_B_MICRO=str(batch * rows_per_parent),
+                                   BEAM_ENSEMBLE_INFERENCE_MICRO=str(batch))
+                    from .inference_admission import bind_folded_input
+                    bind_folded_input(applied, record, len(devices))
+                    return workload(contract, model, runtime, options, devices, beam_width,
+                                    forward_depth_limit, applied, signature=record['signature'])
+
+                from .autotune import cached_comparison, cached_targets
+
+                def cached(pair, scope):
+                    return cached_comparison(calibration['signature'], contract, options,
+                                             beam_width, devices, pair, scope)
+
+                def compare(pair, scope, seconds):
+                    nonlocal planning_session
+                    end = min(pipeline_deadline, time.monotonic() + seconds)
+                    if planning_session is not None:
+                        planning_session.close()
+                        planning_session = None
+                    directory = run_dir / f'inference-comparison-{pair[0]}-{pair[1]}'
+                    directory.mkdir()
+                    bounded = replace(options, calibration_seconds=min(options.calibration_seconds, seconds))
+                    return tune_inference(contract, model, runtime, bounded, devices, beam_width,
+                                          directory, probe_environment, domain=scope, pair=pair,
+                                          pair_base=calibration['signature'], trial_deadline=end)
+
+                accepted = []
+                _, trace = explore(calibration, width=beam_width, moves=contract.move_count,
+                    depth=forward_depth_limit, work_for=work_for, probe=compare,
+                    deadline=pipeline_deadline, trial_limit=options.calibration_seconds,
+                    cached=cached, accepted=accepted,
+                    known_targets=lambda batch: cached_targets(options, batch),
+                    control_available=lambda: planning_session is not None)
+                challenger = tuple(accepted) or None
+            if challenger is not None or planning_session is None:
+                # An optional comparison owns the GPUs exclusively. Admission
+                # of its result also rechecks the original after any rejection.
+                if planning_session is not None:
+                    planning_session.close()
+                    planning_session = None
+                readmit_started = time.monotonic()
+                recheck = run_dir / 'inference-readmission'
+                recheck.mkdir()
+                calibration, planning_session = admit_inference(
+                    contract, model, runtime, options, devices, beam_width, recheck,
+                    env, runner, calibration, retain_session=True, deadline=pipeline_deadline,
+                    challenger=challenger, capacity=capacity if sized else None,
+                    preserve_parallel=maximum_requested)
+                plan_admission_seconds = time.monotonic() - readmit_started
+                admission_seconds += plan_admission_seconds
+            runtime.profile['inference_exploration'] = dict(decisions=trace, control=control_receipt,
+                elapsed_admission_seconds=admission_seconds, plan_admission_seconds=plan_admission_seconds,
+                deployed_batch=calibration['parent_batch'])
             downstream=tune_downstream(contract,model,runtime,options,devices,beam_width,
-                run_dir,env,runner,calibration,planning_session=planning_session,
-                forward_depth_limit=forward_depth_limit,deadline=pipeline_deadline,
-                reference_reserve=reference_reserve,**admitted_inputs())
+                    run_dir,env,runner,calibration,planning_session=planning_session,
+                    forward_depth_limit=forward_depth_limit,deadline=pipeline_deadline,
+                    reference_reserve=reference_reserve,**admitted_inputs())
         finally:
-            planning_session.close()
+            if planning_session is not None:
+                planning_session.close()
         runtime.profile['inference_calibration']=calibration
         microbatch_metadata.update(configured_row_budget=int(env['BEAM_B_MICRO']),
             derived_parent_batch=calibration['parent_batch'],
@@ -832,7 +965,10 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
         runtime.profile.update(autotuned=selected,pipeline_autotuned=selected,
             pipeline_calibration=downstream,calibration_total_wall_seconds=time.monotonic()-calibration_started)
         if maximum_requested:
-            if applied:capacity['execution_profile']=dict(downstream['environment'])
+            if applied:
+                capacity['execution_profile'] = dict(downstream['environment'])
+                if 'BEAM_STREAM5_SHARED_SLOT' in env:
+                    capacity['execution_profile']['BEAM_STREAM5_SHARED_SLOT'] = env['BEAM_STREAM5_SHARED_SLOT']
             capacity.update(full_step_verified=False, full_step_source=None,
                 capacity_scope='native memory admission only', working_capacity=None)
             (run_dir/'maximum-beam.json').write_text(json.dumps(capacity,indent=2))
@@ -968,10 +1104,15 @@ def _run_native_once(contract, model, options, beam_width, max_steps, run_dir, d
                     max_collected_solutions=options.max_collected_solutions)
     outcome = NativeOutcome(path, elapsed, effective, run_dir, metadata)
     _persist_native_outcome(run_dir, outcome)
-    if work is not None and effective == beam_width and exposure.get("complete"):
+    if work is not None and effective == beam_width:
         from .bayesian_selector import full_step_limit
-        work.record(len(reports), full_step_limit(effective, contract.move_count, forward_depth_limit),
-                    layer_seconds=[r['full_step_seconds'] for r in reports],
-                    admission_seconds=admission_seconds)
+        from .forward_work import SearchExposure
+        tracker = SearchExposure(work, forward_depth_limit,
+            full_step_limit(effective, contract.move_count, forward_depth_limit),
+            calibration['estimate']['median'], exposure.get('partial', ()))
+        if resident_session is None:
+            tracker.commit(contract.start, reports, exposure.get("complete"), plan_admission_seconds)
+        else:
+            resident_session.stage_exposure(tracker, reports, exposure.get("complete"), plan_admission_seconds)
     return outcome
 

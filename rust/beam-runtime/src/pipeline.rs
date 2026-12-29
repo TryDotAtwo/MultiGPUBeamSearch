@@ -1,6 +1,6 @@
 //! Coarse native pipeline calibration. Complete steps are the timing unit.
 use crate::{
-    calibration::{tune_profiles, Environment, Profile, ProfileEvaluator, Selection},
+    calibration::{bind_shards, tune_profiles, Environment, Profile, ProfileEvaluator, Selection},
     planning::PlanningSession,
     probes::ProbeCohort,
     telemetry::Telemetry,
@@ -8,7 +8,7 @@ use crate::{
 use crate::{Error, Result};
 use beam_core::{
     calibration::Measurement,
-    planning::{rank_frontier_counts, RankPlan},
+    planning::{preserves_forward_batches, rank_frontier_counts, RankPlan},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -288,6 +288,30 @@ impl ProfileEvaluator for PipelineProbe {
         if counts.len() != self.config.world as usize {
             return Err(Error::Message("pipeline rank cohort changed".into()));
         }
+        // PyO3 also exposes direct measurements outside tune_profiles.
+        let frozen = self.config.environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO");
+        let requested = environment.get("BEAM_ENSEMBLE_INFERENCE_MICRO");
+        if let Some(value) = frozen.or(requested) {
+            let micro = value.parse().unwrap_or(0);
+            let outer = typed[0].outer_batch;
+            let rows = environment
+                .get("BEAM_B_MICRO")
+                .or_else(|| self.config.environment.get("BEAM_B_MICRO"));
+            let ensemble = self
+                .config
+                .environment
+                .get("BEAM_BLEND_DIR")
+                .is_some_and(|path| !path.is_empty());
+            if requested.is_some_and(|n| n != value)
+                || !preserves_forward_batches(outer, micro, counts[0])
+                || (ensemble && rows.is_some_and(|n| n.parse::<u64>().ok() != Some(outer)))
+            {
+                return Err(beam_core::ContractError::Invalid(
+                    "outer slot changes the frozen inference partition",
+                )
+                .into());
+            }
+        }
         if !self.config.grow {
             for (path, count) in self.config.fixtures.iter().zip(&counts) {
                 let required = count
@@ -301,13 +325,30 @@ impl ProfileEvaluator for PipelineProbe {
                 }
             }
         }
-        let (texts, directory, wall, telemetry_verified) = self.run(environment)?;
+        // Direct PyO3 probes can omit the count. Run the admitted geometry
+        // rather than asking a fresh worker to choose another tie order.
+        let mut bound = environment.clone();
+        bind_shards(&mut bound, typed[0].shards)?;
+        if self
+            .config
+            .environment
+            .get(beam_core::planning::SHARD_COUNT)
+            .is_some_and(|s| s.parse::<u64>().ok() != Some(typed[0].shards))
+        {
+            return Err(beam_core::ContractError::Invalid("configured logical shard count").into());
+        }
+        let (texts, directory, wall, telemetry_verified) = self.run(&bound)?;
         let mut seconds = Vec::new();
         for (rank, (text, count)) in texts.iter().zip(&counts).enumerate() {
             let fields = parse_plan(text)?;
             if fields.get("GLOBAL_BEAM_WIDTH_EFFECTIVE") != Some(&self.config.beam) {
                 return Err(Error::Message(
                     "full-step runner changed exact frontier".into(),
+                ));
+            }
+            if fields.get("SHARD_COUNT") != Some(&typed[0].shards) {
+                return Err(Error::Message(
+                    "full-step runner changed logical shard count".into(),
                 ));
             }
             if self.config.grow

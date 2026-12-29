@@ -11,6 +11,7 @@
 
 #if BEAM_HAS_CUTLASS
 #include <cutlass/bfloat16.h>
+#include <cutlass/cutlass.h>
 #include <cutlass/gemm/device/gemm.h>
 #include <cutlass/epilogue/thread/linear_combination_relu.h>
 #include <cutlass/layout/matrix.h>
@@ -18,10 +19,26 @@
 #endif
 
 #include <stdexcept>
+#include <string>
 
 namespace beam {
 
 namespace {
+
+#if BEAM_HAS_CUTLASS
+// Gemm::run consumes the immediate CUDA launch error. Its Status remains
+// authoritative even if the next CUDA call succeeds. Deferred failures still
+// surface at the caller's checked stream/event completion boundary.
+[[noreturn]] void fail_stream1_gemm(cutlass::Status status, const char* operation,
+                                    std::uint32_t rows, std::uint32_t inputs, std::uint32_t outputs) {
+    std::string message = std::string("Stream1 CUTLASS ") + operation + " failed: " +
+        cutlass::cutlassGetStatusString(status) + " M=" + std::to_string(rows) +
+        " N=" + std::to_string(outputs) + " K=" + std::to_string(inputs);
+    // The probe pool can fall back on a genuine capacity rejection only.
+    if (status == cutlass::Status::kErrorMemoryAllocation) message += " (CUDA out of memory)";
+    throw std::runtime_error(message);
+}
+#endif
 
 constexpr std::uint32_t frontier_block_threads = 128U;
 
@@ -636,6 +653,37 @@ void stream1_inference_custom_cuda(
         b_micro);
 }
 
+static std::size_t folded_staging_bytes(std::uint32_t rows, std::uint32_t moves) {
+    // At any starting offset at most ceil((R-1)/moves)+1 consecutive
+    // parents contribute. Query residency with the same launch bytes.
+    return static_cast<std::size_t>(1U + (rows - 1U + moves - 1U) / moves) * folded_parent_stride;
+}
+
+FoldedResidency stream1_folded_residency(const Stream1NetworkDims& dims, const cudaDeviceProp& info) {
+    FoldedResidency caps{};
+    const auto limit = folded_rows_per_block(dims.hidden1, true);
+    if (limit == 1U || info.multiProcessorCount <= 0 || info.warpSize <= 0) return caps;
+    caps.sms = static_cast<std::uint32_t>(info.multiProcessorCount);
+    caps.warp = static_cast<std::uint32_t>(info.warpSize);
+    const auto moves = dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM
+        ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U;
+    int blocks = 0;
+    BEAM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks, stream1_folded_input_half4_tiled_kernel, folded_input_threads, 0));
+    caps.active[1] = blocks;
+    cudaFuncAttributes packed{};
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&packed, stream1_folded_input_packed_kernel));
+    if (packed.maxThreadsPerBlock < static_cast<int>(folded_input_threads)) return caps;
+    for (std::uint32_t rows = 2; rows <= limit; rows *= 2) {
+        const auto bytes = folded_staging_bytes(rows, moves);
+        if (bytes + packed.sharedSizeBytes > info.sharedMemPerBlock) continue;
+        BEAM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks, stream1_folded_input_packed_kernel, folded_input_threads, bytes));
+        caps.active[rows] = blocks;
+    }
+    return caps;
+}
+
 void stream1_load_packed_projection() {
     cudaFuncAttributes attributes{};
     BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, stream1_folded_input_packed_kernel));
@@ -654,17 +702,18 @@ void stream1_project_input_cuda(
     const std::uint32_t inference_rows = b_micro * (
         network.dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM
             ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U);
-    const auto rows = folded_rows_per_block(network.dims.hidden1, network.pack_folded_rows);
+    const auto limit = folded_rows_per_block(network.dims.hidden1, network.pack_folded_rows);
+    const auto rows = network.folded_group ? network.folded_group : limit;
+    if (rows > limit || folded_input_threads % rows != 0)
+        throw std::invalid_argument("folded input group cannot cover the complete hidden dimension");
     const FrontierStateView frontier{current_frontier_states, frontier_logical_to_physical};
     if (rows > 1U) {
         const auto moves = network.dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM
             ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U;
-        // From an arbitrary starting offset at most ceil((R-1)/moves)+1
-        // consecutive parents contribute to R rows.
-        const auto slots = 1U + (rows - 1U + moves - 1U) / moves;
+        const auto bytes = folded_staging_bytes(rows, moves);
         const dim3 block(folded_input_threads / rows, rows);
         const auto blocks = inference_rows / rows + (inference_rows % rows != 0U);
-        stream1_folded_input_packed_kernel<<<blocks, block, slots * folded_parent_stride, stream>>>(
+        stream1_folded_input_packed_kernel<<<blocks, block, bytes, stream>>>(
             frontier, parent_base, count, generators, network.input_weight,
             network.input_bias, projected, network.dims, b_micro);
     } else {
@@ -701,9 +750,9 @@ void stream1_inference_cutlass_cuda(
             : 1U);
     if (network.dims.dtype == STREAM1_DTYPE_BF16) {
         int device = 0;
-        cudaGetDevice(&device);
+        BEAM_CUDA_CHECK(cudaGetDevice(&device));
         cudaDeviceProp prop{};
-        cudaGetDeviceProperties(&prop, device);
+        BEAM_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
         if (prop.major < 8) {
             throw std::invalid_argument("Stream1 bf16 CUTLASS path requires SM80+ GPU");
         }
@@ -858,7 +907,7 @@ void stream1_inference_cutlass_cuda(
     (void)score_ring;
     (void)b_micro;
     (void)stream;
-    cudaGetLastError();
+    throw std::invalid_argument("Stream1 MLP inference requires CUTLASS-enabled build");
 #endif
 }
 
@@ -878,8 +927,8 @@ void stream1_cutlass_linear_cuda(
     if (dtype == STREAM1_DTYPE_BF16) {
         int device = 0;
         cudaDeviceProp prop{};
-        cudaGetDevice(&device);
-        cudaGetDeviceProperties(&prop, device);
+        BEAM_CUDA_CHECK(cudaGetDevice(&device));
+        BEAM_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
         if (prop.major < 8) {
             throw std::invalid_argument("Stream1 bf16 weights require SM80+ GPU; use fp16 weights on T4/SM75");
         }
@@ -930,7 +979,8 @@ void stream1_cutlass_linear_cuda(
         status = gemm(args, nullptr, stream);
     }
     if (status != cutlass::Status::kSuccess) {
-        cudaGetLastError();
+        fail_stream1_gemm(status, dtype == STREAM1_DTYPE_BF16 ? "bf16 linear" : "fp16 linear",
+                          rows, input_cols, output_cols);
     }
 #else
     (void)input;
@@ -941,6 +991,7 @@ void stream1_cutlass_linear_cuda(
     (void)output_cols;
     (void)dtype;
     (void)stream;
+    throw std::invalid_argument("Stream1 linear requires CUTLASS-enabled build");
 #endif
 }
 
@@ -984,7 +1035,7 @@ void stream1_cutlass_linear_relu_cuda(
         {1.0f, 0.0f}};
     const auto status = gemm(args, nullptr, stream);
     if (status != cutlass::Status::kSuccess) {
-        cudaGetLastError();
+        fail_stream1_gemm(status, "fp16 linear ReLU", rows, input_cols, output_cols);
     }
 #else
     (void)input;
@@ -994,6 +1045,7 @@ void stream1_cutlass_linear_relu_cuda(
     (void)input_cols;
     (void)output_cols;
     (void)stream;
+    throw std::invalid_argument("Stream1 linear ReLU requires CUTLASS-enabled build");
 #endif
 }
 

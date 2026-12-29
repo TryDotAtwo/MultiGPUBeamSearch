@@ -11,7 +11,8 @@ import time
 import uuid
 
 from .calibration_stats import Measurement
-from .pipeline_profiles import validate_rank_plans, rank_frontier_counts
+from .pipeline_profiles import (validate_forward_batches, validate_rank_plans, rank_frontier_counts,
+                                shared_slot, supports_ring_depth, validate_ring_depth)
 from .calibration_telemetry import CalibrationTelemetry, verified_telemetry
 
 
@@ -214,29 +215,86 @@ class NativePipelineProbe:
                 or row.get('outer_candidates')!=plans[rank]['B_MICRO']*
                     plans[rank]['STREAM3_RING_SLOTS']*move_count):
                 raise ValueError('component calibration contract mismatch')
-            for name in ('stream3_seconds','stream4_group_seconds','union_seconds'):
-                samples=row[name]
-                if len(samples)<5 or any(not math.isfinite(v) or v<=0 for v in samples):
-                    raise ValueError('invalid component timing cohort')
             rows.append(row)
+        from .component_observations import cohort_size
+        cohort_size(rows)
+        from .component_observations import RANGE_PROTOCOL
+        for rank, row in enumerate(rows):
+            if row.get("component_sample_protocol") != RANGE_PROTOCOL:
+                continue
+            q = row["outer_candidates"]
+            transfers = row["transport"]
+            expected = 1 if self.world > 1 else 0
+            wire_bytes = 24 if plans[rank].get("STREAM5_COMPACT_WIRE") else 32
+            if len(transfers) != expected or any(
+                    t.get("items") != q or t.get("remote_items") != q - q // self.world or
+                    t.get("wire_record_bytes") != wire_bytes for t in transfers):
+                raise ValueError("component transfer disagrees with the admitted wire layout")
+        if (self.planning_session is not None and self.planning_session.supports_components
+                and getattr(self.planning_session, "component_sample_protocol", None)
+                    != rows[0].get("component_sample_protocol")):
+            raise ValueError("component timing protocol changed after admission")
         self._check_telemetry(telemetry, 'component')
         return rows
 
     def admit(self, environment):
+        if 'BEAM_RING_COUNT' in environment and not getattr(self, '_ring_depth', False):
+            raise ValueError('physical ring tuning was not negotiated')
+        fixed = getattr(self, '_logical_shards', None)
+        requested = environment.get('BEAM_SHARD_COUNT', self.environment.get('BEAM_SHARD_COUNT'))
+        if fixed is not None and requested is not None and int(requested) != fixed:
+            raise ValueError('proposal changes the cutoff tie order')
         plans = (self.planning_session.admit(self.beam, environment) if self.planning_session is not None else
                  [parse_plan(text) for text in self._run(environment, planning=True)])
         validate_rank_plans(plans)
+        key = "BEAM_STREAM5_SHARED_SLOT"
+        shared_slot(plans, environment.get(key, self.environment.get(key)))
+        actual = plans[0]["SHARD_COUNT"]
+        if ((requested is not None and int(requested) != actual) or
+                (fixed is not None and fixed != actual)):
+            raise ValueError('native admission changed the cutoff tie order')
+        self._ring_depth = supports_ring_depth(plans)
+        validate_ring_depth(plans, environment)
         if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != self.beam:
             raise ValueError('native admission changes requested logical beam')
+        self._check_forwards(environment, plans)
+        self._logical_shards = actual
         return plans
 
+    def _check_forwards(self, environment, plans):
+        key = "BEAM_ENSEMBLE_INFERENCE_MICRO"
+        micro = self.environment.get(key, environment.get(key))
+        if micro is not None:
+            if environment.get(key, micro) != micro:
+                raise ValueError("downstream cannot change measured inference microbatch")
+            validate_forward_batches(plans, int(micro))
+            if self.environment.get("BEAM_BLEND_DIR"):
+                rows = environment.get("BEAM_B_MICRO", self.environment.get("BEAM_B_MICRO"))
+                if rows is not None and int(rows) != plans[0]["B_MICRO"]:
+                    raise ValueError("ensemble outer slot differs from admitted parents")
+
     def measure(self, environment, plans):
+        self._check_forwards(environment, plans)
         for rank, path in enumerate(() if self.grow else self.fixtures):
             if path.stat().st_size != rank_frontier_counts(plans)[rank] * self.physical_bytes:
                 raise ValueError('fixture must fill the exact admitted rank frontier')
         with CalibrationTelemetry() as telemetry:
             texts = self._run(environment, planning=False)
         self._check_telemetry(telemetry, 'full-step')
+        if 'BEAM_SHARD_COUNT' in environment:
+            for text, plan in zip(texts, plans):
+                actual = {int(v) for v in re.findall(r"^SHARD_COUNT=(\d+)$", text, re.MULTILINE)}
+                # Legacy release runners logged S only in their planning
+                # response. For those, retain the pinned, admitted control.
+                if (int(environment['BEAM_SHARD_COUNT']) != plan["SHARD_COUNT"]
+                        or (actual and actual != {plan["SHARD_COUNT"]})):
+                    raise ValueError('full trial ran with a different cutoff tie order')
+        if 'BEAM_RING_COUNT' in environment:
+            validate_ring_depth(plans, environment)
+            for text, plan in zip(texts, plans):
+                actual = {int(v) for v in re.findall(r"^RING_COUNT=(\d+)$", text, re.MULTILINE)}
+                if actual != {plan["RING_COUNT"]}:
+                    raise ValueError("full trial ran with a different physical ring depth")
         if self.verify(texts, plans) is not True:
             raise ValueError('full-pipeline correctness verification failed')
         if self.grow and any(f'calibration_saturated_steps={self.repeats}' not in text.splitlines() for text in texts):

@@ -2,13 +2,23 @@
 use crate::{require_capacity, ContractError};
 use serde::{Deserialize, Serialize};
 
+/// Fixed geometry keys required by every worker. Ring depth is optional
+/// because older runners always derive it from the other dimensions.
+pub const RING_COUNT: &str = "BEAM_RING_COUNT";
+// The initial plan chooses this count. Subsequent profiles pass it back
+// unchanged because rank/shard/hash order resolves equal cutoff scores.
+pub const SHARD_COUNT: &str = "BEAM_SHARD_COUNT";
 pub const TUNABLE_KEYS: [&str; 5] = [
     "BEAM_B_MICRO",
     "BEAM_STREAM3_RING_SLOTS",
-    "BEAM_SHARD_COUNT",
+    SHARD_COUNT,
     "BEAM_STREAM4_BATCH_CANDIDATES",
     "BEAM_STREAM4_ACTIVE_SORT_SLOTS",
 ];
+
+pub fn scheduling_key(key: &str) -> bool {
+    TUNABLE_KEYS.contains(&key) || key == RING_COUNT
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RankPlan {
@@ -74,6 +84,14 @@ pub fn validate_rank_plans(plans: &[RankPlan], requested: u64) -> Result<(), Con
         require_capacity("rank GPU memory", row.required_bytes, row.budget_bytes)?;
     }
     Ok(())
+}
+
+/// NativeEnsemble restarts its forward loop at each outer slot. Only an
+/// internal boundary can split a frozen microbatch. Both sizes are parents.
+pub fn preserves_forward_batches(outer: u64, micro: u64, largest_rank: u64) -> bool {
+    (1..=u32::MAX as u64).contains(&outer)
+        && (1..=u32::MAX as u64).contains(&micro)
+        && (outer % micro == 0 || (largest_rank > 0 && outer >= largest_rank))
 }
 
 pub fn rank_frontier_counts(plans: &[RankPlan], requested: u64) -> Result<Vec<u64>, ContractError> {

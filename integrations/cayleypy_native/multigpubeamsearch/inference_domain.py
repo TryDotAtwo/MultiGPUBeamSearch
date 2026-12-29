@@ -32,9 +32,24 @@ def probe_domain(contract, model, runtime, options, devices, *, hardware=None, b
     if type(moves) is not int or moves <= 0 or not devices:
         raise ValueError('inference needs moves and a nonempty GPU cohort')
     meta = runtime.build_metadata
-    storage = meta.get('shape', {}).get('storage_len')
+    shape = meta.get('shape') or {}
+    storage = shape.get('storage_len')
     if storage is None:
-        storage = ((len(contract.start) + 15) // 16) * 16
+        from types import SimpleNamespace
+
+        from .beam_geometry import round_up
+        from .build import shape_contract
+
+        # Older graph descriptors can expose start without state_len.
+        # Use the build contract, including the FinalResponse padding, before
+        # rounding for an explicitly wider native alignment (src/config.hpp).
+        graph = contract if hasattr(contract, 'state_len') else SimpleNamespace(
+            state_len=len(contract.start), move_count=moves)
+        layout = shape_contract(graph)
+        alignment = shape.get('alignment', layout['alignment'])
+        if type(alignment) is not int or alignment not in (16, 32, 64):
+            raise ValueError('invalid native state alignment')
+        storage = round_up(layout['storage_len'], alignment)
     if type(storage) is not int or storage <= 0:
         raise ValueError('invalid native state stride')
     factor = model_rows(contract, model)
@@ -116,13 +131,18 @@ def expansion_domain(domain, contract, world, forward_depth, *, published=None):
     ceiling = domain['legal'] * world
     if d == 0:
         parents = 1
-    elif published is None:
+    elif published is None or published.get('depth_limit') != forward_depth:
+        # A receipt for another horizon may miss projected word counts,
+        # or even be too small if it came from a shorter search.
         parents = layer_domain(contract, ceiling=ceiling, depth=d)['upper_bound']
     else:
-        # The block and relative-group bounds are independent of depth.
-        # Only the reduced-word count needs a shorter horizon here.
+        # Arrangement and group bounds carry over. Both original and
+        # induced words can tighten again one step before publication.
         letters = tuple(dict.fromkeys(bytes(g) for g in contract.generators))
-        parents = _word_bound(letters, d, min(ceiling, published['upper_bound']))
+        cap = min(ceiling, published['upper_bound'])
+        if 'position_quotient' in published:
+            cap = min(cap, published['position_quotient']['parent_word_ceiling'])
+        parents = _word_bound(letters, d, cap)
     local = (parents + world - 1) // world
     if local >= domain['legal']:
         return domain

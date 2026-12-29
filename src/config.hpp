@@ -78,10 +78,12 @@ struct RuntimeConfig {
     std::uint32_t shard_count = 64;
     std::uint32_t shard_buffer_count = 2;
     std::uint32_t shard_capacity_candidates = 131072;
-    std::uint32_t shard_capacity_scale_ppm = 1'250'000;
+    std::uint32_t shard_capacity_scale_ppm = 1'000'000;
     std::uint32_t global_spill_capacity = 1 << 20;
     std::uint32_t global_spill_scale_ppm = 2'000'000;
-    std::uint32_t stream5_recv_capacity_scale_ppm = 2'000'000;
+    // One full incoming batch. Extra receiver storage can only help
+    // when the partition workspace can accept more than one batch.
+    std::uint32_t stream5_recv_capacity_scale_ppm = 1'000'000;
     bool stream3_owner_tiled = false;
     bool stream5_shared_slot = false;
     bool stream5_compact_wire = false;
@@ -90,10 +92,34 @@ struct RuntimeConfig {
     bool single_frontier = false;
     bool reuse_retired_survivors = true;
     std::uint64_t user_global_beam_width = 1'000'000;
-    std::uint32_t global_threshold_update_period_shards = 64;
+    std::uint32_t global_threshold_update_period_shards = shard_count * shard_buffer_count;
     std::uint32_t solved_result_capacity = 1024;
     std::uint64_t solve_bucket_gather_scratch_bytes = 0;
+    // Opt in only when the final consumer can take compact history.
+    bool compact_history_storage = false;
+    // Multi-rank donor packing additionally requires a negotiated direct wire.
+    bool compact_final_selection = false;
 };
+
+// All ranks agree on L in the startup protocol. Every peer sends at
+// most L rows. One wave is additionally limited by partition scratch
+// and the posted receive slot, even if that slot is overprovisioned.
+constexpr std::uint64_t owner_receive_credit(const RuntimeConfig& c, std::uint64_t slot) {
+    if (c.world_size <= 1U) return 0;
+    const std::uint64_t local = c.stream3_batch_candidates;
+    const auto peers = local * (c.world_size - 1U);
+    const auto scratch = local > c.global_spill_capacity ? local : c.global_spill_capacity;
+    const auto writable = scratch < slot ? scratch : slot;
+    return writable < peers ? writable : peers;
+}
+
+// S3 chooses the first bank with room for each append. With two free
+// banks a local write can use either, so reserve the remote credit in
+// both unless a single bank can accept the two appends together.
+constexpr bool owner_writes_fit(std::uint64_t largest, std::uint64_t second,
+                                std::uint64_t local, std::uint64_t remote) {
+    return largest >= local && (largest - local >= remote || second >= remote);
+}
 
 struct DerivedConfig {
     std::uint32_t ring_slot_count = 0;
@@ -108,10 +134,20 @@ std::uint64_t stream1_inference_rows(std::uint32_t parent_batch, const Stream1Mo
 std::uint64_t round_up(std::uint64_t value, std::uint64_t alignment);
 DerivedConfig derive_config(const RuntimeConfig& config);
 std::uint64_t logical_rank_frontier(std::uint64_t width, std::uint32_t world, std::uint32_t rank);
-// Automatic pool only. The dispatcher consumes at most one ring per
-// transaction and starts a new depth only after the previous one drains.
-std::uint32_t useful_ring_count(const RuntimeConfig& config, std::uint64_t logical_shard_size,
-                                std::uint32_t staging_slots, std::uint32_t pool_limit);
+// One producer ring and one held by the downstream owner exchange suffice
+// to expose overlap. A deeper measured queue can absorb arrival jitter.
+inline constexpr std::uint32_t overlap_ring_count = 2;
+std::uint32_t useful_ring_count(const RuntimeConfig& config, std::uint32_t staging_slots,
+                                std::uint32_t requested_depth = overlap_ring_count);
+
+// The mark kernel has one element per thread and one shared flag per lane.
+inline constexpr std::uint32_t stream4_mark_threads = 256;
+struct Stream4Residency {
+    std::uint64_t blocks_per_wave = 0;   // smallest resident mark grid
+    std::uint64_t concurrent_blocks = 0; // widest concurrency-capable rank
+};
+std::uint32_t covering_sort_slots(std::uint32_t shards, std::uint32_t capacity,
+                                  const Stream4Residency& resident);
 std::uint32_t q_to_score_key(float q);
 
 } // namespace beam

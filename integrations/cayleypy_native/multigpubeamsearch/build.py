@@ -39,6 +39,11 @@ def source_digest(source: Path, *, cutlass: bool = False) -> str:
         source / p for p in ("src", "cuda", "tools", "cmake", "native", "rust", "third_party")]
     if cutlass:
         roots.append(source / "tools" / "util" / "include")
+        # Match beam_cuda's optional include tree, including nested MMA and
+        # epilogue headers. Without kernel_forward.h CMake disables FMHA.
+        fmha = source / "examples" / "41_fused_multi_head_attention"
+        if (fmha / "kernel_forward.h").is_file():
+            roots.append(fmha)
     files = [source / "CMakeLists.txt"] if not cutlass else []
     if not cutlass:
         files.extend(source / name for name in ("Cargo.toml", "Cargo.lock") if (source / name).is_file())
@@ -239,6 +244,17 @@ def configuration_identity(command, env):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _runner_build_command(cmake, build_dir, cmake_text, target, calibration_target, jobs):
+    targets = [target]
+    if calibration_target:
+        if "include(cmake/BeamRunnerPairs.cmake)" in cmake_text:
+            targets = [f"{target}__{calibration_target}"]
+        else:
+            # Older checkouts publish only the two individual targets.
+            targets.append(calibration_target)
+    return [cmake, "--build", str(build_dir), "--target", *targets, "--parallel", str(jobs)]
+
+
 def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_dir: Path, *, nccl_digest_cache=None) -> tuple[Path, dict[str, Any]]:
     if options.runner_path is not None:
         metadata = validate_runner(options.runner_path, contract, model.backend, architectures)
@@ -323,9 +339,9 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
         command[command.index("-B") + 1] = str(build_dir)
         run_process(command,
                     cwd=run_dir, env=env, timeout=options.build_timeout_seconds, log_path=run_dir / "cmake-configure.log")
-        targets=[target]+([calibration_target] if calibration_target else [])
-        run_process([programs["cmake"], "--build", str(build_dir), "--target", *targets,
-                     "--parallel", str(options.build_jobs)], cwd=run_dir, env=env,
+        build = _runner_build_command(programs["cmake"], build_dir, cmake_text, target,
+                                      calibration_target, options.build_jobs)
+        run_process(build, cwd=run_dir, env=env,
                     timeout=options.build_timeout_seconds, log_path=run_dir / "cmake-build.log")
         if specification["source_digest"] != source_digest(source) or specification["cutlass_digest"] != source_digest(cutlass, cutlass=True):
             raise NativeBackendError("source changed during native build; refusing ambiguous binary")

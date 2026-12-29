@@ -72,6 +72,7 @@ fn proposals_preserve_frozen_inference_and_semantic_controls() {
     let mut seen = BTreeSet::new();
     for row in p.candidates {
         assert_eq!(row.environment["BEAM_ENSEMBLE_INFERENCE_MICRO"], "16");
+        assert_eq!(row.environment["BEAM_SHARD_COUNT"], baseline["BEAM_SHARD_COUNT"]);
         assert_eq!(
             row.environment.keys().collect::<Vec<_>>(),
             baseline.keys().collect::<Vec<_>>()
@@ -88,6 +89,10 @@ fn proposals_preserve_frozen_inference_and_semantic_controls() {
     }
     let fine = proposals(&geometry, &baseline, &hardware, &service, true, &seen).unwrap();
     assert!(fine.omitted.is_empty());
+    assert!(fine
+        .candidates
+        .iter()
+        .all(|r| r.environment["BEAM_SHARD_COUNT"] == baseline["BEAM_SHARD_COUNT"]));
     let local = proposals(
         &geometry,
         &baseline,

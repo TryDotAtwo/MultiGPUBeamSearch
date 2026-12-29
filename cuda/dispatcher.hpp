@@ -92,6 +92,8 @@ struct DispatcherCollective {
     // rank runner and shared by the finalization control collectives.
     std::uint32_t* final_placement_control = nullptr;
     std::vector<std::uint32_t> final_node_ids{};
+    // Co-visibility suffices to guide placement, not to report physical traffic.
+    bool final_cuda_groups = false;
 };
 
 enum class DepthDispatchStopStage : std::uint8_t {
@@ -352,6 +354,8 @@ struct FinalHistoryCopyOptions {
     void* compact_host = nullptr;
     cudaEvent_t copy_started = nullptr;
     HistoryBackpointerLayout layout{};
+    // Set only after agreement by every participant in the communicator.
+    bool direct_history = false;
 };
 
 FinalizeDepthState finalize_depth_single_gpu(

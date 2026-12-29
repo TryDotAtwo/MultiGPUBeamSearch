@@ -43,6 +43,7 @@ struct Engine {
     throttle: bool,
     fail_rank: bool,
     unstable_first: bool,
+    observed_range: bool,
     malformed: bool,
     baseline_calls: usize,
     scalar: bool,
@@ -50,7 +51,7 @@ struct Engine {
 impl ComponentEvaluator for Engine {
     fn admit(&mut self, env: &Environment) -> Result<Vec<Value>> {
         self.events.push(format!("admit:{}", env["BEAM_B_MICRO"]));
-        if env["BEAM_SHARD_COUNT"] == "1" {
+        if env["BEAM_STREAM3_RING_SLOTS"] == "1" {
             return Err(Error::CapacityRejected("precise required/available".into()));
         }
         let n = |key: &str| env[key].parse::<u64>().unwrap();
@@ -71,18 +72,25 @@ impl ComponentEvaluator for Engine {
             self.baseline_calls += 1;
         }
         let seconds = if is_baseline { 0.01 } else { 0.001 };
-        let times = if is_baseline && self.unstable_first && self.baseline_calls == 1 {
+        let times = if self.observed_range {
+            vec![seconds; 2]
+        } else if is_baseline && self.unstable_first && self.baseline_calls == 1 {
             vec![0.01, 0.02, 0.03, 0.04, 0.05]
         } else {
             vec![seconds; 5]
         };
         let rows=(0..2).map(|rank|{let p=&plans[rank];
             let q=p["B_MICRO"].as_u64().unwrap()*p["STREAM3_RING_SLOTS"].as_u64().unwrap()*24;
-            json!({"component_calibration":true,"correctness_passed":true,"full_step_verified":false,
+            let mut row = json!({"component_calibration":true,"correctness_passed":true,
+                "full_step_verified":false,
                 "rank":if self.malformed {0}else{rank},"outer_candidates":q,"shard_capacity":4096,
                 "sort_jobs_concurrent":p["STREAM4_ACTIVE_SORT_SLOTS"],"stream3_seconds":times,
                 "stream4_group_seconds":times,"union_seconds":times,
-                "scope":"raw metadata retained","transport":[{"items":q,"seconds":times}]})
+                "scope":"raw metadata retained","transport":[{"items":q,"seconds":times}]});
+            if self.observed_range {
+                row["component_sample_protocol"] = json!("observed-range-v1");
+            }
+            row
         }).collect();
         let sample=parse("0,GPU-a,60,Not Active,Not Active,Not Active\n1,GPU-b,60,Not Active,Not Active,Not Active").unwrap();
         let mut telemetry = Receipt {
@@ -100,6 +108,28 @@ impl ComponentEvaluator for Engine {
     }
 }
 #[test]
+fn ring_depth_is_pinned_only_when_every_rank_supports_it() {
+    use beam_core::{planning::RING_COUNT, profile_policy::validate_environment};
+    use beam_runtime::component_tuning::normalized_environment;
+
+    let mut plans = Engine::default().admit(&baseline()).unwrap();
+    for plan in &mut plans {
+        plan["RING_COUNT"] = json!(3);
+    }
+    let normalize = |plans: &[Value]| normalized_environment(&config(), plans);
+    assert_eq!(normalize(&plans).unwrap(), baseline());
+    plans[0]["ring_depth_tuning"] = json!(1);
+    assert!(normalize(&plans).is_err());
+    plans[1]["ring_depth_tuning"] = json!(1);
+    let mut env = normalize(&plans).unwrap();
+    assert_eq!(env[RING_COUNT], "3");
+    env.remove("BEAM_STREAM3_RING_SLOTS");
+    assert!(validate_environment(&env, 16).is_err());
+    plans[1]["RING_COUNT"] = json!(4);
+    assert!(normalize(&plans).is_err());
+}
+
+#[test]
 fn bounded_component_tuning_keeps_exact_admission_raw_receipts_and_no_full_step_claim() {
     let mut engine = Engine::default();
     let result = tune_components(
@@ -115,6 +145,10 @@ fn bounded_component_tuning_keeps_exact_admission_raw_receipts_and_no_full_step_
     assert_ne!(result.selection, "baseline");
     assert!(result.search_complete);
     assert_eq!(result.tested.len(), result.proposals.candidates.len() + 1);
+    assert!(result
+        .tested
+        .iter()
+        .all(|row| row.environment["BEAM_SHARD_COUNT"] == baseline()["BEAM_SHARD_COUNT"]));
     assert!(result.tested.iter().any(|r| r
         .rejected
         .as_deref()
@@ -174,9 +208,9 @@ fn cancellation_or_rank_failure_does_not_become_capacity_and_bad_cohorts_never_s
         Instant::now() + Duration::from_secs(10),
     )
     .unwrap();
-    assert_eq!(engine.baseline_calls, 2);
-    assert!(result.initial_baseline.is_some());
-    assert_eq!(result.baseline_retry, "recovered_after_one_retry");
+    assert_eq!(engine.baseline_calls, 1);
+    assert!(result.initial_baseline.is_none());
+    assert_eq!(result.baseline_retry, "not_needed");
     assert!(engine.closed);
 }
 
@@ -210,7 +244,10 @@ fn component_cache_recomputes_evidence_and_readmits_exact_geometry() {
     let dir = std::env::temp_dir().join(format!("beam-component-cache-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("cache.json");
-    let mut engine = Engine::default();
+    let mut engine = Engine {
+        observed_range: true,
+        ..Engine::default()
+    };
     let config = config();
     let selected = tune_components(
         &mut engine,
@@ -231,6 +268,10 @@ fn component_cache_recomputes_evidence_and_readmits_exact_geometry() {
     assert_eq!(admitted, 1);
     assert!(hit.selection.cache_hit);
     assert_eq!(hit.current_rank_plans.len(), 2);
+    let base = &hit.selection.tested[0];
+    let pair = beam_runtime::component_tuning::validate_trial(&config, base).unwrap();
+    assert_eq!(pair.len(), 2);
+    assert!(beam_core::calibration::estimate("baseline", &pair).is_err());
     assert!(
         pipeline_cache::read_components(&path, &identity, &config, |env| {
             let mut p = Engine::default().admit(env)?;
@@ -249,7 +290,7 @@ fn component_cache_recomputes_evidence_and_readmits_exact_geometry() {
         .is_err()
     );
     let valid: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for mutation in 0..5 {
+    for mutation in 0..8 {
         let mut invalid = valid.clone();
         let d = &mut invalid["selection"];
         match mutation {
@@ -257,7 +298,28 @@ fn component_cache_recomputes_evidence_and_readmits_exact_geometry() {
             1 => d["tested"][0]["rank_measurements"][1]["rank"] = json!(0),
             2 => d["selection"] = json!("baseline"),
             3 => d["tested"][0]["telemetry"]["samples"][0][0]["throttled"] = json!(true),
-            _ => d["estimate"]["service_work_seconds"] = json!(0.000001),
+            4 => d["estimate"]["service_work_seconds"] = json!(0.000001),
+            5 => {
+                // Removing the marker must not legitimize a truncated legacy cohort.
+                for row in d["tested"][0]["rank_measurements"].as_array_mut().unwrap() {
+                    row.as_object_mut()
+                        .unwrap()
+                        .remove("component_sample_protocol");
+                }
+            }
+            6 => {
+                d["tested"][0]["rank_measurements"][1]["transport"][0]["seconds"] =
+                    json!([0.01, 0.01, 0.01]);
+            }
+            _ => {
+                // The winner still matches the fresh worker, but another
+                // measured trial used a different cutoff tie order.
+                let trial = &mut d["tested"][0];
+                trial["environment"]["BEAM_SHARD_COUNT"] = json!("4");
+                for plan in trial["plans"].as_array_mut().unwrap() {
+                    plan["SHARD_COUNT"] = json!(4);
+                }
+            }
         }
         std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
         assert!(
@@ -270,6 +332,50 @@ fn component_cache_recomputes_evidence_and_readmits_exact_geometry() {
         );
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn component_receipts_use_the_whole_series_and_one_protocol_per_rank_group() {
+    use beam_runtime::{
+        component_tuning::validate_trial, pipeline_cache::validate_pipeline_profile_receipt_json,
+    };
+    let config = config();
+    let mut selected = calibrate_control(
+        &mut Engine::default(),
+        &config,
+        &baseline(),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    let trial = &mut selected.tested[0];
+    for row in &mut trial.rank_measurements {
+        for key in ["stream3_seconds", "stream4_group_seconds", "union_seconds"] {
+            row[key].as_array_mut().unwrap().push(json!(0.02));
+        }
+        row["transport"][0]["seconds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(0.02));
+    }
+    let samples = validate_trial(&config, trial).unwrap();
+    assert_eq!(samples.len(), 6);
+    assert!(samples[5].seconds_by_rank[0] > samples[0].seconds_by_rank[0]);
+
+    // A mixed protocol is invalid even when both ranks independently have enough samples.
+    trial.rank_measurements[0]["component_sample_protocol"] = json!("observed-range-v1");
+    assert!(validate_trial(&config, trial).is_err());
+    let identity = json!({
+        "parent_batch": 16, "signature": {"world_size": 2, "requested_beam_width": 4097}
+    });
+    let mut public = serde_json::to_value(&selected).unwrap();
+    public["cache_identity"] = identity.clone();
+    public["requested_beam_width"] = json!(4097);
+    let valid =
+        |v: &Value| validate_pipeline_profile_receipt_json(&v.to_string(), &identity.to_string());
+    assert_eq!(valid(&public), Some(false));
+    public["tested"][0]["rank_measurements"][1]["component_sample_protocol"] =
+        json!("observed-range-v1");
+    assert_eq!(valid(&public), Some(true));
 }
 
 #[test]

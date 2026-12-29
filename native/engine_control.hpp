@@ -30,7 +30,7 @@ public:
     Job pending;
     bool has_pending = false;
     bool stop = false;
-    beam_history_api_v1 history{};
+    beam_history_api_v2 history{};
     beam_depth_control_api_v1 depth_control_v1{};
     beam_depth_control_api_v2 depth_control_v2{};
 
@@ -66,6 +66,7 @@ public:
 };
 Control* current_control() noexcept;
 const beam_history_api_v1* current_history() noexcept;
+const beam_history_api_v2* current_history_v2() noexcept;
 const beam_depth_control_api_v1* current_depth_control_v1() noexcept;
 const beam_depth_control_api_v2* current_depth_control_v2() noexcept;
 inline void cancellation_point() {

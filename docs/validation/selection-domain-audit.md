@@ -1,5 +1,9 @@
 # Automatic beam width and the cost of choosing a schedule
 
+[One physical series across three revisions](../../test_results/owner-reuse-20261229/README.md)
+reports the ordinary maximum, a pressure comparison, direct input
+projection and an independent rotation replay on the same two devices.
+
 This audit covers a single-root permutation search in the
 [CayleyPy adapter](../../integrations/cayleypy_native/multigpubeamsearch/backend.py),
 its native C++ and CUDA runner and the companion Rust controller. It does
@@ -107,15 +111,14 @@ member, even when the ensemble result has one column per move.
 
 For local parent capacity P = ceil(K/W), parent batch B and T submissions per
 group, a layer can issue at most ceil(P/(B T)) groups on any rank. The
-[ring allocator](../../src/config.cpp) takes the minimum of that count, the
-existing shard scheduling target and the physical pool limit. The earlier
-aligned size could request twelve physical rings for K = 60, W = 2,
-B = 30, three moves, four shards and one submission per group. Only one
-transaction can have work. This change uses a phase lifetime proved from
-[dispatch](../../cuda/dispatcher.cu). The
-[host check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52123450161)
-covered exact and partial groups, host limits, planner syntax and an
-independent small enumeration of memory minima.
+[ring allocator](../../src/config.cpp) starts with one transaction for a
+single group and two for independent groups when the limits permit. One can
+feed inference while the other drains through the downstream streams. Further
+queueing is a question for observed service times and the cost of testing it.
+Real group count, host indexing and graph lifetime restrict any proposal.
+The [host check](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423006572)
+covers the native planning rules. Residency predicts possible concurrency.
+Measured overlap requires a running layer.
 
 The [diagnostic estimator](../../integrations/cayleypy_native/multigpubeamsearch/beam_geometry.py)
 now searches intervals with the same aligned slab. At fixed slab size and
@@ -129,6 +132,22 @@ caller supplies a lower utilization target. It makes no claim about burst
 latency or a bound on a finite receive queue.
 
 ## Which choices reach the selector
+
+### Semantic limit on timing comparisons
+
+Native admission may choose any feasible initial logical shard count S. Both
+[pressure](../../cuda/stream4.cu) and [final selection](../../cuda/threshold.cu)
+consume the last equal-score seats in donor and shard order. At W = 2, hashes
+{lo = 5, hi = 0} and {lo = 17, hi = 0} both map to rank 0. Their shard
+indices are (0, 1) for S = 2 and (2, 1) for S = 4. With one tie seat the
+winner reverses. A final re-sort cannot restore an earlier discarded row.
+
+A timing comparison keeps the admitted S. The [adapter](../../integrations/cayleypy_native/multigpubeamsearch/adaptive_profiles.py)
+and Rust controller still vary the physical sort slots, staging, queue length
+and aligned flush. A cached result must match the current control. This
+preserves the existing ordering given the same ranks, placement, exact
+candidate keys and inference partition. It gives no proof that a hash
+identifies an arbitrary state injectively.
 
 The Python [candidate builder](../../integrations/cayleypy_native/multigpubeamsearch/adaptive_profiles.py)
 uses signed CUB lengths, row and index widths, live banks, histograms,
@@ -169,36 +188,82 @@ Jeffreys half-counts are per response class. The choice of classes still
 models uncertainty imperfectly. It cannot certify arbitrary phase changes
 or extrapolate GPU speed to another host.
 
+Grouped ensemble slots can reuse a measured inference partition only if
+every internal boundary falls on a microbatch boundary. One outer slot
+holding the largest rank has no internal boundary. Terminal history binds
+the actual start, folded-input projection and partition. Each complete
+resident request contributes its actual duration, while only a fresh
+admission contributes to the estimated price of another admission.
+
 ### Crossing the initial inference scale
 
-Ordinary Python searches can price a [paired measurement](../../integrations/cayleypy_native/multigpubeamsearch/inference_extension.py)
-after observing a terminal call. A first observation of P parents per
-rank gives a one-call versus two-call timing gap for the same work, if
-both cohorts exist and their intervals separate. The proposed workload
-is at most 2P, the next whole group, bounded by the maximum real quota and
-the legal domain. The local model multiplies the observed interval gap
-in seconds per dispatch by the reduction in dispatch count at that quota.
-It subtracts any service already saved by the incumbent, caps exposed
-time at the observed step and the incumbent service, and prices aligned,
-hidden and reversed responses with the categorical reference prior above.
-This is a cost model. A different shape may change memory traffic, device
-utilization and overlap. The data do not establish linear scaling.
+The normal adapter asks for one verified control. Start at a complete
+dispatch over the actual probe envelope, or a compatible shared proposal
+when one exists. After an allocator rejection, halve the number of parents
+rounding up to cover the larger half. These are feasibility fallbacks.
+A timed comparison never inherits a position in that sequence. The
+[installed wheel and Rust checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52430776304)
+exercise this separation and the ordinary cold, warm and reuse calls.
 
-The price includes the previous cold sweep scaled by the workload ratio
-and observed admission cost. The implementation uses the existing binary.
-It cannot charge saved time at the maximum depth as though it had occurred.
-Both the inference allowance and remaining pipeline deadline apply. After
-a probe the actual time is recorded, including comparison, outside the
-native event interval. Promotion requires a separated inference improvement,
-same integer score keys for each tested rank, shape and tail, and admission
-at the same K with ordinary concurrency. A faster isolated inference pass
-can still lose on a complete step. The first call has no prior duration.
+After K is resolved, [acquisition](../../integrations/cayleypy_native/multigpubeamsearch/inference_purchase.py)
+uses the history of an executed plan, even on control cache hits. Eager
+comparisons require measured groups and equal residual dispatches on
+the projected layers. A fixed CUDA graph can also shed padded rows at
+the same number of dispatches.
+Price the available experiments before choosing the highest positive
+expected saving after cost. Missing duration or cost does not grant a trial.
+
+A paired observation at the same workload supplies a measured interval
+gap and one categorical observation. Without one, the aligned scenario
+assumes service proportional to dispatches, or to padded rows. It subtracts
+the observed spread. Hidden and reversed responses retain the current
+plan. The reference prior on these three directions is a modelling choice.
+A single timing cannot establish a hardware response curve. The service
+forecast is capped by observed full-layer duration. One startup is shared
+by both members, each requires its own warmup and timed repetitions.
+The comparison reuses the same executable and leases the same ranks.
+Charge wall time for execution, collection and re-admission.
+
+The [controller](../../integrations/cayleypy_native/multigpubeamsearch/inference_extension.py)
+reconsiders the remaining experiments using observed costs and responses.
+A faster challenger must separate from the incumbent, agree on all sampled
+integer keys for the root, common workload and tested tails, keep the
+incumbent projection and pass fresh memory admission at K. Earlier winners
+remain available on capacity failure. Both native interfaces accept one
+ordered pair per request. A cached measurement never transfers the
+economic decision. These checks neither prove identical neural keys for
+unobserved states nor guarantee a faster complete layer.
 
 ## Measurements and decisions
 
 The [public tables](../../test_results/owner-exchange-20261226/README.md)
 record the revision and the comparison boundary. The primary metric below
 uses the maximum across ranks for each completed full depth.
+
+### History transfer at a fixed partition
+
+On a [two-rank Hamming run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813)
+the history transfer changed from 64 bytes to four bytes per remote record.
+Across the nine depths of the same K = 2,097,152 job, total logical peer
+payload dropped by 328,153,756 bytes (26.45%). The two paths already used
+the same four-byte D2H records. Warm full-layer medians were 3.66066 s and
+3.60251 s, with 198.571 ms and 120.199 ms of host finalization. The
+steady-layer difference is 1.59% in one comparison. The input used heavy
+score ties and no trained inference. The two ranks reproduced the same
+ordered backpointers. The separate path fixture included 15 cross-rank
+solutions per arm. See the [data and limitations](../../test_results/owner-exchange-20261226/README.md#history-transfer-and-physical-admission).
+
+The same executable completed CUDA setup with an 8,837,618-byte residual
+on each rank at K = 79,405,056, with five logical shards, six staging
+slots, two rings and one concurrent sort. It selected eight-byte history.
+A subsequent NVML initialization error preceded timing of that full layer.
+After correcting sampler lifetime, the [second run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
+again admitted this width. [Retained rank diagnostics](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52429513164)
+show a placement span coverage failure before a completed large layer.
+The fix carries the remaining birth histogram across stripes and validates
+any intermediate mixed stripe directly against the selected records.
+The old check combined several failure cases and cannot identify the corrupt counter.
+Physical startup and actual steady execution are separate observations.
 
 ### Same width, two staging sizes
 
@@ -238,6 +303,49 @@ failed the overall workflow after these measurements. The failure and
 its stage are retained in both tables. The different
 [older ordinary run](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52013592528)
 provides context only. A different K and host cannot establish a speedup.
+
+### Automatic inference scale at the same width
+
+[One comparison](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52135492038)
+on two RTX 3060s used the same release binary, reversed LRX on S120, a scalar
+native Hamming MLP, birth placement and one frontier arena. The first search
+requested automatic width. The second fixed the resulting K = 72,622,080 and
+restored the earlier 8,192 parent batch ceiling. Neither found a path within
+36 depths. Each reached seven full depths (29–35).
+
+| Per search | Automatic | Limited |
+|---|---:|---:|
+| Parents per submission | 14,336 | 8,192 |
+| Candidates per staging slot | 43,008 | 24,576 |
+| Slots admitted / required for measured grid | 1 / 1 | 1 / 2 |
+| Median full depth, s | 16.4864 | 16.9784 |
+| Sum of seven full depths, s | 167.9409 | 167.1308 |
+| Sum of all reported depth maxima, s | 204.0757 | 204.1064 |
+| Calibration, s | 6.530 | 47.946 |
+| Wall after shared preparation, s | 235.049 | 308.075 |
+| Maximum sampled rank memory, bytes | 12,137,922,560 | 12,089,688,064 |
+
+Shared preparation cost 242.125 s. The control lost a staging opportunity
+at fixed K. It cannot establish whether two slots at 8,192 would be slower.
+A roughly 70 s outlier affected both ranks in each arm at different depths.
+Search totals are effectively tied. The wall gap also contains setup,
+different controls and run order. A subsequent equal-cohort probe (2.459 s)
+agreed on all 233,484 keys at the tested sizes. The original probe omitted
+a remainder of the smaller partition.
+
+[Replaying the recorded measurements](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52141184575)
+retained both original decisions. Given only one finished request and seven
+full depths, the next identical call has an estimated 5.25 full depths and
+a ceiling of 19. The proposed 28,672 trial was priced at 7.354 s for 0.075 s
+of expected benefit. No such GPU trial was run. The estimate is conditional
+on the replayed model and this call history.
+
+The placement rows recorded 60,320 remote state publications and 254,164,286
+remote history records across these seven depths in each arm. With this ABI,
+16,266,514,304 of the automatic arm's 39,956,558,880 accounted peer bytes
+were history. Direct four-byte words would remove 38.17% of those bytes with
+identical routing. A time comparison must still account for overlap and the
+cost of indexing. See the [tables](../../test_results/owner-exchange-20261226/README.md).
 
 ### Other observed boundaries
 
@@ -302,9 +410,29 @@ from the repeated small request matched. Batch-invariance error was zero.
 The test records its peak through the PyTorch allocator, separately from
 the device-wide sampler used for the large staging comparison.
 
+### Which reserves affect admission
+
+The calibrated Torch path uses the larger of the runner's 512 MiB total
+minimum and the largest rank sum of allocator peak and measured external
+growth. The [launcher](../../tools/inference_footprint.hpp) corrects device
+deltas for allocator changes. The native CUTLASS MLP accounts for its own
+weights and scratch. An explicitly supplied reserve remains binding.
+
+The [runner](../../tools/production_runner.cu) touches NCCL, tables and
+suffix state, then attempts the production allocation and uploads graphs.
+The [startup measurement](../../src/startup_footprint.hpp) charges the
+unexplained live delta after crediting native allocations and only the
+measured overlap with launcher memory. The cohort takes the largest rank
+requirement. Actual setup of a changed layout is checked before deployment.
+On a capacity failure the caller can retain an admitted layout for the same
+K. Only automatic K permits width recovery. A successful startup cannot
+guarantee future memory availability under interference.
+[Cache and admission checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52424176979)
+cover the controller decisions.
+
 ## Build and evidence boundaries
 
-- [Public archive verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52126536019)
+- [Public archive verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52135106142)
   downloaded the pinned native checkout on hosted Linux, verified offline
   extraction through the actual source resolver and matched the native input
   digest to the checkout. CUTLASS was an explicit path during this check.
@@ -338,10 +466,10 @@ isolates the setting.
 
 | Origin | Evidence and consequence for today's ordinary path |
 | --- | --- |
-| [Sort slots and cadence](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/412ba8ec27ab93a05ba3261d80c149026d8189ca) | The original single-GPU record at K = 4,194,304 changed Stream 3 staging from 16 to 32 together with a refresh period of 64 shards. Time through depth 20 went from 189.306 to 115.334 s. This comparison cannot isolate cadence. Four Stream 4 sort slots were already a default. They set the first native lane count and normally the first shard count. A reduction under pressure can reject an automatic K. The refresh period affects how early scores can suppress traffic. |
+| [Sort slots and cadence](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/412ba8ec27ab93a05ba3261d80c149026d8189ca) | The original single-GPU record at K = 4,194,304 changed Stream 3 staging from 16 to 32 together with a refresh period of 64 shards. Time through depth 20 went from 189.306 to 115.334 s. This comparison cannot isolate cadence. The old four slots and 64-shard cadence were historical settings. Current planning uses the loaded kernel and a sweep of both banks. |
 | [Memory headroom](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/9c92b782e2f27f804d8c5c808c6e5ead2647c53b) | The request was to derive buffers from K, rank count, available memory and batch. The implementation left 768 MiB outside each static budget. A rank with less free memory can lower the admitted width for every rank. The request supplied no 768 MiB bound. |
-| [Shard reserve](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/f73cee074cdc2a83a48ec2f10dc3e673741cea6a) and [segmented receive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/2ddabc452bef70c42cbe0d2a722869224ba7917d) | Local residency and simultaneous arrivals require writable space. The historical defaults were 1.25 times the logical shard and twice a send batch for receive storage. The current automatic shard size takes the larger of scaled storage and the logical share plus possible local and remote arrivals, subject also to flush and alignment. The shared slot defaults to one receive batch. A smaller multiplier cannot erase the arrival requirement. |
-| [Inference floor](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/cf07b57f4f0f6307098c0240b98a6472f67e9562) and [profile calibration](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/e9b07ab6647742f56855bbb4bf028eec503e79d8) | The runner requires at least 512 MiB of **total** reserve on the affected Torch path. The adapter adds 512 MiB **on top of** the largest measured allocator peak. The floor alone cannot justify that increment. Native headroom still applies separately. Calibration also introduced the 8,192 default cap, 65,536 API limit, 10% relative MAD gate and 2,000 bootstrap draws. The seed 20261009 shuffles proposals to reduce order effects. A time limit can still make proposal order decide coverage. |
+| [Shard reserve](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/f73cee074cdc2a83a48ec2f10dc3e673741cea6a) and [segmented receive](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/2ddabc452bef70c42cbe0d2a722869224ba7917d) | Local residency and simultaneous arrivals require writable space. The historical defaults were 1.25 times the logical shard and twice a send batch for receive storage. Current admission charges logical rows, local writes and the schedulable incoming segment, with flush floors and alignment. The exact combined-bank cut and a second write check handle pressure. |
+| [Inference floor](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/cf07b57f4f0f6307098c0240b98a6472f67e9562) and [profile calibration](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/e9b07ab6647742f56855bbb4bf028eec503e79d8) | The runner requires at least 512 MiB of **total** reserve on the affected Torch path. The former adapter added 512 MiB on top of the peak and retained a separate 768 MiB. Measurements now supply both amounts above the total floor. Calibration also introduced the 8,192 default cap, 65,536 API limit, 10% relative MAD gate and 2,000 bootstrap draws. The seed 20261009 shuffles proposals to reduce order effects. A time limit can still make proposal order decide coverage. |
 | [Eager ring pool](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/d474763bcd7dd1130f3f1fc33a902f89b3aa9fff) and [extension to other backends](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/3131764cc8aaf4e63fa2ab1604e152c912122189) | Bounding simultaneous graph executables avoided the observed allocation failures with enormous pools. The newer real-round bound can make a smaller pool sufficient. The earlier success at 16 leaves open which pool best overlaps work on a different device. |
 
 Two older files contain literal truncation markers. The preceding
@@ -355,14 +483,356 @@ without treating an older snapshot as the current contract.
 
 | Choice | Current basis and limitation |
 | --- | --- |
-| Inference proposals | The former 8,192 default and 65,536 API cutoff no longer delimit public calibration. The adapter computes model rows per parent and an initial device-dependent observation. Doubling scales, the 256 seed, warp-scale proposals and local refinement still form a search policy. Some interior optima may be missed. Workspace pressure can admit smaller batches below that scale. |
-| Timing quality | The existing protocol uses repeated observations, bootstrap intervals and a relative MAD cutoff of 10%. The MLP helper measures seven repeats and the evidence reader expects at least five. These conventions can reject a noisy candidate. A repeat count and a dispersion cutoff do not follow from the device ABI. |
-| Default concurrency | The native scheduler starts with four Stream 4 sort slots and a physical ring ceiling of 16. Earlier [allocation evidence](../../memory/CHANGELOG.md) recorded failures at 1,406 and 1,623 rings and successful runs at 16. That justifies limiting graph owners on those workloads. It does not show that 16 or four sort lanes is optimal elsewhere. |
-| Buffer policy | 768 MiB of native headroom, the 512 MiB inference margin, 1.25× default shard scale, receive slack and the 64-shard threshold cadence are policies. Keep them distinct from exact CUB bounds, the 32-byte candidate representation and the measured rank-local reserve. Reducing a reserve needs runtime recovery or evidence for the affected allocation. |
-| Cold ranking | Serialized waves, job counts, sort work and locality break ties without the old overflowing scalar weights. This ordering is a starting hypothesis. Equal occupancy does not imply equal end-to-end service. |
+| Inference proposals | The former 8,192 default and 65,536 API cutoff no longer delimit public calibration. The adapter computes model rows per parent and an initial device-dependent observation. The initial candidate covers the observed cohort. New comparisons target dispatch changes or fixed-graph padding. Interior optima and nonmonotone capacity islands can be missed. |
+| Timing quality | Online selection uses every complete repeat's slowest rank. A timing improvement must survive any reweighting of the observed cohort. This can retain a slow reference after an outlier. The observed range is descriptive and cannot cover unseen operating conditions. Unversioned receipts and full-step timings require at least five readings. New component receipts use the minimum pair for observing within-profile variation. The MLP helper emits seven. |
+| Default concurrency | Native Stream 4 uses loaded-kernel residency, concurrency support, physical shard rows and job bounds. The initial ring count covers feeding and draining within real transactions. Extra rings require evidence and a feasible deployed shape. |
+| Buffer policy | The Torch total floor is a runner contract. Remaining admission uses measured peak, external growth and production setup. Shards charge writable credits. Pressure may cut the exact global set before the usual sweep of both banks. Multi-rank progress follows completed work. |
+| Cold ranking | Lower bounds on waves per shard and waves per device, independent jobs and sort work rank feasible candidates. The resulting schedule can differ from the fastest measured schedule. |
 | Device and topology transfer | A route, layout or geometry from a prior device is a proposal. Recheck legality and measure on the target if that can change the decision. A single physical host cannot establish InfiniBand performance, all-rank forward progress across nodes or a portable benefit from a different owner rule. |
 
 The most consequential open cost in both new observations is preparation
 on fresh machines. Reuse an existing verified build when available. Further
 physical measurements are warranted when a target workload and its expected
 remaining duration could repay that cost and change the selected plan.
+
+## First optional component measurement
+
+A paid component update requires applicable completed work before measuring
+the baseline. Under a fixed CUDA graph, even the final partial packet pays
+for a complete replay. Subtract its projected inference share from a
+previous complete layer to forecast exposed downstream time. This estimate
+can be wrong when stages overlap or the measured operating point changes.
+It is neither a measured service attribution nor an upper bound on a
+different implementation.
+
+The cold model treats each active service as a possible dominant cost.
+The symmetric categorical Jeffreys prior gives equal predictive weight to
+each label before observations. Within each hypothesis, consider changes to
+job count, unchanged time, and changed volume. Price the actual number of
+transactions, including a first cold call, rank startup, a fresh challenger
+and the final setup if the winner changes. A worse measurement earns no
+switch credit and still consumes time. After the baseline, use the observed
+service and elapsed cost to update the next decision. The component-only
+path estimates savings. Only matched complete searches establish a wall
+time improvement.
+
+The paired protocol warms each actual operation once. Two following
+readings are the minimum that expose within-profile variation. Adding a
+reading cannot make overlapping observed ranges disjoint. This rule does
+not make the range a confidence interval. Legacy variants retain their
+independent minimum count. The transport probe measures one gross packet,
+including the count collective and the deployed record width. Cyclic
+balanced traffic is synthetic. It prices no extra skew waves, credit stalls
+or host-side synchronization delays beyond the isolated service.
+
+## Reuse through the public search
+
+[Run 52431337327](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327)
+used the same build and two RTX 3060 ranks for both calls. The
+untrained Hamming scorer, input 1020, K = 2,097,152 and depth 9 were held
+fixed. Both calls exhausted the depth budget with four saturated layers.
+
+| Invocation | Inference worker starts | Warm-ups per rank | Parents | Pipeline choice | Planning, s | Call, s |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Cold | 2 | 1 | 1434 | admitted control | 3.281 | 11.546 |
+| Warm | 0 | 0 | 1434 | component calibration | 4.211 | 12.501 |
+
+Build preparation took 267.559 s once. The first call had no applicable
+work history. The next predicted three full layers and rejected both
+inference challenges at estimated net values of −3.149 and −3.537 s.
+The independent component calibration still ran. This pair establishes
+reuse of inference measurements. It does not establish a total speedup
+or validate later changes to prediction at partially filled widths.
+
+In the separate large-width diagnostic, both ranks again admitted
+79,405,056 at startup. Rank 1 exhausted memory on the first final request
+radix sort. The byte model had only 768 bytes left on each rank. The
+earlier failure in [run 52426466786](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
+was a stripe coverage check. No completed large layer time is inferred
+from either failure. Both rentals were released.
+
+## Shared host memory and projection validity
+
+The old preflight reserved (local ranks + 2) GiB before it knew the
+capacity, history layout or cgroup sharing. This entered with the
+[ensemble runner](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/cf07b57f4f0f6307098c0240b98a6472f67e9562)
+and [subsequently used local ranks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/commit/e2f75771ed79de59cf87ff16b801980d5e1461fe).
+With three slots and 39,702,528 rows per GPU, two ranks need 2,006,384,640
+bytes for 8-byte disk copies and staging. With 32-byte copies this rises
+to 7,723,548,672 bytes. The same 4 GiB check could reject an affordable
+plan or admit an unaffordable plan.
+
+For capacity F and S slots, charge S pinned copies in the actual transfer
+format and S staging chunks of min(F, writer chunk) decoded entries. A
+hybrid arena uses the remaining explicit budget after logical slots and
+staging. Page registration padding is extra. Count a cgroup's outstanding
+requests together and a private limit against its members only. Unknown
+sharing uses the largest plausible co-resident requests. Check again
+before allocating history slots, including on each resident activation.
+Explicit caps and host headroom remain binding. These payload figures
+exclude driver, file-cache and allocator overhead. A RAM-only search
+emits conditional growth and pruning bounds without assuming that every
+possible future layer will run. A concurrent process can still change
+the live limit. See [host admission](../../tools/history/host_admission.hpp).
+
+A cached comparison also requires the control's actual per-rank executors
+and folded projection. Filter before ranking, including the second read
+inside tuning. A changed control during measurement supplies no evidence
+about the proposed alternative and cannot replace the previous profile.
+
+## Large layer and native control
+
+[Run 52438556236](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52438556236)
+used one host with two 12 GiB RTX 3060 devices. It paid $0.072 including
+staging and teardown. The benchmark took 513.540 s of the 1,644.26 s lease.
+Release preparation took 269.863 s once. All scores below use untrained
+Hamming. Newer commits with host RAM checks, CUDA group discovery and the
+projection-cache correction have separate hosted checks.
+
+| Cube555, input 1020 | Cold | Second call |
+| --- | ---: | ---: |
+| K, depth, saturated layers | 2,097,152 / 9 / 4 | 2,097,152 / 9 / 4 |
+| Batch in parents | 1434 | 1434 |
+| Inference worker starts | 2 | 0 |
+| Warmups per rank | 1 | 0 |
+| Calibration, s | 3.232 | 1.613 |
+| Complete call, s | 11.478 | 9.845 |
+
+Both calls exhausted the depth budget. The cold call lacked prior work
+history. On reuse the projected net gains for the inference and component
+probes were −3.127 and −1.022 s. Both kept the admitted control. One
+ordered pair demonstrates reuse, without separating cache effects from
+run-to-run timing variation. See `inference_reuse.jsonl`.
+
+The separate diagnostic in `layer_admission.jsonl` held batch 273, six
+staging slots, two rings, five logical shards and one active sort slot.
+Twenty physical observations and 54 queries took 15.812 s. Including the
+measured setup charge of 10,847,730 bytes, both ranks admitted 79,337,512.
+The arithmetic model rejected the next integer for this geometry.
+Each rank expanded 39,668,756 parents and received 39,668,756 survivors
+at depth 6. The slower rank took 156.437 s. The worker took 186.532 s
+including growth. Sampled peaks were 12,882,411,520 and 12,883,197,952
+bytes, sampled every 20 ms. This is one completed layer near a fixed
+schedule's memory limit, with no claim of a global width optimum or
+complete solution at that width.
+
+A second graph used the 30 positive odd shifts modulo 62 except −1, with
+initial offset +1. Each run replayed all 30 solutions of length three.
+The observed total parents per depth were 1, 30 and 31. Numeric K was
+preserved even with fewer reachable states. See `native_admission.jsonl`.
+
+| Ranks | Request | K | Batch | Solutions by rank | Launch wall, s |
+| ---: | --- | ---: | ---: | --- | ---: |
+| 1 | max | 31 | 31 | 30 | 0.606 |
+| 2 | max | 31 | 16 | 15 + 15 | 1.404 |
+| 2 | 62 | 62 | 16 | 15 + 15 | 1.204 |
+
+These are short native correctness checks on a single physical node.
+They do not measure multi-node performance or fix a tie order across
+different communicator sizes.
+
+## Synchronized positions at the publication and inference depths
+
+Start by coloring each position with its label in the actual root. Refine
+each color by the tuple of colors it sees under every allowed gather until
+the partition stops splitting. Each move then induces a well-defined
+surjection of finitely many classes and hence a permutation. By induction
+every reachable state is constant on each class. Projection has the inverse
+that repeats the class label on its positions. It preserves the number of
+different reachable states at each exact length.
+
+Keep the original word and block bounds and intersect them with the
+quotient bounds. The relative group is generated by differences and their
+conjugates. Projection commutes with products and inverses, so the relative
+group on classes is a homomorphic image and its order divides the original
+one. Only this image needs a group order computation. Apply word bounds to
+the actual parent depth as well. GPU inputs, legal moves, costs, scorer
+positions and the tie order remain unchanged. Distinct actions that project
+to the same permutation still have their original search ordinals.
+
+[Native and Python checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52443479801)
+exercise eight identical 15-column tracks with one marker each and common
+adjacent swaps. A single marker can reach any column at depth 14, with
+surplus steps spent exchanging equal labels. The former product bound
+was 15^8. The projected bound is 15. Adding an independent swap on one
+track raises the long-depth bound to 225. These examples are tests of
+the invariant. The algorithm has no track or dimension special case.
+
+## Recover parallel work before reducing width
+
+Stream 3 cannot launch the next owner exchange until the previous one
+has been collected. Stream 1 inference can still fill independent rings.
+For two ranks only one peer can send up to a transaction. Larger cohorts
+already drain source-ordered waves. A shared Stream 5 slot therefore has
+the same progress dependencies. This is a statement about available
+overlap, without claiming identical time.
+
+Keep the private layout if its staging, rings and sort slots meet their
+pre-budget targets. Before accepting reduced overlap try the shared
+workspace at the same K and inference batch. Preserve a previously chosen
+logical shard count. Shared storage must recover the whole schedule to
+replace an admitted fallback. When no private layout exists, only a
+numerical K may also accept reduced parallelism. Explicit private and
+shared settings take precedence.
+
+Device library scratch can differ despite common free memory. The
+[runner](../../tools/production_runner.cu) compares automatic layouts
+before upload. A mixed vote retries on every rank with shared storage and
+an already agreed logical partition. A second disagreement fails admission.
+Startup, cache, optional proposals and execution retain the chosen protocol.
+An automatically selected mode on one batch does not pin a different
+inference batch.
+
+[Native checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445290686)
+exercised mixed votes and compiled the CUDA entry point and memory test.
+[Installed checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52445634439)
+passed 56 tests for admission, startup, profiles and cache. The real CUB
+workspace boundary and steady-state performance require a physical GPU.
+
+## State identity, certified per root
+
+The donor's Stream 3 groups by the full Hash128 key before any owner
+exchange. A valid replay of the chosen paths alone cannot prove that
+grouping preserved every distinct state. The ordinary permutation
+[runner](../../tools/production_runner.cu) now asks a sufficient question
+about the actual table and current start, including a changed resident
+task. It publishes the answer as `native_metadata["state_identity"]`.
+
+Write v(x) for the one-hot indicator at every (position, label) of x
+over GF(2). Each gather is linear on these coordinates. The XOR of
+the table entries is the linear map H to the two words of Hash128,
+with zero padding. Begin with root r and keep witnesses x_i whose
+H(v(x_i) + v(r)) are independent. For every generator applied to r or
+a witness, eliminate its projected difference. If a new pivot appears,
+add that child as a witness. For a dependent difference, verify its
+relation in every original one-hot coordinate. Parity of label bytes
+would be insufficient. At most 128 independent differences can enter,
+so there are at most 129 times the number of moves to check.
+
+If all relations hold, the affine hull through r and the witnesses is
+closed under every generator. Induction places every reachable state in
+this hull. Independence of the projected basis makes H injective there.
+Only then can the runner emit `affine_injective`. This says nothing
+about an unrelated external frontier, target membership outside the
+orbit, scoring quality or solution optimality. An injected frontier,
+failed relation or incomplete cohort gives `hash128_unproven`. The
+selection contract is unchanged in that case. A relation can fail
+without an observed pair of colliding states.
+
+[The production table test](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52446871951)
+proved identity for the permutations of eleven positions with rank 100
+and 202 images. The full 150-position action declined after 227 images.
+A zero table on distinct reachable states also declined. An independent
+fixture with four distinct keys but a dependent affine projection did
+likewise. [The installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52446963755)
+requires one consistent result per communicator rank in the current log.
+
+## Pricing the recorded prefix
+
+The same reusable measurement can answer two different questions. A paired
+record compares the candidates on a full layer at the requested K. The
+caller must decide whether a change will repay its cost over this start
+and depth. An unchanged graph and K do not establish the latter.
+
+For a fixed CUDA graph let p be the measured parent count per rank and b a
+batch. Divide the measured service interval by ceil(p/b). Apply it once for
+every projected replay, with ceil(peak/b) replays for each observed partial
+layer and ceil(ceil(K/world)/b) for a full layer. Average the partial costs
+per completed search. Forecast full layers separately from completed calls.
+Limit positive credit to the historically exposed time and keep the downside
+of a regression. For eager execution only matching measured groups with
+common, cancellable tails can transfer. Missing exposure keeps the control.
+
+A [scripted comparison](../../integrations/cayleypy_native/tests/test_inference_extension.py)
+on K = 17 has eight parents costing 12 ms in one replay, or 21 ms in two
+replays of a six-parent capture. At full K the projections are 36 and
+31.5 ms. On two layers with one and eight parents, they are 24 and
+31.5 ms. The same comparison can therefore give a different decision.
+[The installed controller](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450034998)
+exercised the change in both directions, with fresh and cached measurements.
+These are arithmetic fixtures, independent of the measured GPU timings.
+
+Opening an exclusive comparison closes the rank planning processes. The
+first purchase must cover reopening them. From then on even retaining the
+control requires that work, so the decision reserves time for it but no
+longer treats it as an extra cost of switching. A cache read leaves the
+original plan live. In that case a switch still has to repay admission.
+The call reports total admission wall time separately from the final
+admission used to estimate a future setup.
+
+## Native input projection on a cold launch
+
+For native MLPs without a supplied profile, [the runner](../../tools/production_runner.cu)
+queries active blocks per SM for the loaded projection kernels before
+snapshotting memory. Each thread computes the same four independent
+accumulators per row in the same position order. The original block is
+subdivided into groups that divide the block width and cover all hidden
+columns. Query the shared bytes used by the actual kernel, including staged
+parents that cross a block boundary. No benchmark search runs inside a K
+admission probe.
+
+[The schedule](../../src/folded_residency.hpp) keeps the SM coverage of the
+captured grid and requires at least the original resident row capacity.
+Among improvements in resident waves or active arithmetic warps, it
+minimizes waves, then active warps, parent loads and blocks. A block
+boundary repeats a parent load exactly when the next row index is not
+divisible by the number of rows per parent. The final group may be short.
+These counts describe the captured grid. They cannot predict every cache
+miss, partial layer, or concurrent kernel. Explicit profiles retain their
+own selection. [Host checks and NVCC](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52449863580)
+covered dependence on shape, SM count, residency and occupancy limits.
+
+## Reachable model inputs
+
+The old probe advanced sixteen moves between samples. A single move of
+order eight returned to the same state on every sample. Merely changing
+the stride would leave a new periodicity problem.
+
+[The adapter](../../integrations/cayleypy_native/multigpubeamsearch/autotune.py)
+and [the Rust job](../../rust/beam-runtime/src/inference_job.rs) use a queue
+of witnessed (position, label) pairs. The root witnesses one pair per
+position. A gather g carries a label from g[j] to j independently of the
+rest of a state. On finding an unseen pair, apply the actual move to its
+entire parent, then insert every new pair in that row. Every row is
+reachable. Closure of the queue implies coverage of each reachable pair
+by induction along the moves. For N positions the number of rows cannot
+exceed 1 + N(N−1). Stop earlier at the number of rows that fit the probe
+or the smaller of two dispatches in a comparison. The two shapes score
+the same prefix cyclically, beginning with the actual start on a bound
+comparison. An ordinary Rust request without a pair uses the center.
+A rootless diagnostic pair cannot promote a challenger.
+
+This establishes marginal input coverage after exhaustion. A nonlinear
+model can change a key on an unseen combination. The measured decision
+remains conditional. The sample policy and actual row digest invalidate
+the old cache. [Rust job tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52455446235)
+checked a periodic generator, shorter periods and a changed start.
+
+## Which eager observations can change the deployment
+
+Let b be the incumbent batch and t a larger proposal. The comparison
+executes t parents. To reuse its timing on a peak of n local parents,
+the sequence of dispatch sizes must split into whole measured groups
+plus the same residual dispatch for both arms. At n ≤ b there is no
+change. At n = t one measured group suffices. A larger peak requires
+t divisible by b and n mod t ≤ b. A peak strictly between b and t
+would introduce an unmeasured tail. A rejected projection previously
+could still consume a paid trial.
+
+Take the smallest changed peak m. Apart from the whole-layer case,
+write t = kb and q = floor(m/t). Then
+ceil((m−b)/(qb)) ≤ k ≤ floor(m/(qb)). Each interval has at most
+two integers and there are O(√(m/b)) distinct positive quotients.
+Check the other peaks for those candidates. When all earlier searches
+ended below K, apply this constraint only to their observed peaks.
+The largest local workload is an exposure model. Changes in the
+slowest rank, kernel choice or overlap can change real wall time.
+This derivation covers the candidates with fewer launches that are
+usable under this timing model. It makes no optimality claim about
+different unmeasured launch shapes.
+
+A compatible earlier measurement inside a constant dispatch-count
+interval can supply evidence even if a new probe there is not priced.
+Inspect actual cache hints within the legal domain separately. The
+same signature, matched keys, control projection, recorded exposure
+and admission checks still apply.

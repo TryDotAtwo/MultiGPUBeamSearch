@@ -15,9 +15,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Identify the consumers of the complete source provenance and of CMake artifacts
+        run: |
+          git grep -nE 'source_digest|native_build_key|build_key' -- integrations/cayleypy_native/multigpubeamsearch integrations/cayleypy_native/tests rust | cut -c1-200
+          git grep -nEi 'cargo|(^|[/ ])rust[/ .:]|[.]rs([ ")]|$)' -- CMakeLists.txt '*.cmake' '*.h' '*.hpp' '*.cu' '*.cuh' '*.cpp' ':!third_party' | cut -c1-150 | head -60 || true
       - name: Verify setup_sources against the immutable native revision
         env:
-          REV: ce2a2f0040dae654c81286116996c7b9f8d8050f
+          REV: 0f0ff21188939d59c4109b22add4516436cc86d8
           PYTHONPATH: integrations/cayleypy_native
         run: |
           set -euo pipefail

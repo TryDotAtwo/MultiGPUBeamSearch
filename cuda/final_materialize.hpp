@@ -1,6 +1,6 @@
 #pragma once
 
-#include "history_backpointer.hpp"
+#include "final_winners.hpp"
 #include "final_placement.hpp"
 #include "types.hpp"
 
@@ -32,7 +32,7 @@ void final_scatter_responses_cuda(
     cudaStream_t stream);
 
 void final_build_materialize_chunk_cuda(
-    const CandidateMeta* candidates,
+    FinalWinners candidates,
     std::uint32_t chunk_begin,
     std::uint32_t chunk_count,
     std::uint32_t local_less_count,
@@ -45,14 +45,14 @@ void final_build_materialize_chunk_cuda(
     std::uint32_t* source_rank_keys,
     FinalRequest* requests,
     FinalHistoryRecord* history_records,
-    cudaStream_t stream);
+    cudaStream_t stream, HistoryBackpointerLayout direct_layout = {});
 
 void final_count_births_cuda(
-    const CandidateMeta* candidates, std::uint32_t count, std::uint32_t world,
+    FinalWinners candidates, std::uint32_t count, std::uint32_t world,
     std::uint32_t* counts, cudaStream_t stream);
 
 void final_index_births_cuda(
-    const CandidateMeta* candidates, std::uint32_t count, std::uint32_t* keys,
+    FinalWinners candidates, std::uint32_t count, std::uint32_t* keys,
     FinalRequest* indices, cudaStream_t stream);
 
 void final_index_targets_cuda(
@@ -61,11 +61,11 @@ void final_index_targets_cuda(
     std::uint32_t* keys, FinalRequest* indices, cudaStream_t stream);
 
 void final_build_placed_chunk_cuda(
-    const CandidateMeta* candidates, const FinalRequest* birth_order,
+    FinalWinners candidates, const FinalRequest* birth_order,
     const std::uint32_t* sorted_targets, const FinalRequest* target_order,
     const std::uint32_t* target_offsets, const std::uint32_t* target_bases,
     FinalRequest* requests_by_birth, FinalHistoryRecord* history_by_target,
-    std::uint32_t count, cudaStream_t stream);
+    std::uint32_t count, cudaStream_t stream, HistoryBackpointerLayout direct_layout = {});
 
 void final_sort_requests_by_key_cuda(
     const std::uint32_t* keys_in,

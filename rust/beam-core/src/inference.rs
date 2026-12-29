@@ -6,104 +6,9 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 type Result<T> = std::result::Result<T, ContractError>;
 
-const MT_N: usize = 624;
-const MT_M: usize = 397;
+/// Public capability for the Python wrappers and the persisted Rust policy.
+pub const INFERENCE_BATCH_POLICY: &str = "launch-bisection-v1";
 
-/// Reproduce Python random.Random(seed).shuffle so persisted calibration policy
-/// keeps the exact candidate order used by the public Python implementation.
-struct PythonMt19937 {
-    state: [u32; MT_N],
-    index: usize,
-}
-impl PythonMt19937 {
-    fn seeded(seed: u64) -> Self {
-        let high = (seed >> 32) as u32;
-        let key = if high == 0 {
-            vec![seed as u32]
-        } else {
-            vec![seed as u32, high]
-        };
-        let mut state = [0u32; MT_N];
-        state[0] = 19_650_218;
-        for i in 1..MT_N {
-            let previous = state[i - 1];
-            state[i] = 1_812_433_253u32
-                .wrapping_mul(previous ^ (previous >> 30))
-                .wrapping_add(i as u32);
-        }
-        let mut i = 1;
-        let mut j = 0;
-        for _ in 0..MT_N.max(key.len()) {
-            let previous = state[i - 1];
-            let mixed = (previous ^ (previous >> 30)).wrapping_mul(1_664_525);
-            state[i] = (state[i] ^ mixed)
-                .wrapping_add(key[j])
-                .wrapping_add(j as u32);
-            i += 1;
-            j += 1;
-            if i >= MT_N {
-                state[0] = state[MT_N - 1];
-                i = 1;
-            }
-            if j >= key.len() {
-                j = 0;
-            }
-        }
-        for _ in 0..MT_N - 1 {
-            let previous = state[i - 1];
-            let mixed = (previous ^ (previous >> 30)).wrapping_mul(1_566_083_941);
-            state[i] = (state[i] ^ mixed).wrapping_sub(i as u32);
-            i += 1;
-            if i >= MT_N {
-                state[0] = state[MT_N - 1];
-                i = 1;
-            }
-        }
-        state[0] = 0x8000_0000;
-        Self { state, index: MT_N }
-    }
-
-    fn next_u32(&mut self) -> u32 {
-        if self.index >= MT_N {
-            for i in 0..MT_N {
-                let joined =
-                    (self.state[i] & 0x8000_0000) | (self.state[(i + 1) % MT_N] & 0x7fff_ffff);
-                let odd = if joined & 1 == 0 { 0 } else { 0x9908_b0df };
-                self.state[i] = self.state[(i + MT_M) % MT_N] ^ (joined >> 1) ^ odd;
-            }
-            self.index = 0;
-        }
-        let mut value = self.state[self.index];
-        self.index += 1;
-        value ^= value >> 11;
-        value ^= (value << 7) & 0x9d2c_5680;
-        value ^= (value << 15) & 0xefc6_0000;
-        value ^= value >> 18;
-        value
-    }
-
-    fn below(&mut self, upper: usize) -> usize {
-        let bits = 32 - (upper as u32).leading_zeros();
-        loop {
-            let value = self.next_u32() >> (32 - bits);
-            if (value as usize) < upper {
-                return value as usize;
-            }
-        }
-    }
-    fn random_f64(&mut self) -> f64 {
-        let high = (self.next_u32() >> 5) as u64;
-        let low = (self.next_u32() >> 6) as u64;
-        ((high << 26) + low) as f64 * (1.0 / 9_007_199_254_740_992.0)
-    }
-}
-fn shuffle(values: &mut [u64], seed: u64) {
-    let mut rng = PythonMt19937::seeded(seed);
-    for i in (1..values.len()).rev() {
-        let j = rng.below(i + 1);
-        values.swap(i, j);
-    }
-}
 /// One parent generates at least one candidate. A single transaction
 /// must fit in either bank and both banks in one signed CUB union.
 /// The concrete move count and kernel layout can only tighten this limit.
@@ -113,41 +18,33 @@ pub fn coarse_batches(cap: u64) -> Result<Vec<u64>> {
     if !(1..=MAX_PROBE_BATCH).contains(&cap) {
         return Err(ContractError::Invalid("inference cap"));
     }
-    let baseline = cap.min(256);
-    // Preserve the legacy warp-scale order for explicit caps, including
-    // old profiles. Include every coarser scale up to the actual bound.
-    let values = std::iter::successors(Some(32u64), |n| n.checked_mul(2)).take_while(|v| *v <= cap);
-    let mut larger: Vec<_> = values
-        .clone()
-        .filter(|v| *v > baseline && *v < cap)
-        .collect();
-    let mut smaller: Vec<_> = values.filter(|v| *v < baseline).collect();
-    shuffle(&mut larger, 20261009);
-    shuffle(&mut smaller, 20261009);
-    let mut result = vec![baseline];
-    if cap != baseline {
-        result.push(cap);
+    // The native cap is a complete workload bound. Cover every smaller
+    // scale down to one parent even when no workspace has fitted yet.
+    let mut batch = cap;
+    let mut batches = vec![batch];
+    while batch > 1 {
+        batch = batch.div_ceil(2);
+        batches.push(batch);
     }
-    result.extend(larger);
-    result.extend(smaller);
-    Ok(result)
+    Ok(batches)
 }
 pub fn refinement_batches(winner: u64, cap: u64, visited: &BTreeSet<u64>) -> Result<Vec<u64>> {
     if winner == 0 || winner > cap || cap > MAX_PROBE_BATCH {
         return Err(ContractError::Invalid("inference refinement bounds"));
     }
-    let grain = (winner / 8).clamp(1, 32);
-    let mut values = BTreeSet::new();
-    for (numerator, denominator) in [(5, 8), (3, 4), (7, 8), (9, 8), (5, 4), (3, 2)] {
-        let batch =
-            ((winner * numerator + denominator * grain / 2) / (denominator * grain)) * grain;
-        if batch > 0 && batch <= cap && !visited.contains(&batch) {
-            values.insert(batch);
-        }
-    }
-    let mut values: Vec<_> = values.into_iter().collect();
-    shuffle(&mut values, 20261010);
-    Ok(values)
+    // Open endpoints make a one-point gap eligible and exclude the
+    // winner itself. MAX_PROBE_BATCH leaves room for the upper sentinel.
+    let lo = visited.range(1..winner).next_back().copied().unwrap_or(0);
+    let hi = visited
+        .range(winner + 1..cap + 1)
+        .next()
+        .copied()
+        .unwrap_or(cap + 1);
+    Ok([(winner, hi), (lo, winner)]
+        .into_iter()
+        .filter(|&(a, b)| b - a > 1)
+        .map(|(a, b)| a + (b - a) / 2)
+        .collect())
 }
 pub fn capacity_cache_reusable(
     previous: Option<&BTreeMap<String, u64>>,
@@ -241,29 +138,17 @@ fn compatible_estimate(
         values.push(slowest / sample.parents as f64);
     }
 
-    let center = compatible_median(&mut values.clone());
+    let center = compatible_median(&mut values);
     let mut deviations: Vec<_> = values.iter().map(|value| (value - center).abs()).collect();
     let relative_mad = compatible_median(&mut deviations) / center;
-    if relative_mad > 0.10 {
-        return Err("unstable timing samples".into());
+    if !relative_mad.is_finite() {
+        return Err("nonfinite timing dispersion".into());
     }
-
-    let mut rng = PythonMt19937::seeded(0);
-    let mut bootstrap = Vec::with_capacity(2000);
-    let mut resample = vec![0.0; values.len()];
-    for _ in 0..2000 {
-        for value in &mut resample {
-            let index = (rng.random_f64() * values.len() as f64).floor() as usize;
-            *value = values[index];
-        }
-        bootstrap.push(compatible_median(&mut resample));
-    }
-    bootstrap.sort_by(f64::total_cmp);
     Ok(Estimate {
         profile: profile.into(),
         median: center,
-        low: bootstrap[50],
-        high: bootstrap[1950],
+        low: values[0],
+        high: values[values.len() - 1],
         relative_mad,
         repeats: values.len(),
     })

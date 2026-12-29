@@ -15,13 +15,14 @@ from cayleypy import CayleyGraph
 import cayleypy
 from cayleypy.algo.beam_search import BeamSearchAlgorithm
 
-from .backend import (native_depth_budget, prepare_runtime, run_native, runtime_devices,
+from .backend import (_require_local_launch, native_depth_budget, prepare_runtime, run_native, runtime_devices,
                       validate_touch_bfs_contract)
 from .contracts import GraphContract
 from .errors import NativeBackendError, NativeFallbackWarning, NativeUnavailable
 from .models import NativeModel, NativeEnsemble, prepare_model
 from .options import NativeOptions, NativeOutcome
 from .results import NativeBeamSearchResult
+from .runtime_report import state_identity
 
 _LOCK = threading.RLock()
 _ORIGINAL = None
@@ -185,6 +186,9 @@ def _discard_fallback_run(run_dir: Path | None) -> None:
 def _search(original, graph, kwargs, options, mode):
     from .persistent import current_session
     mode = _mode(mode)
+    if mode != "torch":
+        # Even option validation can trigger auto fallback before device discovery.
+        _require_local_launch()
     session = current_session()
     if session is None:
         if mode in ("native", "auto") and _rust_resident_available():
@@ -280,6 +284,8 @@ def _search_impl(original, graph, kwargs, options, mode):
         if found and not contract.replay(outcome.path):
             raise NativeBackendError("native solution failed independent graph replay")
         metadata = dict(outcome.metadata)
+        # Resident preparation can be reused across different starting states.
+        metadata["state_identity"] = state_identity(run_dir, len(devices))
         if model_snapshot_info is not None:
             metadata["model_snapshot"] = dict(session.model_snapshot_cache.last)
         metadata.update({"backend": "native", "graph_hash": contract.graph_hash,

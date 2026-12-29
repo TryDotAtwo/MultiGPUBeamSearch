@@ -15,9 +15,56 @@ def test_maximum_frontier_reserves_fastest_verified_batch_first():
         records=cohort(8192,8<<30,.5)+cohort(256,400<<20,.6))
     seed=capacity_seed(calibration)
     assert seed['parent_batch']==8192
-    assert seed['reserve_bytes']==(8<<30)+(512<<20)
+    assert seed['reserve_bytes']==(8<<30)
     assert calibration['parent_batch']==8192
     assert seed['capacity_bootstrap']['unconstrained_batch']==8192
+
+
+def test_sizing_keeps_the_calibrated_control_when_the_faster_median_overlaps():
+    from multigpubeamsearch.calibration_stats import Measurement, select
+
+    rows = cohort(256, 400 << 20, .5) + cohort(8192, 8 << 30, .45)
+    rows[-1]['seconds'][-1] = .55
+    samples = [Measurement(str(a['batch']), 16384, (x, y), True, True)
+               for a, b in (rows[:2], rows[2:])
+               for x, y in zip(a['seconds'], b['seconds'])]
+    winner, rejected = select(samples, baseline='256')
+    assert winner.profile == '256' and '8192' in rejected
+    data = dict(signature=dict(world_size=2, max_batch=8192, probe_parents=8192,
+                               requested_beam_width=16384),
+                parent_batch=int(winner.profile), records=rows, stat_rejected=rejected)
+    seed = capacity_seed(data)
+    assert seed['parent_batch'] == 256 and seed['reserve_bytes'] == (512 << 20)
+    assert seed['records'] == rows
+
+    def tune(width, index):
+        return dict(data, signature=dict(data['signature'], requested_beam_width=width))
+    def unexpected(*_):
+        pytest.fail('an unchanged control must not trigger a second discovery')
+
+    capacity, final = refine_maximum({'effective_beam': 32769}, seed,
+                                     tune=tune, discover=unexpected)
+    assert final['signature']['requested_beam_width'] == capacity['effective_beam'] == 32769
+    assert final['parent_batch'] == seed['parent_batch']
+    assert final['reserve_bytes'] == seed['reserve_bytes']
+
+    # A changed control requires one admission, then a new exact K binding
+    # even if both K values have the same helper workload.
+    calls = []
+    def discover(chosen, index):
+        calls.append(chosen['parent_batch'])
+        return {'effective_beam': 32768}
+    capacity, final = refine_maximum({'effective_beam': 32769},
+        dict(parent_batch=8192, reserve_bytes=(8 << 30)),
+        tune=tune, discover=discover)
+    assert calls == [256]
+    assert final['signature']['requested_beam_width'] == capacity['effective_beam'] == 32768
+    assert [r['readmitted'] for r in capacity['inference_refinement']] == [True, False]
+
+    data['signature']['schema'] = 3
+    data['gpu_telemetry'] = {'8192': {'throttled': False}}
+    with pytest.raises(CapacityRejected):
+        capacity_seed(data)
 
 
 def test_incomplete_small_batch_cannot_seed_capacity():
@@ -25,6 +72,27 @@ def test_incomplete_small_batch_cannot_seed_capacity():
     seed=capacity_seed(dict(signature=dict(world_size=2),parent_batch=256,
         estimate={},records=rows))
     assert seed['parent_batch']==256
+
+
+def test_maximum_refreshes_on_rank_kernel_change_only():
+    def result(width, second_rank_ms):
+        rows = cohort(8192, 0, 1)
+        for row, t in zip(rows, (1, second_rank_ms)):
+            row["folded_input"] = dict(packed_ms=t, reference_ms=3, packed=t < 3)
+        return dict(signature=dict(world_size=2, requested_beam_width=width),
+                    records=rows, parent_batch=8192)
+    calls = []
+
+    def discover(chosen, index):
+        calls.append(index)
+        return {"effective_beam": 123}
+
+    seed = capacity_seed(result(100, 2))
+    cap, _ = refine_maximum({"effective_beam": 100}, seed,
+        tune=lambda width, i: result(width, 4 + i), discover=discover)
+    assert calls == [0]
+    assert cap["effective_beam"] == 123
+    assert [r["readmitted"] for r in cap["inference_refinement"]] == [True, False]
 
 
 def test_capacity_requires_a_verified_cohort():

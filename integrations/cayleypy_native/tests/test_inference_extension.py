@@ -15,6 +15,24 @@ from multigpubeamsearch.inference_extension import comparison_counts, explore, o
 from multigpubeamsearch.options import NativeOptions
 
 
+def test_probe_inputs_cover_position_labels_and_preserve_root_on_a_periodic_walk():
+    # Every old 16-step sample on this graph returned to its starting state.
+    graph = NS(start=(2, 0, 1, 1, 2, 2, 2, 2), generators=((1, 2, 3, 4, 5, 6, 7, 0),), move_count=1)
+    base = dict(world_size=2, requested_beam_width=16)
+    domain = dict(probe_cap=8)
+    signature, rows = autotune._probe_inputs(base, graph, domain, 16, 2, False, None)
+    assert signature['sample_rows'] == len(rows)
+    assert rows[0] == list(graph.start)
+    orbit = [list(graph.start[i:] + graph.start[:i]) for i in range(len(graph.start))]
+    assert all(row in orbit for row in rows)
+    assert [set(c) for c in zip(*rows)] == [set(c) for c in zip(*orbit)]
+    # Both participants must measure exactly the same reachable prefix.
+    short, prefix = autotune._probe_inputs(base, graph, domain, 16, 2, False, (2, 8))
+    assert prefix == rows[:2]
+    assert short['states_sha256'] != signature['states_sha256']
+    assert autotune.graph_samples(NS(start=(1, 1), generators=((1, 0),)), 8) == [[1, 1]]
+
+
 def control():
     records = [dict(batch=b, device=r, parents=512, seconds=[t]*7,
                     torch_reserved_peak_bytes=100, numeric_error=0, correctness_passed=True)
@@ -67,6 +85,8 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
             self.counts = json.loads(env['MGB_INFERENCE_COMPARE_COUNTS'])
             assert self.counts == comparison_counts(width, world, (512, 1024))
             self.directory = directory
+            actual = json.loads((directory/'calibration.json').read_text())
+            assert actual['calibration_states'][0] == list(graph.start)
         def close(self): pass
         def measure(self, batch, parents, deadline):
             calls.append(batch)
@@ -108,6 +128,24 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     # The next invocation can reuse only this exact comparison.
     again = probe((512, 1024), trial['signature']['inference_domain'], 120.)
     assert again['cache_hit'] and calls == [512, 1024]
+    # Lookup is separate from permission to pay for a fresh measurement.
+    # An already-verified response survives an exhausted trial budget.
+    base = dict(world_size=2, requested_beam_width=width)
+    def forbid(*args):
+        pytest.fail('must not launch or re-query hardware for an exact pair hit')
+    monkeypatch.setattr(autotune, "calibration_signature", forbid)
+    monkeypatch.setattr(autotune, "free_memory_snapshot", forbid)
+    def cached(pair, domain):
+        return autotune.cached_comparison(base, graph, options, width, (0, 1), pair, domain)
+    chain = []
+    reused, replay = explore(old, width=width, moves=moves, depth=80, work_for=work_for,
+                             probe=forbid, deadline=time.monotonic()+120, trial_limit=0.,
+                             cached=cached, accepted=chain)
+    assert replay[0]['reason'] == 'reuse' and replay[0]['cache_hit']
+    assert chain == [reused] and reused['parent_batch'] == 1024
+    graph.start = (2, 0, 1)
+    assert cached((512, 1024), trial['signature']['inference_domain']) is None
+    graph.start = (0, 1, 2)
     # A cached winning label with a changed time series must not supersede
     # the control. Both batches still passed every per-rank accuracy test.
     for row in again['records']:
@@ -120,5 +158,177 @@ def test_probe_actual_cohort_keys_and_fallback(tmp_path, monkeypatch, bad_tail):
     deployed, plans = select_admitted(old, admit, challenger=trial)
     assert deployed['parent_batch'] == 512 and plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] == width
     deployed, _ = select_admitted(old, lambda c: [], challenger=trial)
-    assert deployed['parent_batch'] == 1024 and deployed['reserve_bytes'] == (512 << 20) + 1024
+    assert deployed['parent_batch'] == 1024 and deployed['reserve_bytes'] == (512 << 20)
     assert deployed['inference_admission']['unconstrained_batch'] == deployed['parent_batch']
+    next_scale = dict(trial, parent_batch=2048, signature=dict(trial['signature'],
+        probe_parents=2048, probe_capacity=2048, max_batch=2048),
+        records=[dict(r, batch=2048, parents=2048) for r in trial['records'] if r['batch'] == 1024])
+    def fit_previous(row):
+        if row["parent_batch"] > 1024:
+            raise CapacityRejected('insufficient VRAM for this schedule')
+        return [dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=width)]
+    deployed, _ = select_admitted(old, fit_previous, challenger=(trial, next_scale))
+    assert deployed['parent_batch'] == 1024
+    assert [a['parent_batch'] for a in deployed['inference_admission']['attempts']] == [2048, 1024]
+
+
+def test_probe_tail_can_differ_from_both_search_quotas():
+    assert comparison_counts(96, 2, (6, 16)) == {'6': [1, 4, 6], '16': [1, 16]}
+
+
+def _pair_run(tmp_path, monkeypatch, *, width, batch):
+    """Exercise the file cache and actual comparison loop with a scripted helper."""
+    root = tuple(range(9))
+    moves = tuple((i, *root[1:i], 0, *root[i+1:]) for i in range(1, len(root)))
+    graph = NS(start=root, generators=moves, move_count=len(moves))
+    model = NS(backend='mlp', weights_dir=tmp_path)
+    helper = tmp_path / 'helper'
+    helper.write_bytes(b'helper')
+    runtime = NS(runner=tmp_path/'runner', build_metadata=dict(
+        calibration_protocol='json-session-v1', calibration_binary_name=helper.name,
+        calibration_binary_sha256=hashlib.sha256(helper.read_bytes()).hexdigest()))
+    options = NativeOptions(cache_dir=tmp_path/'cache')
+    base = dict(world_size=1, requested_beam_width=width)
+    scope = dict(source='caller', legal=batch, probe_cap=batch)
+    run = NS(packed=True, measured=[], hits=[], fresh=[])
+    run.times = {8: .012, 6: .012, 5: .014, 2: .012, 1: .008}
+
+    def row(b):
+        return dict(batch=b, parents=batch, device=0, executor='native_cuda_graph',
+                    folded_input=dict(packed=run.packed, packed_ms=.5 if run.packed else 2.,
+                                      reference_ms=1.), seconds=[run.times[b]]*5,
+                    correctness_passed=True, numeric_error=0, torch_reserved_peak_bytes=100)
+
+    class Pool:
+        starts = 1
+        def __init__(self, tool, path, capacity, parents, world, env, *args):
+            self.path = path
+            self.counts = json.loads(env['MGB_INFERENCE_COMPARE_COUNTS'])
+        def close(self): pass
+        def measure(self, b, parents, deadline):
+            run.measured.append(b)
+            for n in self.counts[str(b)]:
+                (self.path/f'compare-0-{b}-{n}.bin').write_bytes(bytes(n*graph.move_count*4))
+            return [row(b)], []
+
+    class Telemetry:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def receipt(self): return {'throttled': False}
+
+    monkeypatch.setattr(autotune, 'verify_prepared_model', lambda *a: None)
+    monkeypatch.setattr(autotune, 'verified_telemetry', lambda *a: True)
+    monkeypatch.setattr(autotune, 'CalibrationTelemetry', Telemetry)
+    monkeypatch.setattr(calibration_session, 'EnsembleProbePool', Pool)
+    current = dict(parent_batch=batch, records=[row(batch)], calibration_wall_seconds=.01,
+                   signature=dict(base, probe_parents=batch, probe_capacity=batch, inference_domain=scope))
+    run.work = Workload(tmp_path/'work.sqlite', 'current')
+
+    def probe(pair, domain, seconds):
+        path = tmp_path / f'trial-{len(run.fresh)}'
+        path.mkdir()
+        result = autotune.tune_inference(graph, model, runtime, options, (0,), width, path, {},
+            domain=domain, pair=pair, pair_base=base, trial_deadline=time.monotonic()+seconds)
+        run.fresh.append(result)
+        return result
+
+    def cached(pair, domain):
+        hit = autotune.cached_comparison(base, graph, options, width, (0,), pair, domain)
+        if hit is not None:
+            run.hits.append(pair)
+        return hit
+
+    def seed(target, packed):
+        # Unbound, independently measured pairs exercise pre-existing files.
+        run.packed = packed
+        record = probe((batch, target), dict(scope, source='priced_launch_comparison'), 60.)
+        assert record['comparison_promoted'] and not record['cache_hit']
+
+    run.seed = seed
+    def work_for(record):
+        return run.work if record is current else Workload(tmp_path/'work.sqlite', str(record['parent_batch']))
+    run.search = lambda depth=3000: explore(current, width=width, moves=graph.move_count, depth=depth,
+        work_for=work_for, probe=probe, deadline=time.monotonic()+60,
+        cached=cached, known_targets=lambda b: autotune.cached_targets(options, b))
+    return run
+
+
+def test_compatible_observation_inside_plateau_survives_proposal_pruning(tmp_path, monkeypatch):
+    from multigpubeamsearch.inference_purchase import alternatives
+    run = _pair_run(tmp_path, monkeypatch, width=17, batch=8)
+    run.times[7] = .012
+    run.seed(7, True)
+    assert run.work.record(2, 2998, layer_seconds=[.1]*2, admission_seconds=.001)
+    assert 7 not in alternatives(dict(run.fresh[0], parent_batch=8), 17)
+    winner, trace = run.search()
+    assert winner['parent_batch'] == 7 and trace[0]['reason'] == 'reuse'
+    assert run.measured == [8, 7]
+
+
+def test_warm_pair_ranking_skips_incompatible_reference_before_selection(tmp_path, monkeypatch):
+    run = _pair_run(tmp_path, monkeypatch, width=17, batch=8)
+    run.seed(6, False)  # projected 18 ms, incompatible control
+    run.seed(5, True)   # projected 28 ms against the active 36 ms control
+    winner, trace = run.search()
+    assert winner is None
+    assert trace[0]['workload_forecast']['reason'] == 'no_completed_exposure_or_cost'
+    run.hits.clear()
+    assert run.work.record(2, 2998, layer_seconds=[.1]*2, admission_seconds=.001)
+    winner, trace = run.search()
+    assert winner['parent_batch'] == 5 and trace[0]['reason'] == 'reuse'
+    assert run.hits == [(8, 5)] and run.measured == [8, 6, 8, 5]
+
+
+@pytest.mark.parametrize('target, seconds, prefix, admission, selected, reason', [
+    # K=17: 36 -> 31.5 ms. On sizes 1 and 8: 24 -> 31.5 ms.
+    (6, .021, (1, 8), .001, 8, 'projected_regression'),
+    # K=17: 36 -> 40 ms. A single completed root: 12 -> 10 ms.
+    (5, .020, (1,), .001, 5, 'profitable_workload_switch'),
+    (5, .020, (1,), .003, 8, 'gain_below_admission_cost'),
+])
+def test_current_exposure_reprices_both_fresh_and_cached_pairs(
+        tmp_path, monkeypatch, target, seconds, prefix, admission, selected, reason):
+    run = _pair_run(tmp_path, monkeypatch, width=17, batch=8)
+    run.times[target] = seconds
+    assert run.work.record(0, 0, admission_seconds=admission,
+                           partial_layers=[(n, n, .012) for n in prefix])
+
+    # Hold purchase fixed to isolate the deployment decision. The real
+    # comparison loop still checks keys, writes and reads the signed pair.
+    def buy_once(control, width, moves, depth, history, previous, remaining, actions, **kwargs):
+        if run.fresh or target not in actions:
+            return dict(reason='no_further_trial')
+        return dict(reason='offer', proposal=target, trial_seconds=remaining)
+    monkeypatch.setattr('multigpubeamsearch.inference_extension._best_experiment', buy_once)
+    for cached in (False, True):
+        winner, trace = run.search(depth=2)
+        assert trace[0]['cache_hit'] is cached
+        decision = trace[0]['workload_forecast']
+        assert decision['reason'] == reason
+        assert decision['selected_batch'] == selected
+        assert decision['by_batch']['8']['median_seconds'] == pytest.approx(.012 * len(prefix))
+        assert decision['by_batch'][str(target)]['median_seconds'] == pytest.approx(
+            .0315 if target == 6 else .010)
+        if selected == 8:
+            assert winner is None
+        else:
+            assert winner['parent_batch'] == selected
+            assert winner['estimate']['profile'] == str(selected)
+    assert run.measured == [8, target]
+    assert run.fresh[0]['parent_batch'] == (6 if target == 6 else 8)
+    assert autotune.valid_comparison(run.fresh[0], (8, target))
+
+
+def test_second_cache_read_and_fresh_reference_change_keep_control(tmp_path, monkeypatch):
+    run = _pair_run(tmp_path, monkeypatch, width=3, batch=2)
+    run.seed(1, False)
+    assert run.work.record(2000, 2998, layer_seconds=[.1]*2000, admission_seconds=.01)
+    before = {p: p.read_bytes() for p in tmp_path.glob('cache/profiles/*.json')}
+    winner, trace = run.search()
+    # The only target has an incompatible cached control. A paid retry
+    # must bypass the same stale file inside tune_inference. The fresh
+    # control again chose a different mask and cannot promote the faster 1.
+    assert winner is None and not run.hits and run.measured == [2, 1, 2, 1]
+    assert trace[0]['reason'] == 'offer' and trace[0]['result'] == 'reference_projection_changed'
+    assert run.fresh[-1]['parent_batch'] == 2 and run.fresh[-1]['comparison_promoted'] is False
+    assert before and before == {p: p.read_bytes() for p in tmp_path.glob('cache/profiles/*.json')}

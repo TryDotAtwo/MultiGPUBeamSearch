@@ -58,7 +58,11 @@ def test_public_search_prices_probes_and_applies_measured_environment(
 
     graph = CayleyGraph(PermutationGroups.lrx(5), device="cpu", random_seed=42)
     model = SimpleNamespace(backend="ensemble", artifact_hash="fixture", weights_dir=tmp_path,
-        manifest=dict(output_dim=1, dtype="fp16", ensemble=dict(models=[dict(weights_dir="member")])))
+        manifest=dict(output_dim=1, dtype="fp16", ensemble_output_dims=[1],
+                      ensemble=dict(models=[dict(weights_dir="member")])))
+    import torch
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(
+        total_memory=1 << 30, multi_processor_count=10, max_threads_per_multi_processor=1536))
     monkeypatch.setattr(dispatch, "_rust_resident_available", lambda: False)
     monkeypatch.setattr(dispatch, "runtime_devices", lambda *a: (0,))
     monkeypatch.setattr(bootstrap, "prepare_sources", lambda opts: opts)
@@ -70,7 +74,8 @@ def test_public_search_prices_probes_and_applies_measured_environment(
     monkeypatch.setattr(backend, "snapshot_runtime_runner", lambda *a: tmp_path / "runner")
     for module in (backend, pipeline_autotune):
         monkeypatch.setattr(module, "verify_prepared_model", lambda *a: None)
-    def inference(*args):
+    def inference(*args, domain):
+        assert domain["probe_cap"] >= 4
         out = dict(parent_batch=4, reserve_bytes=10, phase="inference_verified",
                    estimate=dict(median=.001, low=.001))
         if deferred:
@@ -81,7 +86,7 @@ def test_public_search_prices_probes_and_applies_measured_environment(
             out.update(signature=dict(world_size=1, requested_beam_width=16,
                 hardware_sha256="hardware", topology_sha256="topology", gpu_uuids=["gpu"],
                 models="fixture", runner="runner", probe="probe", graph="graph"),
-                reserve_bytes=(512 << 20) + 10,
+                reserve_bytes=(512 << 20),
                 records=[dict(batch=4, device=0, parents=16, correctness_passed=True,
                               numeric_error=0, seconds=[.016]*5, torch_reserved_peak_bytes=10)])
         return out

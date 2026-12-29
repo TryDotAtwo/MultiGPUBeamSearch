@@ -1,0 +1,90 @@
+# One paid worker across revisions
+
+[The first physical series](../../test_results/owner-reuse-20261229/README.md)
+used one activation for three project revisions. The additional deltas
+were 53,517 and 28,050 bytes. The second reused the release binary and
+the third built the changed kernels. Provider cleanup was verified
+after the final observation.
+
+The previous controller destroyed its own reservation after a single
+observation. Revisions [52423376813](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52423376813),
+[52426466786](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52426466786)
+and [52431337327](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52431337327)
+restaged the same 4,779,571,470-byte CUDA bundle. At the measured active
+rate of $0.11916667/h the two release-to-request gaps of about 260 and
+1196 s would have cost about $0.009 and $0.040 to bridge. Those are
+counterfactual idle charges. They do not establish net savings.
+
+## Operation
+
+The [controller and inert template](https://github.com/TryDotAtwo/MultiGPUBeamSearch/tree/fab403aefe9f58d76c90927f6cf6ef88ee327fac/tools)
+on the existing worker branch belong to a single Actions run. There is
+no paid trigger on the project branch. Provision only within the
+remaining project budget, with an explicit lease envelope including
+the transfer allowance, cleanup and storage. Set the original workload
+scope and compatible receipts at dispatch. Set continuation only while
+there is planned work. The first observation uploads before the controller
+waits. A separate watchdog checks the original contract clock and price.
+
+Publish a new sequence in `.github/beam-session.json` on the controller
+branch. This path does not retrigger provisioning. Each request names
+the original run in `owner` and a strictly increasing `sequence`.
+A single packet replaces all remaining work. When several jobs are ready
+during a build, put them in an ordered `requests` array under the single
+`owner`. Give each job its own increasing sequence and set `continue` on
+all nonterminal jobs. The controller consumes the first unseen entry and
+checks that it still fits the same lease. Use a single packet for a stop or
+a dependency forecast. Supported messages include
+
+* `finish: true` to end the series
+* `ready_not_before` with a Unix time for a dependency, optionally the
+  exact resident `build_key` to credit its measured compile cost
+* `environment` with the existing dependency digest, `source_sha` at
+  the active preview or delivery tip, `work_seconds` covering the job,
+  `args` as an array, and `continue` for another planned observation.
+
+Only changed tracked sources go from Actions to the worker. A lock
+protects the stable CMake path and the build cache. Each observation gets
+separate history, logs and calibration files. A compatible native key
+can reuse a binary. Changed native inputs still pass through the builder.
+A new observation never extends the original budget or deadline.
+
+## Decision
+
+Only earlier, compatible observations enter the decision. At each possible
+return time t count arrivals by t and misses observed through t. A shorter
+observation is censored. Later work can close the last open interval once
+its starting time is known. A deliberately finished series supplies no
+invented return. A known build or CI dependency can postpone the earliest
+possible arrival. Silence during that delay is uninformative.
+
+The predictive probability of a return by t is (arrivals + 1/2) divided
+by (arrivals + misses + 1), using the Bernoulli Jeffreys prior. Integrate
+the remaining probability of waiting between successive observed times
+to price idle rent, including a full wait if nothing arrives. Reconsider
+when the earliest forecast fails. If there is no timing evidence, report
+break-even bounds. A ready job can use the worker directly.
+
+Average provisioning for the same environment and workload separately
+from compilation conditional on an exact available build key. A linked
+rebuild contributes one compile time and no new machine startup. Account
+for the source archive and dependency bundle on the cold path and charge
+the patch on reuse. [The controller tests](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52450034998)
+cover these decisions with an injected clock.
+
+Compare billed seconds and time separately. Among options that pay for
+themselves in expected spend and fit even with no return, maximize
+expected seconds saved over a cold acquisition. The cold clock includes
+provisioning, transfers and installation. The first full source transfer
+prices an unknown patch until measured. Common recompilation and warmup
+cancel. Without a scoped disk quote and both measured restart outcomes,
+retain only bounds for stopping. A failed restart costs queue time plus
+a new cold acquisition in the forecast. This controller never opens a
+replacement automatically. See [Vast pricing](https://docs.vast.ai/guides/instances/pricing)
+and [restart restrictions](https://docs.vast.ai/guides/instances/manage-instances).
+
+[Hosted checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52444637972)
+exercise source updates, late and missing work, dispatch, restart and
+cleanup with simulated provider calls. [Build keys](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52441094557)
+were checked with the real source digest and a sentinel. No live restart
+or physical cross-revision saving was measured by these checks.

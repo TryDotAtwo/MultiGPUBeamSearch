@@ -1,5 +1,3 @@
-import random
-
 import pytest
 
 from multigpubeamsearch import autotune, rust_control
@@ -13,32 +11,14 @@ def _native_extension():
         pytest.skip("Rust extension is not built in this CPU job")
 
 
-def _legacy_coarse_batches(cap):
-    if type(cap) is not int or not 1 <= cap <= 65536:
-        raise ValueError("inference cap must be in [1,65536]")
-    baseline = min(256, cap)
-    values = [x for x in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
-                          16384, 32768, 65536) if x <= cap and x != baseline]
-    larger = [x for x in values if x >= baseline and x != cap]
-    smaller = [x for x in values if x < baseline]
-    random.Random(20261009).shuffle(larger)
-    random.Random(20261009).shuffle(smaller)
-    return [baseline] + ([cap] if cap != baseline else []) + larger + smaller
+def _balanced(cap):
+    return [(cap + (1 << j) - 1) >> j for j in range((cap-1).bit_length()+1)]
 
 
-def _legacy_refinement_batches(winner, cap, visited):
-    if type(winner) is not int or not 1 <= winner <= cap:
-        raise ValueError("inference winner must fit its cap")
-    grain = max(1, min(32, winner // 8))
-    values = set()
-    for numerator, denominator in ((5, 8), (3, 4), (7, 8), (9, 8), (5, 4), (3, 2)):
-        batch = ((winner * numerator + denominator * grain // 2)
-                 // (denominator * grain)) * grain
-        if 1 <= batch <= cap and batch not in visited:
-            values.add(batch)
-    result = sorted(values)
-    random.Random(20261010).shuffle(result)
-    return result
+def _interior(winner, cap, visited):
+    xs = sorted({0, *visited, winner, cap + 1})
+    pos = xs.index(winner)
+    return [(winner+n)//2 for n in (xs[pos+1], xs[pos-1]) if abs(n-winner) > 1]
 
 
 @pytest.mark.parametrize("cap", [1, 17, 256, 1000, 1536, 8192, 65536])
@@ -46,7 +26,7 @@ def test_rust_coarse_order_matches_existing_python_policy(cap):
     native = _native_extension()
     builder = getattr(native, "inference_coarse_batches", None)
     assert callable(builder), "Rust coarse inference candidate builder is missing"
-    assert builder(cap) == _legacy_coarse_batches(cap)
+    assert builder(cap) == _balanced(cap)
 
 
 @pytest.mark.parametrize(
@@ -62,7 +42,7 @@ def test_rust_refinement_order_matches_existing_python_policy(winner, cap, visit
     native = _native_extension()
     builder = getattr(native, "inference_refinement_batches", None)
     assert callable(builder), "Rust inference refinement builder is missing"
-    assert builder(winner, cap, sorted(visited)) == _legacy_refinement_batches(
+    assert builder(winner, cap, sorted(visited)) == _interior(
         winner, cap, visited
     )
 
@@ -92,9 +72,9 @@ def test_python_candidate_policy_remains_as_fallback(monkeypatch):
         rust_control, "inference_refinement_batches",
         lambda winner, cap, visited: None, raising=False,
     )
-    assert autotune.coarse_batches(8192) == _legacy_coarse_batches(8192)
+    assert autotune.coarse_batches(8192) == _balanced(8192)
     assert autotune.refinement_batches(1024, 1536, {32, 64}) == (
-        _legacy_refinement_batches(1024, 1536, {32, 64})
+        _interior(1024, 1536, {32, 64})
     )
 
 def _legacy_probe_time_allowance(records, default=12.0):

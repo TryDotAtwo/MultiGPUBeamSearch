@@ -5,7 +5,58 @@ import json
 
 
 TUNABLE_KEYS=frozenset({'BEAM_B_MICRO','BEAM_STREAM3_RING_SLOTS','BEAM_SHARD_COUNT',
-    'BEAM_STREAM4_BATCH_CANDIDATES','BEAM_STREAM4_ACTIVE_SORT_SLOTS'})
+    'BEAM_STREAM4_BATCH_CANDIDATES','BEAM_STREAM4_ACTIVE_SORT_SLOTS','BEAM_RING_COUNT'})
+
+
+def supports_ring_depth(plans):
+    """Older or heterogeneous planner cohorts must never receive a new knob."""
+    return bool(plans) and all(type(p.get('ring_depth_tuning')) is int and
+                               p['ring_depth_tuning'] == 1 for p in plans)
+
+
+def validate_ring_depth(plans, environment):
+    """Verify the actual admitted depth, including a final partial group."""
+    if 'BEAM_RING_COUNT' not in environment:
+        return
+    if not supports_ring_depth(plans):
+        raise ValueError("native planner does not support physical ring tuning")
+    requested = int(environment['BEAM_RING_COUNT'])
+    if not 0 < requested < 2**32:
+        raise ValueError("invalid physical ring request")
+    local = (plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] - 1) // len(plans) + 1
+    staging = plans[0].get('STREAM3_RING_SLOTS', 0)
+    group = plans[0]['B_MICRO'] * staging
+    if group <= 0:
+        raise ValueError("invalid physical ring geometry")
+    depth = min(requested, (local - 1) // group + 1)
+    if depth * staging >= 2**32 or any(p.get('RING_COUNT') != depth or
+            p.get('STREAM3_RING_SLOTS') != staging for p in plans):
+        raise ValueError("runner did not admit the requested physical ring depth")
+
+
+def preserves_forward_batches(outer, micro, largest_rank=None, *, may_group=True):
+    """Compare parent counts, not a scalar scorer's input-row budget.
+
+    NativeEnsemble restarts its microbatch loop at every outer boundary.
+    A boundary before the last parent must land on a full microbatch.
+    If one outer slot covers a rank, there is no internal boundary, even
+    during growth. Single-launch scorers must retain the measured shape.
+    """
+    if (type(outer) is not int or not 0 < outer < 2**32 or
+            type(micro) is not int or not 0 < micro < 2**32 or
+            type(may_group) is not bool):
+        return False
+    if not may_group:
+        return outer == micro
+    return outer % micro == 0 or (type(largest_rank) is int and 0 < largest_rank <= outer)
+
+
+def validate_forward_batches(plans, micro):
+    """Use the native parent count from an already validated rank cohort."""
+    first = plans[0]
+    local = (first["GLOBAL_BEAM_WIDTH_EFFECTIVE"] - 1) // len(plans) + 1
+    if not preserves_forward_batches(first["B_MICRO"], micro, local):
+        raise ValueError("outer slot changes the frozen inference partition")
 
 
 def _scales(minimum, maximum):
@@ -166,8 +217,25 @@ def _python_validate_rank_plans(plans):
     return True
 
 
+def shared_slot(plans, requested=None):
+    """Return the selected protocol. Old cohorts may omit the entire field."""
+    key = "STREAM5_SHARED_SLOT"
+    if not any(key in p for p in plans):
+        return None
+    flags = [p.get(key) for p in plans]
+    if any(type(f) is not int or f not in (0, 1) or f != flags[0] for f in flags):
+        raise ValueError("rank plans disagree on STREAM5_SHARED_SLOT")
+    value = str(flags[0])
+    if (len(plans) == 1 and value != "0") or (requested is not None and value != requested):
+        raise ValueError("native admission changed STREAM5_SHARED_SLOT")
+    return value
+
+
 def validate_rank_plans(plans):
     """Validate rank geometry in Rust, retaining exact Python compatibility."""
+    # Rust wheels predating negotiation validate only the original fields.
+    if plans and all(isinstance(p, dict) for p in plans):
+        shared_slot(plans)
     if _native_validate_rank_plans(plans) is True:
         return True
     return _python_validate_rank_plans(plans)
@@ -196,6 +264,7 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
     fixed = pipeline_candidates(inference_micro, baseline, max_outer=max_outer, tune_outer=tune_outer)[0][1]
     plans = admit(dict(fixed))
     validate_rank_plans(plans)
+    validate_forward_batches(plans, inference_micro)
     effective = plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']
     world = len(plans)
     if tune_outer:
@@ -228,6 +297,9 @@ def tune_pipeline(inference_micro, baseline, *, admit, measure, deadline,
                 validate_rank_plans(plans)
                 if plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE'] != effective:
                     raise ValueError('candidate changes effective beam; timing is not comparable')
+                if plans[0]['SHARD_COUNT'] != measured_plans['baseline']['SHARD_COUNT']:
+                    raise ValueError('candidate changes the cutoff tie order')
+                validate_forward_batches(plans, inference_micro)
                 rows = list(measure(dict(environment), plans))
                 if not rows or any(row.parents != workload or len(row.seconds_by_rank) != world for row in rows):
                     raise ValueError('candidate changes workload or omits rank timing')
@@ -263,9 +335,12 @@ def _tune_shortlist(micro,baseline,candidates,admit,measure,deadline,finish_plan
             if time.monotonic()>=deadline:break
             try:
                 plans=admit(dict(env));validate_rank_plans(plans)
+                validate_forward_batches(plans, micro)
                 value=plans[0]['GLOBAL_BEAM_WIDTH_EFFECTIVE']
                 if effective is not None and value!=effective:
                     raise ValueError('candidate changes exact frontier')
+                if effective is not None and plans[0]['SHARD_COUNT'] != plans_by_profile['baseline'][0]['SHARD_COUNT']:
+                    raise ValueError('candidate changes the cutoff tie order')
                 effective=value
             except (ValueError,MemoryError) as error:
                 if name=='baseline':raise

@@ -11,7 +11,7 @@ from .beam_geometry import Shape, ring_pool_limit
 from .calibration_stats import estimate, select
 from .component_purchase import _work
 from .pipeline_probe import trial_window
-from .pipeline_profiles import rank_frontier_counts, validate_rank_plans
+from .pipeline_profiles import rank_frontier_counts, supports_ring_depth, validate_rank_plans
 
 
 def _schedule(shape, env, row_factor, ring_limit):
@@ -125,7 +125,8 @@ def tune_pipeline(micro, baseline, *, plans, probe, admit, measure, deadline, tu
     context.update(outer_rows_per_parent=factor, native_bounds=adaptive.native_bounds(environment),
                    outer_may_group_forwards=tune_outer)
     shape = Shape.from_environment(width, world, first["B_MICRO"], contract.move_count,
-        storage, alignment=first["STREAM4_BATCH_ALIGNMENT"], environment=environment)
+        storage, alignment=first["STREAM4_BATCH_ALIGNMENT"], environment=environment,
+        ring_depth_tuning=supports_ring_depth(plans))
     limit = ring_pool_limit(environment)
     proposed, trace["domain"] = adaptive.proposals(shape, control, context, ring_limit=limit)
     proposals = [(name, env) for name, env in proposed

@@ -90,7 +90,43 @@ def test_strict_native_never_falls_back(tmp_path, monkeypatch):
         graph().beam_search(start_state=[1, 0, 2, 3, 4], backend="native")
 
 
+@pytest.mark.parametrize("environment", [
+    dict(RANK="0", LOCAL_RANK="0", WORLD_SIZE="2", LOCAL_WORLD_SIZE="1"),
+    dict(SLURM_PROCID="0", SLURM_STEP_NUM_TASKS="2", SLURM_NTASKS="1"),
+    dict(SLURM_PROCID="0", SLURM_NTASKS="2"),
+])
+def test_assigned_ranks_require_cluster_worker(tmp_path, monkeypatch, environment):
+    g = graph()
+    options = NativeOptions(cache_dir=tmp_path, warn_on_fallback=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(NativeBackendError, match="multigpubeamsearch.cluster_worker"):
+        dispatch.runtime_devices(g, options)
+    # history_depth would normally trigger auto fallback before runtime_devices.
+    with pytest.raises(NativeBackendError, match="multigpubeamsearch.cluster_worker"):
+        dispatch.beam_search(g, backend="auto", native_options=options,
+                             start_state=[1, 0, 2, 3, 4], history_depth=1)
+
+
+@pytest.mark.parametrize("environment", [
+    dict(SLURM_NTASKS="8"),
+    dict(SLURM_NTASKS="8", SLURM_PROCID="0", SLURM_STEP_ID="batch"),
+    dict(SLURM_NTASKS="8", SLURM_PROCID="0", SLURM_STEP_NUM_TASKS="1"),
+])
+def test_allocation_or_single_srun_keeps_local_dispatch(tmp_path, monkeypatch, environment):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    result = dispatch.beam_search(graph(), backend="auto", start_state=[1, 0, 2, 3, 4],
+                                  native_options=NativeOptions(cache_dir=tmp_path, warn_on_fallback=False),
+                                  return_path=True)
+    assert result.path == [2]
+
+
 def test_explicit_torch_never_probes_native(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_PROCID", "0")
+    monkeypatch.setenv("SLURM_STEP_NUM_TASKS", "2")
+
     def forbidden(*args):
         raise AssertionError("should not probe native")
     monkeypatch.setattr(dispatch, "runtime_devices", forbidden)
@@ -120,9 +156,29 @@ def test_native_result_replays_and_is_upstream_compatible(tmp_path, monkeypatch)
     assert result.backend == "native"
     assert result.path == [2] and result.get_path_as_string() == "X"
     assert result.native_metadata["replay_valid"] is True
+    assert result.native_metadata["state_identity"] == "hash128_unproven"
     assert result.native_metadata["requested_beam_width"] == 123
     assert result.native_metadata["effective_beam_width"] == 1024
     assert calls[0][1:] == (123, 4, (0,))
+
+
+def test_state_identity_requires_one_consistent_record_per_rank(tmp_path):
+    from multigpubeamsearch.runtime_report import state_identity
+
+    def identity(*lines):
+        (tmp_path / "native.log").write_text("\n".join(lines), encoding="utf-8")
+        return state_identity(tmp_path, 2)
+
+    a, b = (f"state_identity rank={rank} status=affine_injective" for rank in range(2))
+    assert identity("[launcher]", "[rank 1 stdout.log]", b, "state_identity_rank=100",
+                    "state_identity_images=202", "state_identity_seconds=0.0004",
+                    "[rank 0 stdout.log]", a) == "affine_injective"
+    for records in (
+        (), (a,), (a, a), (a, b, a), (a, b.replace("rank=1", "rank=2")),
+        (a, b.replace("affine_injective", "hash128_unproven")),
+        ("[rank 0]", a, b), (a, "[rank 1 stderr.log]", b), (a, b, "state_identity=affine_injective"),
+    ):
+        assert identity(*records) == "hash128_unproven"
 
 
 def test_auto_max_beam_width_is_preserved_by_public_dispatch(tmp_path, monkeypatch):
@@ -282,8 +338,9 @@ def test_prepared_session_reuses_worker_then_rejects_changed_nccl(tmp_path, monk
 
         def submit(self, start, directory, timeout):
             self.sequence += 1
+            proof = "[rank 0]\nstate_identity rank=0 status=affine_injective\n" if self.sequence == 1 else ""
             (directory / "native.log").write_text(
-                "GLOBAL_BEAM_WIDTH_EFFECTIVE=64\n"
+                proof + "GLOBAL_BEAM_WIDTH_EFFECTIVE=64\n"
                 "puzzle_solved=1 puzzle_id=0 seconds=0.1 solution_length=1 solution=m2\n")
             return 0.1
 
@@ -299,7 +356,7 @@ def test_prepared_session_reuses_worker_then_rejects_changed_nccl(tmp_path, monk
         resolved = 64 if beam_width == "max" else beam_width
         return NativeOutcome((2,), elapsed, resolved, run_dir,
                              {"requested_beam_width": beam_width, "effective_beam_width": resolved,
-                              "profile": {}, "terminal_records": 1})
+                              "profile": {}, "terminal_records": 1, "state_identity": "affine_injective"})
 
     monkeypatch.setattr(backend, "_run_native_once", execute)
     options = NativeOptions(cache_dir=tmp_path / "cache", runner_path=runner, inference_backend="cutlass")
@@ -315,6 +372,8 @@ def test_prepared_session_reuses_worker_then_rejects_changed_nccl(tmp_path, monk
         assert second.native_metadata["effective_beam_width"] == resolved_width
         assert len(workers) == 1 and workers[0].sequence == 2
         assert second.native_metadata["persistent_session"]["reused"]
+        assert first.native_metadata["state_identity"] == "affine_injective"
+        assert second.native_metadata["state_identity"] == "hash128_unproven"
         library.write_bytes(b"modified nccl")
         with pytest.raises(NativeBackendError, match="NCCL.*changed"):
             dispatch.beam_search(g, **args)

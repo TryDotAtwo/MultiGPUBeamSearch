@@ -13,7 +13,7 @@ fn fixture() -> (Value, Value, BTreeMap<String, u64>) {
     let sample = json!([{"index":0,"uuid":"GPU-a","temperature":50,"throttled":false},
         {"index":1,"uuid":"GPU-b","temperature":51,"throttled":false}]);
     let data = json!({"signature":signature,"phase":"inference_verified","parent_batch":16,
-        "reserve_bytes":1000+(512u64<<20),"records":[row(0),row(1)],
+        "reserve_bytes":(512u64<<20),"records":[row(0),row(1)],
         "gpu_telemetry":{"16":{"samples":[sample.clone(),sample],"errors":[],
             "interval_seconds":5.,"throttled":false}},
         "capacity_limited_search":true,"initial_free_memory_mib":{"a":8000,"b":8001},
@@ -23,6 +23,19 @@ fn fixture() -> (Value, Value, BTreeMap<String, u64>) {
         data,
         BTreeMap::from([("a".into(), 8000), ("b".into(), 8001)]),
     )
+}
+
+#[test]
+fn reserve_combines_each_workers_own_peak_and_residual() {
+    let (_, mut data, _) = fixture();
+    data["records"][0]["torch_reserved_peak_bytes"] = json!(1u64 << 30);
+    data["records"][0]["outside_allocator_bytes"] = json!(1u64 << 30);
+    data["records"][1]["torch_reserved_peak_bytes"] = json!(1536u64 << 20);
+    data["reserve_bytes"] = json!(2u64 << 30);
+    let measured = || beam_runtime::inference_admission::measured_candidates(&data, 32).unwrap();
+    assert_eq!(measured()[0].reserve_bytes, 2u64 << 30);
+    data["records"][1]["outside_allocator_bytes"] = json!(u64::MAX);
+    assert!(beam_runtime::inference_admission::measured_candidates(&data, 32).unwrap().is_empty());
 }
 
 #[test]

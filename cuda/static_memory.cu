@@ -1,4 +1,6 @@
 #include "static_memory.hpp"
+#include "cuda_check.hpp"
+#include "history_backpointer.hpp"
 #include "cub_compat.hpp"
 #include "hash_sort.cuh"
 #include "score_sort_bits.cuh"
@@ -494,9 +496,6 @@ struct LayoutSizeCursor {
     }
 };
 
-std::size_t bytes_final_select(const RuntimeConfig& config, const DerivedConfig& derived);
-std::size_t bytes_final_materialize(const RuntimeConfig& config, const DerivedConfig& derived);
-
 std::uint32_t union_capacity(const RuntimeConfig& config) {
     if (config.shard_buffer_count == 1U) return 0;
     if (config.shard_buffer_count != 2U || config.shard_capacity_candidates == 0U ||
@@ -511,8 +510,7 @@ std::size_t bytes_union(const RuntimeConfig& config) {
     LayoutSizeCursor c;
     c.take<Hash128>(capacity); c.take<Hash128>(capacity);
     c.take<CandidateMeta>(capacity); c.take<CandidateMeta>(capacity);
-    c.take<std::uint32_t>(capacity); c.take<std::uint32_t>(capacity);
-    c.take<std::uint64_t>(capacity); c.take<std::uint64_t>(capacity);
+    // The sequential logical union reuses its two hash arrays for scores.
     c.take<std::uint32_t>(capacity);
     c.take<std::uint32_t>((capacity + 255ULL) / 256ULL);
     c.take<std::uint32_t>((capacity + 255ULL) / 256ULL);
@@ -598,10 +596,7 @@ std::size_t bytes_streams(const RuntimeConfig& config, const DerivedConfig& deri
     cursor.take<Hash128>(stream4_slot_items);
     cursor.take<CandidateMeta>(stream4_slot_items);
     cursor.take<CandidateMeta>(stream4_slot_items);
-    cursor.take<std::uint32_t>(stream4_slot_items);
-    cursor.take<std::uint32_t>(stream4_slot_items);
-    cursor.take<std::uint64_t>(stream4_slot_items);
-    cursor.take<std::uint64_t>(stream4_slot_items);
+    // Each lane's histogram scratch overlays only that lane's hash keys.
     const std::uint64_t stream4_blocks = (stream4_capacity + 255ULL) / 256ULL;
     cursor.take<std::uint32_t>(stream4_slot_items);
     cursor.take<std::uint32_t>(stream4_slots * stream4_blocks);
@@ -644,6 +639,8 @@ struct FinalLayoutShape {
     std::uint64_t final_slots = 0;
     std::uint64_t survivors = 0;
     std::uint64_t selected_capacity = 0;
+    std::size_t history_stride = sizeof(CandidateMeta);
+    std::size_t donor_stride = sizeof(CandidateMeta);
     std::uint64_t survivor_blocks = 0;
     std::uint32_t parent_chunk = 0;
     std::uint32_t parent_groups = 0;
@@ -654,9 +651,19 @@ constexpr std::size_t single_frontier_post_depth_bytes = 128U * 1024U;
 FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const DerivedConfig& derived) {
     const std::uint32_t storage_shard_count = storage_shard_count_for(config);
     FinalLayoutShape shape;
-    shape.frontier =
-        (derived.global_beam_width_effective + static_cast<std::uint64_t>(config.world_size) - 1ULL) /
-        static_cast<std::uint64_t>(config.world_size);
+    // The first rank's quota is ceil(K/W), also for uneven logical widths.
+    shape.frontier = logical_rank_frontier(derived.global_beam_width_effective, config.world_size, 0);
+    if (shape.frontier > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("local frontier capacity exceeds uint32 final target index range");
+    }
+    if (config.compact_history_storage)
+        shape.history_stride = HistoryBackpointerLayout::select(
+            shape.frontier, config.world_size, MOVE_COUNT).entry_bytes();
+    if (config.compact_final_selection) {
+        if (!config.compact_history_storage || config.world_size == 1U)
+            throw std::invalid_argument("compact selection requires direct multi-rank history");
+        shape.donor_stride = shape.history_stride;
+    }
     shape.requests = shape.frontier;
     const std::uint64_t requested_final_chunk =
         config.final_materialize_chunk_candidates == 0U
@@ -690,9 +697,9 @@ FinalLayoutShape make_final_layout_shape(const RuntimeConfig& config, const Deri
 template <typename CursorT>
 void take_final_common(CursorT& cursor, const RuntimeConfig& config, const FinalLayoutShape& shape) {
     if (config.world_size > 1U) {
-        cursor.template take<CandidateMeta>(shape.selected_capacity, alignof(CandidateMeta));
+        cursor.template take<std::byte>(shape.selected_capacity * shape.donor_stride, alignof(CandidateMeta));
     } else {
-        cursor.template take<CandidateMeta>(shape.frontier);
+        cursor.template take<std::byte>(shape.frontier * shape.history_stride, alignof(CandidateMeta));
         cursor.template take<FinalRequest>(shape.requests);
     }
     cursor.template take<std::uint32_t>(1);
@@ -704,8 +711,7 @@ void take_final_common(CursorT& cursor, const RuntimeConfig& config, const Final
     cursor.template take<std::uint32_t>(static_cast<std::uint64_t>(config.world_size) + 1ULL, 256);
 }
 
-std::size_t bytes_final_select(const RuntimeConfig& config, const DerivedConfig& derived) {
-    const FinalLayoutShape shape = make_final_layout_shape(config, derived);
+std::size_t bytes_final_select(const RuntimeConfig& config, const FinalLayoutShape& shape) {
     LayoutSizeCursor cursor;
     take_final_common(cursor, config, shape);
     cursor.offset = align_up_size(cursor.offset, 256);
@@ -715,13 +721,13 @@ std::size_t bytes_final_select(const RuntimeConfig& config, const DerivedConfig&
     return align_up_size(cursor.offset, 256);
 }
 
-std::size_t bytes_final_materialize(const RuntimeConfig& config, const DerivedConfig& derived) {
-    const FinalLayoutShape shape = make_final_layout_shape(config, derived);
+std::size_t bytes_final_materialize(const StaticMemoryPlan& plan, const FinalLayoutShape& shape) {
+    const auto& config = plan.config;
     LayoutSizeCursor cursor;
     take_final_common(cursor, config, shape);
     cursor.offset = align_up_size(cursor.offset, 256);
     if (config.world_size > 1U) {
-        cursor.take<CandidateMeta>(shape.frontier);
+        cursor.take_bytes(plan.final_history_buffer_bytes(), alignof(CandidateMeta));
     }
     if (config.single_frontier) {
         cursor.take<State128>(shape.parent_chunk, alignof(State128));
@@ -774,12 +780,10 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     StaticMemoryPlan plan;
     plan.config = config;
     plan.derived = derived;
-    plan.frontier_states =
-        (derived.global_beam_width_effective + static_cast<std::uint64_t>(config.world_size) - 1ULL) /
-        static_cast<std::uint64_t>(config.world_size);
-    if (plan.frontier_states > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
-        throw std::invalid_argument("local frontier capacity exceeds uint32 final target index range");
-    }
+    const auto final_shape = make_final_layout_shape(config, derived);
+    plan.frontier_states = final_shape.frontier;
+    plan.final_history_entry_bytes = final_shape.history_stride;
+    plan.final_selected_entry_bytes = final_shape.donor_stride;
     plan.score_ring_count =
         static_cast<std::uint64_t>(config.ring_count) * derived.ring_slot_count * config.b_micro * MOVE_COUNT;
     plan.hash_ring_count = plan.score_ring_count;
@@ -820,14 +824,13 @@ StaticMemoryPlan make_static_memory_plan(const RuntimeConfig& config) {
     plan.final_materialize_cub_temp_bytes = final_materialize_cub_temp_bytes(
         static_cast<std::uint32_t>(plan.final_materialize_exchange_capacity));
     plan.current_frontier_bytes = static_cast<std::size_t>(plan.frontier_states) * sizeof(State128);
-    const auto final_shape = make_final_layout_shape(config, derived);
     plan.frontier_parent_chunk = final_shape.parent_chunk;
     plan.frontier_group_count = final_shape.parent_groups;
     plan.post_depth_scratch_bytes = config.single_frontier
         ? single_frontier_post_depth_bytes : plan.current_frontier_bytes;
     plan.solved_bytes = bytes_solved(config);
-    plan.layout_phase2_select_bytes = bytes_final_select(config, derived);
-    plan.layout_phase3_materialize_bytes = bytes_final_materialize(config, derived);
+    plan.layout_phase2_select_bytes = bytes_final_select(config, final_shape);
+    plan.layout_phase3_materialize_bytes = bytes_final_materialize(plan, final_shape);
     plan.layout_final_budget_bytes = std::max({plan.layout_phase2_select_bytes,
                                              plan.layout_phase3_materialize_bytes, plan.layout_union_bytes});
     plan.layout_final_bytes = plan.layout_final_budget_bytes;
@@ -879,10 +882,7 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
         throw std::invalid_argument("static device memory must be freed before reallocation");
     }
     void* allocation = nullptr;
-    cudaError_t err = cudaMalloc(&allocation, plan.total_device_bytes);
-    if (err != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(err));
-    }
+    BEAM_CUDA_CHECK(cudaMalloc(&allocation, plan.total_device_bytes));
     memory.allocation = allocation;
     // All layout construction and scratch initialization below can throw.
     // Keep the allocation owned until the complete arena has been published.
@@ -920,8 +920,11 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
         auto& v = memory.final_union;
         v.key_a = u.take<Hash128>(capacity); v.key_b = u.take<Hash128>(capacity);
         v.value_a = u.take<CandidateMeta>(capacity); v.value_b = u.take<CandidateMeta>(capacity);
-        v.score_a = u.take<std::uint32_t>(capacity); v.score_b = u.take<std::uint32_t>(capacity);
-        v.score_count_a = u.take<std::uint64_t>(capacity); v.score_count_b = u.take<std::uint64_t>(capacity);
+        // Both physical histograms are published in order after the final
+        // unique gather, including when the shard jobs use dirty merge.
+        const HistogramAfterHash a(v.key_a, capacity), b(v.key_b, capacity);
+        v.score_a = a.keys; v.score_count_a = a.counts;
+        v.score_b = b.keys; v.score_count_b = b.counts;
         v.keep = u.take<std::uint32_t>(capacity);
         v.blocks = u.take<std::uint32_t>((capacity + 255ULL) / 256ULL);
         v.offsets = u.take<std::uint32_t>((capacity + 255ULL) / 256ULL);
@@ -1005,10 +1008,13 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
     memory.streams.stream4_key_b = streams.take<Hash128>(stream4_slot_items);
     memory.streams.stream4_val_a = streams.take<CandidateMeta>(stream4_slot_items);
     memory.streams.stream4_val_b = streams.take<CandidateMeta>(stream4_slot_items);
-    memory.streams.stream4_score_key_a = streams.take<std::uint32_t>(stream4_slot_items);
-    memory.streams.stream4_score_key_b = streams.take<std::uint32_t>(stream4_slot_items);
-    memory.streams.stream4_score_count_a = streams.take<std::uint64_t>(stream4_slot_items);
-    memory.streams.stream4_score_count_b = streams.take<std::uint64_t>(stream4_slot_items);
+    // Pressure union borrows the counts in slot zero after sorting drains.
+    const HistogramAfterHash a(memory.streams.stream4_key_a, stream4_capacity);
+    const HistogramAfterHash b(memory.streams.stream4_key_b, stream4_capacity);
+    memory.streams.stream4_score_key_a = a.keys;
+    memory.streams.stream4_score_count_a = a.counts;
+    memory.streams.stream4_score_key_b = b.keys;
+    memory.streams.stream4_score_count_b = b.counts;
     memory.streams.stream4_keep_flags = streams.take<std::uint32_t>(stream4_slot_items);
     memory.streams.stream4_block_counts = streams.take<std::uint32_t>(stream4_slots * stream4_blocks_per_slot);
     memory.streams.stream4_block_offsets = streams.take<std::uint32_t>(stream4_slots * stream4_blocks_per_slot);
@@ -1051,11 +1057,11 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
 
     Cursor final_common{reinterpret_cast<std::byte*>(memory.scratch_pool), 0};
     if (plan.config.world_size > 1U) {
-        memory.final.final_selected_buffer = final_common.take<CandidateMeta>(
-            plan.final_selected_candidate_capacity,
-            alignof(CandidateMeta));
+        memory.final.final_selected_buffer = final_common.take<std::byte>(
+            plan.final_selected_candidate_capacity * plan.final_selected_entry_bytes, alignof(CandidateMeta));
     } else {
-        memory.final.final_candidate_buffer = final_common.take<CandidateMeta>(plan.frontier_states);
+        memory.final.final_candidate_buffer = reinterpret_cast<CandidateMeta*>(
+            final_common.take<std::byte>(plan.final_history_buffer_bytes(), alignof(CandidateMeta)));
         memory.final.final_request_buffer = final_common.take<FinalRequest>(plan.frontier_states);
     }
     memory.final.final_candidate_count = final_common.take<std::uint32_t>(1);
@@ -1078,7 +1084,9 @@ void allocate_static_device_memory(const StaticMemoryPlan& plan, StaticDeviceMem
 
     Cursor final_materialize{reinterpret_cast<std::byte*>(memory.scratch_pool), final_common_bytes};
     if (plan.config.world_size > 1U) {
-        memory.final.final_candidate_buffer = final_materialize.take<CandidateMeta>(plan.frontier_states);
+        // Same base as final_keep_flags, after the last exact filter has read them.
+        memory.final.final_candidate_buffer = reinterpret_cast<CandidateMeta*>(
+            final_materialize.take<std::byte>(plan.final_history_buffer_bytes(), alignof(CandidateMeta)));
     }
     if (plan.config.single_frontier) {
         memory.final.frontier_parent_snapshot =

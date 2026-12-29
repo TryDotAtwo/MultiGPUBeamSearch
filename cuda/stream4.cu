@@ -1,4 +1,5 @@
 #include "stream4.hpp"
+#include "cuda_check.hpp"
 
 #include "hash_sort.cuh"
 #include "nvtx_ranges.hpp"
@@ -120,7 +121,7 @@ __global__ void stream4_finalize_score_histogram_kernel(
 
 void check_cub(cudaError_t status, const char* op) {
     if (status != cudaSuccess) {
-        throw std::runtime_error(std::string(op) + ": " + cudaGetErrorString(status));
+        cuda_check(status, op, __FILE__, __LINE__);
     }
 }
 
@@ -150,7 +151,7 @@ __global__ void stream4_mark_threshold_counts_kernel(
     const std::uint32_t* threshold_active_index,
     std::uint32_t threshold_value,
     std::uint32_t capacity) {
-    __shared__ std::uint32_t flags[256];
+    __shared__ std::uint32_t flags[stream4_mark_threads];
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t i = blockIdx.x * blockDim.x + tid;
     const std::uint32_t input_count = *clean_count + *dirty_count;
@@ -484,7 +485,7 @@ void stream4_sort_reduce_indices(
 #if BEAM_EXPERIMENTAL_DIRTY_MERGE
 // Compaction is stable: threshold-filtered clean entries precede every dirty
 // entry. The preceding block scan and compaction have finished on this stream.
-// The output scalars borrow two histogram workspaces until histogram creation.
+// The output scalars live beside the slot's two dirty-merge index ranges.
 __global__ void stream4_count_clean_and_dirty_kernel(
     const std::uint32_t* clean, const std::uint32_t* dirty,
     const std::uint32_t* flags, const std::uint32_t* offsets,
@@ -643,7 +644,7 @@ void stream4_write_shard_histogram(
     void* cub_temp_storage,
     std::size_t cub_temp_storage_bytes,
     cudaStream_t stream) {
-    const std::uint32_t block_size = 256;
+    const std::uint32_t block_size = stream4_mark_threads;
     const std::uint32_t block_count = capacity / block_size + (capacity % block_size != 0U);
     const dim3 block(block_size);
     const dim3 grid(block_count);
@@ -704,6 +705,21 @@ void stream4_write_shard_histogram(
 }
 
 } // namespace
+
+Stream4Residency stream4_mark_residency() {
+    int device = 0, sms = 0, concurrent = 0, blocks = 0;
+    check_cub(cudaGetDevice(&device), "get Stream4 device");
+    check_cub(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device),
+              "get Stream4 SM count");
+    check_cub(cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentKernels, device),
+              "get concurrent kernel support");
+    check_cub(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                  &blocks, stream4_mark_threshold_counts_kernel, stream4_mark_threads, 0),
+              "get occupancy of compiled Stream4 threshold kernel");
+    if (blocks <= 0 || sms <= 0) throw std::runtime_error("no resident Stream4 mark blocks");
+    const auto wave = static_cast<std::uint64_t>(sms) * blocks;
+    return {wave, concurrent ? wave : 0ULL};
+}
 
 void stream4_pressure_counts_cuda(std::uint64_t* local, const std::uint64_t* global,
     std::uint32_t threshold, cudaStream_t stream) {
@@ -829,7 +845,7 @@ void stream4_shard_job_cuda(
     if (cub_temp_storage == nullptr || cub_temp_storage_bytes == 0) {
         throw std::invalid_argument("stream4 CUB fixed temp storage is required");
     }
-    const std::uint32_t block_size = 256;
+    const std::uint32_t block_size = stream4_mark_threads;
     const std::uint32_t block_count = capacity / block_size + (capacity % block_size != 0U);
     const dim3 block(block_size);
     const dim3 grid(block_count);
@@ -957,7 +973,7 @@ void stream4_shard_job_device_threshold_cuda(
     if (cub_temp_storage == nullptr || cub_temp_storage_bytes == 0) {
         throw std::invalid_argument("stream4 CUB fixed temp storage is required");
     }
-    const std::uint32_t block_size = 256;
+    const std::uint32_t block_size = stream4_mark_threads;
     const std::uint32_t block_count = capacity / block_size + (capacity % block_size != 0U);
     const dim3 block(block_size);
     const dim3 grid(block_count);
@@ -985,10 +1001,12 @@ void stream4_shard_job_device_threshold_cuda(
         sort_value,
         capacity);
 #if BEAM_EXPERIMENTAL_DIRTY_MERGE
-    // These scalar borrows end before stream4_write_shard_histogram reuses
-    // either histogram workspace. Each Stream 4 slot has private workspaces.
-    auto* kept_clean = reinterpret_cast<std::uint32_t*>(score_count_a);
-    auto* kept_dirty = score_key_a;
+    // Both counts must survive the hash sort, so they cannot use the score
+    // views of those keys. The dirty path uses value B only as two C-element
+    // uint32 index arrays. Two additional words fit even when C == 1.
+    static_assert(sizeof(CandidateMeta) >= 4 * sizeof(std::uint32_t));
+    auto* kept_clean = reinterpret_cast<std::uint32_t*>(reduce_value) + 2ULL * capacity;
+    auto* kept_dirty = kept_clean + 1;
     stream4_count_clean_and_dirty_kernel<<<1, 1, 0, stream>>>(
         clean_count, dirty_count, keep_flags, block_offsets, scratch_count,
         capacity, kept_clean, kept_dirty);

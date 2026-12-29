@@ -7,7 +7,7 @@ import time
 from .calibration_frontier import write_frontiers
 from .models import verify_prepared_model
 from .pipeline_probe import NativePipelineProbe, trial_window
-from .pipeline_profiles import rank_frontier_counts
+from .pipeline_profiles import rank_frontier_counts, supports_ring_depth
 from .full_step_only import tune_pipeline
 from .errors import NativeBackendError
 
@@ -46,6 +46,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
     world=len(devices);storage=runtime.build_metadata['shape']['storage_len']
     micro=inference['parent_batch']
     baseline={'BEAM_B_MICRO':str(micro),'BEAM_ENSEMBLE_INFERENCE_MICRO':str(micro)}
+    if 'BEAM_SHARD_COUNT' in environment:
+        baseline['BEAM_SHARD_COUNT'] = environment['BEAM_SHARD_COUNT']
     native_single=model.backend=='mlp' if model is not None else False
     if native_single:
         baseline['BEAM_B_MICRO']=str(micro*(contract.move_count if model.manifest['output_dim']==1 else 1))
@@ -88,19 +90,26 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         no_work=('unknown_forward_depth' if selector is None else
                  'unknown_remaining_work' if selector.expected is None else 'no_exposed_full_steps')
 
-    def admitted_control(context, policy):
+    opening=None
+    def admitted_control(context, policy, *, reason=None):
+        if reason is None:
+            reason = no_work
         # Admission is useful by itself. A missing forecast cannot pay for a
         # component trial, a shared proposal or a legacy full-step fixture.
         # An explicit request for verification still owns its control trial.
         verify_prepared_model(model,contract)
-        trace=dict(context=context,rounds=[],stop_reason=no_work,
-                   component_purchase=dict(stop_reason=no_work))
+        trace=dict(context=context,rounds=[],stop_reason=reason,
+                   component_purchase=dict(stop_reason=reason))
+        if opening is not None:
+            trace['component_purchase']['opening']=opening
         if selector is not None:
             trace['selector']=selector.trace
         plan=initial_plans[0]
         bindings={f'BEAM_{name}':str(plan[name]) for name in (
             'SHARD_COUNT','STREAM3_RING_SLOTS','STREAM4_ACTIVE_SORT_SLOTS',
             'STREAM4_BATCH_CANDIDATES') if name in plan}
+        if supports_ring_depth(initial_plans):
+            bindings['BEAM_RING_COUNT'] = environment.get('BEAM_RING_COUNT', str(plan['RING_COUNT']))
         data=dict(phase='admitted_control', requested_beam_width=beam_width,
             requested_beam_effective=plan['GLOBAL_BEAM_WIDTH_EFFECTIVE'],
             environment=dict(baseline,**bindings), selection='baseline', tested=[], plans=initial_plans,
@@ -121,6 +130,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         adaptive_context['outer_may_group_forwards'] = not native_single
         if selector is not None:
             adaptive_context['selector']=dict(policy=POLICY,forward_depth_limit=forward_depth_limit)
+        if not options.calibration_full_frontier:
+            adaptive_context["component_purchase_policy"]="exposed-work-v1"
         from .owner_calibration import adapt_owner, alternatives
         routes=alternatives(options,environment) if (selector and options.calibration_full_frontier and world>1 and
             not getattr(options,'calibration_discover_capacity',False)) else {}
@@ -148,8 +159,36 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             identity['runtime_metadata']=runtime.build_metadata
             identity['adaptive_context']=adaptive_context
         path=cache_path(options.cache_dir,identity) if identity is not None else None
+        def confirm_choice(data, plans):
+            # Compare against the unpinned control. A proposal cannot certify
+            # its own reduced concurrency by freezing different defaults.
+            from .beam_capacity import CapacityRejected
+            from .maximum_beam import parallel_plan
+            if inference.get('inference_admission', {}).get('preserve_parallel') and not parallel_plan(
+                    plans, control=initial_plans):
+                return False
+            if session is None or not getattr(session, 'startup', None):
+                return True
+            try:
+                data['current_rank_plans'] = session.confirm_choice(
+                    beam_width, data['environment'], plans, runner=runner, environment=environment,
+                    directory=directory, deadline=(optional_deadline+opening['deployment_seconds']
+                                                   if opening is not None else deadline))
+            except TimeoutError:
+                if opening is None:
+                    raise
+                return False
+            except CapacityRejected:
+                return False
+            data['deployment_startup'] = dict(session.startup)
+            actual.environment.update(BEAM_GPU_HEADROOM_BYTES=environment['BEAM_GPU_HEADROOM_BYTES'])
+            return True
+
         if path is not None:
             cached=read_profile(path,identity,actual.admit)
+            if cached is not None and not confirm_choice(cached, cached['current_rank_plans']):
+                return admitted_control(adaptive_context, adaptive.POLICY,
+                                        reason='cached_layout_not_deployable')
             if cached is not None:
                 verify_prepared_model(model,contract)
                 if routes:
@@ -161,6 +200,22 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 return cached
         if no_work and not options.calibration_full_frontier:
             return admitted_control(adaptive_context,adaptive.POLICY)
+        if not options.calibration_full_frontier:
+            from .component_purchase import component_budget, price_control
+            from .forward_work import workload
+            # Match backend.current_work after real admission and any
+            # inference recovery. Cache reads supply no new timing.
+            previous=workload(contract,model,runtime,options,devices,beam_width,
+                forward_depth_limit,environment,signature=inference.get('signature',{})).observed_cost()
+            opening_started=time.monotonic()
+            opening=component_budget(selector,inference,world,previous,session,admission_wall,
+                                     optional_deadline-opening_started)
+            if opening['reason']:
+                return admitted_control(adaptive_context,adaptive.POLICY,reason=opening['reason'])
+            # All optional costs compete for one exposed-wall budget. Keep
+            # room for deploying a challenger on the production owner.
+            optional_deadline=min(optional_deadline,
+                opening_started+opening['saving_ceiling_seconds'])-opening['deployment_seconds']
         # Registry rows enter the same set of proposals and pay the same
         # measurement cost as locally generated rows. Registry membership
         # alone cannot select a schedule or replace current admission.
@@ -194,7 +249,24 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             BEAM_STREAM4_ACTIVE_SORT_SLOTS=str(initial['STREAM4_ACTIVE_SORT_SLOTS']),
             BEAM_STREAM4_BATCH_CANDIDATES=str(initial['STREAM4_BATCH_CANDIDATES']))
         shape=Shape.from_environment(beam_width,world,int(initial.get('B_MICRO',baseline['BEAM_B_MICRO'])),
-            contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment)
+            contract.move_count,storage,alignment=initial['STREAM4_BATCH_ALIGNMENT'],environment=environment,
+            ring_depth_tuning=supports_ring_depth(initial_plans))
+        if opening is not None:
+            # A measured latency seed may add proposals later. Only the
+            # currently supported alternatives can fund that observation.
+            proposed,_=adaptive.proposals(shape,baseline,adaptive_context,
+                ring_limit=ring_pool_limit(environment),shared=shared_env)
+            price_control(opening,shape,baseline,proposed,adaptive_context["outer_rows_per_parent"],
+                          ring_pool_limit(environment))
+            if opening['reason']:
+                return admitted_control(adaptive_context,adaptive.POLICY,reason=opening['reason'])
+            control_deadline=min(optional_deadline-opening['challenger_seconds'],
+                                 opening_started+opening['control_value_seconds'])
+            if control_deadline-time.monotonic() <= opening['control_seconds']:
+                return admitted_control(adaptive_context,adaptive.POLICY,reason='time_budget')
+            actual.deadline=control_deadline
+            if session is not None:
+                session.set_deadline(control_deadline)
         pending=[]
         search_trace=dict(context=adaptive_context,rounds=[],stop_reason=None)
         def candidate_factory(rows,plan,service):
@@ -218,8 +290,18 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
             pending.extend(choices)
             return []  # Launch each optional probe only after its acquisition decision.
         component_started=time.monotonic()
-        data=tune_components(actual,session,initial_plans,baseline,[],
-            moves=contract.move_count,inference=inference,candidate_factory=candidate_factory)
+        try:
+            data=tune_components(actual,session,initial_plans,baseline,[],
+                moves=contract.move_count,inference=inference,candidate_factory=candidate_factory)
+        except (TimeoutError, ValueError) as error:
+            from subprocess import TimeoutExpired
+            if opening is None or not (isinstance(error,TimeoutError)
+                                       or isinstance(error.__cause__,TimeoutExpired)):
+                raise
+            return admitted_control(adaptive_context,adaptive.POLICY,reason='component_control_timeout')
+        if opening is not None:
+            actual.deadline=optional_deadline
+            opening['elapsed_to_control_seconds']=time.monotonic()-opening_started
         data['adaptive_search']=search_trace
         data['search_policy']=adaptive.POLICY
         # A retained planning session already paid for its CUDA/NCCL startup.
@@ -236,7 +318,8 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
         if selector is not None:
             from .component_purchase import ComponentPurchase, component_samples
             purchase=ComponentPurchase(shape,inference,selector,actual,optional_deadline,component_wall,
-                row_factor=adaptive_context["outer_rows_per_parent"], ring_limit=ring_pool_limit(environment))
+                row_factor=adaptive_context["outer_rows_per_parent"], ring_limit=ring_pool_limit(environment),
+                budget=opening)
             purchase.trace["admission_startup_seconds"] = admission_wall + getattr(session, "startup_seconds", 0.)
             if search_trace.get("stop_reason"):
                 purchase.trace["stop_reason"]=search_trace["stop_reason"]
@@ -249,10 +332,24 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 # Component-only calls have an explicit proxy objective.
                 for _ in purchase.acquire(pending,control,proxy,data,full=False):
                     raise AssertionError("unexpected full-step pilot")
-                leader,failed=select(proxy,baseline="baseline")
+                from .component_observations import RANGE_MINIMUM
+                leader,failed=select(proxy,baseline="baseline",min_repeats=RANGE_MINIMUM)
+                if leader.profile!='baseline' and opening is not None:
+                    gain=purchase.switch_saving(leader)
+                    purchase.trace["projected_switch_saving_seconds"]=gain
+                    if purchase.deployment and (gain<=purchase.deployment or time.monotonic()>=optional_deadline):
+                        purchase.trace["stop_reason"]='component_switch_not_affordable'
+                        leader=purchase.control
                 picked=next(row for row in data["tested"] if row["name"]==leader.profile)
                 data.update(selection=leader.profile,selection_rejections=failed,
                     estimate=picked["estimate"],environment=picked["environment"])
+                if leader.profile != 'baseline' and not confirm_choice(data, picked['plans']):
+                    fallback=admitted_control(adaptive_context,adaptive.POLICY,
+                                              reason='component_layout_not_deployable')
+                    fallback.update(tested=data['tested'], rejected_selection=leader.profile,
+                                    rejected_search=search_trace)
+                    (directory/'selection.json').write_text(json.dumps(fallback, indent=2))
+                    return fallback
         if (path is not None and not options.calibration_full_frontier
                 and not (purchase and (purchase.trace.get("stop_reason")
                                        or purchase.trace.get("incomplete_components")))):
@@ -299,13 +396,15 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                     return cohort
                 _, cohort, wall = live_measure(row, row.get("trial_seconds"))
                 if selector:
-                    selector.observe(row, cohort, wall)
+                    selector.observe(row, cohort, wall, service_known='ring_source' not in row)
                 if row is base and control_cache:
                     control_cache.save(cohort, wall)
                 return cohort
             from itertools import chain
             acquired=purchase.acquire(pending,base,samples,data,full=True) if purchase else ()
             for row in chain([base],optional([r for r in eligible if r is not base]),acquired):
+                if 'ring_source' in row:
+                    search_trace['coarse_full_candidates'].append(row['name'])
                 if rank_frontier_counts(row['plans']) != rank_frontier_counts(final_plans):
                     raise NativeBackendError('full comparison changed exact frontier')
                 try:

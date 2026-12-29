@@ -60,22 +60,21 @@ def initialize(experiment, prepared):
 
 
 def capacity_plan(experiment, prepared, invocation, runtime, mode, directory, *, retired=None):
-    from multigpubeamsearch.maximum_beam import discover_capacity
+    from multigpubeamsearch.maximum_beam import capacity_environment, discover_capacity
     from multigpubeamsearch.options import owner_environment
     from multigpubeamsearch.working_capacity import maximum_options
 
     reuse = experiment.args.frontier_only
     requested = replace(prepared.options, stream3_owner_tiled=False,
-                        stream5_shared_slot=None if (mode or reuse) else False,
+                        stream5_shared_slot=bool(mode or reuse),
                         stream5_compact_wire=True if reuse else None,
                         final_birth_placement=True if reuse else None,
                         single_frontier=bool(mode) if reuse else None)
     options = maximum_options(requested)
     env = dict(invocation["env"], **owner_environment(options, 2))
-    # Bound physical graph instances using the existing eager ring pool.
-    # Both arms still process all logical rings and use the same parent count.
-    env.update(BEAM_RING_COUNT_LIMIT="16",
-               BEAM_SOLVED_NEIGHBORHOOD_RADIUS="0", BEAM_STREAM2_SUFFIX_RADIUS="0",
+    env.update(capacity_environment())
+    # Preserve the production physical queue and any caller-specified limit.
+    env.update(BEAM_SOLVED_NEIGHBORHOOD_RADIUS="0", BEAM_STREAM2_SUFFIX_RADIUS="0",
                BEAM_SOLVE_BUCKET_MODE="0")
     if retired is not None:
         env["BEAM_REUSE_RETIRED_SURVIVORS"] = str(retired)

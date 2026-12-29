@@ -1,0 +1,263 @@
+"""Exercise the rank protocol, including an OOM beside a broken peer."""
+import pytest
+
+from multigpubeamsearch.beam_capacity import CapacityRejected
+from multigpubeamsearch import plan_session as planner
+
+
+def launch(monkeypatch, tmp_path, env=None):
+    class Rank:
+        def __init__(self, command, environment, *args, **kw):
+            self.env = environment
+            self.rank = int(environment["RANK"])
+            self.requests = []
+            self.reject = False
+            self.override = {}
+
+        def send_request(self, request):
+            self.requests.append(request)
+
+        def receive(self):
+            if not self.requests:
+                return dict(ready=True, rank=self.rank, startup_protocol="cuda-setup-v1",
+                            component_protocol="persistent-exact-capacity-v1")
+            req = self.requests[-1]
+            if req.get("prepare_component"):
+                return dict(prepared=True, rank=self.rank)
+            if req.get("run_component"):
+                return {"rank": self.rank}
+            if self.reject:
+                return dict(capacity_rejected=True, admitted=False, reason="allocation")
+            charge = int(dict(self.env, **req["environment"]).get("BEAM_GPU_HEADROOM_BYTES", "0"))
+            row = dict(GLOBAL_BEAM_WIDTH_EFFECTIVE=req["beam"], BEAM_WIDTH_ALIGNMENT=2,
+                       WORLD_SIZE=2, LOCAL_RANK=self.rank, SHARD_COUNT=1,
+                       B_MICRO=1, STREAM4_BATCH_ALIGNMENT=1,
+                       estimated_required_device_bytes=60, gpu_budget_bytes=100-charge,
+                       final_history_entry_bytes=4, gpu_headroom_bytes=charge)
+            if req.get("measure_startup"):
+                row["startup_overhead_bytes"] = (40, 13)[self.rank]
+            if callable(self.override):
+                return self.override(req, row)
+            row.update(self.override)
+            return dict(admitted=True, plan=row)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(planner, "InferenceSession", Rank)
+    session = planner.NativePlanSession("runner", env or {}, 2, tmp_path / "plan", deadline=None)
+    session.arm_startup_measurement()
+    return session
+
+
+def test_partial_oom_then_real_charge_reaches_component(monkeypatch, tmp_path):
+    with launch(monkeypatch, tmp_path) as session:
+        a, b = session.sessions
+        a.reject = True
+        with pytest.raises(CapacityRejected):
+            session.admit(100, {})
+        assert session.startup is None
+        a.reject = False
+        rows = session.admit(63, {})
+        assert [r["gpu_headroom_bytes"] for r in rows] == [40, 40]
+        assert session.startup == dict(beam=63, measured_by_rank=[40, 13], headroom_bytes=40)
+        session.admit(64, {})
+        session.measure_components(64, {})
+        for rank in (a, b):
+            assert [r.get("measure_startup") for r in rank.requests[:4]] == [True, True, None, None]
+            assert rank.requests[-2]["environment"]["BEAM_GPU_HEADROOM_BYTES"] == "40"
+        with pytest.raises(ValueError, match="cannot tune"):
+            session.admit(63, {"BEAM_GPU_HEADROOM_BYTES": "0"})
+
+
+def test_ignore_no_malformed_peer_even_during_oom(monkeypatch, tmp_path):
+    with launch(monkeypatch, tmp_path) as session:
+        a, b = session.sessions
+        a.reject = True
+        b.override["startup_overhead_bytes"] = False
+        with pytest.raises(ValueError, match="overhead"):
+            session.admit(63, {})
+        a.reject = False
+        b.override = dict(final_history_entry_bytes=8)
+        with pytest.raises(ValueError, match="history"):
+            session.admit(63, {})
+
+
+def test_explicit_reserve_is_never_retuned(monkeypatch, tmp_path):
+    with launch(monkeypatch, tmp_path, {"BEAM_GPU_HEADROOM_BYTES": "17"}) as session:
+        session.admit(63, {})
+        assert session.startup is None
+        a, b = session.sessions
+        assert not any(q.get("measure_startup") for q in b.requests)
+        a.reject = True
+        b.override["gpu_headroom_bytes"] = 0
+        with pytest.raises(ValueError, match="charge"):
+            session.admit(63, {})
+
+
+def test_changed_graphs_are_uploaded_at_same_width_and_only_once(monkeypatch, tmp_path):
+    def layout(req, row):
+        charge = row['gpu_headroom_bytes']
+        row['estimated_required_device_bytes'] = 50
+        row['SHARD_COUNT'] = 2 if charge == 40 else 1
+        if req.get('measure_startup') and charge:
+            row['startup_overhead_bytes'] = (34, 43)[row['LOCAL_RANK']]
+        return dict(admitted=True, plan=row)
+
+    with launch(monkeypatch, tmp_path) as session:
+        for rank in session.sessions:
+            rank.override = layout
+        first = session.admit(63, {})
+        assert first[0]['SHARD_COUNT'] == 2
+        final = session.confirm_startup(63, {}, first)
+        assert [p['SHARD_COUNT'] for p in final] == [1, 1]
+        assert [p['gpu_headroom_bytes'] for p in final] == [43, 43]
+        assert session.startup['measured_by_rank'] == [40, 43]
+        assert session.confirm_startup(63, {}, final) == final
+        for rank in session.sessions:
+            assert [r['environment'].get('BEAM_GPU_HEADROOM_BYTES') for r in rank.requests
+                    if r.get('measure_startup')] == [None, '40', '43']
+
+
+@pytest.mark.parametrize('reject_terminal', [False, True])
+def test_final_width_must_fit_real_setup_on_both_ranks(monkeypatch, tmp_path, reject_terminal):
+    from multigpubeamsearch.maximum_beam import size_regular
+
+    def layout(req, row):
+        if (reject_terminal and req.get('measure_startup') and req['beam'] > 13
+                and row['LOCAL_RANK'] == 1):
+            return dict(capacity_rejected=True, admitted=False, reason='CUDA setup allocation')
+        row.update(preferred_sort_slots=1, preferred_ring_count=1, resident_staging_slots=1,
+                   STREAM4_ACTIVE_SORT_SLOTS=1, RING_COUNT=1, STREAM3_RING_SLOTS=1,
+                   STREAM1_CONCURRENCY=1)
+        return dict(admitted=True, plan=row)
+
+    with launch(monkeypatch, tmp_path) as session:
+        for rank in session.sessions:
+            rank.override = layout
+        result = size_regular(16, admit=session.admit, deadline=float('inf'),
+                              confirm=session.confirm_startup)
+        expected = 13 if reject_terminal else 16
+        assert result['effective_beam'] == session.startup['beam'] == expected
+        assert result['global_optimum_proven'] == (not reject_terminal)
+        for rank in session.sessions:
+            probes = [q['beam'] for q in rank.requests if q.get('measure_startup')]
+            assert expected in probes
+            if not reject_terminal:
+                assert probes == [8, 16]  # arithmetic interior, one terminal upload
+        if reject_terminal:
+            with pytest.raises(CapacityRejected):
+                session.confirm_startup(16, {}, session.admit(16, {}))
+
+    directory = tmp_path / 'fresh'
+    directory.mkdir()
+    with launch(monkeypatch, directory) as fresh:
+        for rank in fresh.sessions:
+            rank.override = layout
+        fresh.reuse_startup(dict(startup=session.startup, plans=result['plans']), expected)
+        fresh.arm_startup_measurement()
+        fresh.confirm_startup(expected, {}, fresh.admit(expected, {}))
+        assert not any(r.get('measure_startup') for r in fresh.sessions[0].requests)
+
+
+@pytest.mark.parametrize('closed, fail', [(False, True), (True, False)])
+def test_changed_queue_confirms_on_production_environment(monkeypatch, tmp_path, closed, fail):
+    with launch(monkeypatch, tmp_path) as session:
+        rank_type = type(session.sessions[0])
+        receive = rank_type.receive
+        observed = []
+
+        def respond(self):
+            reply = receive(self)
+            if 'plan' not in reply:
+                return reply
+            req = self.requests[-1]
+            plan = reply['plan']
+            plan['RING_COUNT'] = int(req['environment'].get('BEAM_RING_COUNT', 2))
+            plan['estimated_required_device_bytes'] = 50
+            if req.get('measure_startup'):
+                observed.append((self.rank, plan['RING_COUNT'], self.env.get('BEAM_STREAM2_SUFFIX_RADIUS')))
+                if plan['RING_COUNT'] == 3 and self.rank == 1:
+                    if fail:
+                        return dict(capacity_rejected=True, admitted=False, reason='CUDA setup allocation')
+                    plan['startup_overhead_bytes'] = 47
+            return reply
+
+        monkeypatch.setattr(rank_type, 'receive', respond)
+        control = session.admit(63, {})
+        request = {'BEAM_RING_COUNT': '3'}
+        other = session.admit(63, request)
+        if closed:
+            session.close()
+        env = {'BEAM_STREAM2_SUFFIX_RADIUS': '2', 'BEAM_GPU_HEADROOM_BYTES': '40'}
+        args = dict(runner='runner', environment=env, directory=tmp_path, deadline=None)
+        assert session.confirm_choice(63, {}, control, **args) == control
+        assert len(observed) == 2
+        if fail:
+            with pytest.raises(CapacityRejected):
+                session.confirm_choice(63, request, other, **args)
+            assert env['BEAM_GPU_HEADROOM_BYTES'] == '40'
+            assert session.confirm_choice(63, {}, control, **args) == control
+        else:
+            final = session.confirm_choice(63, request, other, **args)
+            assert [p['gpu_headroom_bytes'] for p in final] == [47, 47]
+            assert env['BEAM_GPU_HEADROOM_BYTES'] == '47'
+            assert observed[-2:] == [(0, 3, '2'), (1, 3, '2')]
+        assert len(observed) == 4
+
+
+def test_cache_cannot_define_its_own_required_parallelism():
+    from multigpubeamsearch.maximum_beam import parallel_plan
+    incumbent = dict(preferred_ring_count=2, resident_staging_slots=1, preferred_sort_slots=1)
+    pinned = dict(incumbent, preferred_ring_count=1, RING_COUNT=1, STREAM3_RING_SLOTS=1,
+                  STREAM4_ACTIVE_SORT_SLOTS=1, STREAM1_CONCURRENCY=1)
+    assert parallel_plan([pinned])
+    assert not parallel_plan([pinned], control=[incumbent])
+
+
+def test_charge_explains_rejection_without_uploading_every_interior_width(monkeypatch, tmp_path):
+    from multigpubeamsearch.maximum_beam import size_regular
+
+    def layout(req, row):
+        k = req["beam"]
+        row.update(preferred_sort_slots=1, preferred_ring_count=1, resident_staging_slots=1,
+                   STREAM4_ACTIVE_SORT_SLOTS=1, RING_COUNT=1, STREAM3_RING_SLOTS=1,
+                   STREAM1_CONCURRENCY=1, estimated_required_device_bytes=k)
+        if k > row["gpu_budget_bytes"]:
+            return dict(capacity_rejected=True, admitted=False, reason="known charge")
+        if req.get("measure_startup") and k == 60:
+            row["startup_overhead_bytes"] = 50
+        return dict(admitted=True, plan=row)
+
+    with launch(monkeypatch, tmp_path) as session:
+        for rank in session.sessions:
+            rank.override = layout
+        result = size_regular(60, admit=session.admit, deadline=float("inf"),
+                              confirm=session.confirm_startup)
+        assert result["effective_beam"] == 50
+        for rank in session.sessions:
+            assert [q["beam"] for q in rank.requests if q.get("measure_startup")] == [30, 60, 50]
+
+
+def test_slot_is_negotiated_once_then_locked_for_components(monkeypatch, tmp_path):
+    with launch(monkeypatch, tmp_path) as session:
+        session._supports_slot_binding = True
+        a, b = session.sessions
+        # Each automatic K is free to use a different layout until selection.
+        a.override = b.override = dict(STREAM5_SHARED_SLOT=0)
+        small = session.admit(20, {})
+        a.override = b.override = dict(STREAM5_SHARED_SLOT=1)
+        large = session.admit(60, {})
+        session.bind_exchange(large)
+        assert "BEAM_STREAM5_SHARED_SLOT" not in a.requests[-1]["environment"]
+        session.measure_components(60, {})
+        for rank in (a, b):
+            assert rank.requests[-2]["environment"]["BEAM_STREAM5_SHARED_SLOT"] == "1"
+        assert not planner._matches_execution(small, [dict(p, STREAM5_SHARED_SLOT=1) for p in small])
+        assert planner._layout(large) == planner._layout(
+            [dict(row, history_shared_available_bytes=100) for row in large])
+        with pytest.raises(ValueError, match="bound Stream5"):
+            session.admit(60, dict(BEAM_STREAM5_SHARED_SLOT="0"))
+        b.override = dict(STREAM5_SHARED_SLOT=0)
+        with pytest.raises(ValueError, match="STREAM5_SHARED_SLOT"):
+            session.admit(60, {})
