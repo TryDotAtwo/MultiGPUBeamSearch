@@ -1490,3 +1490,31 @@ a second call with automatic width, and conflicting widths before build.
 The test supplied synthetic GPU properties and replaced compilation and
 the native worker with a controlled executable. This establishes the
 dispatcher contract, not physical NCCL, capacity, or inter-node speed.
+
+## Cost of an eligible natural full-step trial
+
+The earlier six-step count above came from the unversioned timing receipt.
+With natural growth v2 both selectors can observe dispersion after one
+untimed saturated depth and two timed depths. Each timed observation is
+the slowest participating rank at a common K. The two endpoints describe
+only the observed range. They imply no confidence level, tail bound or
+guarantee that a future step has a similar duration. The strict ordering
+test and exact search remain unchanged. A longer explicitly requested
+cohort still needs all its observations.
+
+Bind the timing protocol and expected count before using a short
+observation. Separate versions also apply to control forecasts and
+routing decisions. A missing warmup or a partial comparison cannot
+produce a verified winner. When compatible controls are available,
+reuse them to price the decision before refreshing the control for a
+live comparison. Charge the actual trial wall, including growth to K.
+Reducing the saturated count from six to three does not halve the cost
+of setup, compilation or reaching saturation.
+
+[Installed control](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52501891325)
+used the same two-process host fixture. The control, excluded loss and
+complete gain used 3, 2 and 3 saturated steps. The 4-second cold sample
+did not veto a gain. The old unversioned identity still rejects a
+two-reading receipt. [Native selector](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52502403294)
+checked matching receipts, the early exclusion path and the PyO3 protocol
+boundary. These checks establish control flow, not GPU throughput.

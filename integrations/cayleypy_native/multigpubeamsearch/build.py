@@ -319,6 +319,13 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
     if calibration_target:
         helper_source = (source / 'tools' / (calibration_target + '.cpp')).read_text(encoding='utf-8')
         specification['calibration_protocol'] = 'json-session-v1' if '--session' in helper_source else 'oneshot'
+        if '"scorer-keys-v1"' in helper_source:
+            specification['inference_key_protocol'] = 'scorer-keys-v1'
+            specification['inference_executor'] = (
+                'native_cuda_graph' if calibration_target == 'stream1_native_mlp_benchmark'
+                else 'libtorch_eager')
+            if model.backend == 'ensemble':
+                specification['inference_readout'] = options.inference_backend
         if 'eager_dispatch_counts' in helper_source:
             from .inference_eager import PROTOCOL
             specification['eager_dispatch_protocol'] = PROTOCOL
