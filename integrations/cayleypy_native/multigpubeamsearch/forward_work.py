@@ -58,7 +58,7 @@ class Workload:
         except (OSError, sqlite3.Error):
             return WorkHistory()
 
-    def observed_cost(self, *, include_partial=False):
+    def observed_cost(self, *, include_partial=False, prepared_admission=None):
         """Use completed jobs only. Missing older price data cannot buy a trial."""
         if not self.database.is_file():
             return None
@@ -68,6 +68,11 @@ class Workload:
                                  "WHERE key = ?", (self.key,)).fetchone()
                 if row:
                     calls, layers, seconds, admission = row
+                    if calls == 0 and admission == 0 and prepared_admission is not None:
+                        # A new root may have used already prepared workers
+                        # for every call. Only the price of the unchanged
+                        # admission can transfer, never another root's work.
+                        calls, admission = 1, prepared_admission
                     if not (calls > 0 and isfinite(admission) and admission > 0):
                         return None
                     cost = dict(admission_seconds=admission/calls)

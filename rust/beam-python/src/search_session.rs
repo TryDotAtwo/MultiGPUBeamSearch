@@ -197,6 +197,10 @@ impl SearchSession {
         Ok(self.inner.lock().map_err(error)?.pids())
     }
     #[getter]
+    fn close_grace_seconds(&self) -> f64 {
+        beam_runtime::ResidentWorkers::CLOSE_GRACE.as_secs_f64()
+    }
+    #[getter]
     fn closed(&self) -> PyResult<bool> {
         Ok(self.inner.lock().map_err(error)?.is_closed())
     }
