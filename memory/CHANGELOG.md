@@ -1,3 +1,8 @@
+## 2026-12-29 - Bound the cost of proposing inference experiments before ranking
+
+- Check indexed pairs before pricing new probes. Missing exposure cannot buy a trial or promote a measured pair. Bound fresh offers by the caller's budget and the full exposed time.
+- [Installed cases](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471212144) passed 13 cases including billion-width arithmetic and identified one wrong eager stop reason. Fixed the first eligible eager comparison and [checked the affected case](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52471817747) with its real CayleyPy dependency. No GPU allocation.
+
 ## 2026-12-29 - Ship the matching eager loader and native source identity
 
 - [Public setup](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52470534924) resolved the archive for `cbcb7cf5867c2e248e98d7bbee67e53254108493` with digest `ed9d449c15bbcd41c6a7ea251f44efba5c00b5968f2d90b3ce8029aafb81daaa`. The extracted native and CMake build inputs matched the checked-out revision. This check ran on hosted CPU without Torch installation.
