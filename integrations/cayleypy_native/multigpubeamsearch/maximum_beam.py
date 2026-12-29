@@ -258,7 +258,7 @@ def discover_capacity(contract,runtime,devices,environment,runner,run_dir,*,
                     'BEAM_B_MICRO', 'BEAM_ENSEMBLE_INFERENCE_MICRO', 'BEAM_ENSEMBLE_RESERVE_BYTES',
                     'BEAM_STREAM1_FOLDED_PROFILE', 'BEAM_STREAM5_SHARED_SLOT', 'BEAM_COMPACT_HISTORY')
             })
-    data.update(wall_seconds=time.monotonic()-started,upper_bound=upper,
+    data.update(wall_seconds=time.monotonic()-started,upper_bound=upper,physical_ceiling=physical,
         position_orbit_sizes=orbits,orbit_bound=arrangements,reachable_orbit_verified=False,
         layer_domain=domain,
         upper_bound_source='current state, two banks, local index, orbit counts and equal-length actions')

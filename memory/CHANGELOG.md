@@ -1,3 +1,8 @@
+## 2026-12-29 - Bind the resident choice to usable width, parent work and paired keys
+
+- Preserve the typed resource identity across starts. Before reusing it, check whether the new input changes the admitted geometry. Use label-bijection invariance, then recompute just the layer and expansion bounds if needed. An accepted score-key comparison with a different first row cannot justify the next request. Release incompatible GPU allocations before the next admission.
+- The [installed public dispatch](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52466250953) passed with both Python and the compiled Rust preparation owner. The cyclic test requested max across roots with widths 2, 2, 4, 4, 2 and kept explicit K = 8 while the parent horizon changed. This covers session decisions with a simulated worker. [Public owner CPU checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52466250947) also passed.
+
 ## 2026-12-29 - Recover seven ordered public paths and execute the two CUDA arena tests
 
 - [One host and four queued tasks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52462440652) completed in 997.86 s for $0.050. The three cache hits reused the same runner, including the last revision. Confirmed release after the series. All eight native comparisons passed. The ordinary two-device CayleyPy call collected five plus two paths at K = 4. The K = 2 call replayed one from each device.
