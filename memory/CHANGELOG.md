@@ -1,3 +1,7 @@
+## 2026-12-29 - Pin cold allocation recovery and versioned inference observations
+
+- [setup_sources](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52508271912) extracted the public native archive, resolved the offline tree and matched both the complete source identity and CMake build inputs.
+
 ## 2026-12-29 - Require complete inference timings on every participating rank
 
 - Bind helper sample count to the build and measured workload. Check each dispatch and recovery before using the slowest rank at each common index. Preserve unversioned evidence rules. [Compilation](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52506356152) and [installed Python, PyO3 and Rust checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52507897635) passed.
