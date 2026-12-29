@@ -282,7 +282,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                 search_trace['shared_proposal']=dict(name='coarse-registry',
                     registry_sha256=shared['registry_sha256'])
             pressure=service_envelope(rows,plan,moves=contract.move_count,
-                inference_seconds=inference['estimate']['median'],parent_batch=micro)
+                inference_seconds=inference['estimate']['median'],parent_batch=micro,inference=inference)
             proposed,heuristic=narrow(proposed,baseline,pressure,plan=plan,moves=contract.move_count)
             search_trace['heuristic']=heuristic
             search_trace['coarse']=trace
@@ -449,7 +449,7 @@ def _tune_downstream(contract, model, runtime, options, devices, beam_width,
                                 raise NativeBackendError('adaptive refinement changed exact frontier')
                             component_rows=actual.measure_components(env,target,move_count=contract.move_count)
                             estimate=service_envelope(component_rows,target[0],moves=contract.move_count,
-                                inference_seconds=inference['estimate']['median'],parent_batch=micro)
+                                inference_seconds=inference['estimate']['median'],parent_batch=micro,inference=inference)
                             row=dict(name=name,environment=env,plans=target,
                                 rank_measurements=component_rows,estimate=estimate)
                             data['tested'].append(row)

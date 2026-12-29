@@ -53,16 +53,13 @@ def component_budget(selector, inference, world, previous, session, admission, r
     step, setup = previous["full_step_seconds"], previous["admission_seconds"]
     local = ceil_div(selector.width, world)
     batch = inference["parent_batch"]
-    rows = [r for r in inference.get("records", ()) if r.get("batch") == batch]
-    scale = local * world
-    if rows and all(r.get("executor") == "native_cuda_graph" for r in rows):
-        # Same fixed-size replay on the tail, including a partially filled
-        # probe. Estimates are seconds per *global* measured parent.
-        p = inference.get("signature", {}).get("probe_parents", rows[0].get("parents"))
-        if len(rows) != world or type(p) is not int or p <= 0:
-            return dict(reason="unknown_graph_replay_count")
-        scale = p * world * ceil_div(local, batch) / ceil_div(p, batch)
-    frozen = inference["estimate"]["median"] * scale
+    from .inference_replay import selected_model
+    try:
+        model = selected_model(inference, world)
+        frozen = (model.project(selector.width, batch)["median"] if model else
+                  inference["estimate"]["median"] * local * world)
+    except (KeyError, TypeError, ValueError):
+        return dict(reason="unknown_graph_replay_count")
     # Removing the isolated forward duration is a model of exposed wall
     # time. It is neither an overlap measurement nor a physical bound.
     exposed = max(0., step - frozen)
@@ -335,7 +332,7 @@ class ComponentPurchase:
                         raise ValueError("component proposal changed the requested frontier")
                     rows = self.probe.measure_components(env, plans, move_count=self.shape.moves)
                 value = service_envelope(rows, plans[0], moves=self.shape.moves,
-                    inference_seconds=self.inference["estimate"]["median"],
+                    inference_seconds=self.inference["estimate"]["median"], inference=self.inference,
                     parent_batch=self.inference["parent_batch"])
                 candidate = dict(name=name, environment=env, plans=plans,
                                  rank_measurements=rows, estimate=value)

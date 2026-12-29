@@ -1,7 +1,7 @@
 //! The helper writes raw int32 scores in (parent, move) order after timing.
 //! An explicitly requested comparison is diagnostic until every rank agrees.
 use crate::{inference_tuning::TuneConfig, Error, Result};
-use beam_core::calibration::Measurement;
+use beam_core::planning::rank_frontier_quotas;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -38,6 +38,8 @@ pub(crate) fn valid_pair(
 pub struct ReplayInterval {
     pub probe_replays: u64,
     pub rank_replays: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rank_replays_by_rank: Vec<u64>,
     pub low_seconds: f64,
     pub median_seconds: f64,
     pub high_seconds: f64,
@@ -59,6 +61,92 @@ pub(crate) enum PairTiming {
     Forecast(ReplayForecast),
 }
 
+pub(crate) const REPLAY_KIND: &str = "native_cuda_graph_rank_replay_forecast";
+
+/// Called after rank receipt validation. The benchmark gives every worker
+/// P parents. In the search, rank r executes ceil(quota[r] / B) replays.
+/// Project each repeat before taking its maximum, including zero-work ranks.
+fn replay_interval(records: &[Value], width: u64, world: u32, batch: u64) -> Result<ReplayInterval> {
+    let invalid = || Error::Message("invalid CUDA graph replay cohort".into());
+    let mut rows: Vec<_> = records
+        .iter()
+        .filter(|row| row["batch"].as_u64() == Some(batch))
+        .collect();
+    if width == 0 || world == 0 || rows.len() != world as usize || batch == 0 {
+        return Err(invalid());
+    }
+    // The helper's device field is the communicator rank. device_indices
+    // names physical devices for telemetry, not the ordering of arrivals.
+    rows.sort_unstable_by_key(|row| row["device"].as_u64());
+    let parents = rows[0]["parents"].as_u64().filter(|&p| p >= batch).ok_or_else(invalid)?;
+    let probe_replays = parents.div_ceil(batch);
+    let rank_replays_by_rank: Vec<_> = rank_frontier_quotas(width, world)
+        .map(|quota| quota.div_ceil(batch))
+        .collect();
+    let mut times = Vec::<f64>::new();
+    for (rank, row) in rows.into_iter().enumerate() {
+        if row["device"].as_u64() != Some(rank as u64)
+            || row["parents"].as_u64() != Some(parents)
+            || row["executor"] != "native_cuda_graph"
+        {
+            return Err(invalid());
+        }
+        let raw = row["seconds"].as_array().ok_or_else(invalid)?;
+        if rank == 0 {
+            times.resize(raw.len(), 0.);
+        }
+        // Keep exactly the repeats present on all ranks, as in tune().
+        times.truncate(raw.len());
+        for (critical, value) in times.iter_mut().zip(raw) {
+            let seconds = value.as_f64().ok_or_else(invalid)?;
+            let scaled = seconds * rank_replays_by_rank[rank] as f64 / probe_replays as f64;
+            if !seconds.is_finite() || seconds <= 0. || !scaled.is_finite() {
+                return Err(invalid());
+            }
+            *critical = (*critical).max(scaled);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    let len = times.len();
+    if len == 0 || times[0] <= 0. {
+        return Err(invalid());
+    }
+    let mid = len / 2;
+    let median_seconds = if len % 2 == 0 {
+        times[mid - 1] * 0.5 + times[mid] * 0.5
+    } else {
+        times[mid]
+    };
+    Ok(ReplayInterval {
+        probe_replays,
+        rank_replays: width.div_ceil(u64::from(world)).div_ceil(batch),
+        rank_replays_by_rank,
+        low_seconds: times[0],
+        median_seconds,
+        high_seconds: times[len - 1],
+    })
+}
+
+/// Reprice the admitted shape at the actual width of a full-step probe.
+/// Eager and legacy receipts have no fixed replay model.
+pub(crate) fn selected_replay(data: &Value, width: u64) -> Result<Option<ReplayInterval>> {
+    let invalid = || Error::Message("missing selected inference cohort".into());
+    let batch = data["parent_batch"].as_u64().ok_or_else(invalid)?;
+    let records = data["records"].as_array().ok_or_else(invalid)?;
+    let mut selected = records.iter().filter(|r| r["batch"].as_u64() == Some(batch));
+    let first = selected.next().ok_or_else(invalid)?;
+    if first["executor"] != "native_cuda_graph"
+        && !selected.any(|r| r["executor"] == "native_cuda_graph")
+    {
+        return Ok(None);
+    }
+    let world = data["signature"]["world_size"]
+        .as_u64()
+        .and_then(|w| u32::try_from(w).ok())
+        .ok_or_else(invalid)?;
+    replay_interval(records, width, world, batch).map(Some)
+}
+
 /// The native CUDA graph is captured for the full batch. Updating the
 /// valid row count on a tail still replays that graph. Eager execution
 /// can instead narrow the forward itself and has no such extrapolation.
@@ -67,7 +155,6 @@ pub(crate) fn pair_timing(
     pair: [u64; 2],
     width: u64,
     records: &[Value],
-    samples: &[Measurement],
 ) -> Result<PairTiming> {
     // tune() already verified the complete, distinct rank receipts and
     // accepted both timing cohorts. A missing tag is the ensemble protocol.
@@ -84,41 +171,10 @@ pub(crate) fn pair_timing(
     let largest_rank_parents = width.div_ceil(u64::from(config.world));
     let mut by_batch = BTreeMap::new();
     for batch in pair {
-        let name = batch.to_string();
-        let probe_replays = config.parents.div_ceil(batch);
-        let rank_replays = largest_rank_parents.div_ceil(batch);
-        let mut times = Vec::new();
-        for row in samples.iter().filter(|s| s.profile == name) {
-            // Estimate the longest rank for each synchronized repeat.
-            // Keep the measured rows and their per-parent estimate intact.
-            let slowest = row.seconds_by_rank.iter().copied().fold(0., f64::max);
-            let seconds = slowest * rank_replays as f64 / probe_replays as f64;
-            if !seconds.is_finite() || seconds <= 0. {
-                return Err(Error::Message("invalid CUDA graph replay forecast".into()));
-            }
-            times.push(seconds);
-        }
-        times.sort_by(f64::total_cmp);
-        let len = times.len();
-        if len == 0 {
-            return Err(Error::Message("empty CUDA graph timing cohort".into()));
-        }
-        let mid = len / 2;
-        let median_seconds = if len % 2 == 0 {
-            times[mid - 1] * 0.5 + times[mid] * 0.5
-        } else {
-            times[mid]
-        };
-        by_batch.insert(batch, ReplayInterval {
-            probe_replays,
-            rank_replays,
-            low_seconds: times[0],
-            median_seconds,
-            high_seconds: times[len - 1],
-        });
+        by_batch.insert(batch, replay_interval(records, width, config.world, batch)?);
     }
     Ok(PairTiming::Forecast(ReplayForecast {
-        kind: "native_cuda_graph_largest_rank_replay_forecast".into(),
+        kind: REPLAY_KIND.into(),
         width,
         world: config.world,
         parents_per_rank: config.parents,
@@ -243,6 +299,33 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_probe_budget_uses_noncontiguous_quotas_and_common_repeats() -> Result<()> {
+        // At width two only ranks 0 and 2 replay. Their peak alternates
+        // across repeats. A spare repeat on one rank supplies no evidence.
+        let mut data = json!({"signature":{"world_size":4},"parent_batch":1,"records":[]});
+        for (rank, times) in [
+            vec![6., 2., 6., 2., 6., 500.],
+            vec![200.; 5],
+            vec![2., 8., 2., 8., 2.],
+            vec![200.; 5],
+        ].into_iter().enumerate() {
+            data["records"].as_array_mut().unwrap().push(json!({
+                "device":rank, "batch":1, "parents":2,
+                "executor":"native_cuda_graph", "seconds":times
+            }));
+        }
+        let small = selected_replay(&data, 2)?.unwrap();
+        assert_eq!(small.rank_replays_by_rank, [1, 0, 1, 0]);
+        assert_eq!((small.low_seconds, small.median_seconds, small.high_seconds), (3., 3., 4.));
+        let larger = selected_replay(&data, 6)?.unwrap();
+        assert_eq!(larger.rank_replays_by_rank, [2, 1, 2, 1]);
+        assert_eq!(larger.median_seconds, 100.);
+        data["records"].as_array_mut().unwrap().pop();
+        assert!(selected_replay(&data, 2).is_err());
+        Ok(())
+    }
 
     #[test]
     fn comparison_covers_repeated_rows_in_the_second_rank_tail() -> Result<()> {

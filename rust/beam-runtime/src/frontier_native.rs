@@ -377,11 +377,12 @@ impl<'a> Owner<'a> {
     ) -> Result<Value> {
         self.verify()?;
         let budget = self.remaining()?;
-        let predicted = inference["estimate"]["low"]
-            .as_f64()
-            .unwrap_or(f64::INFINITY)
-            * width as f64
-            * 6.;
+        let seconds = match crate::inference_comparison::selected_replay(inference, width)? {
+            Some(interval) => interval.low_seconds,
+            None => inference["estimate"]["low"].as_f64().unwrap_or(f64::INFINITY) * width as f64,
+        };
+        let repeats = 6;
+        let predicted = seconds * repeats as f64;
         if !predicted.is_finite() || predicted >= budget.as_secs_f64() {
             return Err(Error::Message(
                 "working reference exceeds full-step verification budget".into(),
@@ -407,7 +408,7 @@ impl<'a> Owner<'a> {
                 directory: directory.join("probe"),
                 fixtures: vec![],
                 physical_bytes: execution.physical_bytes,
-                repeats: 6,
+                repeats,
                 puzzle_id: execution.puzzle_id,
                 grow: execution.grow,
                 gpu_uuids: serde_json::from_value(inference["signature"]["gpu_uuids"].clone())?,

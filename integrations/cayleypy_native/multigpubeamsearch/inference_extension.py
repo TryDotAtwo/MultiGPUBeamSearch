@@ -29,9 +29,17 @@ def offer(control, width, moves, depth, history, previous, remaining, *, trial_l
 def _best_experiment(control, width, moves, depth, history, previous, remaining, actions, **kwargs):
     from .inference_admission import measured_candidates
     evidence = measured_candidates(control)
+    model = None
+    batch = control['parent_batch']
+    if (history and previous and any(r['parent_batch'] == batch for r in evidence)
+            and all(r.get('executor') == 'native_cuda_graph'
+                    for r in control['records'] if r['batch'] == batch)):
+        from .inference_replay import ReplayModel
+        model = ReplayModel(control, batch)
+
     def quote(t):
         return price(control, width, moves, depth, history, previous, remaining, t,
-                     evidence=evidence, **kwargs)
+                     evidence=evidence, replay_model=model, **kwargs)
     # Every proposal needs these same observations. A missing cohort
     # cannot justify pricing thousands of plateau edges separately.
     if not history or not previous:

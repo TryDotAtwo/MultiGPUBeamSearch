@@ -81,7 +81,8 @@ def measured_candidates(calibration):
     for batch,rows in groups.items():
         if type(batch) is not int or not 0<batch<=calibration['signature'].get('max_batch',MAX_PROBE_BATCH):
             continue
-        if len(rows)!=world or {r["device"] for r in rows}!=set(range(world)):
+        if (len(rows) != world or any(type(r["device"]) is not int for r in rows)
+                or {r["device"] for r in rows} != set(range(world))):
             continue
         if any(r.get("correctness_passed") is not True or r.get("numeric_error")!=0 for r in rows):
             continue

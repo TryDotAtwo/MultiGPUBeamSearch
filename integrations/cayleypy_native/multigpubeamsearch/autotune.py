@@ -294,8 +294,19 @@ def cached_targets(options, batch):
 def _cached(cache, signature, pair, *, reference=None):
     try:
         data = json.loads(cache.read_text())
-        if (isinstance(data, dict) and valid_cached_profile(data, signature, signature['max_batch'])
-                and (pair is None or valid_comparison(data, pair, reference=reference))):
+        if not isinstance(data, dict) or not valid_cached_profile(data, signature, signature['max_batch']):
+            return None
+        old = data.get('comparison_forecast')
+        if (pair is not None and isinstance(old, dict)
+                and old.get('kind') == 'native_cuda_graph_largest_rank_replay_forecast'):
+            # Preserve the signed raw measurements. The older derived
+            # winner charged the largest quota to every rank, including
+            # slower devices with fewer jobs. Reprice only in memory.
+            from .inference_purchase import reprice_legacy_pair
+            data = reprice_legacy_pair(data, pair)
+            if data is None:
+                return None
+        if pair is None or valid_comparison(data, pair, reference=reference):
             # A paired decision must be complete at both sizes. A partial
             # pressure-limited sweep cannot provide that evidence offline.
             if pair is not None and data.get('capacity_limited_search'):

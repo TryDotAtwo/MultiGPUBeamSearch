@@ -242,3 +242,68 @@ def test_terminal_partially_filled_layers_pay_only_for_changed_work(sweep, tmp_p
     assert decision['prior_partial_steps'] == 11
     assert decision['reason'] == 'offer'
     assert decision['expected_prefix_saving_seconds'] > decision['estimated_trial_seconds']
+
+
+def test_graph_rank_quota_can_reverse_winner_cost_prefix_and_old_cache(tmp_path):
+    import json
+    from multigpubeamsearch.inference_purchase import alternatives, measured_winner, price, workload_forecast
+    from multigpubeamsearch.inference_admission import cohort_reserve
+
+    pair = (8, 6)
+    # K=33 gives 17+16. Ranks pay 1 and 2 ms per launch with B=8.
+    # B=6 replays twice to time P=8, and three times at either quota.
+    # The record order and the caller's CUDA ordinals differ from rank order.
+    records = [dict(batch=b, device=r, parents=8, executor='native_cuda_graph',
+                    seconds=[t[r]] * 7, correctness_passed=True, numeric_error=0,
+                    torch_reserved_peak_bytes=0)
+               for r in (1, 0) for b, t in ((8, (.001, .002)), (6, (.0018, .0036)))]
+    sig = dict(world_size=2, requested_beam_width=33, device_indices=[7, 4],
+               probe_parents=8, max_batch=8, paired_batches=list(pair),
+               inference_domain=dict(source='resident_rows', probe_cap=8, legal=17))
+    data = dict(parent_batch=8, signature=sig, records=records,
+                phase='inference_verified', comparison_status='keys_equal',
+                reserve_bytes=cohort_reserve(records), calibration_wall_seconds=.001)
+    selected, forecast = measured_winner(data, pair)
+    assert selected == 8
+    assert forecast['by_batch']['8']['rank_replays_by_rank'] == [3, 2]
+    assert forecast['by_batch']['8']['low_seconds'] == pytest.approx(.004)
+    assert forecast['by_batch']['6']['low_seconds'] == pytest.approx(.0054)
+    # The shorter quota has a break at 16. The longer one skips that edge.
+    assert 16 in alternatives(data, 33)
+    cost = dict(admission_seconds=.0001, full_step_seconds=.01)
+    history = WorkHistory(1, 1, 100)
+    assert price(data, 33, 3, 120, history, cost, 10., 6)['reason'] == 'cost_exceeds_expected_saving'
+    # The same occupancy can occur before the search saturates.
+    partial = dict(data, signature=dict(sig, requested_beam_width=64))
+    q = workload_forecast(partial, pair, 3, 120, WorkHistory(1, 0, 0),
+        dict(admission_seconds=.0001, prefix=((33, 17, 1, .01),)), admission_due=True)
+    assert q['selected_batch'] == 8 and q['saving_seconds'] == pytest.approx(-.0014)
+    # A verified pair from the previous derivation remains useful. Do
+    # not repeat the probes or overwrite the original 6 vs 5.4 ms finding.
+    old = dict(data, parent_batch=6, comparison_promoted=True, comparison_forecast={
+        'kind': 'native_cuda_graph_largest_rank_replay_forecast'})
+    cache = tmp_path / 'previous.json'
+    cache.write_text(json.dumps(old))
+    hit = autotune._cached(cache, sig, pair)
+    assert hit['cache_hit'] and hit['parent_batch'] == 8 and hit['estimate']['profile'] == '8'
+    assert hit['comparison_forecast'] == forecast and not hit['comparison_promoted']
+    assert json.loads(cache.read_text()) == old
+    cache.write_text(json.dumps(dict(old, comparison_status='different_or_missing_keys')))
+    assert autotune._cached(cache, sig, pair) is None
+
+
+def test_sparse_replay_uses_exact_rank_and_repeat_alignment():
+    from multigpubeamsearch.inference_replay import ReplayModel
+    from multigpubeamsearch.runtime_report import observed_depths
+    data = dict(signature=dict(world_size=4, probe_parents=1), records=[
+        dict(batch=1, device=r, executor='native_cuda_graph', seconds=t)
+        for r, t in enumerate(([3., 1., 1.], [90.]*3, [1., 2., 1.], [100.]*3))])
+    model = ReplayModel(data, 1)
+    assert model.counts(2, 1) == [1, 0, 1, 0]
+    assert model.project(2, 1) == dict(low=1., median=2., high=3.)
+    # Same population and peak, wrong device assignment.
+    text = '\n'.join(f'[rank {r}]\nruntime_depth_start=0 frontier_size={int(r < 2)}\n'
+                      'runtime_depth_done=0 depth_sec=1' for r in range(4))
+    observed = {}
+    observed_depths(text, 4, 8, .1, exposure=observed)
+    assert not observed['complete']

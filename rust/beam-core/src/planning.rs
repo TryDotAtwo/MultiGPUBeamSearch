@@ -94,13 +94,17 @@ pub fn preserves_forward_batches(outer: u64, micro: u64, largest_rank: u64) -> b
         && (outer % micro == 0 || (largest_rank > 0 && outer >= largest_rank))
 }
 
+/// Logical counts in communicator order, from the same ceiling boundaries
+/// as native finalization. The extra parents need not be on adjacent ranks.
+pub fn rank_frontier_quotas(requested: u64, world: u32) -> impl Iterator<Item = u64> {
+    let world = u128::from(world);
+    (0..world).map(move |rank| {
+        (((rank + 1) * u128::from(requested)).div_ceil(world)
+            - (rank * u128::from(requested)).div_ceil(world)) as u64
+    })
+}
+
 pub fn rank_frontier_counts(plans: &[RankPlan], requested: u64) -> Result<Vec<u64>, ContractError> {
     validate_rank_plans(plans, requested)?;
-    let world = plans.len() as u128;
-    Ok((0..world)
-        .map(|rank| {
-            (((rank + 1) * requested as u128).div_ceil(world)
-                - (rank * requested as u128).div_ceil(world)) as u64
-        })
-        .collect())
+    Ok(rank_frontier_quotas(requested, plans[0].world).collect())
 }

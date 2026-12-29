@@ -55,10 +55,16 @@ def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, expo
             done[key]=value
     reports=[]
     partial=[]
+    balanced=True
     for depth in sorted({d for d,r in done}):
         keys=[(depth,r) for r in range(world)]
         if any(k not in starts or k not in done for k in keys):continue
         parents=sum(starts[k] for k in keys)
+        if exposure is not None:
+            from .inference_replay import quota
+            # The timing model uses this exact layout. A maximum alone
+            # cannot establish which physical ranks paid for the tails.
+            balanced &= all(starts[k] == quota(parents, world, k[1]) for k in keys)
         if parents != effective_beam:
             if exposure is not None:
                 present = [starts[k] for k in keys]
@@ -75,7 +81,7 @@ def observed_depths(text,world,effective_beam,seconds_per_global_parent, *, expo
         # Terminal parsing succeeded. Early solution detection can stop after
         # expansion and before publication, so that last step earns no credit.
         levels = {d for d, _ in starts}
-        complete = bool(levels) and min(levels) == 0 and max(levels) + 1 == len(levels)
+        complete = balanced and bool(levels) and min(levels) == 0 and max(levels) + 1 == len(levels)
         if complete:
             expected = {(d, r) for d in levels for r in range(world)}
             without_tail = expected - {(max(levels), r) for r in range(world)}
