@@ -1,0 +1,16 @@
+{
+  "owner": "52447589999",
+  "sequence": 1,
+  "environment": "2e3b987bb2609a36cdb0c1e4b45815e8d2c4eb41570ec318e2d100b68191834e",
+  "source_sha": "7ba61a09b9f27b3f75a5d3e6ad45cb0e8a1f3377",
+  "work_seconds": 513.54,
+  "args": [
+    "--session-case",
+    "protocol",
+    "--graph",
+    "lrx",
+    "--depth",
+    "3"
+  ],
+  "continue": false
+}
