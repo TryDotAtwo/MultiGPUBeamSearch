@@ -5,9 +5,8 @@ from pathlib import Path
 from .errors import NativeUnavailable
 
 
-def prepare_sources(options):
-    if options.runner_path is not None:
-        return options
+def with_model_sources(options):
+    """Locate an exporter without fetching the native build toolchain."""
     if options.source_dir is None:
         checkout = Path(__file__).resolve().parents[3]
         if (checkout / "tools" / "stream1_mlp_libtorch_backend.hpp").is_file():
@@ -26,6 +25,13 @@ def prepare_sources(options):
                         or not candidate.is_file() or hashlib.sha256(candidate.read_bytes()).hexdigest() != expected):
                     raise NativeBackendError("bundled native source integrity check failed")
             options = replace(options, source_dir=bundled)
+    return options
+
+
+def prepare_sources(options):
+    if options.runner_path is not None:
+        return options
+    options = with_model_sources(options)
     if options.cutlass_dir is None:
         from .sources import setup_sources
         options = setup_sources(options=options)

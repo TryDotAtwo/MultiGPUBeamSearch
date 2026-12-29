@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import count
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -170,8 +171,12 @@ class ScheduledSearch:
             raise NativeBackendError("scheduled ranks prepared different scorers or native sources")
         began = time.monotonic()
         self.deadline = min(self.deadline, began + options.timeout_seconds)
-        rank_dir = run_cluster_rank([str(runner),"0",str(depth),str(width)], shared_dir=self.shared,
-                                    run_id="search", timeout=self.remaining(), environ=env, engine=self.engine)
+        remaining = self.remaining()
+        # Keep the supervisor's deadline authoritative, including slow
+        # rank-zero startup. The native rendezvous uses integer seconds.
+        env["BEAM_NCCL_RENDEZVOUS_TIMEOUT_SECONDS"] = str(min(2**32 - 1, math.ceil(remaining)))
+        rank_dir = run_cluster_rank([str(runner), "0", str(depth), str(width)], shared_dir=self.shared,
+                                    run_id="search", timeout=remaining, environ=env, engine=self.engine)
         records = self.exchange("terminal.json", _live_record(rank_dir, self.rank, time.monotonic()-began))
         log = directory / "native.log"
         with log.open("w",encoding="utf-8") as output:
