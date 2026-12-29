@@ -1,4 +1,5 @@
 #include "../src/native_capacity.hpp"
+#include "../src/folded_residency.hpp"
 #include "../src/transport_probe_plan.hpp"
 
 #include <cassert>
@@ -9,6 +10,27 @@ using namespace beam::native_capacity;
 using Count = std::uint64_t;
 
 int main() {
+    {
+        beam::FoldedResidency gpu{};
+        gpu.warp = 32;
+        gpu.sms = 24;
+        gpu.active.fill(12);
+        // Three child rows per parent. A split boundary reads the
+        // same parent twice unless the boundary is divisible by 3.
+        auto p = beam::folded_schedule(gpu, 8, 1024, 3);
+        assert(p.rows == 64 && p.blocks == 48 && p.hot_warps == 192);
+        assert(p.parent_loads == 1056 && p.waves == 1);
+        // The widest grouping would leave half the SMs empty.
+        assert(beam::folded_schedule(gpu, 8, 256, 3).rows == 32);
+        assert(beam::folded_schedule(gpu, 8, 3, 3).rows == 1);
+        assert(beam::folded_schedule(gpu, 512, 1024, 3).rows == 1);
+        gpu.active[64] = 0;
+        auto q = beam::folded_schedule(gpu, 8, 1025, 1);
+        assert(q.rows == 32 && q.parent_loads == 1025 && q.hot_warps == 129);
+        gpu.active.fill(0);
+        gpu.active[1] = 12;
+        assert(beam::folded_schedule(gpu, 8, 1024, 3).rows == 1);
+    }
     {
         const auto p = fields(PlanState::admitted, 0, 7, 3, 2, 400, 6);
         const auto s = fields(PlanState::admitted, 1, 7, 3, 2, 400, 6);

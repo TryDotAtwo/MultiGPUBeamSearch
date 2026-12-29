@@ -653,6 +653,37 @@ void stream1_inference_custom_cuda(
         b_micro);
 }
 
+static std::size_t folded_staging_bytes(std::uint32_t rows, std::uint32_t moves) {
+    // At any starting offset at most ceil((R-1)/moves)+1 consecutive
+    // parents contribute. Query residency with the same launch bytes.
+    return static_cast<std::size_t>(1U + (rows - 1U + moves - 1U) / moves) * folded_parent_stride;
+}
+
+FoldedResidency stream1_folded_residency(const Stream1NetworkDims& dims, const cudaDeviceProp& info) {
+    FoldedResidency caps{};
+    const auto limit = folded_rows_per_block(dims.hidden1, true);
+    if (limit == 1U || info.multiProcessorCount <= 0 || info.warpSize <= 0) return caps;
+    caps.sms = static_cast<std::uint32_t>(info.multiProcessorCount);
+    caps.warp = static_cast<std::uint32_t>(info.warpSize);
+    const auto moves = dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM
+        ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U;
+    int blocks = 0;
+    BEAM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks, stream1_folded_input_half4_tiled_kernel, folded_input_threads, 0));
+    caps.active[1] = blocks;
+    cudaFuncAttributes packed{};
+    BEAM_CUDA_CHECK(cudaFuncGetAttributes(&packed, stream1_folded_input_packed_kernel));
+    if (packed.maxThreadsPerBlock < static_cast<int>(folded_input_threads)) return caps;
+    for (std::uint32_t rows = 2; rows <= limit; rows *= 2) {
+        const auto bytes = folded_staging_bytes(rows, moves);
+        if (bytes + packed.sharedSizeBytes > info.sharedMemPerBlock) continue;
+        BEAM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks, stream1_folded_input_packed_kernel, folded_input_threads, bytes));
+        caps.active[rows] = blocks;
+    }
+    return caps;
+}
+
 void stream1_load_packed_projection() {
     cudaFuncAttributes attributes{};
     BEAM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, stream1_folded_input_packed_kernel));
@@ -671,17 +702,18 @@ void stream1_project_input_cuda(
     const std::uint32_t inference_rows = b_micro * (
         network.dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM
             ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U);
-    const auto rows = folded_rows_per_block(network.dims.hidden1, network.pack_folded_rows);
+    const auto limit = folded_rows_per_block(network.dims.hidden1, network.pack_folded_rows);
+    const auto rows = network.folded_group ? network.folded_group : limit;
+    if (rows > limit || folded_input_threads % rows != 0)
+        throw std::invalid_argument("folded input group cannot cover the complete hidden dimension");
     const FrontierStateView frontier{current_frontier_states, frontier_logical_to_physical};
     if (rows > 1U) {
         const auto moves = network.dims.output_dim == STREAM1_SINGLE_SCORE_OUTPUT_DIM
             ? static_cast<std::uint32_t>(MOVE_COUNT) : 1U;
-        // From an arbitrary starting offset at most ceil((R-1)/moves)+1
-        // consecutive parents contribute to R rows.
-        const auto slots = 1U + (rows - 1U + moves - 1U) / moves;
+        const auto bytes = folded_staging_bytes(rows, moves);
         const dim3 block(folded_input_threads / rows, rows);
         const auto blocks = inference_rows / rows + (inference_rows % rows != 0U);
-        stream1_folded_input_packed_kernel<<<blocks, block, slots * folded_parent_stride, stream>>>(
+        stream1_folded_input_packed_kernel<<<blocks, block, bytes, stream>>>(
             frontier, parent_base, count, generators, network.input_weight,
             network.input_bias, projected, network.dims, b_micro);
     } else {

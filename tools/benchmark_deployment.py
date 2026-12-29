@@ -88,12 +88,36 @@ def ordinary(exp, prepared, report):
     print("SESSION_MAX", width, actual, "live_layers", len(search["full_depths"]), flush=True)
 
 
+def protocol(exp, prepared, report, path):
+    from benchmark_native_admission import run_native_admission
+    from benchmark_slot_pressure import run_slot_pressure
+
+    # Obtain both independent observations even when a claim fails.
+    errors = {}
+    for label, check in (("replay", run_native_admission), ("pressure", run_slot_pressure)):
+        try:
+            check(exp, prepared, report, path)
+            if label == "replay" and any(
+                    rank["state_identity"] != ["affine_injective"]
+                    for call in report["native_admission_calls"] for rank in call["ranks"]):
+                raise ValueError("Missing state identity on the rotation orbit")
+        except Exception as error:
+            import traceback
+            traceback.print_exc()
+            errors[label] = str(error)[:500]
+    if errors:
+        report["checks_failed"] = errors
+        raise ValueError(f"Protocol checks failed: {list(errors)}")
+    report["status"] = "replayed_and_compared"
+
+
 def main():
     from multigpubeamsearch.options import NativeOptions
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--session-case", choices=["max"], required=True)
+    parser.add_argument("--session-case", choices=["max", "protocol", "projection"], required=True)
+    parser.add_argument("--width", type=int)
     parser.add_argument("--graph", choices=["lrx", "cube"], required=True)
     parser.add_argument("--depth", type=int, required=True)
     parser.add_argument("--search-timeout", type=int, required=True)
@@ -109,7 +133,13 @@ def main():
         report["graph"] = configure_graph(exp, args.graph)
         prepared = prepare(exp, args, report)
         write_json(path, report)
-        ordinary(exp, prepared, report)
+        if args.session_case == "projection":
+            from benchmark_projection_cluster import run_projection
+            run_projection(exp, prepared, report, path)
+        elif args.session_case == "protocol":
+            protocol(exp, prepared, report, path)
+        else:
+            ordinary(exp, prepared, report)
         report.update(search_status=report["status"], status="passed")
     except Exception as error:
         report.update(status="failed", error=str(error)[:500])
