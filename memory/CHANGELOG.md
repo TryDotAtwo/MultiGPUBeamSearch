@@ -1,3 +1,8 @@
+## 2026-12-29 - Find an invariant position partition before sizing search and inference
+
+- Refine equal initial labels by all legal actions. Intersect both sets of counting bounds and compute the relative group on its image. Keep the original graph for execution.
+- [C++ and 15 Python checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52443479801) cover synchronized and independent motion and the parent depth after reusing a publication bound.
+
 ## 2026-12-29 - Complete a 79,337,512-parent layer and replay the native automatic control
 
 - [Observed one host](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52438556236) with two public calls and three scheduler launches. Thirty rotation solutions replayed for each launch. The separate large layer completed in 156.437 s with 8-byte history. Store measured rows separately from earlier refusals.

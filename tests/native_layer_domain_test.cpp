@@ -53,6 +53,28 @@ int main() {
     // Propagating the join around the cycle connects all four positions.
     check({0, 0, 0, 1}, {{1, 2, 3, 0}, {2, 1, 3, 0}}, 6, 4);
 
+    // Synchronized copies have one independent marker, not one per copy.
+    // Adjacency needs many refinement rounds to distinguish distant columns.
+    const std::size_t columns = 15, copies = 8, n_sync = columns * copies;
+    Row markers(n_sync, 0);
+    for (std::size_t j = 0; j < copies; ++j) markers[j * columns] = 1;
+    std::vector<Row> synchronized;
+    for (std::size_t i = 1; i < columns; ++i) {
+        auto g = shift(n_sync, 0);
+        for (std::size_t j = 0; j < copies; ++j)
+            std::swap(g[j * columns + i - 1], g[j * columns + i]);
+        synchronized.push_back(g);
+    }
+    check(markers, synchronized, columns - 1, columns);
+    // One extra unsynchronized generator permits the marker in the
+    // first copy to separate. It has its own columns, making 15^2 pairs.
+    auto extra = shift(n_sync, 0);
+    std::swap(extra[0], extra[1]);
+    synchronized.push_back(extra);
+    check(markers, synchronized, deepest, columns * columns);
+    // Distinct operations can induce one quotient action.
+    check({2, 9, 2, 9}, {shift(4, 1), shift(4, 3)}, deepest, 1);
+
     // Identity, cycle and adjacent transposition generate all arrangements.
     // C(67,33) fits after cancellation, whereas C(68,34) exceeds uint64.
     for (const std::size_t n : {67U, 68U}) {
