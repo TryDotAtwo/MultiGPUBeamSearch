@@ -64,6 +64,35 @@ def update_request(repo, branch, owner, *, timeout):
         raise
     return data if str(data.get("owner")) == str(owner) else None
 
+def next_packet(data, last):
+    """A ready list survives several commits during a long build or search.
+
+    The run owner is checked by update_request. A one-off command can
+    replace the remaining requests, including to finish a series early.
+    """
+    if not data:
+        return None
+    if "requests" not in data:
+        return data if int(data.get("sequence", 0)) > last else None
+    items = data["requests"]
+    if not isinstance(items, list) or set(data) != {"owner", "requests"}:
+        raise ValueError("ambiguous queue or owner")
+    previous = 0
+    result = None
+    for i, row in enumerate(items):
+        if not isinstance(row, dict) or any(k in row for k in ("owner", "requests", "finish", "ready_not_before")):
+            raise ValueError("only ready jobs can be queued")
+        seq = row.get("sequence")
+        if type(seq) is not int or seq <= previous:
+            raise ValueError("expected increasing request numbers")
+        if i + 1 < len(items) and row.get("continue") is not True:
+            raise ValueError("queued work after a terminal job")
+        if result is None and seq > last:
+            result = row
+        previous = seq
+    return result
+
+
 def observed_build(report):
     """The runner's immutable key is also checked again by the workspace."""
     if not report.is_file():
@@ -254,7 +283,8 @@ def run_series(ctrl, record):
         spacing = ctrl.POLL_SECONDS
         if ctrl.number(row.get("dph_total")) > lease.rate:
             return None, dict(plan, finished=True), spacing
-        if not packet or int(packet.get("sequence", 0)) <= last:
+        packet = next_packet(packet, last)
+        if not packet:
             return None, None, spacing
         last = int(packet["sequence"])
         if packet.get("finish") is True:

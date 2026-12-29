@@ -1,4 +1,4 @@
-"""Two related observations on one prepared dual-GPU worker.
+"""Related observations on one prepared dual-GPU worker.
 
 All choices that affect the real max launch belong to the public adapter.
 Control experiments on the same binary have their own output directories.
@@ -116,8 +116,10 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--session-case", choices=["max", "protocol", "projection"], required=True)
+    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena"], required=True)
     parser.add_argument("--width", type=int)
+    parser.add_argument("--shards", type=int)
+    parser.add_argument("--sort-slots", type=int)
     parser.add_argument("--graph", choices=["lrx", "cube"], required=True)
     parser.add_argument("--depth", type=int, required=True)
     parser.add_argument("--search-timeout", type=int, required=True)
@@ -133,7 +135,16 @@ def main():
         report["graph"] = configure_graph(exp, args.graph)
         prepared = prepare(exp, args, report)
         write_json(path, report)
-        if args.session_case == "projection":
+        if args.session_case == "storage":
+            from benchmark_final_storage import run_storage
+            run_storage(exp, prepared, report, path)
+        elif args.session_case == "arena":
+            from benchmark_final_storage import check_arena
+            from benchmark_native_admission import run_native_admission
+            run_native_admission(exp, prepared, report, path, placed=True)
+            check_arena(exp, prepared, report, path)
+            report["status"] = "arena_and_replay"
+        elif args.session_case == "projection":
             from benchmark_projection_cluster import run_projection
             run_projection(exp, prepared, report, path)
         elif args.session_case == "protocol":

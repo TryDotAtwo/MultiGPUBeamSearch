@@ -8,10 +8,23 @@ import tempfile
 
 from owner_retention import Cost, Gap, Restore, decide, forecast
 from owner_session import Lease, serve, state_change
-from owner_session_transport import APPLY, plan_for, previous_gaps
+from owner_session_transport import APPLY, plan_for, previous_gaps, next_packet
 
 
 class TestSession(unittest.TestCase):
+    def test_ready_revisions_survive_overlapping_submissions(self):
+        first = {"sequence": 3, "continue": True}
+        second = {"sequence": 5, "continue": False}
+        data = {"owner": "a", "requests": [first, second]}
+        self.assertEqual(next_packet(data, 0), first)
+        self.assertEqual(next_packet(data, 3), second)
+        self.assertIsNone(next_packet(data, 5))
+        self.assertIsNone(next_packet(first, 3))
+        self.assertTrue(next_packet({"sequence": 6, "finish": True}, 5)["finish"])
+        for jobs in ([first, first], [second, first], [first, dict(second, owner="b")]):
+            with self.assertRaises(ValueError):
+                next_packet(dict(data, requests=jobs), 0)
+
     def test_return_loss_and_storage_queue(self):
         options = dict(regime="x", history=(Gap("x", 60, 60), Gap("x", 30, 30)),
             cold=Cost(600, 1), attach=Cost(10, 0.01), remaining_usd=1, horizon=600,

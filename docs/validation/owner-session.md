@@ -29,7 +29,12 @@ waits. A separate watchdog checks the original contract clock and price.
 Publish a new sequence in `.github/beam-session.json` on the controller
 branch. This path does not retrigger provisioning. Each request names
 the original run in `owner` and a strictly increasing `sequence`.
-Wait for acknowledgement before replacing a request. Use one of
+A single packet replaces all remaining work. When several jobs are ready
+during a build, put them in an ordered `requests` array under the single
+`owner`. Give each job its own increasing sequence and set `continue` on
+all nonterminal jobs. The controller consumes the first unseen entry and
+checks that it still fits the same lease. Use a single packet for a stop or
+a dependency forecast. Supported messages include
 
 * `finish: true` to end the series
 * `ready_not_before` with a Unix time for a dependency, optionally the
