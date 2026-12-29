@@ -1,3 +1,8 @@
+## 2026-12-29 - Keep compatible owner observations under one lease
+
+- Compare continued rent, quoted storage plus restart and release including the cost of no return. Share dependencies and matching builds across revisions while keeping each observation isolated.
+- [Hosted controller](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52444637972) exercised the actual hold entry with provider access disabled and five offline cases. [Build keys](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52441094557) distinguished a launcher-only change from changed native inputs. See docs/validation/owner-session.md for the inactive template and limits.
+
 ## 2026-12-29 - Find an invariant position partition before sizing search and inference
 
 - Refine equal initial labels by all legal actions. Intersect both sets of counting bounds and compute the relative group on its image. Keep the original graph for execution.

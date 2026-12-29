@@ -1,3 +1,5 @@
+2026-12-29: «А нахуя ты инстансы постоянно удаляешь? Это лишнее трата времени и денег на перекачки образов туда-сюда». Reuse provisioned workers, inputs and applicable builds across linked observations within the budget. The updated project rules require a Bayesian comparison of running, stopping with storage and releasing. Include compatible CI revisions, no demand, availability on restart, queues, transfer, build, warmup and one fixed spending and cleanup boundary.
+
 2026-12-29: Ivan via project coordination requests Bayesian acquisition both in the development decisions and in the ordinary inference controller. Replace the fixed start and shuffled probes. Account for warmup, reuse, optional trials, full cost and remaining work.
 
 2026-12-29: «Ну выгрузить что было на моём компе на гитхаб и hf - это можно конечно». One-time publication of existing project material is allowed.

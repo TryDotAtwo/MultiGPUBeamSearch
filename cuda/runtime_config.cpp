@@ -750,7 +750,9 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     bool compact_history_storage,
     Stream4Residency stream4,
     std::uint32_t selected_rows,
-    std::uint64_t observed_charge) {
+    std::uint64_t observed_charge,
+    bool cohort_shared,
+    std::uint32_t cohort_shards) {
     RuntimeConfigBuild build;
     RuntimeConfig& config = build.config;
     config.user_global_beam_width = beam;
@@ -776,7 +778,9 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     if (tiled > 1 || shared > 1)
         throw std::invalid_argument("owner tiling and shared Stream5 slot switches must be 0 or 1");
     config.stream3_owner_tiled = world_size > 1 && tiled;
-    config.stream5_shared_slot = world_size > 1 && shared;
+    if (cohort_shared && (world_size < 2 || (env_present("BEAM_STREAM5_SHARED_SLOT") && !shared)))
+        throw std::invalid_argument("cohort cannot override a private Stream5 pin");
+    config.stream5_shared_slot = world_size > 1 && (shared || cohort_shared);
     const auto compact_wire = env_u32("BEAM_STREAM5_COMPACT_WIRE", 0);
     if (compact_wire > 1U) throw std::invalid_argument("BEAM_STREAM5_COMPACT_WIRE must be 0 or 1");
     config.stream5_compact_wire = world_size > 1 && compact_wire;
@@ -853,7 +857,7 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     const auto order = [&](const RuntimeConfigCandidate& c) {
         return std::make_pair(shortfall(c), c.score);
     };
-    RuntimeConfigCandidate best;
+    RuntimeConfigCandidate best{};
     bool found = false;
     const auto fits = [&](RuntimeConfigCandidate& c) {
         const auto& layout = c.config;
@@ -876,10 +880,11 @@ RuntimeConfigBuild build_runtime_config_from_budget(
         c.estimated_required_device_bytes = arena + build.estimated_non_static_device_bytes;
         return true;
     };
-    const auto consider = [&](RuntimeConfigCandidate& c) {
+    const auto consider = [&](RuntimeConfigCandidate& c, bool rescue) {
+        if (rescue && shortfall(c)) return;
         if (found && order(c) > order(best)) return;
         if (!fits(c)) {
-            if (pinned_sort || c.preferred_slots <= 1 || (found && !shortfall(best))) return;
+            if (rescue || pinned_sort || c.preferred_slots <= 1 || (found && !shortfall(best))) return;
             // With fixed slab and queue the extra slots repeat the same
             // scratch layout. Find the largest in-budget fallback for fixed K.
             // The original target is still visible to the width selector.
@@ -906,9 +911,17 @@ RuntimeConfigBuild build_runtime_config_from_budget(
     const auto shards = shard_count_candidates(config, build.gpu_budget_bytes);
     const auto max_slots = pinned_sort ? config.stream4_active_sort_slots :
         covering_sort_slots(UINT32_MAX, checked_u32(ring_slot_candidate_count(config), "ring slot"), stream4);
-    const auto visit = [&](std::uint32_t pool) {
+    const auto visit = [&](std::uint32_t pool, bool rescue = false) {
         RuntimeConfig base = config;
+        if (rescue) base.stream5_shared_slot = true;
+        // Freeze the ordinary winner before visiting any more candidates.
+        // The cutoff tie order includes (rank, logical shard, hash). If no
+        // ordinary layout fit, only the caller's shard constraints apply.
+        const bool preserve = rescue && found;
+        const auto prior = best.config;
         for (const auto shard_count : shards) {
+            if (cohort_shards && shard_count != cohort_shards) continue;
+            if (preserve && shard_count != prior.shard_count) continue;
             // At least S jobs and ceil(S / max_slots) serialized launches.
             // A larger grid can only lower the number of slots needed.
             if (found && !shortfall(best)) {
@@ -926,17 +939,38 @@ RuntimeConfigBuild build_runtime_config_from_budget(
                     continue;
                 for (const auto batch : stream4_batch_candidates(base, logical_shard, staging, stream4_flow_scale_ppm, stream4)) {
                     RuntimeConfigCandidate c;
-                    if (try_make_candidate(base, shard_count, batch, staging,
+                    if (!try_make_candidate(base, shard_count, batch, staging,
                             min_stream4_jobs_per_shard, target_stream4_jobs_per_shard,
                             target_shards_per_sort_slot, stream4_flow_scale_ppm,
-                            pool, stream4, pinned_sort, c))
-                        consider(c);
+                            pool, stream4, pinned_sort, c)) continue;
+                    if (preserve && (c.config.ring_count < prior.ring_count ||
+                                     c.config.stream4_active_sort_slots < prior.stream4_active_sort_slots))
+                        continue;
+                    consider(c, rescue);
                 }
             }
         }
     };
     visit(depth);
     if (!found && depth > 1 && !env_present("BEAM_RING_COUNT")) visit(1);
+
+    // Stream3 and its remote collection drain before the next Stream3
+    // launch. Sharing that slot leaves the inference rings independent.
+    // W > 2 already uses source-ordered waves. At W == 2 the only peer
+    // sends at most one local transaction, exactly the receive credit.
+    // Only a full schedule can replace the ordinary memory fallback.
+    if (world_size > 1 && !config.stream5_shared_slot && !env_present("BEAM_STREAM5_SHARED_SLOT") &&
+        (!found || shortfall(best))) {
+        visit(depth, true);
+        if (!found) {
+            // No private fallback exists. Fixed K still permits an
+            // in-budget serial schedule. The max path checks the actual
+            // staging, ring and sort counts against the original targets.
+            config.stream5_shared_slot = true;
+            visit(depth);
+            if (!found && depth > 1 && !env_present("BEAM_RING_COUNT")) visit(1);
+        }
+    }
 
     if (!found) {
         throw std::runtime_error(

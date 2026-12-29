@@ -1,58 +1,55 @@
-name: Exercise reuse and the shutdown boundary without a rental
+name: Agree on Stream5 before upload and compile the live planner
 on:
   push:
     branches: [codex/owner-terminal-setup-20261228]
 permissions:
   contents: read
 jobs:
-  worker:
+  host:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Price returns and replay the owner session with an injected clock
+      - name: Check mixed Stream5 layouts before startup admission
         run: |
-          python tools/test_owner_session.py -v
-      - name: Check the paid entry point with the provider disabled
-        env:
-          PYTHONPATH: tools
+          g++ -I. -O2 -std=c++17 -Wall -Wextra -Werror tests/native_capacity_test.cpp -o "$RUNNER_TEMP/verify"
+          "$RUNNER_TEMP/verify"
+      - name: CUDA compiler and repository-pinned CUTLASS headers
         run: |
-          python - <<'PY'
-          import os, json
-          from pathlib import Path
-          import owner_vast as c
-          from owner_session_transport import run_series, plan_for
-          assert not os.environ.get("VAST_API_KEY")
-          c.api=lambda *a: (_ for _ in ()).throw(AssertionError("API during simulation"))
-          c.OUT.mkdir(exist_ok=True)
-          record=dict(session_ready=True,run_id=c.RUN,source_sha=os.environ["GITHUB_SHA"],label=c.LABEL,
-            idle_since=c.time.time(),session_deadline_unix=c.time.time()+600,create_unix=c.time.time()-1,
-            budget_usd=1,noncompute_allowance_usd=0.1,actual_hourly_usd=0.15,
-            regime="demo",environment="demo",dependency_transfer_usd=0.01,source_transfer_usd=0,
-            next_work_seconds=30,continuation=True,instance_id=7,cleanup="pending",status="passed",exposures=[])
-          record["plan"]=plan_for(record,record["exposures"],1,100)
-          c.owned=lambda: [dict(dph_total=0.15,id=7)]
-          c.cleanup=lambda obj: obj.update(cleanup="verified_absent",cleanup_unix=c.time.time())
-          c.attributed=lambda obj: None
-          c.transport.update_request=lambda *a,**kw: None
-          c.save(record)
-          c.hold()
-          saved=json.loads(c.RECEIPT.read_text())
-          assert saved["decisions"][0]["action"]=="release"
-          assert saved["cleanup"]=="verified_absent"
-          print("observed source of release:",saved["decisions"][0]["reason"])
-          record.update(transfer_down_per_gb=0.001,transfer_up_per_gb=0.001)
-          record["prior_exposures"]=[dict(environment="demo",regime="demo",next_seconds=50,observed_until=50)]
-          c.transport.update_request=lambda *a,**kw: dict(sequence=1,work_seconds=40,environment="demo",
-            source_sha=record["source_sha"],args=[],**{"continue":False})
-          c.connect=lambda *a,**kw: ([],0.15)
-          c.transport.observe=lambda *args: dict(wall_seconds=1,status="passed")
-          c.save(record)
-          c.hold()
-          saved=json.loads(c.RECEIPT.read_text())
-          assert saved["linked"][0]["delta_bytes"]==0
-          assert saved["cleanup"]=="verified_absent" and len(saved["exposures"])==2
-          assert saved["reserved_with_links_usd"]>saved["noncompute_allowance_usd"]
-          print("same-revision dispatch. Contracts=1 Additional CUDA transfers=0")
-          PY
+          set -eu
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-key.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/cuda-key.deb"
+          sudo apt-get -qq update -o Acquire::Retries=3
+          sudo apt-get -qy install --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvtx-12-8 libcurand-dev-12-8
+          mkdir "$RUNNER_TEMP/cutlass"
+          curl -fsSL --retry 3 https://codeload.github.com/NVIDIA/cutlass/tar.gz/afa1772203677c5118fcd82537a9c8fefbcc7008 -o "$RUNNER_TEMP/cutlass.tar.gz"
+          echo "e62fb320c2b61e7e0c7a1163c9c5a58f6dd86025adf7df4d124933152482997f  $RUNNER_TEMP/cutlass.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/cutlass.tar.gz" -C "$RUNNER_TEMP/cutlass" --strip-components=1
+          nccl=$(apt-cache madison libnccl-dev | awk '/[+]cuda12[.]/ && !found {print $3; found=1}')
+          test -n "$nccl"
+          cd "$RUNNER_TEMP"
+          apt-get download "libnccl-dev=$nccl"
+          dpkg-deb -x libnccl-dev*.deb nccl
+      - name: Compile the changed CUDA translation units
+        run: |
+          set -eu
+          cuda=/usr/local/cuda-12.8
+          args=(-std=c++17 --expt-relaxed-constexpr -arch=sm_86 -Icuda -Isrc -Itools -I. -Ithird_party -Inative
+            -I"$RUNNER_TEMP/cutlass/include" -I"$RUNNER_TEMP/cutlass/tools/util/include"
+            -I"$RUNNER_TEMP/nccl/usr/include" -DBEAM_HAS_CUTLASS=1 -DBEAM_HAS_CUTLASS_FMHA=1
+            -I"$RUNNER_TEMP/cutlass/examples/41_fused_multi_head_attention"
+            -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128
+            -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3 -DBEAM_BUILD_CUDA_ARCHES='"86"'
+            -DBEAM_ENABLE_DEPTH_LOGS=1 -DBEAM_ENABLE_DEBUG_LOGS=0 -DBEAM_HAS_LIBTORCH_STREAM1=1 -DBEAM_ENABLE_DEBUG=0)
+          g++ -fsyntax-only -std=c++17 -I. -Icuda -Isrc -Itools -Ithird_party -I"$cuda/include" -I"$RUNNER_TEMP/nccl/usr/include" \
+            -DBEAM_STATE_LOGICAL_BYTES=120 -DBEAM_STATE_PHYSICAL_BYTES=128 -DBEAM_STATE_ALIGNMENT=16 -DBEAM_MOVE_COUNT=3 \
+            cuda/runtime_config.cpp tests/runtime_arithmetic_tests.cpp
+          jobs=()
+          for file in tools/production_runner.cu; do
+            "$cuda/bin/nvcc" "${args[@]}" -c "$file" -o "$RUNNER_TEMP/$(basename "$file").o" &
+            jobs+=("$!")
+          done
+          failed=0
+          for pid in "${jobs[@]}"; do wait "$pid" || failed=1; done
+          exit "$failed"
