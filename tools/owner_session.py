@@ -35,7 +35,7 @@ def arrival(records, *, start, end, regime, environment, arrived):
                         next_seconds=end - start if arrived else None))
 
 
-def disposition(lease, records, plan, *, now, idle_since, ready=False):
+def disposition(lease, records, plan, *, now, idle_since, ready=False, suspended=False):
     """Price demand from this plan and its already observed compatible gaps."""
     if plan.get("finished") or lease.remaining(now) <= 0:
         return dict(action="release", until=now, reason="end of series or lease")
@@ -50,7 +50,7 @@ def disposition(lease, records, plan, *, now, idle_since, ready=False):
                     ready_not_before=plan.get("ready_not_before", now))
     return transition(evidence, now=now, original_deadline=lease.end, started=lease.started,
                       budget=lease.budget, reserved=lease.reserved, hourly=lease.rate,
-                      idle_since=idle_since, staged=ready)
+                      idle_since=idle_since, staged=ready, suspended=suspended)
 
 
 def state_change(api, contract, state):
@@ -107,8 +107,9 @@ def serve(lease, records, plan, *, poll, execute, change, release, emit,
                 starting_idle = clock()
                 current = None
                 continue
-            if current is None or current["until"] <= now:
-                current = disposition(lease, records, plan, now=now, idle_since=starting_idle)
+            if current is None or current["review_at"] <= now:
+                current = disposition(lease, records, plan, now=now, idle_since=starting_idle,
+                                      suspended=sleeping)
                 emit(current)
                 if current["action"] == "release" or current["until"] <= now:
                     arrival(records, start=starting_idle, end=now, arrived=False, **scope)
@@ -120,7 +121,7 @@ def serve(lease, records, plan, *, poll, execute, change, release, emit,
                     # A sleeping worker has lost availability. A changed
                     # plan must price an actual restart before assuming it.
                     return
-            delay = min(retry, current["until"] - clock(), lease.remaining(clock()))
+            delay = min(retry, current["review_at"] - clock(), lease.remaining(clock()))
             if delay > 0:
                 wait(delay)
     finally:

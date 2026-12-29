@@ -92,7 +92,7 @@ def _support(history, regime, elapsed, horizon, ready):
     for gap in history:
         if gap.regime != regime:
             continue
-        if gap.next_seconds is not None and gap.next_seconds < elapsed:
+        if gap.next_seconds is not None and gap.next_seconds <= elapsed:
             continue
         if gap.next_seconds is not None and gap.next_seconds <= elapsed + horizon:
             arrivals.append(gap.next_seconds - elapsed)
@@ -126,7 +126,7 @@ def decide(*, regime: str, history: tuple[Gap, ...], cold: Cost, attach: Cost,
            running_hourly: float, remaining_usd: float, horizon: float,
            elapsed: float = 0.0, ready: bool = False, finished: bool = False,
            stopped_hourly: float | None = None, restore: Restore | None = None,
-           earliest: float = 0.0):
+           earliest: float = 0.0, suspended: bool = False):
     """Compare dispatch now, keep warm, suspend and release.
 
     horizon and remaining_usd exclude the priced work, storage liabilities
@@ -140,7 +140,7 @@ def decide(*, regime: str, history: tuple[Gap, ...], cold: Cost, attach: Cost,
         _number(stopped_hourly)
     if not regime or ready and finished:
         raise ValueError("inconsistent lease state")
-    options = {"run": (running_hourly, attach)}
+    options = {} if suspended else {"run": (running_hourly, attach)}
     delays = {"run": cold.seconds - attach.seconds}
     unavailable = {}
     if stopped_hourly is None:
@@ -185,6 +185,9 @@ def decide(*, regime: str, history: tuple[Gap, ...], cold: Cost, attach: Cost,
                 action, deadline, hourly, arrivals, probability, cold, cost, remaining_usd))
     # Minimize expected latency while covering the hold out of displaced
     # future spend. No arbitrary exchange rate between money and time.
+    # Absence at the next predicted arrival is new information, even
+    # when the provisional winner initially covered a longer interval.
+    response["review_after"] = min(arrivals)
     eligible = [r for r in response["comparisons"] if r["affordable"]
                 and r["expected_saved_usd"] >= 0 and r["expected_saved_seconds"] >= 0
                 and (r["expected_saved_seconds"] or r["expected_saved_usd"])]
@@ -197,7 +200,7 @@ def decide(*, regime: str, history: tuple[Gap, ...], cold: Cost, attach: Cost,
 
 
 def transition(evidence, *, now, original_deadline, started, budget, reserved,
-               hourly, idle_since, staged=False, finished=False):
+               hourly, idle_since, staged=False, finished=False, suspended=False):
     """Reprice a live lease from the original deadline and remaining liability.
 
     The caller reserves upload, disk and teardown plus the time needed to
@@ -224,9 +227,10 @@ def transition(evidence, *, now, original_deadline, started, budget, reserved,
         history=tuple(Gap(**row) for row in evidence["gaps"]), cold=Cost(**evidence["cold"]),
         attach=Cost(**evidence["attach"]), running_hourly=hourly, stopped_hourly=disk,
         restore=restore, elapsed=now - idle_since, horizon=horizon,
-        remaining_usd=remaining - rate * work / 3600, ready=staged,
+        remaining_usd=remaining - rate * work / 3600, ready=staged, suspended=suspended,
         earliest=max(0, evidence.get("ready_not_before", now) - now))
     decision["until"] = min(original_deadline, now + decision["through_seconds"])
+    decision["review_at"] = min(decision["until"], now + decision.get("review_after", 0))
     return decision
 
 

@@ -642,7 +642,9 @@ def run():
         record.update(transport.observe(sys.modules[__name__], ssh, directory, directory + "/source",
             OUT, RUN, source, json.loads(os.environ["SESSION_ARGUMENTS"]), end))
         record.update(idle_since=time.time(), next_work_seconds=record["wall_seconds"])
-        history = evidence
+        key, build = transport.observed_build(OUT / "report.json")
+        record.update(prior_exposures=evidence, build_key=key, build_seconds=build)
+        history = []
         # A stopped tariff may differ from active disk. Never infer it
         # from dph_total. Accept only a scoped quote and priced outcomes.
         if restore_quote and restore_quote["environment"] == CUDA_HASH and (

@@ -1,8 +1,8 @@
 """GitHub-hosted control of sequential observations on one live worker."""
 from __future__ import annotations
 import json
+import math
 import os
-from pathlib import Path
 import re
 import shlex
 import subprocess
@@ -64,14 +64,31 @@ def update_request(repo, branch, owner, *, timeout):
         raise
     return data if str(data.get("owner")) == str(owner) else None
 
+def observed_build(report):
+    """The runner's immutable key is also checked again by the workspace."""
+    if not report.is_file():
+        return None, 0
+    data = json.loads(report.read_text())
+    key = data.get("build_key")
+    if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key):
+        return None, 0
+    stages = data.get("cmake_seconds") or {}
+    values = list(stages.values())
+    if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in values):
+        return None, 0
+    return key, sum(values)
+
+
 def plan_for(record, history, source_seconds, setup_seconds):
     """Only prospective costs. Equivalent warm-ups cancel in both arms."""
     rate = record["actual_hourly_usd"]
     scope = dict(environment=record["environment"], regime=record["regime"])
     measured = Cost.activation(queue=0, transfer=0, setup=setup_seconds, build=0, warmup=0,
                                hourly=rate, transfer_usd=record["dependency_transfer_usd"])
-    history.append(dict(**scope, cold=dict(setup_seconds=measured.seconds, setup_usd=measured.usd,
-                                          build_seconds=0, build_usd=0)))
+    build = record.get("build_seconds", 0)
+    history.append(dict(**scope, build_key=record.get("build_key"),
+                        cold=dict(setup_seconds=measured.seconds, setup_usd=measured.usd,
+                                  build_seconds=build, build_usd=build * rate / 3600)))
     attach = Cost.activation(queue=0, transfer=source_seconds, setup=0, build=0, warmup=0,
                              hourly=rate, transfer_usd=record["source_transfer_usd"])
     return dict(**scope, attach=dict(seconds=attach.seconds, usd=attach.usd),
@@ -85,6 +102,7 @@ def previous_gaps(rows, current):
         and r.get("cleanup_unix", float("inf")) <= current["create_unix"]],
         key=lambda r: r["cleanup_unix"])
     result = []
+    timeline = list({a.get("run_id", a["cleanup_unix"]): a for a in timeline}.values())
     for a, b in zip(timeline, timeline[1:]+[current]):
         if "exposures" in a:
             result.extend(a["exposures"])
@@ -174,7 +192,8 @@ def run_series(ctrl, record):
     working = root + "/source"
     revision = record["source_sha"]
     idle = record["idle_since"]
-    history = record["exposures"]
+    history = record.pop("prior_exposures", []) + record["exposures"]
+    offset = len(history) - len(record["exposures"])
     lease = Lease(record["create_unix"], record["session_deadline_unix"] - ctrl.EXIT_SECONDS,
                   record["budget_usd"], record["noncompute_allowance_usd"],
                   max(record["actual_hourly_usd"], record.get("stopped_hourly") or 0))
@@ -210,13 +229,16 @@ def run_series(ctrl, record):
         if packet.get("finish") is True:
             return None, dict(plan, finished=True), spacing
         if "ready_not_before" in packet:
-            return None, dict(plan, ready_not_before=float(packet["ready_not_before"])), spacing
+            key = packet.get("build_key")
+            queued = dict(plan, ready_not_before=float(packet["ready_not_before"]),
+                          resident_build=key if key and key == record.get("build_key") else None)
+            return None, queued, spacing
         return packet, None, spacing
 
     def execute(request, seconds):
         nonlocal revision, working, plan
         # The linked source must be the current project preview or delivery
-        # head. No token, runner checkout or controller script goes to Vast.
+        # head. Neither GitHub credentials nor the Git database go to Vast.
         source = request["source_sha"]
         if not re.fullmatch("[a-f0-9]{40}", source):
             raise ValueError("invalid source SHA")
@@ -243,26 +265,39 @@ def run_series(ctrl, record):
         ssh, _ = ctrl.connect(record["instance_id"], time.monotonic() + connection_window,
                               lease.reserved, attached=True)
         def allow(n):
-            extra = n * record["transfer_down_per_gb"] / 1e9
+            # The quote covers the first evidence archive. Account for
+            # another complete evidence allowance before each extra call.
+            extra = n * record["transfer_down_per_gb"] / 1e9 + record["transfer_up_per_gb"]
             if lease.remaining(time.time()) - 3600 * extra / lease.rate < request["work_seconds"]:
                 raise RuntimeError("delta exceeds remaining allocation")
             lease.reserved += extra
+            record["reserved_with_links_usd"] = lease.reserved
         t = time.monotonic()
         working, n = deploy(ssh, revision, working, source, root + "/checkout-" + name,
                             lease.remaining(time.time()), allow)
         elapsed = time.monotonic() - t
         revision = source
+        now = time.time()
         report = observe(ctrl, ssh, root, working, ctrl.OUT / name, name, source, request["args"],
-                         time.time() + lease.remaining(time.time()) + ctrl.EXIT_SECONDS)
+                         now + lease.remaining(now) + ctrl.EXIT_SECONDS)
+        key, build = observed_build(ctrl.OUT / name / "report.json")
+        if key and build > 0:
+            record.update(build_key=key, build_seconds=build)
         report.update(delta_bytes=n, delta_seconds=elapsed)
         record.setdefault("linked", []).append(report)
         ctrl.save(record)
-        plan = dict(plan, finished=not request.get("continue", False),
+        plan = dict(plan, finished=not request.get("continue", False), resident_build=None,
                     work_seconds=report["wall_seconds"],
                     attach=vars(Cost.activation(queue=0, transfer=elapsed,
                         setup=0, build=0, warmup=0, hourly=lease.rate,
                         transfer_usd=n * record["transfer_down_per_gb"] / 1e9)))
         return plan
 
+    def release():
+        # Each receipt owns its new measurements only. Reimporting the
+        # parent history through every descendant would multiply its weight.
+        record["exposures"] = history[offset:]
+        ctrl.cleanup(record)
+
     serve(lease, history, plan, idle_since=idle, poll=poll, execute=execute, change=change,
-          release=lambda: ctrl.cleanup(record), emit=output)
+          release=release, emit=output)

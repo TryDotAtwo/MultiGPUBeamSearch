@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 import tempfile
 
-from owner_retention import Cost, Gap, Restore, decide
+from owner_retention import Cost, Gap, Restore, decide, forecast
 from owner_session import Lease, serve, state_change
 from owner_session_transport import APPLY, previous_gaps
 
@@ -35,6 +35,26 @@ class TestSession(unittest.TestCase):
         self.assertEqual(decide(**narrow)["action"], "release")
         self.assertEqual(decide(**narrow, ready=True)["action"], "run")
         self.assertEqual(decide(**options, earliest=601)["action"], "release")
+
+    def test_reprice_on_absence_and_use_one_copy_of_each_receipt(self):
+        # A long hold pays at the beginning because many early arrivals
+        # displace setup. It no longer pays if none of them arrived.
+        history = (Gap("x", 30, 30), Gap("x", 30, 30), Gap("x", 180, 180))
+        base = dict(regime="x", history=history, cold=Cost(140, 140), attach=Cost(0, 0),
+                    remaining_usd=1000, horizon=300, running_hourly=3600)
+        original = decide(**base)
+        self.assertEqual(original["through_seconds"], 180)
+        self.assertEqual(original["review_after"], 30)
+        self.assertEqual(decide(**base, elapsed=30)["action"], "release")
+        case = dict(environment="a", regime="b")
+        reading = dict(**case, build_key="key", cold=dict(setup_seconds=60, setup_usd=1,
+                       build_seconds=20, build_usd=0.1))
+        row = dict(**case, run_id=7, cleanup="verified_absent", cleanup_unix=5,
+                   exposures=[reading])
+        observations = previous_gaps([row, row], dict(**case, create_unix=40))
+        self.assertEqual(observations, [reading])
+        self.assertEqual(forecast(observations, **case, build="key")[0].seconds, 80)
+        self.assertEqual(forecast(observations, **case, build="other")[0].seconds, 60)
 
     def test_same_reservation_across_revisions(self):
         exposure = lambda start, end: dict(environment="cuda", regime="beam",
