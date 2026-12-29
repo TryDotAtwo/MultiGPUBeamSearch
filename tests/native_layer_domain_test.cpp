@@ -72,6 +72,17 @@ int main() {
     std::swap(extra[0], extra[1]);
     synchronized.push_back(extra);
     check(markers, synchronized, deepest, columns * columns);
+    // The second row is a non-injective recoloring of the first. Even
+    // with identical permutations, a conflicting label map cannot be used.
+    std::vector<Row> together{shift(8, 0)};
+    for (std::size_t i = 1; i < 4; ++i) {
+        auto g = shift(8, 0);
+        std::swap(g[i - 1], g[i]);
+        std::swap(g[i + 3], g[i + 4]);
+        together.push_back(g);
+    }
+    check({0, 0, 1, 2, 7, 7, 7, 6}, together, deepest, 12);
+    check({0, 0, 1, 2, 3, 4, 5, 5}, together, deepest, 24);
     // Distinct operations can induce one quotient action.
     check({2, 9, 2, 9}, {shift(4, 1), shift(4, 3)}, deepest, 1);
 

@@ -92,6 +92,103 @@ inline Quotient synchronized_positions(const Byte* start, const Moves& moves) {
     return {}; // discrete partition
 }
 
+struct PositionOrbit {
+    Perm positions;
+    std::size_t colors;
+};
+
+// The first position of U fixes q on U once its image in V is chosen.
+// Positions are in traversal order, so each image has already been
+// assigned when we visit its source. A valid q commutes with every move,
+// hence is onto V, with all fibers of equal size. The map on labels can
+// be many-to-one. Neither position nor label names need to agree.
+inline bool determines(const PositionOrbit& u, const PositionOrbit& v,
+                        const Byte* start, const Moves& moves) {
+    if (u.positions.size() % v.positions.size() || u.colors < v.colors) return false;
+    auto extends = [&](Byte image) {
+        std::array<std::size_t, alphabet> q, f;
+        q.fill(alphabet);
+        f.fill(alphabet);
+        q[u.positions.front()] = image;
+        for (const auto i : u.positions) {
+            auto& color = f[start[i]];
+            const auto j = q[i];
+            if (color != alphabet && color != start[j]) return false;
+            color = start[j];
+            for (const auto& g : moves) {
+                auto& to = q[g[i]];
+                if (to != alphabet && to != g[j]) return false;
+                to = g[j];
+            }
+        }
+        return true;
+    };
+    return std::any_of(v.positions.begin(), v.positions.end(), extends);
+}
+
+// Given start[q(i)] = f(start[i]), every reachable x satisfies
+// x[q(i)] = f(x[i]). The restriction to retained orbits is injective on
+// states and intertwines each named operation. Dependencies compose, so
+// a discarded orbit is never needed as a later source of information.
+// Use this AFTER equal-position refinement. Then even a functional
+// dependence seen on pairs of positions must induce such a map q:
+// two images of one source agree after all continuations and were merged.
+inline Quotient independent_orbits(const Byte* start, const Moves& moves) {
+    const auto n = moves.begin()->size();
+    std::array<bool, alphabet> seen{};
+    std::vector<PositionOrbit> orbits;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (seen[i]) continue;
+        PositionOrbit orbit{{static_cast<Byte>(i)}, 0};
+        seen[i] = true;
+        std::array<bool, alphabet> colors{};
+        for (std::size_t k = 0; k < orbit.positions.size(); ++k) {
+            const auto j = orbit.positions[k];
+            if (!colors[start[j]]) {
+                colors[start[j]] = true;
+                ++orbit.colors;
+            }
+            for (const auto& g : moves) {
+                const auto next = g[j];
+                if (!seen[next]) {
+                    seen[next] = true;
+                    orbit.positions.push_back(next);
+                }
+            }
+        }
+        orbits.push_back(std::move(orbit));
+    }
+    if (orbits.size() < 2) return {};
+    std::stable_sort(orbits.begin(), orbits.end(), [](const auto& u, const auto& v) {
+        if (u.positions.size() != v.positions.size()) return u.positions.size() > v.positions.size();
+        return u.colors > v.colors;
+    });
+    std::vector<const PositionOrbit*> kept;
+    std::array<bool, alphabet> project{};
+    for (const auto& v : orbits) {
+        if (std::any_of(kept.begin(), kept.end(), [&](const auto* u) {
+                return determines(*u, v, start, moves);
+            })) continue;
+        kept.push_back(&v);
+        for (const auto i : v.positions) project[i] = true;
+    }
+    if (kept.size() == orbits.size()) return {};
+    Quotient result;
+    std::array<Byte, alphabet> index{};
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!project[i]) continue;
+        index[i] = static_cast<Byte>(result.labels.size());
+        result.labels.push_back(start[i]);
+    }
+    for (const auto& g : moves) {
+        Perm induced;
+        for (std::size_t i = 0; i < n; ++i)
+            if (project[i]) induced.push_back(index[g[i]]);
+        result.actions.insert(std::move(induced));
+    }
+    return result;
+}
+
 inline Count arrangements(const Byte* start, const Moves& moves, Count cap) {
     // Join g(i) to a(i) and propagate joins under a. This makes a, and
     // hence every g, induce the same permutation of the resulting blocks.
@@ -261,7 +358,11 @@ inline std::uint64_t layer_ceiling(const std::uint8_t* start, std::size_t n,
     if (ceiling == 1) return 1;
     ceiling = detail::words(moves, depth, ceiling);
     if (ceiling == 1) return 1;
-    const auto quotient = detail::synchronized_positions(start, moves);
+    auto quotient = detail::synchronized_positions(start, moves);
+    auto projected = quotient.labels.empty()
+        ? detail::independent_orbits(start, moves)
+        : detail::independent_orbits(quotient.labels.data(), quotient.actions);
+    if (!projected.labels.empty()) quotient = std::move(projected);
     if (quotient.labels.empty()) return detail::relative_order(moves, ceiling);
     if (quotient.actions.size() == 1) return 1;
     ceiling = detail::arrangements(quotient.labels.data(), quotient.actions, ceiling);
