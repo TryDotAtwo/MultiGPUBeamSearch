@@ -113,3 +113,64 @@ def run_solution_pages(exp, prepared, report, path):
                 finally:
                     write_json(path, report)
     report["status"] = "solution_pages"
+
+
+def run_public_collection(exp, prepared, report):
+    """Seven paths on two devices force overflow with the automatic M slots."""
+    import cayleypy as cp
+    from dataclasses import replace
+    from pathlib import Path
+    from time import monotonic
+    from benchmark_owner import VramSampler
+    from multigpubeamsearch.results import resolve_move_path
+
+    contract = replay_contract(exp.contract)
+    moves = contract.move_count
+    if moves != 3:
+        raise ValueError("Expected the three-generator rotation fixture")
+    graph = cp.CayleyGraph(cp.CayleyGraphDef.create(
+        [list(g) for g in contract.generators], generator_names=list(contract.generator_names),
+        central_state=list(contract.center)), device="cpu")
+    expected = {p for p in product(range(moves), repeat=3) if contract.replay(p)}
+    width = moves + 1
+    if len(expected) <= len(RANKS) * moves:
+        raise ValueError("Fixture cannot force a recovery")
+    options = replace(prepared.options, solution_mode="collect", touch_bfs_radius=1, collect_extra_depths=0)
+    with VramSampler(RANKS) as sampler:
+        started = monotonic()
+        result = exp.beam.beam_search(
+            graph, native_options=options, start_state=list(contract.start), predictor=None,
+            beam_width=width, max_steps=3, beam_mode="simple", use_child_scores=True, return_path=True)
+        elapsed = monotonic() - started
+    meta = result.native_metadata
+    solutions = meta.get("collected_solutions", [])
+    terminal = tuple(resolve_move_path(graph, result.path)) if result.path_found else ()
+    row = report["public_collection"] = dict(
+        wall_seconds=elapsed, peak=sampler.report(), width=meta["effective_beam_width"],
+        devices=meta["devices"], terminal=list(terminal), ordered_solutions=solutions,
+        state_identity=meta.get("state_identity"), native_seconds=meta.get("native_seconds"),
+        calibration_seconds=meta["profile"].get("calibration_total_wall_seconds"))
+    if (meta["build"]["binary_sha256"] != prepared.runner_sha256 or not meta["worker_logs_complete"] or
+            meta["devices"] != list(RANKS) or row["width"] != width or terminal not in expected
+            or {tuple(s["path"]) for s in solutions} != expected or len(solutions) != len(expected)
+            or any((s["solved_depth"], s["touch_depth"]) != (2, 1) for s in solutions)):
+        raise ValueError("Public search changed the release, width, paths or touch depth")
+    counts = [sum(s["owner_rank"] == rank for s in solutions) for rank in RANKS]
+    row["hits_by_rank"] = counts
+    row["recovered_by_rank"] = recovered = {}
+    for item in meta["worker_streams"]:
+        log = Path(item)
+        if log.name != "stdout.log":
+            continue
+        rank = int(log.parent.name)
+        output = log.read_text(errors="replace")
+        spans = re.findall(r"^solved_recovery=1 depth_index=1 rank=(\d+) hits=(\d+)\b", output, re.M)
+        hits = counts[rank]
+        required = [(rank, hits)] if hits > moves else []
+        if (f"SOLVED_RESULT_CAPACITY={moves}" not in output.splitlines() or
+                [tuple(map(int, pair)) for pair in spans] != required):
+            raise ValueError("Normal rank-local recovery did not match the automatic capacity")
+        recovered[rank] = hits if required else 0
+    if set(recovered) != set(RANKS) or not all(counts) or not any(recovered.values()):
+        raise ValueError("Both ranks must contribute and recovery must have occurred")
+    report["status"] = "public_collection"
