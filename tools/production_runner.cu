@@ -2087,7 +2087,7 @@ struct TrackedSolutionPrefix {
         if (comm == nullptr) {
             throw std::invalid_argument("tracked solution distributed sync requires NCCL communicator");
         }
-        constexpr std::uint32_t packet_words = 8;
+        constexpr std::uint32_t packet_words = SOLUTION_PACKET_WORDS;
         const std::uint64_t required_words =
             static_cast<std::uint64_t>(packet_words) * (static_cast<std::uint64_t>(world_size) + 1ULL);
         const std::uint64_t scratch_words =
@@ -2721,9 +2721,9 @@ DistributedReconstructionResult reconstruct_solution_distributed(
     if (comm == nullptr) {
         throw std::invalid_argument("distributed reconstruction requires NCCL communicator");
     }
-    constexpr std::uint32_t packet_words = 8;
-    constexpr std::uint32_t query_words = 4;
-    constexpr std::uint32_t response_words = 2;
+    constexpr std::uint32_t packet_words = SOLUTION_PACKET_WORDS;
+    constexpr std::uint32_t query_words = SOLUTION_QUERY_WORDS;
+    constexpr std::uint32_t response_words = SOLUTION_RESPONSE_WORDS;
     const std::uint64_t scratch_words =
         plan.post_depth_scratch_bytes / sizeof(std::uint64_t);
     const std::uint64_t required_words =

@@ -34,11 +34,17 @@ struct StaticMemoryPlan {
     std::size_t final_selected_entry_bytes = sizeof(CandidateMeta);
     std::size_t final_history_entry_bytes = sizeof(CandidateMeta);
     std::size_t final_history_buffer_bytes() const {
-        return frontier_states * final_history_entry_bytes;
+        const std::size_t bytes = frontier_states * final_history_entry_bytes;
+        const auto sync = solution_sync_bytes(config.world_size);
+        return bytes < sync ? sync : bytes;
     }
     std::uint32_t frontier_parent_chunk = 0;
     std::uint32_t frontier_group_count = 0;
     std::size_t post_depth_scratch_bytes = 0;
+    std::size_t frontier_workspace_bytes() const {
+        return current_frontier_bytes < post_depth_scratch_bytes
+            ? post_depth_scratch_bytes : current_frontier_bytes;
+    }
     std::uint32_t storage_shard_count = 0;
     std::uint64_t survivor_count = 0;
     std::uint64_t final_state_count = 0;

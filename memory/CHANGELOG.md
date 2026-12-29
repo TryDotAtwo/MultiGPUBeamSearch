@@ -1,3 +1,8 @@
+## 2026-12-29 - Protect distributed reconstruction at narrow local widths
+
+- Size the device workspace by the actual all-gather packet, query and response as well as the local frontier. Reserve packet capacity for tracked solutions independently of the stored link stride. Keep the larger search arena unchanged when the control messages already fit.
+- Add a direct two-rank case where each device owns a single state. Both ranks must reach the last layer and all returned paths must replay.
+
 ## 2026-12-29 - Check the remaining clock before an optional GPU comparison
 
 - Account for time spent generating, pricing and looking up candidate shapes. Recheck the allowance before closing a live planner and leave the projected re-admission time available. An expired cache scan cannot promote its first result. The reservation covers predicted time, not a worst-case guarantee.
