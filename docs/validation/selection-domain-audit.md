@@ -1372,3 +1372,40 @@ two calls selected compact. Another topology, a different root and an
 explicit raw pin did not inherit the switch. An incorrect record size
 on a single rank invalidated the trial. These figures test selection
 and the actual launch environment. They are synthetic timings.
+
+## Stop a losing full-step pilot without truncating an eligible result
+
+With a complete current control and a common K, let b be the smallest
+slowest-rank time of its timed layers. The selection rule requires the
+largest timed rank value of a challenger, divided by K, to be strictly
+below b/K. A single reported t >= b rules this out under every extension
+of the prefix. Monotone floating-point division preserves the exclusion.
+The [native comparison](../../src/calibration_range.hpp) uses the same
+decimal token as the log. It skips the warmup. Its vote dominates both
+liveness values in the existing MAX. The final timed step needs no vote.
+
+Only optional service and owner trials during isolated natural growth
+use this bound. Reference refresh and successful comparisons still
+require complete cohorts. A ring-only trial retains its signed evidence
+model and runs the original protocol. On a stop, validate every rank,
+the prefix, final sizes, telemetry, model and the actual crossing before
+recording an exclusion. A failed timing never supplies evidence. A new
+compact-wire exclusion supersedes a cached positive wire comparison.
+
+Censoring can hide the distinction between an overlap and a slowdown.
+Group service comparisons by the sign of the proposed proxy change.
+Within that group, start with the same three Jeffreys half-masses for
+proportional change, overlap and reversal. Every purchased observation
+adds one sample of transaction cost and attainable switching value.
+The cost includes setup and growth. For an excluded prefix the value is
+zero against the reference or any already admitted faster incumbent.
+No unobserved timing or direction is filled in. The price still reserves
+a whole cohort in the initial scenarios. These are conditional estimates.
+All measured winners need the same strict separation as before.
+
+[Release compilation and the installed adapter](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52492878485)
+exercised a two-process CPU fixture with the actual C++ token and vote
+functions. Only rank one reached the boundary at receipt precision.
+Reference, loss and win consumed 6, 2 and 6 saturated steps including
+warmup. A missing vote was rejected. This establishes neither a physical
+NCCL timing nor the frequency of those exclusions on a particular job.

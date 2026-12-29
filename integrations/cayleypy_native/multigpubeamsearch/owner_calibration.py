@@ -8,7 +8,7 @@ from .bayesian_selector import FullStepSelector
 from .options import _OWNER_FLAGS
 from .pipeline_profiles import compact_wire, rank_frontier_counts
 from .wire_evidence import WIRE_KEY, WIRE_SAVING, equal_storage
-from .pipeline_probe import trial_window
+from .pipeline_probe import RangeExcluded, measure_challenger, trial_window
 
 _KEYS = tuple("BEAM_" + key.upper() for key in _OWNER_FLAGS)
 _GEOMETRY = ("WORLD_SIZE", "LOCAL_RANK", "GLOBAL_BEAM_WIDTH_EFFECTIVE",
@@ -108,7 +108,8 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
         return {}
     # Geometry observations have a different intervention. Reuse its measured
     # leader as the reference without treating those observations as votes.
-    trial = FullStepSelector(width, selector.moves, selector.depth, history=selector.history)
+    trial = FullStepSelector(width, selector.moves, selector.depth, history=selector.history,
+                             range_trials=getattr(probe, "supports_range_exclusion", False))
     control = [replace(row, profile="baseline") for row in samples]
     trial.observe(dict(name="baseline", estimate=times), control, observed["wall_seconds"])
     startup = data.get("adaptive_search", {}).get("component_purchase", {}).get("admission_startup_seconds", 0.)
@@ -158,12 +159,18 @@ def adapt_owner(data, probe, options, environment, selector, deadline, *, cached
             with trial_window(probe, row["trial_seconds"]):
                 plans = _admit(probe, reference, environment, geometry, delta)
                 measuring = time.monotonic()
-                cohort = [replace(m, profile=name) for m in probe.measure(dict(geometry, **delta), plans)]
+                rows = measure_challenger(probe, dict(geometry, **delta), plans, control, "baseline")
+                cohort = [replace(m, profile=name) for m in rows]
                 measurement_wall = time.monotonic() - measuring
             records = [asdict(m) for m in cohort]
             accepted = _cohort(records, name, width, world)
             candidate, _ = select(samples + accepted, baseline=data["selection"])
             trial.observe(row, accepted, time.monotonic() - started)
+        except RangeExcluded as error:
+            trial.exclude(row, error.evidence, time.monotonic() - started)
+            if delta == {WIRE_KEY: "1"} and equal_storage(reference, plans):
+                report["wire_excluded"] = error.evidence
+            continue
         except (ValueError, TimeoutError) as error:
             report["rejected"][name] = str(error)
             continue
