@@ -5,7 +5,8 @@ import math
 import time
 from pathlib import Path
 from .inference_domain import MAX_PROBE_BATCH
-from .calibration_stats import Measurement, estimate
+from .calibration_stats import estimate
+from .inference_observations import matches_timing, timing_samples
 from .beam_capacity import CapacityRejected
 from .errors import NativeBackendError
 from .calibration_telemetry import verified_telemetry
@@ -47,6 +48,8 @@ def matches_probe_work(signature, batch, rows):
         return False
     limit = signature.get("max_batch", MAX_PROBE_BATCH)
     if type(limit) is not int or not batch <= limit <= MAX_PROBE_BATCH:
+        return False
+    if not matches_timing(signature, rows):
         return False
     protocol = signature.get("inference_key_protocol")
     if any(k in signature for k in ("inference_key_protocol", "inference_executor", "inference_readout")):
@@ -111,10 +114,8 @@ def measured_candidates(calibration):
             reserve = cohort_reserve(rows)
         except ValueError:
             continue
-        repeats=min(len(r["seconds"]) for r in rows)
-        samples=[Measurement(str(batch),rows[0]["parents"]*world,
-            tuple(r["seconds"][i] for r in rows),True,True) for i in range(repeats)]
         try:
+            samples=timing_samples(calibration["signature"],rows,batch,rows[0]["parents"]*world)
             value=estimate(str(batch),samples)
         except (ValueError,TypeError,KeyError):
             continue

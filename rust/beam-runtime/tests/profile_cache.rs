@@ -42,6 +42,8 @@ fn reserve_combines_each_workers_own_peak_and_residual() {
 fn paired_cache_binds_the_ensemble_readout_and_reprices_a_direct_measurement() {
     let (mut signature, mut data, free) = fixture();
     signature["inference_key_protocol"] = json!("scorer-keys-v1");
+    signature["inference_sample_protocol"] = json!("observed-range-v1");
+    signature["inference_repeats"] = json!(2);
     signature["inference_executor"] = json!("libtorch_eager");
     signature["inference_readout"] = json!("cutlass");
     signature["inference_backend"] = json!("cutlass");
@@ -58,23 +60,38 @@ fn paired_cache_binds_the_ensemble_readout_and_reprices_a_direct_measurement() {
     let rows = data["records"].as_array_mut().unwrap();
     for row in &mut *rows {
         row["key_protocol"] = json!("scorer-keys-v1");
+        row["sample_protocol"] = json!("observed-range-v1");
+        row["repeats"] = json!(2);
+        row["seconds"] = json!([0.1, 0.1]);
         row["executor"] = json!("libtorch_eager");
         row["readout"] = json!("cutlass");
     }
     for mut row in rows.clone() {
         row["batch"] = json!(32);
-        row["seconds"] = json!(vec![0.05; 7]);
+        row["seconds"] = json!([0.05, 0.05]);
         rows.push(row);
     }
     let path = std::env::temp_dir().join(format!("beam-pair-cache-{}.json", std::process::id()));
     let hit = || read_inference(&path, &signature, 32, Some(&free)).unwrap().is_some();
     write_inference(&path, &data, &signature, 32).unwrap();
     assert!(hit());
-    for fault in ["readout", "overlap", "probe_pair"] {
+    for fault in ["readout", "overlap", "probe_pair", "declared", "untagged", "tail", "extra"] {
         let mut bad = data.clone();
         match fault {
             "readout" => bad["records"][2]["readout"] = json!("libtorch"),
             "overlap" => bad["records"][2]["seconds"][0] = json!(0.1),
+            "declared" => {
+                bad["records"][0]["repeats"] = json!(3);
+                bad["records"][0]["seconds"] = json!([0.1, 0.1, 0.1]);
+            }
+            "untagged" => {
+                let row = bad["records"][2].as_object_mut().unwrap();
+                row.remove("sample_protocol");
+                row.remove("repeats");
+                row.insert("seconds".into(), json!(vec![0.05; 7]));
+            }
+            "tail" => bad["records"][2]["eager_dispatch_seconds"] = json!({"1":[0.01]}),
+            "extra" => bad["records"][2]["seconds"] = json!([0.05, 0.05, 0.05]),
             _ => { bad.as_object_mut().unwrap().remove("probe_pair"); }
         }
         fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();

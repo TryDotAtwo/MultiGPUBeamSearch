@@ -16,6 +16,7 @@ struct Engine {
     max_rows: Option<u64>,
     throttled: bool,
     equal_keys: bool,
+    timed_repeats: Option<[usize; 2]>,
     executor: Option<&'static str>,
     differing_rank: Option<(u64, u64)>,
     seconds_per_replay: std::collections::BTreeMap<u64, [f64; 2]>,
@@ -98,6 +99,14 @@ impl InferenceEvaluator for Engine {
                 }
             }
         }
+        if let Some(lengths) = self.timed_repeats {
+            for row in &mut rows {
+                let rank = row["device"].as_u64().unwrap() as usize;
+                row["sample_protocol"] = json!("observed-range-v1");
+                row["repeats"] = json!(lengths[rank]);
+                row["seconds"].as_array_mut().unwrap().truncate(lengths[rank]);
+            }
+        }
         Ok(ProbeResult {
             batch: Batch { rows, failures },
             telemetry,
@@ -114,6 +123,7 @@ fn engine() -> Engine {
         max_rows: None,
         throttled: false,
         equal_keys: false,
+        timed_repeats: None,
         executor: None,
         differing_rank: None,
         seconds_per_replay: Default::default(),
@@ -388,6 +398,37 @@ fn eager_pair_prices_full_and_tail_shapes_before_the_rank_maximum() {
     let result = tune_inference(&mut helper, &options, budget).unwrap();
     assert_eq!(result.parent_batch, 8);
     assert_eq!(result.comparison_status.as_deref(), Some("missing_eager_timing"));
+}
+
+#[test]
+fn declared_samples_cover_all_ranks_shapes_and_oom_fallback() {
+    let budget = Duration::from_secs(60);
+    let mut control = engine();
+    control.timed_repeats = Some([2, 2]);
+    control.max_rows = Some(256);
+    let winner = tune_inference(&mut control, &config(), budget).unwrap();
+    assert_eq!(control.calls, [512, 256]);
+    assert_eq!((winner.parent_batch, winner.estimate.repeats), (256, 2));
+
+    let (mut graph, options) = graph_request(6);
+    graph.timed_repeats = Some([3, 3]);
+    let winner = tune_inference(&mut graph, &options, budget).unwrap();
+    assert_eq!((winner.parent_batch, winner.estimate.repeats), (6, 3));
+    graph.timed_repeats = Some([2, 3]);
+    assert!(tune_inference(&mut graph, &options, budget).is_err());
+
+    let (mut eager, mut options) = graph_request(6);
+    eager.executor = Some("libtorch_eager");
+    eager.timed_repeats = Some([2, 2]);
+    options.probe_width = Some(33);
+    for rank in 0..2 {
+        eager.eager.insert((8, rank), json!({"1":[1.,1.]}));
+        eager.eager.insert((6, rank), json!({"6":[4.,4.],"5":[2.,2.],"4":[3.,3.]}));
+    }
+    let winner = tune_inference(&mut eager, &options, budget).unwrap();
+    assert_eq!((winner.parent_batch, winner.estimate.repeats), (6, 2));
+    eager.eager.get_mut(&(6, 1)).unwrap()["4"] = json!([3.]);
+    assert!(tune_inference(&mut eager, &options, budget).is_err());
 }
 
 #[test]

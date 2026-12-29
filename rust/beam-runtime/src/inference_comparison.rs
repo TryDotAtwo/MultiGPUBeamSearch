@@ -81,6 +81,7 @@ fn replay_interval(records: &[Value], width: u64, world: u32, batch: u64) -> Res
     // names physical devices for telemetry, not the ordering of arrivals.
     rows.sort_unstable_by_key(|row| row["device"].as_u64());
     let parents = rows[0]["parents"].as_u64().filter(|&p| p >= batch).ok_or_else(invalid)?;
+    let declared = crate::inference::receipt_repeats(rows[0])?;
     let probe_replays = parents.div_ceil(batch);
     let rank_replays_by_rank: Vec<_> = rank_frontier_quotas(width, world)
         .map(|quota| quota.div_ceil(batch))
@@ -94,10 +95,15 @@ fn replay_interval(records: &[Value], width: u64, world: u32, batch: u64) -> Res
             return Err(invalid());
         }
         let raw = row["seconds"].as_array().ok_or_else(invalid)?;
+        if crate::inference::receipt_repeats(row)? != declared
+            || declared.is_some_and(|n| raw.len() != n)
+        {
+            return Err(invalid());
+        }
         if rank == 0 {
             times.resize(raw.len(), 0.);
         }
-        // Keep exactly the repeats present on all ranks, as in tune().
+        // A spare legacy repeat may be dropped. Declared series are exact.
         times.truncate(raw.len());
         for (critical, value) in times.iter_mut().zip(raw) {
             let seconds = value.as_f64().ok_or_else(invalid)?;
@@ -154,6 +160,11 @@ pub(crate) fn selected_replay(data: &Value, width: u64) -> Result<Option<ReplayI
         .as_u64()
         .and_then(|w| u32::try_from(w).ok())
         .ok_or_else(invalid)?;
+    if crate::inference::signature_repeats(&data["signature"])?
+        != crate::inference::receipt_repeats(first)?
+    {
+        return Err(invalid());
+    }
     replay_interval(records, width, world, batch).map(Some)
 }
 
@@ -288,6 +299,8 @@ pub(crate) fn pair_timing(
     if records.len() != 2 * world as usize
         || records.iter().any(|row| {
             row.get("executor") != executor
+                || row.get("sample_protocol") != first.get("sample_protocol")
+                || row.get("repeats") != first.get("repeats")
                 || row.get("key_protocol") != first.get("key_protocol")
                 || (first.get("key_protocol").is_some() && row.get("readout") != first.get("readout"))
         })

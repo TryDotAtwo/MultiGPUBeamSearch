@@ -1,6 +1,6 @@
 //! Bounded inference-microbatch policy. Numerical scoring remains native.
 use crate::{
-    calibration::{estimate, select_separated, Estimate, Measurement},
+    calibration::{select_with_minimum, Estimate, Measurement, SampleProtocol},
     ContractError,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,7 +100,7 @@ fn compatible_estimate(
         .iter()
         .filter(|sample| sample.profile == profile)
         .collect();
-    if selected.len() < 5 {
+    if selected.len() < SampleProtocol::Legacy.measured_minimum() {
         return Err("insufficient measured repeats".into());
     }
     if selected
@@ -248,8 +248,34 @@ pub fn select_inference(
     samples: &[Measurement],
     baseline: &str,
 ) -> Result<(Estimate, BTreeMap<String, String>)> {
+    select_by_protocol(samples, baseline, SampleProtocol::Legacy)
+}
+
+/// Only the owner of an explicit observed-range receipt may select here.
+/// An omitted baseline is possible after OOM. A partial arm is not.
+pub fn select_observed_inference(
+    samples: &[Measurement],
+    baseline: &str,
+    repeats: usize,
+) -> Result<(Estimate, BTreeMap<String, String>)> {
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for sample in samples {
+        *counts.entry(sample.profile.as_str()).or_default() += 1;
+    }
+    let protocol = SampleProtocol::ObservedRange;
+    if repeats < protocol.measured_minimum() || counts.values().any(|&n| n != repeats) {
+        return Err(ContractError::Invalid("incomplete inference timing cohort"));
+    }
+    select_by_protocol(samples, baseline, protocol)
+}
+
+fn select_by_protocol(
+    samples: &[Measurement],
+    baseline: &str,
+    protocol: SampleProtocol,
+) -> Result<(Estimate, BTreeMap<String, String>)> {
     let mut rejected = BTreeMap::new();
-    let baseline = match estimate(baseline, samples) {
+    let baseline = match protocol.estimate(baseline, samples) {
         Ok(_) => baseline.to_string(),
         Err(error) => {
             rejected.insert(baseline.into(), error.to_string());
@@ -262,7 +288,7 @@ pub fn select_inference(
                 if name == baseline {
                     continue;
                 }
-                match estimate(name, samples) {
+                match protocol.estimate(name, samples) {
                     Ok(value) => valid.push(value),
                     Err(error) => {
                         rejected.insert(name.into(), error.to_string());
@@ -283,9 +309,8 @@ pub fn select_inference(
                 .clone()
         }
     };
-    // Preserve the existing microbatch-selection threshold. Kernel promotion is
-    // the separate paired full-step 5% / memory gate, never this component test.
-    let (winner, other) = select_separated(samples, &baseline)?;
+    let (winner, other) =
+        select_with_minimum(samples, &baseline, 0.0, protocol.measured_minimum())?;
     rejected.extend(other);
     Ok((winner, rejected))
 }

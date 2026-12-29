@@ -126,7 +126,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation", "collect", "ordinal", "ordinal-pair", "ordinal-fast", "scheduled"], required=True)
+    parser.add_argument("--session-case", choices=["max", "protocol", "projection", "storage", "arena", "narrow", "pages", "allocation", "collect", "ordinal", "ordinal-pair", "ordinal-fast", "scheduled", "trained-local"], required=True)
     parser.add_argument("--width", type=int)
     parser.add_argument("--shards", type=int)
     parser.add_argument("--sort-slots", type=int)
@@ -135,7 +135,7 @@ def main():
     parser.add_argument("--search-timeout", type=int, required=True)
     parser.add_argument("--build-jobs", type=int, default=NativeOptions.build_jobs)
     args = parser.parse_args()
-    args.hamming, args.observe_auto, args.runner = args.session_case != "scheduled", True, None
+    args.hamming, args.observe_auto, args.runner = args.session_case not in ("scheduled", "trained-local"), True, None
     begin = time.monotonic()
     exp = Experiment(args.root.resolve(), args)
     path = exp.output / "report.json"
@@ -143,8 +143,11 @@ def main():
                   depth=args.depth, scorer="untrained native Hamming")
     try:
         report["graph"] = configure_graph(exp, args.graph)
-        if args.session_case == "scheduled":
-            from benchmark_scheduled import run
+        if args.session_case in ("scheduled", "trained-local"):
+            if args.session_case == "scheduled":
+                from benchmark_scheduled import run
+            else:
+                from benchmark_trained_local import run
             report["input_export_seconds"] = time.monotonic() - begin
             run(exp, args, report)
             report.update(search_status=report["status"], status="passed")

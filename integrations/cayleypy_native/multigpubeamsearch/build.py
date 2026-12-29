@@ -326,6 +326,10 @@ def ensure_runner(contract, model, options, architectures: tuple[int, ...], run_
                 else 'libtorch_eager')
             if model.backend == 'ensemble':
                 specification['inference_readout'] = options.inference_backend
+        if 'beam::calibration::timing_range_size' in helper_source:
+            from .component_observations import RANGE_MINIMUM, RANGE_PROTOCOL
+            specification['inference_sample_protocol'] = RANGE_PROTOCOL
+            specification['inference_repeats'] = RANGE_MINIMUM
         if 'eager_dispatch_counts' in helper_source:
             from .inference_eager import PROTOCOL
             specification['eager_dispatch_protocol'] = PROTOCOL

@@ -269,3 +269,55 @@ def test_cached_scorer_and_fallback_cannot_import_another_executor():
     sig.pop("inference_key_protocol")
     assert not valid_cached_profile(receipt, sig, 8192)
     assert not measured_candidates(receipt)
+
+
+def test_range_is_complete_for_every_rank_and_dispatch_before_reuse():
+    from multigpubeamsearch.autotune import valid_cached_profile
+    from multigpubeamsearch.inference_observations import valid_readings
+
+    data = dict(fixture(), phase='inference_verified', reserve_bytes=8<<30)
+    sig = data["signature"]
+    sig.update(inference_sample_protocol="observed-range-v1", inference_repeats=2)
+    for row in data["records"]:
+        row.update(sample_protocol="observed-range-v1", repeats=2,
+                   seconds=row["seconds"][:2], eager_dispatch_seconds={"1":[.01,.02]})
+    assert valid_cached_profile(data, sig, 8192)
+    assert measured_candidates(data)[0]["estimate"]["repeats"] == 2
+    bad = data["records"][0]
+    bad["eager_dispatch_seconds"]["1"].pop()
+    assert not valid_cached_profile(data, sig, 8192)
+    assert not valid_readings(bad)
+    bad["eager_dispatch_seconds"]["1"].append(.02)
+    bad["repeats"] = 3
+    assert not valid_readings(bad)
+    bad["seconds"].append(.7)
+    bad["eager_dispatch_seconds"]["1"].append(.03)
+    assert valid_readings(bad) and not valid_cached_profile(data, sig, 8192)
+    for key in ("repeats", "sample_protocol"):
+        bad.pop(key)
+    assert not valid_readings(bad)
+
+
+def test_installed_versioned_range_calls_rust_and_preserves_the_declared_count(monkeypatch):
+    from multigpubeamsearch import rust_control
+    from multigpubeamsearch.calibration_stats import InferenceRange
+    from multigpubeamsearch.autotune import select_inference
+    from multigpubeamsearch.errors import NativeUnavailable
+    try:
+        native = rust_control.extension()
+    except (NativeUnavailable, ImportError):
+        pytest.skip("requires the installed Rust extension")
+    if not hasattr(native, "INFERENCE_SAMPLE_PROTOCOL"):
+        pytest.skip("legacy Rust extension")
+    timing = dict(inference_sample_protocol="observed-range-v1", inference_repeats=2)
+    rows = [InferenceRange(str(b), 30, (.2, t), True, True)
+            for b, values in [(3,(.9,1.)), (6,(.3,.4))] for t in values]
+    value = rust_control.inference_select_compatible(rows, "3", timing=timing)
+    assert value is not None
+    assert value[0].profile == "6" and value[0].repeats == 2
+    with pytest.raises(ValueError, match="incomplete"):
+        select_inference(rows[:-1], baseline="3", timing=timing)
+    # An older module may still implement an unversioned selector but
+    # cannot interpret the shorter cohort. Use the same Python criterion.
+    monkeypatch.setattr(rust_control, "extension", lambda: object())
+    assert select_inference(rows, baseline="3", timing=timing) == value

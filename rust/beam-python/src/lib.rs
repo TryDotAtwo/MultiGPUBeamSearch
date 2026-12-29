@@ -152,5 +152,6 @@ fn _beam_runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
     mlp_snapshot::register(module)?;
     module.add("ABI_VERSION", 1)?;
     module.add("INFERENCE_GAIN_POLICY", "observed-range-v2")?;
+    module.add("INFERENCE_SAMPLE_PROTOCOL", beam_runtime::inference::INFERENCE_SAMPLE_PROTOCOL)?;
     Ok(())
 }

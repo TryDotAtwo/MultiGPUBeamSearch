@@ -80,14 +80,15 @@ fn promotion_interval(values: &[f64]) -> (f64, f64) {
 }
 pub(crate) const STANDARD_REPEATS: usize = 5;
 
-/// Live full-depth cohorts only. Never opt older receipt readers, inference
-/// estimates or the independent paired promotion protocol into shorter trials.
+/// Select the shorter range only for explicitly versioned live cohorts.
+/// Bare measurements and offline paired promotion retain their old minimum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FullStepProtocol {
+pub enum SampleProtocol {
     Legacy,
     ObservedRange,
 }
-impl FullStepProtocol {
+pub use self::SampleProtocol as FullStepProtocol;
+impl SampleProtocol {
     pub const fn measured_minimum(self) -> usize {
         match self {
             Self::Legacy => STANDARD_REPEATS,

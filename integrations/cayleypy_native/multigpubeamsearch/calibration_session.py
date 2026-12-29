@@ -7,6 +7,8 @@ import subprocess
 import threading
 import time
 
+from .inference_observations import valid_readings
+
 
 def cuda_capacity_rejection(text):
     text=text.lower()
@@ -129,7 +131,7 @@ class EnsembleProbePool:
                 row=session.receive(deadline)
                 if (row.get('batch')!=batch or row.get('parents')!=parents or row.get('device')!=rank
                     or row.get('correctness_passed') is not True or row.get('numeric_error')!=0
-                    or len(row.get('seconds',[]))<5):
+                    or not valid_readings(row)):
                     raise ValueError('invalid inference session receipt')
                 rows.append(row)
             except (TimeoutError,RuntimeError,ValueError) as error:

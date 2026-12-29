@@ -1556,3 +1556,32 @@ cases attempted to buy a 20 ms comparison on 12 ms of remaining work.
 now verifies that refusal before isolating the choice conditional on
 funded evidence. [Rust](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52504703906)
 tested pair import, fallback after capacity rejection and incomplete ranks.
+
+## Rank-complete inference measurements
+
+A full batch, a residual dispatch and a repeated forward are different
+work. Warm the exact scorer and verify its keys before pricing it. The
+new helpers time two full workloads per rank. This is the smallest
+number with two endpoints for observed spread. It makes no confidence
+or independence claim. A helper can request a longer series. Require
+the declared length at each rank for all batches and timed tail shapes,
+and take the slowest rank at each common index. A trailing unobserved
+dispatch cannot be filled by timing the full shape.
+
+The build binds the protocol and length. They travel through the
+comparison, cache, startup fallback and the installed PyO3 boundary.
+An older extension can defer to the Python rule. An untagged helper
+still needs its legacy minimum, not a truncated new receipt. The
+[installed and Rust checks](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52507897635)
+exercise declared counts, incomplete cohorts and memory recovery.
+[All three helpers compiled](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52506356152).
+These checks alone do not establish that a real deployment saves time.
+
+A cold scheduler rank can encounter an allocation failure inside a
+scripted model. TorchScript can wrap the CUDA allocator exception in a
+generic runtime error. A physical forward now compares the device OOM
+counter immediately around each launch. A changed counter on failure
+triggers the same collective capacity vote as a typed allocator
+exception. Other exceptions still abort the request. The assumption
+is one worker process controlling the allocator on that device during
+startup, before the concurrent search and any benchmark work.

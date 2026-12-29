@@ -33,7 +33,8 @@ impl InferenceEvaluator for Probe {
         let rows = (0..2)
             .filter(|rank| !self.failures.iter().any(|f| f.rank == *rank))
             .map(|rank| json!({"batch":batch,"device":rank,"parents":parents,
-                "seconds":vec![0.1;7],"correctness_passed":true,"numeric_error":0,
+                "sample_protocol":"observed-range-v1","repeats":2,
+                "seconds":[0.1,0.11],"correctness_passed":true,"numeric_error":0,
                 "torch_reserved_peak_bytes":batch * 100 + u64::from(rank)}))
             .collect();
         Ok(ProbeResult {
@@ -67,6 +68,7 @@ fn evidence(batch: u64, failures: Vec<RankFailure>) -> Result<Value> {
     let mut data = json!(result?);
     data["signature"] = json!({"world_size":2,"probe_parents":32,"max_batch":32,
         "probe_capacity":batch,"device_indices":[0,1],"gpu_uuids":["a","b"],
+        "inference_sample_protocol":"observed-range-v1","inference_repeats":2,
         "requested_beam_width":63});
     Ok(data)
 }
