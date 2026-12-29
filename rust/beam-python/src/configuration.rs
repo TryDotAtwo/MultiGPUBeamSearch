@@ -230,6 +230,14 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_pipeline_profile_receipt, module)?)?;
     module.add_function(wrap_pyfunction!(build_graph_contract, module)?)?;
     module.add_function(wrap_pyfunction!(write_search_inputs, module)?)?;
+    module.add(
+        "INFERENCE_BATCH_POLICY",
+        beam_core::inference::INFERENCE_BATCH_POLICY,
+    )?;
+    module.add(
+        "INFERENCE_TRIAL_POLICY",
+        beam_runtime::inference_tuning::INFERENCE_TRIAL_POLICY,
+    )?;
     module.add_function(wrap_pyfunction!(inference_coarse_batches, module)?)?;
     module.add_function(wrap_pyfunction!(inference_refinement_batches, module)?)?;
     module.add_function(wrap_pyfunction!(inference_probe_time_allowance, module)?)?;

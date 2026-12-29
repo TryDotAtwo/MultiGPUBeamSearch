@@ -33,6 +33,8 @@ fn request() -> Request {
         beam_width: 65,
         protocol: Protocol::Oneshot,
         capacity_bootstrap: false,
+        probe_pair: None,
+        probe_start: None,
         run_dir: PathBuf::from("/run"),
         environment: BTreeMap::new(),
         shared_profile: None,
@@ -74,9 +76,26 @@ fn request_owns_bounds_cache_identity_and_legal_samples() {
     assert_eq!(first.samples, prepare(&request).unwrap().samples);
     assert_eq!(
         first.signature["search_policy"],
-        "rust-calibration-owner-v5"
+        "rust-calibration-owner-v7"
     );
+    assert_eq!(first.signature["batch_policy"], "launch-bisection-v1");
+    assert_eq!(first.signature["trial_policy"], "requested-pair-v1");
     let mut changed = request.clone();
+    changed.probe_pair = Some([7, 13]);
+    changed.probe_start = Some(vec![1, 0, 2]);
+    changed.shared_profile = Some(json!({"inference":{"parent_batch":4}}));
+    let pair = prepare(&changed).unwrap();
+    assert_eq!(pair.shared_batch, None);
+    assert_ne!(first.key, pair.key);
+    assert_eq!(pair.samples[0], [1, 0, 2]);
+    assert_eq!(pair.samples.len(), 7);
+    assert_eq!(pair.signature["paired_batches"], json!([7, 13]));
+    assert_eq!(pair.signature["paired_counts"]["7"], json!([1, 4, 5, 6, 7]));
+    changed.probe_pair = Some([7, 7]);
+    assert!(prepare(&changed).is_err());
+    changed.probe_pair = Some([7, 33]);
+    assert!(prepare(&changed).is_err());
+    changed = request.clone();
     changed.options.calibration_max_batch = 16;
     assert_ne!(first.key, prepare(&changed).unwrap().key);
     changed = request.clone();

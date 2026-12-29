@@ -1,3 +1,9 @@
+## 2026-12-29 - Require the same paid comparison boundary in native adapters
+
+- [Host and source verification](https://github.com/TryDotAtwo/MultiGPUBeamSearch/actions/runs/52430416991) accepted the stripe regression and 43 inference checks. A cold control is an observation, not a permanent cutoff on future comparisons.
+- The Rust job accepts one explicit ordered control and alternative with the actual root. Missing, inconsistent or late comparison keys cannot change the selected schedule. Keep old wheel fallbacks on the ordinary adapter path.
+- Exercise the normal native owner three times with controlled worker responses and the real SQLite workload history to distinguish cache reuse from a frozen decision.
+
 ## 2026-12-29 - Bind optional inference work to a completed workload and conserve stripe counts
 
 - Stop at the first verified control. Price a matched comparison after K is resolved and on cache hits using observed full-layer exposure and the measured startup, warmup, repetitions and admission. Keep exact cohort key checks before any switch.
